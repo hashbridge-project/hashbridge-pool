@@ -37,6 +37,10 @@ rescale_log2_threshold = 32
 
 [sidecar]
 fallback_after_missed_refreshes = 1
+# ADR-005: proxy miners into the hub's own P2Poolv2 node, and pay federated
+# blocks from that node's sharechain window. Unset, the hub runs standalone.
+# stratum_url = "127.0.0.1:3333"
+# api_url = "127.0.0.1:46884"
 
 [wallet]
 distribution_interval_days = 7.0

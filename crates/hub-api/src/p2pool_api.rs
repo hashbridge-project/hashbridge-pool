@@ -1,0 +1,221 @@
+//! Read client for a P2Poolv2 node's JSON API (v0.16.2, ADR-005 step 3). It fills
+//! a [`ShareIndex`] with the confirmed chain from `/shares` (share hashes) and
+//! `/share_headers` (headers with the Bitcoin header), and fetches uncles from
+//! `/share?hash=`. Hashes come in display order and are stored internally.
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use fed_sidecar::p2pool::{NodeShare, ShareIndex};
+use hubledger::btc::{address_to_script, from_display_hex, Header};
+use hubledger::Key32;
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// `MAX_NUM_SHARES_IN_RESPONSE` in P2Poolv2's API.
+const PAGE: u32 = 100;
+/// Heights below the tip fetched again on every sync, so a sharechain reorg
+/// (uncles are at most 3 deep) replaces what was indexed.
+pub const REORG_DEPTH: u32 = 10;
+
+pub struct NodeApi {
+    base: String,
+    auth: Option<String>,
+    chain: String,
+    scripts: HashMap<String, Vec<u8>>,
+}
+
+fn key(v: &Value, what: &str) -> Result<Key32> {
+    let s = v.as_str().ok_or_else(|| anyhow!("{what} missing"))?;
+    Ok(Key32(
+        from_display_hex(s).map_err(|e| anyhow!("{what} {s}: {e}"))?,
+    ))
+}
+
+fn num(v: &Value, what: &str) -> Result<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        // `/share` prints bits as "0x1b384bd7".
+        Value::String(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok(),
+        _ => None,
+    }
+    .ok_or_else(|| anyhow!("{what} missing"))
+}
+
+impl NodeApi {
+    pub fn new(base: &str, user: Option<&str>, password: Option<&str>, chain: &str) -> Self {
+        let auth = user.map(|u| {
+            let creds = format!("{u}:{}", password.unwrap_or(""));
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(creds)
+            )
+        });
+        let base = base.trim_end_matches('/');
+        let base = if base.contains("://") {
+            base.to_string()
+        } else {
+            format!("http://{base}")
+        };
+        Self {
+            base,
+            auth,
+            chain: chain.to_string(),
+            scripts: HashMap::new(),
+        }
+    }
+
+    fn get(&self, path: &str) -> Result<Value> {
+        let mut req = ureq::get(&format!("{}{path}", self.base));
+        if let Some(a) = &self.auth {
+            req = req.set("Authorization", a);
+        }
+        match req.call() {
+            Ok(r) => Ok(r.into_json()?),
+            Err(ureq::Error::Status(404, _)) => Ok(Value::Null),
+            Err(e) => Err(anyhow!("p2pool api {path}: {e}")),
+        }
+    }
+
+    fn script(&mut self, addr: &str) -> Result<Vec<u8>> {
+        if let Some(s) = self.scripts.get(addr) {
+            return Ok(s.clone());
+        }
+        let s = address_to_script(addr, Some(&self.chain))
+            .map_err(|e| anyhow!("payee {addr}: {e:?}"))?;
+        self.scripts.insert(addr.to_string(), s.clone());
+        Ok(s)
+    }
+
+    /// Confirmed tip height, `None` before the chain has a share.
+    pub fn tip(&self) -> Result<Option<u32>> {
+        let v = self.get("/chain_info")?;
+        Ok(v["chain_tip_height"].as_u64().map(|h| h as u32))
+    }
+
+    fn btc_hash(h: &Value) -> Result<Key32> {
+        let version = h["version"]
+            .as_i64()
+            .ok_or_else(|| anyhow!("bitcoin_header.version missing"))?;
+        Ok(Key32(
+            Header {
+                version: version as u32,
+                prev_hash: key(&h["prev_blockhash"], "bitcoin prev")?.0,
+                merkle_root: key(&h["merkle_root"], "merkle_root")?.0,
+                time: num(&h["time"], "time")? as u32,
+                bits: num(&h["bits"], "bitcoin bits")? as u32,
+                nonce: num(&h["nonce"], "nonce")? as u32,
+            }
+            .hash(),
+        ))
+    }
+
+    /// One share by hash (confirmed or not), `None` if the node does not have it.
+    pub fn share(&mut self, hash: &Key32) -> Result<Option<NodeShare>> {
+        let path = format!("/share?hash={}", hubledger::btc::display_hex(&hash.0));
+        let v = self.get(&path)?;
+        let Some(s) = v.as_array().and_then(|a| a.first()) else {
+            return Ok(None);
+        };
+        // `/share` prints the header time as a date, so take the hash it gives.
+        let b = &s["bitcoin_header"];
+        Ok(Some(NodeShare {
+            hash: key(&s["blockhash"], "blockhash")?,
+            prev: key(&s["parent"], "parent")?,
+            // Only uncles are fetched this way, and the window never walks them.
+            height: s["height"].as_u64().unwrap_or(0) as u32,
+            bits: num(&s["bits"], "bits")? as u32,
+            payee: self.script(s["miner_bitcoin_address"].as_str().unwrap_or(""))?,
+            uncles: s["uncles"]
+                .as_array()
+                .map(|a| a.iter().map(|u| key(u, "uncle")).collect())
+                .unwrap_or(Ok(vec![]))?,
+            btc_hash: key(&b["block_hash"], "bitcoin block_hash")?,
+        }))
+    }
+
+    /// Confirmed shares at heights `to - num + 1 ..= to`, ascending.
+    pub fn confirmed(&mut self, to: u32, count: u32) -> Result<Vec<NodeShare>> {
+        let q = format!("?to={to}&num={count}");
+        let shares = self.get(&format!("/shares{q}"))?;
+        let headers = self.get(&format!("/share_headers{q}"))?;
+        let from = headers["from_height"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("/share_headers{q}: no from_height"))? as u32;
+        if shares["from_height"].as_u64() != Some(from as u64) {
+            bail!("/shares and /share_headers disagree on the range for {q}");
+        }
+        let mut hash_at: HashMap<u32, Key32> = HashMap::new();
+        for s in shares["shares"].as_array().into_iter().flatten() {
+            let h = s["height"].as_u64().unwrap_or(u64::MAX) as u32;
+            hash_at.insert(h, key(&s["blockhash"], "blockhash")?);
+        }
+        let mut out = Vec::new();
+        for (i, h) in headers["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let height = from + i as u32;
+            let hash = *hash_at
+                .get(&height)
+                .ok_or_else(|| anyhow!("/shares{q} has no share at {height}"))?;
+            out.push(NodeShare {
+                hash,
+                prev: key(&h["prev_share_blockhash"], "prev_share_blockhash")?,
+                height,
+                bits: num(&h["bits"], "bits")? as u32,
+                payee: self.script(h["miner_bitcoin_address"].as_str().unwrap_or(""))?,
+                uncles: h["uncles"]
+                    .as_array()
+                    .map(|a| a.iter().map(|u| key(u, "uncle")).collect())
+                    .unwrap_or(Ok(vec![]))?,
+                btc_hash: Self::btc_hash(&h["bitcoin_header"])
+                    .with_context(|| format!("share at {height}"))?,
+            });
+        }
+        // Each header's parent is the share below it.
+        for w in out.windows(2) {
+            if w[1].prev != w[0].hash {
+                bail!(
+                    "/shares{q}: share at {} does not extend {}",
+                    w[1].height,
+                    w[0].height
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Index confirmed shares from `from` (or from just below the last synced
+    /// height) to the tip, and every uncle they name. Returns the tip.
+    pub fn sync(
+        &mut self,
+        index: &mut ShareIndex,
+        synced: Option<u32>,
+        from: u32,
+    ) -> Result<Option<u32>> {
+        let Some(tip) = self.tip()? else {
+            return Ok(None);
+        };
+        let mut h = synced.map_or(from, |s| s.saturating_sub(REORG_DEPTH).max(from));
+        while h <= tip {
+            let to = (h + PAGE - 1).min(tip);
+            let page = self.confirmed(to, to - h + 1)?;
+            let uncles: Vec<Key32> = page.iter().flat_map(|s| s.uncles.clone()).collect();
+            for s in page {
+                index.insert(s);
+            }
+            for u in uncles {
+                if index.get(&u).is_none() {
+                    match self.share(&u)? {
+                        Some(s) => index.insert(s),
+                        None => tracing::warn!(uncle = %u.short(), "p2pool api has no uncle"),
+                    }
+                }
+            }
+            h = to + 1;
+        }
+        Ok(Some(tip))
+    }
+}

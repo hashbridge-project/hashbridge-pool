@@ -31,7 +31,7 @@ use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
 use hubledger::util::{now_ms, Key32};
 use hubledger::{Hash32, SigningKey};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
@@ -213,6 +213,10 @@ pub struct Metrics {
     pub upstream_jobs: u64,
     /// Upstream jobs served without their snapshot root in the coinbase.
     pub upstream_uncommitted_jobs: u64,
+    /// Federated blocks paid out from the node's window (ADR-005 step 3).
+    pub upstream_window_payouts: u64,
+    /// Sats paid to the hub for window shares it has no accepted hub-share for.
+    pub upstream_unattributed_sats: u64,
     pub shares_pruned: u64,
     pub receipts_pruned: u64,
     pub snapshots_pruned: u64,
@@ -236,6 +240,9 @@ pub struct Engine {
     missed_refreshes: u32,
     pub standalone_fallback: bool,
     pub alerts: Vec<String>,
+    /// Snapshots a payout named but the hub no longer has, alerted once each:
+    /// a P2Poolv2 window pays the same shares block after block.
+    missing_snapshots: HashSet<u32>,
     last_tip: Option<Hash32>,
     last_refresh_ms: u64,
     pub last_snapshot_ms: u64,
@@ -354,6 +361,7 @@ impl Engine {
             missed_refreshes: 0,
             standalone_fallback: false,
             alerts: Vec::new(),
+            missing_snapshots: HashSet::new(),
             last_tip: None,
             last_refresh_ms: 0,
             last_snapshot_ms: 0,
@@ -396,7 +404,7 @@ impl Engine {
         self.jobs.get(&id)
     }
 
-    fn alert(&mut self, msg: String) {
+    pub fn alert(&mut self, msg: String) {
         tracing::warn!("{msg}");
         self.alerts.push(msg);
         if self.alerts.len() > 100 {
@@ -1450,20 +1458,35 @@ impl Engine {
         }
         let now = now_ms();
         let fee_bps = self.cfg.identity.fee_bps;
-        let mut rows = Vec::new();
-        let mut entries = Vec::new();
-        let mut scripts = Vec::new();
-        for p in paid {
-            rows.push(PaidShareRow {
+        let rows: Vec<PaidShareRow> = paid
+            .iter()
+            .map(|p| PaidShareRow {
                 share_hash: p.share_hash,
                 snapshot_seq: p.snapshot_seq,
                 sats: p.sats,
-            });
+            })
+            .collect();
+        // One split per snapshot: a P2Poolv2 window pays many hub-shares of the
+        // same snapshot, and splitting their sum floors once instead of per share.
+        let mut by_snapshot: BTreeMap<u32, u64> = BTreeMap::new();
+        for p in paid {
+            *by_snapshot.entry(p.snapshot_seq).or_default() += p.sats;
+        }
+        let mut entries = Vec::new();
+        let mut scripts = Vec::new();
+        for (snapshot_seq, sats) in by_snapshot {
+            let p = PaidShare {
+                share_hash: Key32::default(),
+                snapshot_seq,
+                sats,
+            };
             let Some(snap) = self.load_snapshot(p.snapshot_seq) else {
-                self.alert(format!(
-                    "WindowPayout references snapshot {} which is not retained",
-                    p.snapshot_seq
-                ));
+                if self.missing_snapshots.insert(p.snapshot_seq) {
+                    self.alert(format!(
+                        "WindowPayout references snapshot {} which is not retained; its part stays unpaid",
+                        p.snapshot_seq
+                    ));
+                }
                 continue;
             };
             for leaf in &snap.leaves {
@@ -1532,6 +1555,63 @@ impl Engine {
         for (npub, script) in scripts {
             self.state.pay_scripts.insert(npub, ScriptHex(script));
         }
+    }
+
+    /// ADR-005 step 3: a matured federated block paid the hub `att.hub_sats`,
+    /// split across the hub's shares in its window. Each part pays the snapshot
+    /// its hub-share committed. Parts for shares the hub has no accepted hub-share
+    /// for stay in the hub's wallet and are reported.
+    pub fn apply_upstream_payout(
+        &mut self,
+        block_hash: Key32,
+        height: u32,
+        att: &fed_sidecar::p2pool::Attribution,
+    ) {
+        if self.window_paid(&block_hash) {
+            return;
+        }
+        let ours: HashMap<Key32, u32> = self
+            .state
+            .hub_shares
+            .iter()
+            .filter(|r| r.accepted == Some(true))
+            .map(|r| (r.share_hash, r.snapshot_seq))
+            .collect();
+        let mut paid = Vec::new();
+        let mut unattributed = 0u64;
+        for (share_hash, sats) in &att.parts {
+            match ours.get(share_hash) {
+                Some(seq) => paid.push(PaidShare {
+                    share_hash: *share_hash,
+                    snapshot_seq: *seq,
+                    sats: *sats,
+                }),
+                None => unattributed += sats,
+            }
+        }
+        if unattributed > 0 {
+            self.metrics.upstream_unattributed_sats += unattributed;
+            self.alert(format!(
+                "block {} paid {unattributed} of {} sats for shares with no accepted hub-share",
+                block_hash.short(),
+                att.hub_sats
+            ));
+        }
+        self.metrics.upstream_window_payouts += 1;
+        self.apply_window_payout(block_hash, height, &paid, 0, att.hub_sats);
+    }
+
+    /// Whether a payout for `block_hash` is already recorded.
+    pub fn window_paid(&self, block_hash: &Key32) -> bool {
+        self.state
+            .window_payouts
+            .iter()
+            .any(|w| &w.block_hash == block_hash)
+    }
+
+    /// The chain backend, for readers that run outside the engine lock.
+    pub fn chain(&self) -> Arc<dyn ChainBackend> {
+        self.chain.clone()
     }
 
     /// Mode A: pay every miner whose balance crossed the published minimum, or every
@@ -2058,6 +2138,8 @@ impl Engine {
              # TYPE hb_upstream_jobs_total counter\nhb_upstream_jobs_total {}\n\
              # TYPE hb_upstream_live gauge\nhb_upstream_live {}\n\
              # TYPE hb_upstream_uncommitted_jobs_total counter\nhb_upstream_uncommitted_jobs_total {}\n\
+             # TYPE hb_upstream_window_payouts_total counter\nhb_upstream_window_payouts_total {}\n\
+             # TYPE hb_upstream_unattributed_sats_total counter\nhb_upstream_unattributed_sats_total {}\n\
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
              # TYPE hb_snapshot_age_seconds gauge\nhb_snapshot_age_seconds {lag}\n\
              # TYPE hb_standalone_fallback gauge\nhb_standalone_fallback {}\n\
@@ -2074,6 +2156,8 @@ impl Engine {
             m.upstream_jobs,
             self.upstream_live as u8,
             m.upstream_uncommitted_jobs,
+            m.upstream_window_payouts,
+            m.upstream_unattributed_sats,
             m.stale_blocks,
             self.standalone_fallback as u8,
             self.state.miners.len(),

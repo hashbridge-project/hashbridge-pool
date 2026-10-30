@@ -130,6 +130,25 @@ impl ChainBackend for BitcoindRpc {
         Ok((h, from_display_hex(hash.as_str().unwrap_or(""))?))
     }
 
+    fn coinbase_at(&self, height: u32) -> Result<Option<(Hash32, Vec<TxOut>)>> {
+        let hash = match self.call("getblockhash", json!([height]), false) {
+            Ok(h) => h,
+            // -8: block height out of range.
+            Err(e) if e.to_string().contains("-8") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let hash = hash.as_str().unwrap_or("").to_string();
+        let raw = self.call("getblock", json!([hash, 0]), false)?;
+        let raw = hex::decode(raw.as_str().unwrap_or(""))?;
+        let (_, txs) =
+            hubledger::btc::parse_block(&raw).map_err(|e| anyhow!("block {hash}: {e:?}"))?;
+        let cb = txs
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("block {hash} has no coinbase"))?;
+        Ok(Some((from_display_hex(&hash)?, cb.outputs)))
+    }
+
     fn submit_block(&self, block: &[u8]) -> Result<Option<String>> {
         let r = self.call("submitblock", json!([hex::encode(block)]), false)?;
         Ok(match r {

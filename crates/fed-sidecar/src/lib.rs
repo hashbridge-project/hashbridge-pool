@@ -5,7 +5,9 @@
 //! - [`federation`]: an in-memory sharechain that applies the validation rules and
 //!   the payout rule. It stands in for the P2Poolv2 node until the share-format
 //!   extension lands upstream (Phase 2.1); it has no P2P layer, uncles or retarget.
+//! - [`p2pool`]: a real P2Poolv2 block's window and the hub's part of it (ADR-005).
 
 pub mod federation;
 pub mod ipc;
+pub mod p2pool;
 pub mod payout;

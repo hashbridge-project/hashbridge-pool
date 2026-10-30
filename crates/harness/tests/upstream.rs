@@ -1,13 +1,17 @@
-//! ADR-005 step 1: a hub proxies its miners into an upstream pool session with
+//! ADR-005: a hub proxies its miners into an upstream pool session with
 //! P2Poolv2's layout (4-byte extranonce1, 8-byte extranonce2). The upstream sees
 //! the hub as one user, accepts its forwarded hub-shares and finds blocks with
-//! them, while the hub keeps issuing receipts to its own miners. When the
-//! upstream goes away, the hub falls back to standalone jobs.
+//! them, while the hub keeps issuing receipts to its own miners (step 1). Its
+//! coinbases carry the hub's ledger roots (step 2). When those blocks mature,
+//! the hub reads their windows from the node's API and pays its miners by the
+//! snapshots their hub-shares committed (step 3). When the upstream goes away,
+//! the hub falls back to standalone jobs.
 
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
-use hub_api::{api, stratum, upstream, Engine};
+use hub_api::state::EntryKind;
+use hub_api::{api, fedwatch, stratum, upstream, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,15 +21,19 @@ async fn hub_proxies_miners_into_an_upstream_session() {
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 256.0), 2));
     let pool_script = harness::devnet::p2wpkh_for(b"upstream pool");
     let stats = Arc::new(Mutex::new(PoolStats::default()));
+    let sharechain = pool_sim::Sharechain::new(pool_script.clone(), 3);
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = pl.local_addr().unwrap().to_string();
     let pool = tokio::spawn(pool_sim::serve(
         pl,
         chain.clone(),
-        pool_script.clone(),
+        sharechain.clone(),
         1.0 / 2048.0,
         stats.clone(),
     ));
+    let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_api = nl.local_addr().unwrap().to_string();
+    tokio::spawn(pool_sim::serve_api(nl, sharechain.clone()));
 
     let mut cfg = hub_config(None, "normal", 2);
     let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -35,7 +43,11 @@ async fn hub_proxies_miners_into_an_upstream_session() {
     cfg.stratum[0].min_difficulty = 1.0 / 16384.0;
     cfg.stratum[0].max_difficulty = 1.0 / 16384.0;
     cfg.sidecar.stratum_url = Some(pool_addr.clone());
+    // The sim chain's own maturity, so federated blocks mature within the test.
+    cfg.wallet.coinbase_maturity = 2;
     let key = cfg.hub_key().unwrap();
+    let hub_script = cfg.payout_script().unwrap();
+    let hub_user = pool_sim::address_for(&hub_script);
     let engine = Arc::new(Mutex::new(
         Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap(),
     ));
@@ -45,8 +57,18 @@ async fn hub_proxies_miners_into_an_upstream_session() {
         tx.clone(),
         upstream::UpstreamCfg {
             url: pool_addr,
-            user: "hub-under-test".into(),
+            user: hub_user.clone(),
             password: "x".into(),
+        },
+    ));
+    tokio::spawn(fedwatch::run(
+        engine.clone(),
+        fedwatch::FedWatchCfg {
+            api_url: node_api,
+            api_user: None,
+            api_password: None,
+            params: pool_sim::SIM_PARAMS,
+            poll_ms: 200,
         },
     ));
     tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
@@ -95,18 +117,20 @@ async fn hub_proxies_miners_into_an_upstream_session() {
             .count();
         // Enough rooted blocks that some predate the hub's live job set, so the
         // retention run below has their snapshots to prune if nothing references them.
-        if acc >= 5 && blocks >= 6 && acked >= 5 {
+        let paid = engine.lock().unwrap().metrics.upstream_window_payouts;
+        if acc >= 5 && blocks >= 6 && acked >= 5 && paid >= 4 {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "upstream accepted {acc} shares and {blocks} blocks; hub saw {acked} acks"
+            "upstream accepted {acc} shares and {blocks} blocks; hub saw {acked} acks, paid {paid} windows; alerts {:?}",
+            engine.lock().unwrap().alerts
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     {
         let s = stats.lock().unwrap();
-        assert!(s.accepted.iter().all(|(u, _)| u == "hub-under-test"));
+        assert!(s.accepted.iter().all(|(u, _)| u == &hub_user));
         assert_eq!(s.rejected, 0, "upstream rejected forwarded shares");
         let mut e = engine.lock().unwrap();
         // Run the retention jobs: snapshots behind accepted hub-shares must survive
@@ -129,12 +153,64 @@ async fn hub_proxies_miners_into_an_upstream_session() {
                 h.short()
             );
         }
-        // Blocks were built from the upstream's coinbase, not the hub's.
+        // Blocks were built from the upstream's coinbase, not the hub's: the
+        // window pays the hub and the sim's other payee, with no hub tag.
         let blocks = chain.blocks();
+        let other = hubledger::btc::address_to_script(&pool_sim::other_address(), None).unwrap();
         for b in &s.blocks {
             let blk = blocks.iter().find(|x| &x.hash == b).unwrap();
-            assert_eq!(blk.coinbase_outputs[0].script, pool_script);
+            assert!(blk
+                .coinbase_outputs
+                .iter()
+                .all(|o| o.script == hub_script || o.script == other || o.script == pool_script));
         }
+        // ADR-005 step 3: every matured block that paid the hub was split across
+        // hub-shares it knows, the parts summing to the hub's coinbase output, and
+        // each part credited the miners of the snapshot its hub-share committed.
+        assert_eq!(e.metrics.upstream_unattributed_sats, 0);
+        let mut credited_blocks = 0;
+        assert!(e.state.window_payouts.len() >= 3);
+        for w in &e.state.window_payouts {
+            let blk = blocks.iter().find(|x| x.hash == w.block_hash).unwrap();
+            let hub_out: u64 = blk
+                .coinbase_outputs
+                .iter()
+                .filter(|o| o.script == hub_script)
+                .map(|o| o.value)
+                .sum();
+            assert_eq!(w.total_sats, hub_out);
+            assert_eq!(w.shares.iter().map(|p| p.sats).sum::<u64>(), hub_out);
+            for p in &w.shares {
+                let r = e
+                    .state
+                    .hub_shares
+                    .iter()
+                    .find(|r| r.share_hash == p.share_hash)
+                    .expect("paid share is a hub-share");
+                assert_eq!(r.snapshot_seq, p.snapshot_seq);
+                assert_eq!(r.accepted, Some(true));
+            }
+            let credited: i64 = e
+                .state
+                .ledger_entries
+                .iter()
+                .filter(|l| l.block_hash == Some(w.block_hash) && l.kind == EntryKind::Credit)
+                .map(|l| l.sats)
+                .sum();
+            // A share whose snapshot predates every miner's score (the hub's
+            // first) credits no one, so some payouts may credit nothing.
+            assert!(
+                credited >= 0 && credited as u64 <= hub_out,
+                "block {}: credited {credited} of {hub_out}; shares {:?}",
+                w.block_hash.short(),
+                w.shares
+            );
+            credited_blocks += (credited > 0) as usize;
+        }
+        assert!(
+            credited_blocks >= 2,
+            "only {credited_blocks} payouts credited miners"
+        );
         // ADR-005 step 2: the hub set its root as the session's pool signature,
         // and blocks mined after that carry "HBR1" || the hub_ledger_root of a
         // snapshot the hub serves.

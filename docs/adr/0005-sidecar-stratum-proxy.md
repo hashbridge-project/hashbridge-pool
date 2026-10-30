@@ -89,5 +89,20 @@ peers validate the root.
    the node's coinbase carries that root (`hb_upstream_uncommitted_jobs_total`
    counts the rest). Still to do: the auditor reading hub-shares from the node
    API and roots from the scriptSig.
-3. **Window attribution:** `WindowPayout` from the node API and the chain into
-   the existing `apply_window_payout`.
+3. **Window attribution.** Done (`hub_api::fedwatch`, `fed_sidecar::p2pool`).
+   With `[sidecar] api_url` set, the hub indexes the node's sharechain from
+   `/shares`, `/share_headers` and `/share?hash=`, and scans the chain for
+   coinbases that pay its script. For each, it finds the paying share by
+   Bitcoin header hash and rebuilds the window: from the parent, skip
+   `min(6047, p − 6048)` shares, take 120,960. It checks every window payee's
+   output against the ADR-004 rule, and splits its own output across its
+   shares by weight (`10·d` plus `d_u` per included uncle, `9·d_u` per uncle;
+   floors in Bitcoin-hash order, remainder to the last). At coinbase maturity
+   the parts go to `apply_window_payout`, by the snapshot each hub-share
+   committed. A window that does not reproduce the coinbase pays nothing and
+   alerts. Parts for shares the hub has no accepted hub-share for stay in its
+   wallet (`hb_upstream_unattributed_sats_total`). `apply_window_payout` now
+   splits once per snapshot instead of per share, which floors less and never
+   pays below the auditor's per-share sum. Still to do: auditor sources for the
+   P2Poolv2 path. P2Poolv2's API does not expose a share's Bitcoin coinbase, so
+   the auditor cannot read a non-block share's root from the node alone.

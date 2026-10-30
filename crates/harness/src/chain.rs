@@ -204,6 +204,13 @@ impl ChainBackend for SimChain {
         Ok(None)
     }
 
+    fn coinbase_at(&self, height: u32) -> Result<Option<(Hash32, Vec<TxOut>)>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.blocks
+            .get(height as usize)
+            .map(|b| (b.hash.0, b.coinbase_outputs.clone())))
+    }
+
     fn send_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> Result<Hash32> {
         let mut g = self.inner.lock().unwrap();
         let total: u64 = outputs.iter().map(|o| o.value).sum();

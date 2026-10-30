@@ -76,6 +76,24 @@ async fn run(cfg: HubConfig) -> Result<()> {
                 password: cfg.sidecar.stratum_password.clone(),
             },
         ));
+        match &cfg.sidecar.api_url {
+            Some(api_url) => {
+                tracing::info!(%api_url, "paying federated blocks from the node's window");
+                tokio::spawn(hub_api::fedwatch::run(
+                    engine.clone(),
+                    hub_api::fedwatch::FedWatchCfg {
+                        api_url: api_url.clone(),
+                        api_user: cfg.sidecar.api_user.clone(),
+                        api_password: cfg.sidecar.api_password.clone(),
+                        params: Default::default(),
+                        poll_ms: 5_000,
+                    },
+                ));
+            }
+            None => {
+                tracing::warn!("sidecar.api_url is not set: federated blocks will not be paid out")
+            }
+        }
     }
     tokio::spawn(stratum::run_driver(
         engine.clone(),

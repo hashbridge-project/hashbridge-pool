@@ -160,6 +160,12 @@ pub struct SidecarCfg {
     /// what P2Poolv2 pays.
     pub stratum_user: Option<String>,
     pub stratum_password: String,
+    /// The node's JSON API (`host:port` or URL). Set with `stratum_url`, the hub
+    /// pays federated blocks from the node's sharechain window (ADR-005 step 3).
+    pub api_url: Option<String>,
+    /// Basic auth for that API, when the node sets `[api] auth_user`.
+    pub api_user: Option<String>,
+    pub api_password: Option<String>,
 }
 
 impl Default for SidecarCfg {
@@ -169,6 +175,9 @@ impl Default for SidecarCfg {
             stratum_url: None,
             stratum_user: None,
             stratum_password: "x".into(),
+            api_url: None,
+            api_user: None,
+            api_password: None,
         }
     }
 }

@@ -119,6 +119,19 @@ aliases don't apply) and the password can be anything. Shares need difficulty
 coinbases and payout splits against TDR 01. Findings are in
 `docs/tdr/lab-0.2-p2poolv2-signet.md`.
 
+To run the hub federated (ADR-005), add to `config/hub.toml` and restart the hub:
+
+```toml
+[sidecar]
+stratum_url = "p2pool-a:3333"
+api_url = "p2pool-a:46884"
+```
+
+The hub proxies its miners into node A, commits its ledger roots in node A's
+coinbases, and pays matured federated blocks from node A's window.
+`lab/fed-window-check.sh <from-height>` rebuilds each paid block's window
+independently and compares the hub's split with its `/window` answer.
+
 ## CPU smoke test
 
 ```bash
