@@ -1,7 +1,11 @@
 //! Canonical JSON (RFC 8785 subset) and the signed API envelope.
 //!
-//! The hub API never emits floats or non-ASCII object keys, so sorted keys plus
-//! serde_json's minimal escaping produce the RFC 8785 form.
+//! Sorted keys plus serde_json's minimal escaping. The hub API emits no non-ASCII
+//! object keys, but some bodies carry floats (worker hashrates, `interval_days`),
+//! printed as serde_json's shortest round-trip form. A verifier must parse each one
+//! back to the same f64 to rebuild the signed text: the workspace enables
+//! serde_json's `float_roundtrip` (the default parser can be one ULP off), and the
+//! web UI keeps every number's raw lexeme instead of parsing it.
 
 use crate::hash::{tagged_hash, tags, Hash32};
 use crate::keys::{verify_digest, SigningKey};
@@ -128,5 +132,28 @@ mod tests {
         let mut bad = e.clone();
         bad.body = json!({"x": "2"});
         assert!(!bad.verify());
+    }
+
+    /// Floats survive the wire: serialize, parse back, and the signature still
+    /// verifies. Fails without serde_json's `float_roundtrip`, whose absence made
+    /// signed `/miner` pages (hashrates) fail verification intermittently.
+    #[test]
+    fn envelope_with_floats_verifies_after_the_wire() {
+        let k = SigningKey::from_seed("api");
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2_000 {
+            let mut floats = Vec::new();
+            for _ in 0..10 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Hashrate-like magnitudes with full 53-bit mantissas.
+                floats.push((x >> 11) as f64 * 2f64.powi((x % 40) as i32 - 20));
+            }
+            let e = Envelope::sign(&k, json!({ "workers": floats }), 1);
+            let wire = serde_json::to_string(&e).unwrap();
+            let back: Envelope = serde_json::from_str(&wire).unwrap();
+            assert!(back.verify(), "float body failed after the wire: {wire}");
+        }
     }
 }
