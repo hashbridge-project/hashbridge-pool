@@ -181,6 +181,7 @@ impl Devnet {
                     payout_change_delay_blocks: 5,
                     fee_bps: cfg.fee_bps,
                     donation_bps: cfg.donation_bps,
+                    project_address: None,
                     relays: vec![format!("{network_url}/relay")],
                 },
                 stratum: vec![StratumCfg {

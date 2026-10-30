@@ -276,6 +276,7 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
             payout_change_delay_blocks: 5,
             fee_bps: 100,
             donation_bps: 100,
+            project_address: None,
             relays: vec![],
         },
         stratum: vec![StratumCfg {

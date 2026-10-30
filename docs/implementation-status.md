@@ -57,10 +57,15 @@ engineering (3.5).
 4. **CoinbaseSpec** returns `outputs` + `commitment` instead of raw coinbase
    bytes: the engine owns the scriptSig, and the sidecar re-checks the
    assembled coinbase on `HubShareFound`.
-5. **Per-miner due on the federation path** grosses `V_s` back up by the
-   committed rate `c` and charges each miner its own rate `b_i`:
-   `gross = floor(V_s · score · (10000 − b_i) / (total · (10000 − c)))`, then
-   `fee = floor(gross · fee_bps / 10000)`. The sum never exceeds `V_s`.
+5. **Per-miner due, and who pays the donation** (ADR-004, replacing spec §7's
+   window-weighted donation output). No coinbase carries a donation. Each hub
+   splits `V_s` by the committed snapshot and charges each miner its own rate
+   `b_i` there: `gross = floor(V_s · score · (10000 − b_i) / (total · 10000))`,
+   then `fee = floor(gross · fee_bps / 10000)`. The hub credits
+   `floor(V_s · score / total) − gross` to a project account and pays it to
+   `project_address` in its distribution batches. Standalone hubs do the same,
+   with `[identity] project_address` in `hub.toml`. `GET /hub` reports
+   `project_address` and `donation_owed_sats`.
 6. **Commitment** (sidecar) = `TaggedHash("hashbridge/share-commit", version ||
    prev_share || hub || payout_script || hub_ledger_root || donation_bps ||
    template_id || federation_bits || coinbase_value)`, carried in an

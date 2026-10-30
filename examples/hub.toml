@@ -16,6 +16,9 @@ payout_address = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7
 payout_change_delay_blocks = 144
 fee_bps = 100
 donation_bps = 100
+# Where the hub pays the donations it collects (ADR-004). Required for a standalone
+# hub to pay them; a federated hub uses the federation's and must agree if set.
+# project_address = "bc1q..."
 relays = ["wss://relay.example"]
 
 [[stratum]]

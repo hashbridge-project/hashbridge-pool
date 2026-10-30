@@ -194,6 +194,10 @@ pub struct Engine {
     started_ms: u64,
 }
 
+/// Ledger account of the project donation. All zeros is not a valid x-only key,
+/// so it cannot collide with a miner.
+pub const PROJECT_ACCOUNT: Key32 = Key32([0; 32]);
+
 fn u32_hex(v: u32) -> String {
     format!("{v:08x}")
 }
@@ -232,13 +236,38 @@ impl Engine {
                 "ledger.alpha_fp differs from the database; keeping the stored value"
             );
         }
+        let configured_project = cfg
+            .identity
+            .project_address
+            .as_deref()
+            .map(|a| btc::address_to_script(a, Some(&cfg.network.chain)))
+            .transpose()?;
         let (project_script, federation_id) = match &federation_params {
             Some(m @ Msg::FederationParams { project_script, .. }) => {
+                if configured_project
+                    .as_ref()
+                    .is_some_and(|c| c != project_script)
+                {
+                    anyhow::bail!(
+                        "identity.project_address disagrees with the federation's project address"
+                    );
+                }
                 let id = hubledger::sha256(&serde_json::to_vec(m).unwrap_or_default());
                 (Some(project_script.clone()), Some(hex::encode(id)))
             }
-            _ => (None, None),
+            _ => (configured_project, None),
         };
+        let mut state = state;
+        match &project_script {
+            Some(s) => {
+                state
+                    .pay_scripts
+                    .insert(PROJECT_ACCOUNT, ScriptHex(s.clone()));
+            }
+            None => tracing::warn!(
+                "no project address: donations are recorded but not paid (set identity.project_address)"
+            ),
+        }
         if cfg.cheats.any() {
             tracing::warn!(cheats = ?cfg.cheats, "CHEAT FLAGS ENABLED: this hub misbehaves on purpose");
         }
@@ -1137,26 +1166,41 @@ impl Engine {
                 continue;
             };
             for leaf in &snap.leaves {
+                // ADR-004: the coinbase took no donation, so the miner's proportional
+                // share is `base`; its own donation rate and then the hub fee come
+                // off it here, and the donation is credited to the project account.
+                let total = snap.header.total_stored;
+                let base = miner_due(p.sats, leaf.stored_score, total, 0, 0, 0).gross;
                 let due = miner_due(
                     p.sats,
                     leaf.stored_score,
-                    snap.header.total_stored,
+                    total,
                     self.miner_bps(&leaf.miner_npub),
-                    snap.header.donation_bps_committed,
+                    0,
                     fee_bps,
                 );
-                if due.gross == 0 {
+                if base == 0 {
                     continue;
                 }
-                entries.push(LedgerEntry {
-                    npub: leaf.miner_npub,
-                    kind: EntryKind::Credit,
-                    sats: due.gross as i64,
+                let donation = base - due.gross;
+                let entry = |npub, kind, sats: i64| LedgerEntry {
+                    npub,
+                    kind,
+                    sats,
                     block_hash: Some(block_hash),
                     snapshot_seq: Some(p.snapshot_seq),
                     txid: None,
                     created_ms: now,
-                });
+                };
+                entries.push(entry(leaf.miner_npub, EntryKind::Credit, base as i64));
+                if donation > 0 {
+                    entries.push(entry(
+                        leaf.miner_npub,
+                        EntryKind::Donation,
+                        -(donation as i64),
+                    ));
+                    entries.push(entry(PROJECT_ACCOUNT, EntryKind::Donation, donation as i64));
+                }
                 if due.fee > 0 {
                     entries.push(LedgerEntry {
                         npub: leaf.miner_npub,
@@ -1402,6 +1446,8 @@ impl Engine {
             "fee_bps": self.cfg.identity.fee_bps,
             "donation_bps": self.cfg.identity.donation_bps,
             "project_script": self.project_script.as_ref().map(hex::encode),
+            "project_address": self.project_script.as_ref().and_then(|s| btc::script_to_address(s, &self.cfg.network.chain).ok()),
+            "donation_owed_sats": self.state.balance(&PROJECT_ACCOUNT).max(0),
             "payout_mode": "A",
             "payout_script": hex::encode(&self.payout_script),
             "distribution": {

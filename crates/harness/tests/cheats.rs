@@ -131,6 +131,50 @@ async fn honest_federation_passes_every_rule() {
             .expect("block on chain");
         assert_eq!(&onchain.coinbase_outputs[..b.outputs.len()], &b.outputs[..]);
     }
+    drop(fed);
+
+    // ADR-004: hub 0 charged each miner its own donation rate, credited the project
+    // account, and paid it to the project address in a distribution.
+    use hub_api::engine::PROJECT_ACCOUNT;
+    use hub_api::state::EntryKind;
+    let e = net.hubs[0].engine.lock().unwrap();
+    let donated = |npub: &hubledger::Key32| -> i64 {
+        e.state
+            .ledger_entries
+            .iter()
+            .filter(|x| &x.npub == npub && x.kind == EntryKind::Donation)
+            .map(|x| x.sats)
+            .sum()
+    };
+    let credited = donated(&PROJECT_ACCOUNT);
+    assert!(credited > 0, "no donation credited to the project");
+    let by_miners: i64 = net
+        .miners
+        .iter()
+        .filter(|m| m.hub == 0)
+        .map(|m| donated(&m.key.pubkey()))
+        .sum();
+    assert_eq!(
+        by_miners, -credited,
+        "miners' donations equal the project's credit"
+    );
+    for m in net
+        .miners
+        .iter()
+        .filter(|m| m.hub == 0 && m.donation_bps == Some(0))
+    {
+        assert_eq!(donated(&m.key.pubkey()), 0, "a 0 bps miner was charged");
+    }
+    let paid: u64 = e
+        .state
+        .distributions
+        .iter()
+        .flat_map(|d| &d.outputs)
+        .filter(|o| o.npub == PROJECT_ACCOUNT)
+        .map(|o| o.sats)
+        .sum();
+    assert!(paid > 0, "the project was never paid");
+    assert!(paid as i64 <= credited);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1,15 +1,15 @@
 //! Per-miner split of one hub-share's payout (`V_s`) — the arithmetic audit rule 5
 //! checks. Shared by the hub's distribution code and the auditor.
 //!
-//! On the federation path the coinbase already paid the project donation at the
-//! hub's committed (score-weighted average) rate `c`, so `V_s` is net of it. Each
-//! miner is charged its own rate `b_i` by grossing back up:
-//!
 //! `gross_i = floor(V_s * score_i * (10000 - b_i) / (total * (10000 - c)))`
 //!
-//! Because `c` is the floor of the weighted average, `sum(gross_i) <= V_s`; the
-//! rounding remainder stays with the hub as dust. The hub fee is then
-//! `fee_i = floor(gross_i * fee_bps / 10000)` and the miner is due `gross_i - fee_i`.
+//! where `b_i` is the miner's donation rate and `c` a rate the coinbase already
+//! took. Since ADR-004 no coinbase takes a donation, so callers pass `c = 0`: the
+//! miner's proportional share is `floor(V_s * score_i / total)`, its own rate
+//! comes off that, and the hub pays the difference to the project. With `c` the
+//! floor of the weighted average of the `b_i`, `sum(gross_i) <= V_s` still holds.
+//! The hub fee is then `fee_i = floor(gross_i * fee_bps / 10000)` and the miner is
+//! due `gross_i - fee_i`.
 
 use primitive_types::U256;
 use serde::{Deserialize, Serialize};

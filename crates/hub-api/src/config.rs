@@ -90,6 +90,9 @@ pub struct IdentityCfg {
     pub fee_bps: u16,
     #[serde(default = "d_100")]
     pub donation_bps: u16,
+    /// Where the hub pays the project donation it collects (ADR-004). A federated
+    /// hub takes it from the federation's params; set here, it must agree.
+    pub project_address: Option<String>,
     #[serde(default)]
     pub relays: Vec<String>,
 }

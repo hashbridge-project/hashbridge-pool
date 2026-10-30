@@ -546,12 +546,14 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                     continue;
                 };
                 if let Some(leaf) = &view.leaf {
+                    // ADR-004: the coinbase took no donation; the miner's own rate
+                    // and the hub fee come off its proportional share.
                     expected += miner_due(
                         ps.sats,
                         leaf.stored_score,
                         view.header.total_stored,
                         my_bps,
-                        view.header.donation_bps_committed,
+                        0,
                         fee_bps,
                     )
                     .net;
