@@ -348,14 +348,18 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
 
     // ---- snapshots the sharechain says this hub committed (rules 1, 3, 4) ----
     let hub_shares: Vec<ShareBlock> = src.fed_hub_shares(hub)?;
-    let mut committed: BTreeMap<u32, (Key32, Key32)> = BTreeMap::new(); // seq -> (root, share)
+    // seq -> every (root, share) that committed it; a P2Poolv2 window pays many
+    // shares of one snapshot, and each must carry its root.
+    let mut committed: BTreeMap<u32, Vec<(Key32, Key32)>> = BTreeMap::new();
     for s in &hub_shares {
         committed
             .entry(s.snapshot_seq)
-            .or_insert((s.hub_ledger_root, s.share_hash));
+            .or_default()
+            .push((s.hub_ledger_root, s.share_hash));
     }
     let mut snaps: HashMap<u32, SnapView> = HashMap::new();
-    for (&seq, &(root, share)) in &committed {
+    for (&seq, commits) in &committed {
+        let (_, share) = commits[0];
         let view = match load_snapshot(src, hub, seq, &npub_hex) {
             Ok(v) => v,
             Err(_) if seq == node::UNLISTED_SEQ => {
@@ -382,7 +386,8 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             }
         };
         cx.report.snapshots_checked += 1;
-        if Key32(view.0.header.hub_ledger_root()) != root {
+        let snap_root = Key32(view.0.header.hub_ledger_root());
+        if let Some(&(root, share)) = commits.iter().find(|(r, _)| *r != snap_root) {
             cx.fail(
                 3,
                 Some(seq),

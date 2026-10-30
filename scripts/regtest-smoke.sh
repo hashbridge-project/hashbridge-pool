@@ -30,7 +30,8 @@ fi
 CLI="$BITCOIN_BIN/bitcoin-cli -regtest -datadir=$D -rpcuser=hb -rpcpassword=hb"
 
 "$BITCOIN_BIN/bitcoind" -regtest -daemon -datadir="$D" -rpcuser=hb -rpcpassword=hb -fallbackfee=0.0001 -txindex=0
-for _ in $(seq 1 50); do $CLI getblockcount >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 1 300); do $CLI getblockcount >/dev/null 2>&1 && break; sleep 0.2; done
+$CLI getblockcount >/dev/null || { echo "bitcoind did not start" >&2; exit 1; }
 $CLI createwallet hub >/dev/null
 $CLI createwallet miner >/dev/null
 HUB_ADDR=$($CLI -rpcwallet=hub getnewaddress "" bech32)

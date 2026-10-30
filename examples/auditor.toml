@@ -18,6 +18,7 @@ network = "http://127.0.0.1:3339"
 # rpc_url = "http://127.0.0.1:38332"
 # rpc_cookie = "~/.bitcoin/signet/.cookie"   # or rpc_user + rpc_password
 # from_height = 0                            # first height to scan
+# p2pool_api = "http://127.0.0.1:46884"      # a federated hub: a P2Poolv2 node on its sharechain
 
 [rules]
 credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring

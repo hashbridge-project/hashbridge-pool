@@ -240,6 +240,47 @@ impl ChainBackend for SimChain {
     }
 }
 
+/// The auditor reads the sim chain as it would a node: each block holds its
+/// coinbase and the hub's payment transactions recorded at its height.
+impl auditor::node::BlockReader for SimChain {
+    fn tip(&self) -> Result<u32> {
+        Ok(self.height())
+    }
+
+    fn block_hash(&self, height: u32) -> Result<Key32> {
+        let g = self.inner.lock().unwrap();
+        match g.blocks.get(height as usize) {
+            Some(b) => Ok(b.hash),
+            None => bail!("no block at {height}"),
+        }
+    }
+
+    fn block_txs(&self, hash: &Key32) -> Result<Vec<btc::BlockTx>> {
+        let g = self.inner.lock().unwrap();
+        let Some(&height) = g.by_hash.get(hash) else {
+            bail!("no block {}", hash.short());
+        };
+        let b = &g.blocks[height as usize];
+        let mut txs = vec![btc::BlockTx {
+            txid: hubledger::sha256d(&[&hash.0[..], b"coinbase"].concat()),
+            outputs: b.coinbase_outputs.clone(),
+        }];
+        for p in g.payments.iter().filter(|p| p.height == height) {
+            if txs.last().map(|t| t.txid) != Some(p.txid.0) {
+                txs.push(btc::BlockTx {
+                    txid: p.txid.0,
+                    outputs: vec![],
+                });
+            }
+            txs.last_mut().unwrap().outputs.push(TxOut {
+                value: p.sats,
+                script: p.script.clone(),
+            });
+        }
+        Ok(txs)
+    }
+}
+
 impl ChainView for SimChain {
     fn tip_height(&self) -> u32 {
         self.height()

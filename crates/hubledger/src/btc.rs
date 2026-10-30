@@ -251,6 +251,17 @@ pub fn parse_outputs(tx: &[u8]) -> Result<Vec<TxOut>, DecodeError> {
     Ok(outs)
 }
 
+/// The scriptSig of a legacy-serialized coinbase (one input).
+pub fn coinbase_script_sig(tx: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut r = Reader::new(tx);
+    r.take(4)?; // version
+    if r.compact_size()? != 1 {
+        return Err(DecodeError::Invalid("a coinbase has one input"));
+    }
+    r.take(36)?;
+    r.var_bytes()
+}
+
 /// The BIP-34 height pushed at the start of a coinbase scriptSig, read from the
 /// coinbase's legacy serialization or any prefix of it that reaches the push
 /// (Stratum's `coinb1`).

@@ -154,7 +154,11 @@ pub struct HubState {
     pub rescales: Vec<Rescale>,
     pub hub_shares: Vec<HubShareRow>,
     pub window_payouts: Vec<WindowPayoutRow>,
+    /// Append-only; add through [`HubState::push_entries`] so `balances` follows.
     pub ledger_entries: Vec<LedgerEntry>,
+    /// Sum of `ledger_entries` per account, kept in step with it.
+    #[serde(skip)]
+    pub balances: std::collections::HashMap<Key32, i64>,
     pub distributions: Vec<Distribution>,
     pub standalone_blocks: Vec<StandaloneBlock>,
     /// Latest committed payout script per miner (from the leaf of the last paid snapshot).
@@ -178,6 +182,7 @@ impl HubState {
             hub_shares: Vec::new(),
             window_payouts: Vec::new(),
             ledger_entries: Vec::new(),
+            balances: Default::default(),
             distributions: Vec::new(),
             standalone_blocks: Vec::new(),
             pay_scripts: BTreeMap::new(),
@@ -187,10 +192,14 @@ impl HubState {
     }
 
     pub fn balance(&self, npub: &Key32) -> i64 {
-        self.ledger_entries
-            .iter()
-            .filter(|e| &e.npub == npub)
-            .map(|e| e.sats)
-            .sum()
+        self.balances.get(npub).copied().unwrap_or(0)
+    }
+
+    /// Append ledger entries and update the per-account balances.
+    pub fn push_entries(&mut self, entries: impl IntoIterator<Item = LedgerEntry>) {
+        for e in entries {
+            *self.balances.entry(e.npub).or_default() += e.sats;
+            self.ledger_entries.push(e);
+        }
     }
 }

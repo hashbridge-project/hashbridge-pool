@@ -103,6 +103,18 @@ peers validate the root.
    alerts. Parts for shares the hub has no accepted hub-share for stay in its
    wallet (`hb_upstream_unattributed_sats_total`). `apply_window_payout` now
    splits once per snapshot instead of per share, which floors less and never
-   pays below the auditor's per-share sum. Still to do: auditor sources for the
-   P2Poolv2 path. P2Poolv2's API does not expose a share's Bitcoin coinbase, so
-   the auditor cannot read a non-block share's root from the node alone.
+   pays below the auditor's per-share sum.
+4. **The auditor on the P2Poolv2 path.** Done. P2Poolv2's API does not expose a
+   share's Bitcoin coinbase, so the hub keeps each forwarded hub-share's
+   header, coinbase and merkle branch (`hub_share_proofs`) and serves them,
+   signed, at `/hubshare/{hash}` with the snapshot the share committed. With
+   `[sources.bitcoind] p2pool_api` set, the auditor rebuilds each paid block's
+   window from the node itself (`fed_sidecar::p2pool::attribute`, the hub's
+   own code) and, for every hub share in it, checks that the header hashes to
+   the share, the branch takes the coinbase to the header's merkle root, and
+   the scriptSig's `"HBR1" ‖ root` is the root of the snapshot the hub names.
+   Rule 3 now checks every share that commits a snapshot, not only the first.
+   Rule 5 uses the auditor's own split. A share the hub has no proof for fails
+   rule 3. So the hub holds an upstream job until the node's coinbase carries
+   one of its roots (`hb_upstream_held_jobs_total`); only a node that refuses
+   `mining.set_pool_signature` gets uncommitted jobs.

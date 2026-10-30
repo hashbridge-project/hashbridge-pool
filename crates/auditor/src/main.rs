@@ -92,6 +92,11 @@ struct NodeCfg {
     /// First height to scan; blocks below it are not audited.
     #[serde(default)]
     from_height: u32,
+    /// The JSON API of a P2Poolv2 node on the hub's sharechain (ADR-005): with
+    /// it, P2Poolv2 blocks paying the hub are audited too.
+    p2pool_api: Option<String>,
+    p2pool_user: Option<String>,
+    p2pool_password: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -171,12 +176,20 @@ fn load(path: &str) -> Result<(AuditConfig, Box<dyn Sources>, AlertsCfg)> {
                 },
                 &f.miner.chain,
             )?;
-            Box::new(NodeSources::new(
-                f.hub.api_base,
-                rpc,
-                expected_script.clone(),
-                n.from_height,
-            ))
+            let mut src =
+                NodeSources::new(f.hub.api_base, rpc, expected_script.clone(), n.from_height);
+            if let Some(api) = &n.p2pool_api {
+                src = src.with_p2pool(
+                    hub_api::p2pool_api::NodeApi::new(
+                        api,
+                        n.p2pool_user.as_deref(),
+                        n.p2pool_password.as_deref(),
+                        &f.miner.chain,
+                    ),
+                    Default::default(),
+                );
+            }
+            Box::new(src)
         }
         _ => bail!("set exactly one of sources.network or sources.bitcoind"),
     };

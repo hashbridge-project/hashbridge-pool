@@ -64,6 +64,10 @@ impl NodeApi {
         }
     }
 
+    pub fn chain(&self) -> &str {
+        &self.chain
+    }
+
     fn get(&self, path: &str) -> Result<Value> {
         let mut req = ureq::get(&format!("{}{path}", self.base));
         if let Some(a) = &self.auth {

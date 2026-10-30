@@ -73,8 +73,8 @@ pub struct UpstreamJob {
 /// Tag before the hub ledger root in the scriptSig pool signature (ADR-005).
 pub const ROOT_TAG: &[u8; 4] = b"HBR1";
 
-/// The root in a coinbase2 that carries `PUSH36 "HBR1" || root`.
-fn root_in(coinb2: &[u8]) -> Option<Key32> {
+/// The root in a coinbase2 or scriptSig that carries `PUSH36 "HBR1" || root`.
+pub fn root_in(coinb2: &[u8]) -> Option<Key32> {
     let at = coinb2
         .windows(5)
         .position(|w| w[0] == 36 && &w[1..] == ROOT_TAG)?;
@@ -213,6 +213,8 @@ pub struct Metrics {
     pub upstream_jobs: u64,
     /// Upstream jobs served without their snapshot root in the coinbase.
     pub upstream_uncommitted_jobs: u64,
+    /// Upstream notifies held because their coinbase carried no hub root yet.
+    pub upstream_held_jobs: u64,
     /// Federated blocks paid out from the node's window (ADR-005 step 3).
     pub upstream_window_payouts: u64,
     /// Sats paid to the hub for window shares it has no accepted hub-share for.
@@ -738,13 +740,19 @@ impl Engine {
     }
 
     /// Turn an upstream `mining.notify` into a job for the hub's miners. The job
-    /// pays the snapshot whose root the node put in its coinbase; a notify without
-    /// a known root pays the newest snapshot and is counted as uncommitted.
+    /// pays the snapshot whose root the node put in its coinbase.
+    ///
+    /// A notify without a known root (the node's configured signature, at the
+    /// start of a session) is held, `Ok(None)`: a share on it would pay a
+    /// snapshot it never committed, which audit rule 3 rightly fails. Miners keep
+    /// their previous job until the node's coinbase carries a hub root. Only a
+    /// node that refused `mining.set_pool_signature` gets such jobs issued; they
+    /// pay the newest snapshot and are counted as uncommitted.
     pub fn upstream_job(
         &mut self,
         n: &UpstreamNotify,
         extranonce1: &[u8],
-    ) -> anyhow::Result<JobNotify> {
+    ) -> anyhow::Result<Option<JobNotify>> {
         if let Some(e) = &self.storage_error {
             anyhow::bail!("hub stopped: {e}");
         }
@@ -786,6 +794,20 @@ impl Engine {
                 .map(|(_, t, s)| (*t, *s))
         });
         let root_committed = committed.is_some();
+        if !root_committed && self.upstream_roots_supported != Some(false) {
+            // Live, so the next driver tick sends the node a root.
+            if !self.upstream_live {
+                tracing::info!("upstream session live: waiting for the node to commit a hub root");
+            }
+            self.upstream_live = true;
+            self.metrics.upstream_held_jobs += 1;
+            tracing::debug!(
+                root = ?root_in(&coinb2).map(|r| r.short()),
+                known = self.upstream_roots.len(),
+                "upstream job held"
+            );
+            return Ok(None);
+        }
         let (template_id, snapshot_seq) =
             match committed.or_else(|| self.upstream_roots.back().map(|(_, t, s)| (*t, *s))) {
                 Some(ids) => ids,
@@ -836,7 +858,7 @@ impl Engine {
         self.evict_snapshots();
         self.last_refresh_ms = now_ms();
         self.persist();
-        Ok(notify)
+        Ok(Some(notify))
     }
 
     /// The upstream session dropped: serve standalone jobs until it is back.
@@ -1064,6 +1086,15 @@ impl Engine {
                     version: p.version,
                 });
                 self.upstream_pending.insert(share_hash, row.clone());
+                // The node's API shows the share's header but not its coinbase:
+                // keep both so auditors can read the committed root (/hubshare).
+                let r = self.store.put_hub_share_proof(
+                    &share_hash,
+                    &header.to_bytes(),
+                    &coinbase,
+                    &job.branch,
+                );
+                self.check_store("hub-share proof", r);
             } else if job.federated {
                 if let Some(sc) = self.sidecar.clone() {
                     self.metrics.hub_shares_sent += 1;
@@ -1551,7 +1582,7 @@ impl Engine {
         let r = self.store.put_window_payout(&row, &entries, &scripts);
         self.check_store("window payout", r);
         self.state.window_payouts.push(row);
-        self.state.ledger_entries.extend(entries);
+        self.state.push_entries(entries);
         for (npub, script) in scripts {
             self.state.pay_scripts.insert(npub, ScriptHex(script));
         }
@@ -1681,7 +1712,7 @@ impl Engine {
                 let r = self.store.put_distribution(&d, &entries, meta);
                 self.check_store("distribution", r);
                 self.state.distributions.push(d);
-                self.state.ledger_entries.extend(entries);
+                self.state.push_entries(entries);
             }
             Err(e) => self.alert(format!("distribution failed: {e}")),
         }
@@ -2001,6 +2032,31 @@ impl Engine {
         }))
     }
 
+    /// A hub-share sent to the P2Poolv2 node: the snapshot it committed, and the
+    /// header, coinbase and merkle branch that prove the commitment.
+    pub fn hubshare_body(&self, share: &Key32) -> Result<Value, ApiError> {
+        let row = self
+            .state
+            .hub_shares
+            .iter()
+            .find(|r| &r.share_hash == share)
+            .or_else(|| self.upstream_pending.get(share))
+            .ok_or_else(|| ApiError::NotFound("no hub-share with that hash".into()))?;
+        let (header, coinbase, branch) = self
+            .store
+            .hub_share_proof(share)
+            .map_err(|e| ApiError::Internal(format!("{e:#}")))?
+            .ok_or_else(|| ApiError::NotFound("no proof kept for that hub-share".into()))?;
+        Ok(json!({
+            "share_hash": row.share_hash,
+            "snapshot_seq": row.snapshot_seq,
+            "accepted": row.accepted,
+            "header_hex": hex::encode(header),
+            "coinbase_hex": hex::encode(coinbase),
+            "branch": branch.iter().map(hex::encode).collect::<Vec<_>>(),
+        }))
+    }
+
     pub fn is_public_miner(&self, npub: &Key32) -> bool {
         self.state
             .bindings
@@ -2138,6 +2194,7 @@ impl Engine {
              # TYPE hb_upstream_jobs_total counter\nhb_upstream_jobs_total {}\n\
              # TYPE hb_upstream_live gauge\nhb_upstream_live {}\n\
              # TYPE hb_upstream_uncommitted_jobs_total counter\nhb_upstream_uncommitted_jobs_total {}\n\
+             # TYPE hb_upstream_held_jobs_total counter\nhb_upstream_held_jobs_total {}\n\
              # TYPE hb_upstream_window_payouts_total counter\nhb_upstream_window_payouts_total {}\n\
              # TYPE hb_upstream_unattributed_sats_total counter\nhb_upstream_unattributed_sats_total {}\n\
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
@@ -2156,6 +2213,7 @@ impl Engine {
             m.upstream_jobs,
             self.upstream_live as u8,
             m.upstream_uncommitted_jobs,
+            m.upstream_held_jobs,
             m.upstream_window_payouts,
             m.upstream_unattributed_sats,
             m.stale_blocks,

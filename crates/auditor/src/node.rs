@@ -6,17 +6,75 @@
 //!
 //! The hub is asked one thing per block, which snapshot it committed (`/window`),
 //! and the coinbase then has to agree with that snapshot's signed header (rule 3).
+//!
+//! **Federated through P2Poolv2** (ADR-005, `p2pool_api` set): a block that pays
+//! the hub without a `HBR1` output is a P2Poolv2 block. Its window is rebuilt
+//! from the node's API and checked against the coinbase, and the hub's output
+//! is split across its shares exactly as the hub must split it
+//! ([`fed_sidecar::p2pool::attribute`]). For each of those shares the hub's
+//! `/hubshare` gives the snapshot it committed plus the header, coinbase and
+//! merkle branch: the header must hash to the share, the branch must take the
+//! coinbase to the header's merkle root, and the scriptSig's `"HBR1" || root` is
+//! the committed root rule 3 checks. A share whose proof fails is reported with
+//! an all-zero root, so rule 3 fails on it.
 
 use crate::sources::{hub_get, Payment, SourceError, Sources};
 use fed_sidecar::federation::{BlockRecord, HubPaid, ShareBlock};
 use fed_sidecar::ipc::PaidShare;
+use fed_sidecar::p2pool::{attribute, ShareIndex, WindowParams};
 use hub_api::bitcoind::BitcoindRpc;
+use hub_api::p2pool_api::NodeApi;
 use hubledger::btc::{self, TxOut};
 use hubledger::canon::Envelope;
 use hubledger::nostr::Event;
 use hubledger::{Key32, SigningKey};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+
+/// Read access to the chain: the miner's own node, or a simulated chain in tests.
+pub trait BlockReader: Send + Sync {
+    fn tip(&self) -> anyhow::Result<u32>;
+    fn block_hash(&self, height: u32) -> anyhow::Result<Key32>;
+    /// The block's transactions, coinbase first.
+    fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>>;
+}
+
+impl<T: BlockReader + ?Sized> BlockReader for std::sync::Arc<T> {
+    fn tip(&self) -> anyhow::Result<u32> {
+        (**self).tip()
+    }
+    fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+        (**self).block_hash(height)
+    }
+    fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+        (**self).block_txs(hash)
+    }
+}
+
+impl BlockReader for BitcoindRpc {
+    fn tip(&self) -> anyhow::Result<u32> {
+        let t = self.query("getblockcount", json!([]))?;
+        t.as_u64()
+            .map(|h| h as u32)
+            .ok_or_else(|| anyhow::anyhow!("getblockcount: not a number"))
+    }
+
+    fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+        let h = self.query("getblockhash", json!([height]))?;
+        let s = h
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("getblockhash: not a string"))?;
+        Ok(Key32(btc::from_display_hex(s)?))
+    }
+
+    fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+        let raw = self.query("getblock", json!([btc::display_hex(&hash.0), 0]))?;
+        let bytes = hex::decode(raw.as_str().unwrap_or(""))?;
+        let (_, txs) = btc::parse_block(&bytes).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(txs)
+    }
+}
 
 /// `snapshot_seq` reported for a block whose coinbase pays the hub but which the hub
 /// does not account for. No snapshot has this number, so rule 3 fails on it.
@@ -29,6 +87,19 @@ struct Scanned {
     payments: Vec<Payment>,
     /// The snapshot the hub says this block committed, once it has said so.
     seq: Option<u32>,
+    /// P2Poolv2 blocks: `(share, sats)` for the hub's shares, once attributed.
+    parts: Option<Vec<(Key32, u64)>>,
+}
+
+/// The sharechain side of a federated audit.
+struct Fed {
+    api: NodeApi,
+    params: WindowParams,
+    index: ShareIndex,
+    synced: Option<u32>,
+    /// Hub shares checked so far: the snapshot the hub names and the root the
+    /// coinbase commits (zero when the proof fails).
+    proven: HashMap<Key32, (u32, Key32)>,
 }
 
 /// A block the hub found, as the chain shows it plus the snapshot the hub names.
@@ -51,11 +122,12 @@ struct Scan {
 
 pub struct NodeSources {
     pub hub_api: String,
-    rpc: BitcoindRpc,
+    rpc: Box<dyn BlockReader>,
     /// Outputs to this script are collected as payments (rule 5).
     miner_script: Option<Vec<u8>>,
     from_height: u32,
     scan: Mutex<Scan>,
+    fed: Option<Mutex<Fed>>,
 }
 
 fn other(e: impl std::fmt::Display) -> SourceError {
@@ -65,28 +137,135 @@ fn other(e: impl std::fmt::Display) -> SourceError {
 impl NodeSources {
     pub fn new(
         hub_api: String,
-        rpc: BitcoindRpc,
+        rpc: impl BlockReader + 'static,
         miner_script: Option<Vec<u8>>,
         from_height: u32,
     ) -> Self {
         Self {
             hub_api,
-            rpc,
+            rpc: Box::new(rpc),
             miner_script,
             from_height,
             scan: Mutex::new(Scan::default()),
+            fed: None,
         }
     }
 
+    /// Also audit P2Poolv2 blocks, reading the sharechain from the node's API.
+    pub fn with_p2pool(mut self, api: NodeApi, params: WindowParams) -> Self {
+        self.fed = Some(Mutex::new(Fed {
+            api,
+            params,
+            index: ShareIndex::default(),
+            synced: None,
+            proven: HashMap::new(),
+        }));
+        self
+    }
+
+    /// The snapshot a hub share committed and the root its coinbase carries.
+    fn prove(&self, hub: &Key32, share: &Key32) -> Result<(u32, Key32), SourceError> {
+        let env = match hub_get(&self.hub_api, &format!("/hubshare/{}", share.hex()), None) {
+            Ok(env) => env,
+            Err(SourceError::NotFound(_)) => return Ok((UNLISTED_SEQ, Key32::default())),
+            Err(e) => return Err(e),
+        };
+        if &env.hub_npub != hub || !env.verify() {
+            return Err(other("/hubshare response not signed by the hub"));
+        }
+        let b = &env.body;
+        let seq = b["snapshot_seq"].as_u64().unwrap_or(UNLISTED_SEQ as u64) as u32;
+        let hexf = |k: &str| hex::decode(b[k].as_str().unwrap_or("")).map_err(|e| e.to_string());
+        let proof = (|| -> Result<Key32, String> {
+            let header: [u8; 80] = hexf("header_hex")?
+                .try_into()
+                .map_err(|_| "header is not 80 bytes".to_string())?;
+            let header = btc::Header::from_bytes(&header);
+            if header.hash() != share.0 {
+                return Err("header does not hash to the share".into());
+            }
+            let coinbase = hexf("coinbase_hex")?;
+            let mut branch = Vec::new();
+            for h in b["branch"].as_array().into_iter().flatten() {
+                let v = hex::decode(h.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+                branch.push(
+                    <[u8; 32]>::try_from(v)
+                        .map_err(|_| "branch hash is not 32 bytes".to_string())?,
+                );
+            }
+            if btc::merkle_root_from_branch(&btc::txid(&coinbase), &branch) != header.merkle_root {
+                return Err("coinbase and branch do not reach the header's merkle root".into());
+            }
+            let sig = btc::coinbase_script_sig(&coinbase).map_err(|e| format!("{e:?}"))?;
+            hub_api::engine::root_in(&sig).ok_or_else(|| "scriptSig commits no hub root".into())
+        })();
+        Ok(match proof {
+            Ok(root) => (seq, root),
+            Err(why) => {
+                tracing::warn!(share = %share.short(), "hub-share proof: {why}");
+                (seq, Key32::default())
+            }
+        })
+    }
+
+    /// Attribute the P2Poolv2 blocks scanned so far and prove their hub shares.
+    fn attribute_fed(&self, hub: &Key32, scan: &mut Scan) -> Result<(), SourceError> {
+        let Some(fed) = &self.fed else {
+            return Ok(());
+        };
+        let mut fed = fed.lock().unwrap();
+        let fed = &mut *fed;
+        let script = scan.hub_script.clone().unwrap_or_default();
+        let tip = fed.api.tip().map_err(other)?;
+        let from = match (fed.synced, tip) {
+            (None, Some(t)) => {
+                t.saturating_sub(fed.params.maturity_skip + fed.params.window_shares)
+            }
+            _ => 0,
+        };
+        if let Some(t) = fed
+            .api
+            .sync(&mut fed.index, fed.synced, from)
+            .map_err(other)?
+        {
+            fed.synced = Some(t);
+        }
+        let chain = fed.api.chain().to_string();
+        for b in scan.blocks.iter_mut() {
+            let pays = b.coinbase.iter().any(|o| o.script == script && o.value > 0);
+            let standalone = b
+                .coinbase
+                .iter()
+                .any(|o| btc::parse_commitment(&o.script).is_some());
+            if b.parts.is_some() || !pays || standalone {
+                continue;
+            }
+            let Some(paying) = fed.index.by_btc_hash(&b.hash) else {
+                // Not a share this node knows: reported as unaccounted (rule 3).
+                b.parts = Some(vec![(b.hash, 0)]);
+                continue;
+            };
+            match attribute(&fed.index, paying, &b.coinbase, &script, &chain, fed.params) {
+                Ok(a) => b.parts = Some(a.parts),
+                Err(e) => {
+                    tracing::warn!(block = %b.hash.short(), "window not attributed: {e}");
+                    b.parts = Some(vec![(b.hash, 0)]);
+                }
+            }
+        }
+        for b in &scan.blocks {
+            for (share, _) in b.parts.iter().flatten() {
+                if !fed.proven.contains_key(share) {
+                    let p = self.prove(hub, share)?;
+                    fed.proven.insert(*share, p);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn block_hash_at(&self, height: u32) -> Result<Key32, SourceError> {
-        let h = self
-            .rpc
-            .query("getblockhash", json!([height]))
-            .map_err(other)?;
-        let s = h
-            .as_str()
-            .ok_or_else(|| other("getblockhash: not a string"))?;
-        Ok(Key32(btc::from_display_hex(s).map_err(other)?))
+        self.rpc.block_hash(height).map_err(other)
     }
 
     /// Bring the scan up to the node's tip, unwinding any blocks a reorg replaced.
@@ -117,12 +296,7 @@ impl NodeSources {
             .map_or(self.from_height, |b| b.height + 1);
         for height in next..=tip {
             let hash = self.block_hash_at(height)?;
-            let raw = self
-                .rpc
-                .query("getblock", json!([btc::display_hex(&hash.0), 0]))
-                .map_err(other)?;
-            let bytes = hex::decode(raw.as_str().unwrap_or("")).map_err(other)?;
-            let (_, txs) = btc::parse_block(&bytes).map_err(other)?;
+            let txs = self.rpc.block_txs(&hash).map_err(other)?;
             let mut payments = Vec::new();
             if let Some(script) = &self.miner_script {
                 for tx in &txs {
@@ -149,16 +323,14 @@ impl NodeSources {
                 coinbase,
                 payments,
                 seq: None,
+                parts: None,
             });
         }
         Ok(scan)
     }
 
     fn tip(&self) -> Result<u32, SourceError> {
-        let t = self.rpc.query("getblockcount", json!([])).map_err(other)?;
-        t.as_u64()
-            .map(|h| h as u32)
-            .ok_or_else(|| other("getblockcount: not a number"))
+        self.rpc.tip().map_err(other)
     }
 
     /// The hub's blocks: coinbases that pay its script and carry a commitment.
@@ -214,13 +386,41 @@ impl Sources for NodeSources {
 
     fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
         let blocks = self.hub_blocks(hub)?;
-        let script = self
-            .scan
-            .lock()
-            .unwrap()
-            .hub_script
-            .clone()
-            .unwrap_or_default();
+        let (script, fed_shares) = {
+            let mut scan = self.scan.lock().unwrap();
+            self.attribute_fed(hub, &mut scan)?;
+            let mut fed_shares: Vec<(Key32, u32, Key32, u32)> = Vec::new();
+            if let Some(fed) = &self.fed {
+                let fed = fed.lock().unwrap();
+                let mut seen = HashSet::new();
+                for b in &scan.blocks {
+                    for (share, _) in b.parts.iter().flatten() {
+                        if seen.insert(*share) {
+                            let (seq, root) = fed.proven[share];
+                            fed_shares.push((*share, seq, root, b.height));
+                        }
+                    }
+                }
+            }
+            (scan.hub_script.clone().unwrap_or_default(), fed_shares)
+        };
+        let federated: Vec<ShareBlock> = fed_shares
+            .into_iter()
+            .map(|(share, seq, root, height)| ShareBlock {
+                index: 0,
+                share_hash: share,
+                prev_share: Key32([0; 32]),
+                hub_npub: *hub,
+                payout_script: script.clone(),
+                snapshot_seq: seq,
+                hub_ledger_root: root,
+                donation_bps: 0,
+                weight: 0,
+                height,
+                is_block: false,
+                received_ms: 0,
+            })
+            .collect();
         Ok(blocks
             .into_iter()
             .enumerate()
@@ -238,6 +438,7 @@ impl Sources for NodeSources {
                 is_block: true,
                 received_ms: 0,
             })
+            .chain(federated)
             .collect())
     }
 
@@ -251,6 +452,42 @@ impl Sources for NodeSources {
             (hub, s.hub_script.clone().unwrap_or_default(), s.maturity)
         };
         let tip = self.tip()?;
+        let mut fed_blocks = Vec::new();
+        if let Some(fed) = &self.fed {
+            let scan = self.scan.lock().unwrap();
+            let fed = fed.lock().unwrap();
+            for b in &scan.blocks {
+                let Some(parts) = &b.parts else { continue };
+                let value: u64 = b
+                    .coinbase
+                    .iter()
+                    .filter(|o| o.script == script)
+                    .map(|o| o.value)
+                    .sum();
+                fed_blocks.push(BlockRecord {
+                    block_hash: b.hash,
+                    height: b.height,
+                    found_by: Key32::default(),
+                    total_sats: value,
+                    donation_sats: 0,
+                    outputs: vec![],
+                    hubs: vec![HubPaid {
+                        hub_npub: hub,
+                        script: script.clone(),
+                        sats: value,
+                        shares: parts
+                            .iter()
+                            .map(|(share, sats)| PaidShare {
+                                share_hash: *share,
+                                snapshot_seq: fed.proven.get(share).map_or(UNLISTED_SEQ, |p| p.0),
+                                sats: *sats,
+                            })
+                            .collect(),
+                    }],
+                    matured: b.height + maturity <= tip,
+                });
+            }
+        }
         Ok(self
             .hub_blocks(&hub)?
             .into_iter()
@@ -273,6 +510,7 @@ impl Sources for NodeSources {
                 }],
                 matured: b.height + maturity <= tip,
             })
+            .chain(fed_blocks)
             .collect())
     }
 

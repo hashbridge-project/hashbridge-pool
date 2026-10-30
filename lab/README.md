@@ -130,7 +130,10 @@ api_url = "p2pool-a:46884"
 The hub proxies its miners into node A, commits its ledger roots in node A's
 coinbases, and pays matured federated blocks from node A's window.
 `lab/fed-window-check.sh <from-height>` rebuilds each paid block's window
-independently and compares the hub's split with its `/window` answer.
+independently and compares the hub's split with its `/window` answer. A miner
+audits the federated path with
+`P2POOL_API=http://p2pool-a:46884 lab/audit.sh <npub> <address>` (add
+`FROM_HEIGHT=<h>` to skip old blocks).
 
 ## CPU smoke test
 

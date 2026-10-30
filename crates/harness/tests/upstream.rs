@@ -4,8 +4,9 @@
 //! them, while the hub keeps issuing receipts to its own miners (step 1). Its
 //! coinbases carry the hub's ledger roots (step 2). When those blocks mature,
 //! the hub reads their windows from the node's API and pays its miners by the
-//! snapshots their hub-shares committed (step 3). When the upstream goes away,
-//! the hub falls back to standalone jobs.
+//! snapshots their hub-shares committed (step 3), and the miner's auditor,
+//! reading only the chain, the node's API and the hub's signed answers, passes
+//! every rule. When the upstream goes away, the hub falls back to standalone jobs.
 
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
@@ -46,6 +47,7 @@ async fn hub_proxies_miners_into_an_upstream_session() {
     // The sim chain's own maturity, so federated blocks mature within the test.
     cfg.wallet.coinbase_maturity = 2;
     let key = cfg.hub_key().unwrap();
+    let hub_npub = key.pubkey();
     let hub_script = cfg.payout_script().unwrap();
     let hub_user = pool_sim::address_for(&hub_script);
     let engine = Arc::new(Mutex::new(
@@ -64,7 +66,7 @@ async fn hub_proxies_miners_into_an_upstream_session() {
     tokio::spawn(fedwatch::run(
         engine.clone(),
         fedwatch::FedWatchCfg {
-            api_url: node_api,
+            api_url: node_api.clone(),
             api_user: None,
             api_password: None,
             params: pool_sim::SIM_PARAMS,
@@ -79,9 +81,25 @@ async fn hub_proxies_miners_into_an_upstream_session() {
         rx,
     ));
     let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_api_url = format!("http://{}", al.local_addr().unwrap());
     tokio::spawn(api::serve(engine.clone(), al));
 
     let miner = hubledger::SigningKey::from_seed("upstream-test-miner");
+    let miner_script = harness::devnet::p2wpkh_for(b"upstream-test-miner");
+    let binding = hb_miner::binding_event(
+        &miner,
+        &hb_miner::BindingSpec {
+            hub: Some(hub_npub),
+            payout_script: &miner_script,
+            address: None,
+            donation_bps: None,
+            alias: None,
+            chain: "regtest",
+            public: false,
+        },
+        hubledger::util::now_ms() / 1000,
+    );
+    engine.lock().unwrap().apply_binding(&binding).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let mstats = Arc::new(hb_miner::client::MinerStats::default());
     {
@@ -240,6 +258,48 @@ async fn hub_proxies_miners_into_an_upstream_session() {
         assert!(e.metrics.receipts_issued >= e.state.hub_shares.len() as u64);
         assert_eq!(e.metrics.receipts_issued, e.metrics.shares_accepted);
     }
+
+    // The miner's auditor, from the chain, the node's API and the hub's signed
+    // answers: every hub share in each paid window proves the root of the
+    // snapshot that paid it, and the miner was paid what those snapshots owe.
+    let report = {
+        let (chain, node_api, miner, miner_script) = (
+            chain.clone(),
+            node_api.clone(),
+            miner.clone(),
+            miner_script.clone(),
+        );
+        let accepted = mstats.accepted.load(Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let src = auditor::NodeSources::new(hub_api_url, chain, Some(miner_script.clone()), 0)
+                .with_p2pool(
+                    hub_api::p2pool_api::NodeApi::new(&node_api, None, None, "regtest"),
+                    pool_sim::SIM_PARAMS,
+                );
+            auditor::audit(
+                &auditor::AuditConfig {
+                    miner_npub: miner.pubkey(),
+                    miner_key: Some(miner),
+                    hub_npub,
+                    expected_script: Some(miner_script),
+                    donation_bps: None,
+                    accepted_shares: Some(accepted),
+                    grace_blocks: 0,
+                    credit_tolerance_ppm: 0,
+                    chain: "regtest".into(),
+                },
+                &src,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert!(report.ok(), "audit failed: {:?}", report.failures);
+    for rule in [3u8, 5] {
+        assert_eq!(report.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+    assert!(report.blocks_checked > 0 && report.snapshots_checked > 0);
 
     // Upstream gone: the hub falls back to standalone jobs and keeps serving.
     pool.abort();

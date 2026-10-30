@@ -25,6 +25,7 @@ use hubledger::types::{
     leaves_from_bytes, leaves_to_bytes, Path, Receipt, Rescale, SnapshotHeader,
 };
 use hubledger::util::Key32;
+use hubledger::Hash32;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -159,6 +160,16 @@ CREATE TABLE IF NOT EXISTS hub_shares (
   reason          TEXT,
   block_hash      BLOB
 );
+-- ADR-005: what a hub-share forwarded to a P2Poolv2 node committed. The node's
+-- API gives the share's header but not its coinbase, so the hub keeps both for
+-- auditors (/hubshare). Added without a schema bump: older databases gain the
+-- empty table on open. Never pruned, like hub_shares.
+CREATE TABLE IF NOT EXISTS hub_share_proofs (
+  share_hash      BLOB PRIMARY KEY,
+  header          BLOB NOT NULL,
+  coinbase        BLOB NOT NULL,
+  branch          BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS window_payouts (
   block_hash      BLOB PRIMARY KEY,
   path            TEXT NOT NULL,
@@ -260,6 +271,9 @@ pub struct Store {
     dirty_workers: HashSet<String>,
     dirty_miners: HashSet<Key32>,
 }
+
+/// A hub-share's header, coinbase and merkle branch (`hub_share_proofs`).
+pub type HubShareProof = ([u8; 80], Vec<u8>, Vec<Hash32>);
 
 fn blob(k: &Key32) -> &[u8] {
     &k.0
@@ -765,6 +779,45 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Header, coinbase and merkle branch of a hub-share sent to a P2Poolv2 node.
+    pub fn put_hub_share_proof(
+        &mut self,
+        share_hash: &Key32,
+        header: &[u8; 80],
+        coinbase: &[u8],
+        branch: &[Hash32],
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO hub_share_proofs (share_hash, header, coinbase, branch)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![blob(share_hash), &header[..], coinbase, branch.concat()],
+        )?;
+        Ok(())
+    }
+
+    /// `(header, coinbase, branch)` stored for a hub-share.
+    pub fn hub_share_proof(&self, share_hash: &Key32) -> Result<Option<HubShareProof>> {
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT header, coinbase, branch FROM hub_share_proofs WHERE share_hash = ?1",
+                [blob(share_hash)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((header, coinbase, branch)) = row else {
+            return Ok(None);
+        };
+        let header: [u8; 80] = header
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("hub-share proof header is not 80 bytes"))?;
+        let branch = branch
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect();
+        Ok(Some((header, coinbase, branch)))
     }
 
     pub fn put_standalone_block(&mut self, b: &StandaloneBlock) -> Result<()> {
@@ -1365,7 +1418,7 @@ impl Store {
                     created_ms: r.get::<_, i64>(6)? as u64,
                 })
             })? {
-                st.ledger_entries.push(row?);
+                st.push_entries([row?]);
             }
         }
         {

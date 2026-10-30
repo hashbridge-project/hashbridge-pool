@@ -146,6 +146,14 @@ async fn window(State(s): State<ApiState>, AxPath(block): AxPath<String>) -> Api
     signed(&s.engine, body)
 }
 
+async fn hubshare(State(s): State<ApiState>, AxPath(share): AxPath<String>) -> ApiResult {
+    let share = Key32::from_hex(&share).map_err(|_| {
+        ApiError::BadRequest("share hash must be 64 hex chars (internal byte order)".into())
+    })?;
+    let body = s.engine.lock().unwrap().hubshare_body(&share)?;
+    signed(&s.engine, body)
+}
+
 async fn miner(
     State(s): State<ApiState>,
     AxPath(npub_s): AxPath<String>,
@@ -262,6 +270,7 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/receipts/:npub", get(receipts))
         .route("/rescales", get(rescales))
         .route("/window/:block", get(window))
+        .route("/hubshare/:share", get(hubshare))
         .route("/binding", post(binding))
         .route("/ehash/blind", post(ehash))
         .route("/ehash/:npub", get(ehash))

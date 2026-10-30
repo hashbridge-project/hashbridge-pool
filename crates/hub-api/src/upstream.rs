@@ -166,6 +166,7 @@ async fn session(
                 let root = tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_root_due()).await?;
                 match root {
                     Ok(Some(sig)) => {
+                        tracing::debug!(root = %hex::encode(&sig[4..8]), "sending the node a root");
                         let req = json!({"id": SIGNATURE_ID, "method": "mining.set_pool_signature", "params": [hex::encode(sig)]});
                         w.write_all(line(req).as_bytes()).await?;
                     }
@@ -222,9 +223,10 @@ async fn publish(
 ) -> Result<()> {
     let e = engine.clone();
     match tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_job(&n, &en1)).await? {
-        Ok(job) => {
+        Ok(Some(job)) => {
             let _ = jobs.send(Some(Arc::new(job)));
         }
+        Ok(None) => tracing::debug!("upstream job held until it carries a hub root"),
         Err(e) => tracing::warn!("upstream job not served: {e:#}"),
     }
     Ok(())

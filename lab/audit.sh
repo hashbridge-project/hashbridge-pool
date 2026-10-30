@@ -2,6 +2,7 @@
 # Audit the lab hub for one miner, from the chain and the hub's signed API only.
 #   lab/audit.sh <npub|hex> <tb1 address|script hex> [donation_bps] [nsec file]  (one run)
 #   WATCH=60 lab/audit.sh ...                                            (re-run every 60 s)
+#   P2POOL_API=http://p2pool-a:46884 lab/audit.sh ...   (also audit the hub's P2Poolv2 blocks)
 # The nsec is optional; with it the auditor also signs evidence events (kind 1381).
 # Exit code 2 means a rule failed.
 set -euo pipefail
@@ -29,6 +30,8 @@ CFG="audit/${NPUB:0:16}.toml"
   echo "rpc_url = \"http://bitcoind:38332\""
   echo "rpc_user = \"hb\""
   echo "rpc_password = \"$P\""
+  [ -z "${P2POOL_API:-}" ] || echo "p2pool_api = \"$P2POOL_API\""
+  [ -z "${FROM_HEIGHT:-}" ] || echo "from_height = $FROM_HEIGHT"
   echo "[rules]"
   echo "grace_blocks = 6"
 } > "$CFG"
