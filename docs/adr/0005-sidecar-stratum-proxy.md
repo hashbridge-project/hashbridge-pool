@@ -80,10 +80,14 @@ peers validate the root.
 
 ## Build order
 
-1. **Upstream job source in the engine and a stratum client link.** Tested
-   against a second hub acting as the upstream, and against lab node A
-   without the patch (no root yet).
-2. **The P2Poolv2 patch**, then roots in federated coinbases. The auditor reads
-   hub-shares from the node API and roots from the scriptSig.
+1. **Upstream job source in the engine and a stratum client link.** Done
+   (`hub_api::upstream`). Tested against `harness::pool_sim` and against lab
+   node A without the patch.
+2. **The P2Poolv2 patch**, then roots in federated coinbases. The patch is
+   `patches/p2poolv2/0001-…` (`mining.set_pool_signature`). The hub sends
+   `"HBR1" ‖ root` after each snapshot and binds a job to a snapshot only when
+   the node's coinbase carries that root (`hb_upstream_uncommitted_jobs_total`
+   counts the rest). Still to do: the auditor reading hub-shares from the node
+   API and roots from the scriptSig.
 3. **Window attribution:** `WindowPayout` from the node API and the chain into
    the existing `apply_window_payout`.

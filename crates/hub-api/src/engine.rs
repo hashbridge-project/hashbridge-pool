@@ -65,6 +65,20 @@ pub struct Job {
 pub struct UpstreamJob {
     pub job_id: String,
     pub extranonce1: Vec<u8>,
+    /// The node's coinbase carries this job's snapshot root (`"HBR1" || root` in
+    /// the scriptSig). False for an unpatched node, or before it applied the root.
+    pub root_committed: bool,
+}
+
+/// Tag before the hub ledger root in the scriptSig pool signature (ADR-005).
+pub const ROOT_TAG: &[u8; 4] = b"HBR1";
+
+/// The root in a coinbase2 that carries `PUSH36 "HBR1" || root`.
+fn root_in(coinb2: &[u8]) -> Option<Key32> {
+    let at = coinb2
+        .windows(5)
+        .position(|w| w[0] == 36 && &w[1..] == ROOT_TAG)?;
+    coinb2.get(at + 5..at + 37)?.try_into().ok().map(Key32)
 }
 
 /// `mining.notify` parameters received from the upstream node.
@@ -197,6 +211,8 @@ pub struct Metrics {
     pub proof_requests: u64,
     pub sidecar_failures: u64,
     pub upstream_jobs: u64,
+    /// Upstream jobs served without their snapshot root in the coinbase.
+    pub upstream_uncommitted_jobs: u64,
     pub shares_pruned: u64,
     pub receipts_pruned: u64,
     pub snapshots_pruned: u64,
@@ -237,6 +253,12 @@ pub struct Engine {
     upstream_outbox: Vec<UpstreamSubmit>,
     /// Hub-shares sent upstream, awaiting the node's answer.
     upstream_pending: BTreeMap<Key32, HubShareRow>,
+    /// Roots sent to the node, newest last: `(root, template_id, snapshot_seq)`.
+    upstream_roots: std::collections::VecDeque<(Key32, u64, u32)>,
+    upstream_root_ms: u64,
+    upstream_root_tip: Option<Hash32>,
+    /// Whether the node took `mining.set_pool_signature`; None until it answers.
+    pub upstream_roots_supported: Option<bool>,
 }
 
 /// Ledger account of the project donation. All zeros is not a valid x-only key,
@@ -346,6 +368,10 @@ impl Engine {
             upstream_live: false,
             upstream_outbox: Vec::new(),
             upstream_pending: BTreeMap::new(),
+            upstream_roots: std::collections::VecDeque::new(),
+            upstream_root_ms: 0,
+            upstream_root_tip: None,
+            upstream_roots_supported: None,
             cfg,
         })
     }
@@ -657,9 +683,55 @@ impl Engine {
         self.upstream_target = Some(target);
     }
 
-    /// Turn an upstream `mining.notify` into a job for the hub's miners. The snapshot
-    /// is frozen first; its root rides in the node's scriptSig once the node supports
-    /// a per-session `pool_signature` (ADR-005 step 2).
+    /// When a fresh root is due (first job, a new block, or the refresh interval),
+    /// freeze a snapshot and return the pool signature `"HBR1" || root` for the
+    /// upstream link to send with `mining.set_pool_signature`. The node's next
+    /// notify then carries it, and [`Self::upstream_job`] binds that job to the
+    /// snapshot, so its root is in the coinbase before the job is issued.
+    pub fn upstream_root_due(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+        if !self.upstream_live || self.upstream_roots_supported == Some(false) {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let due = self.upstream_root_ms == 0
+            || self.upstream_root_tip != self.last_tip
+            || now.saturating_sub(self.upstream_root_ms)
+                >= self.cfg.bitcoind.template_refresh_secs * 1000;
+        if !due {
+            return Ok(None);
+        }
+        let template_id = self.state.next_template_id;
+        self.state.next_template_id += 1;
+        let header = self.take_snapshot(template_id)?;
+        let root = Key32(header.hub_ledger_root());
+        self.upstream_roots
+            .push_back((root, template_id, header.snapshot_seq));
+        while self.upstream_roots.len() > 32 {
+            self.upstream_roots.pop_front();
+        }
+        self.upstream_root_ms = now;
+        self.upstream_root_tip = self.last_tip;
+        self.persist();
+        Ok(Some([ROOT_TAG.as_slice(), &root.0].concat()))
+    }
+
+    /// The node's answer to `mining.set_pool_signature`.
+    pub fn upstream_root_answer(&mut self, accepted: bool, reason: Option<String>) {
+        if accepted {
+            self.upstream_roots_supported = Some(true);
+        } else if self.upstream_roots_supported != Some(false) {
+            self.upstream_roots_supported = Some(false);
+            self.alert(format!(
+                "the node refused mining.set_pool_signature ({}): an unpatched P2Poolv2? \
+                 Ledger roots are not committed and audit rule 3 will fail",
+                reason.unwrap_or_default()
+            ));
+        }
+    }
+
+    /// Turn an upstream `mining.notify` into a job for the hub's miners. The job
+    /// pays the snapshot whose root the node put in its coinbase; a notify without
+    /// a known root pays the newest snapshot and is counted as uncommitted.
     pub fn upstream_job(
         &mut self,
         n: &UpstreamNotify,
@@ -698,19 +770,36 @@ impl Engine {
                 hex::decode_to_slice(h, &mut b).map(|_| b)
             })
             .collect::<Result<Vec<Hash32>, _>>()?;
-        let template_id = self.state.next_template_id;
-        self.state.next_template_id += 1;
-        let header = self.take_snapshot(template_id)?;
+        let coinb2 = hex::decode(&n.coinb2)?;
+        let committed = root_in(&coinb2).and_then(|r| {
+            self.upstream_roots
+                .iter()
+                .find(|(root, _, _)| *root == r)
+                .map(|(_, t, s)| (*t, *s))
+        });
+        let root_committed = committed.is_some();
+        let (template_id, snapshot_seq) =
+            match committed.or_else(|| self.upstream_roots.back().map(|(_, t, s)| (*t, *s))) {
+                Some(ids) => ids,
+                None => {
+                    let template_id = self.state.next_template_id;
+                    self.state.next_template_id += 1;
+                    (template_id, self.take_snapshot(template_id)?.snapshot_seq)
+                }
+            };
+        if !root_committed {
+            self.metrics.upstream_uncommitted_jobs += 1;
+        }
         let clean = n.clean || self.last_tip != Some(template.prev_hash);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
         let job = Job {
             job_id,
             template_id,
-            snapshot_seq: header.snapshot_seq,
+            snapshot_seq,
             template,
             coinb1,
-            coinb2: hex::decode(&n.coinb2)?,
+            coinb2,
             branch,
             fed_bits: to_compact(target),
             federated: true,
@@ -718,6 +807,7 @@ impl Engine {
             upstream: Some(UpstreamJob {
                 job_id: n.job_id.clone(),
                 extranonce1: extranonce1.to_vec(),
+                root_committed,
             }),
         };
         if !self.upstream_live {
@@ -751,6 +841,9 @@ impl Engine {
         self.upstream_live = false;
         self.standalone_fallback = true;
         self.force_refresh = true;
+        // A new session starts with the node's configured signature again.
+        self.upstream_root_ms = 0;
+        self.upstream_roots_supported = None;
         for (_, mut row) in std::mem::take(&mut self.upstream_pending) {
             row.accepted = Some(false);
             row.reason = Some(format!("upstream lost: {why}"));
@@ -769,12 +862,25 @@ impl Engine {
             return;
         };
         row.accepted = Some(accepted);
-        if !accepted {
+        if accepted {
+            // The node took the hub-share, so its snapshot is now referenced by
+            // the sharechain (the sidecar's `SnapshotReferenced`): retention must
+            // keep it, or the hub could not serve the root its coinbase committed.
+            self.mark_referenced(row.snapshot_seq, share_hash);
+        } else {
             self.metrics.hub_shares_rejected += 1;
             tracing::warn!(share = %share_hash.short(), ?reason, "upstream rejected hub-share");
         }
         row.reason = reason;
         self.record_hub_share(row);
+    }
+
+    fn mark_referenced(&mut self, snapshot_seq: u32, share_hash: &Key32) {
+        if let Some(s) = self.state.snapshots.get_mut(&snapshot_seq) {
+            s.referenced_by = Some(*share_hash);
+        }
+        let r = self.store.set_snapshot_referenced(snapshot_seq, share_hash);
+        self.check_store("snapshot reference", r);
     }
 
     fn record_hub_share(&mut self, row: HubShareRow) {
@@ -1171,15 +1277,7 @@ impl Engine {
                     Msg::SnapshotReferenced {
                         snapshot_seq,
                         share_hash,
-                    } => {
-                        if let Some(s) = self.state.snapshots.get_mut(&snapshot_seq) {
-                            s.referenced_by = Some(share_hash);
-                        }
-                        let r = self
-                            .store
-                            .set_snapshot_referenced(snapshot_seq, &share_hash);
-                        self.check_store("snapshot reference", r);
-                    }
+                    } => self.mark_referenced(snapshot_seq, &share_hash),
                     Msg::WindowPayout {
                         block_hash,
                         height,
@@ -1959,6 +2057,7 @@ impl Engine {
              # TYPE hb_sidecar_failures_total counter\nhb_sidecar_failures_total {}\n\
              # TYPE hb_upstream_jobs_total counter\nhb_upstream_jobs_total {}\n\
              # TYPE hb_upstream_live gauge\nhb_upstream_live {}\n\
+             # TYPE hb_upstream_uncommitted_jobs_total counter\nhb_upstream_uncommitted_jobs_total {}\n\
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
              # TYPE hb_snapshot_age_seconds gauge\nhb_snapshot_age_seconds {lag}\n\
              # TYPE hb_standalone_fallback gauge\nhb_standalone_fallback {}\n\
@@ -1974,6 +2073,7 @@ impl Engine {
             m.sidecar_failures,
             m.upstream_jobs,
             self.upstream_live as u8,
+            m.upstream_uncommitted_jobs,
             m.stale_blocks,
             self.standalone_fallback as u8,
             self.state.miners.len(),

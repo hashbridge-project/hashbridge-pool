@@ -2,7 +2,9 @@
 //! become the hub's jobs, with the node's 8-byte extranonce2 split into the hub's
 //! extranonce1 and its miners' extranonce2. Hub-shares (miner shares that meet
 //! the session target) are forwarded as `mining.submit`, and the node's answers
-//! come back to the engine. While the session is down the engine serves
+//! come back to the engine. Each fresh snapshot root is sent as the session's
+//! pool signature (`mining.set_pool_signature`, the HashBridge P2Poolv2 patch),
+//! so the node's next jobs commit it. While the session is down the engine serves
 //! standalone jobs.
 
 use crate::engine::{JobNotify, UpstreamNotify, UpstreamSubmit, VERSION_ROLLING_MASK};
@@ -30,6 +32,7 @@ pub struct UpstreamCfg {
 const SUBSCRIBE_ID: u64 = 1;
 const AUTHORIZE_ID: u64 = 2;
 const CONFIGURE_ID: u64 = 3;
+const SIGNATURE_ID: u64 = 4;
 const FIRST_SUBMIT_ID: u64 = 100;
 
 /// Keep a session to the node up for as long as the hub runs.
@@ -139,6 +142,11 @@ async fn session(
                                     tracing::warn!("node refused version rolling: {e}");
                                 }
                             }
+                            SIGNATURE_ID => {
+                                let accepted = error.is_none() && v["result"] == Value::Bool(true);
+                                let e = engine.clone();
+                                tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_root_answer(accepted, error)).await?;
+                            }
                             id => {
                                 if let Some(share) = in_flight.remove(&id) {
                                     let accepted = error.is_none() && v["result"] == Value::Bool(true);
@@ -154,6 +162,16 @@ async fn session(
                 }
             }
             _ = tick.tick() => {
+                let e = engine.clone();
+                let root = tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_root_due()).await?;
+                match root {
+                    Ok(Some(sig)) => {
+                        let req = json!({"id": SIGNATURE_ID, "method": "mining.set_pool_signature", "params": [hex::encode(sig)]});
+                        w.write_all(line(req).as_bytes()).await?;
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("snapshot for the node failed: {e:#}"),
+                }
                 let e = engine.clone();
                 let out: Vec<UpstreamSubmit> = tokio::task::spawn_blocking(move || e.lock().unwrap().take_upstream_submits()).await?;
                 for s in out {

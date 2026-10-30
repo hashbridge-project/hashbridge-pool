@@ -30,7 +30,7 @@ services:
   # Upstream P2Poolv2 (v0.16.2, built from source by lab/fed-up.sh): two nodes
   # sharing the signet node, peered with each other. Profile "fed" only.
   p2pool-a:
-    image: p2poolv2:0.16.2
+    image: p2poolv2:0.16.2-hb1
     profiles: [fed]
     depends_on: [bitcoind]
     environment:
@@ -47,7 +47,7 @@ services:
     restart: unless-stopped
 
   p2pool-b:
-    image: p2poolv2:0.16.2
+    image: p2poolv2:0.16.2-hb1
     profiles: [fed]
     depends_on: [bitcoind, p2pool-a]
     environment:

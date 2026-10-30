@@ -3,7 +3,9 @@
 //! `(job_version & !mask) | (bits & mask)`, a fixed session difficulty, and
 //! blocks submitted when a share meets the chain target. It stands in for a
 //! P2Poolv2 node's stratum interface in tests of the hub's upstream mode
-//! (ADR-005). The coinbase pays `payout_script` in full.
+//! (ADR-005). The coinbase pays `payout_script` in full. Like the HashBridge
+//! P2Poolv2 patch, it pushes a 36-byte pool signature in the scriptSig, which a
+//! session may replace with `mining.set_pool_signature` (same length only).
 
 use crate::chain::{SimChain, SUBSIDY};
 use hub_api::chain::ChainBackend;
@@ -20,6 +22,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub const EN1: usize = 4;
 pub const EN2: usize = 8;
 const MASK: u32 = 0x1fff_e000;
+/// The configured signature: 36 bytes, the size of `"HBR1" || root`.
+pub const DEFAULT_SIGNATURE: &[u8; 36] = b"HBR1-pool-sim-configured-signature..";
 
 #[derive(Debug, Default)]
 pub struct PoolStats {
@@ -27,6 +31,10 @@ pub struct PoolStats {
     pub accepted: Vec<(String, Key32)>,
     pub rejected: u64,
     pub blocks: Vec<Key32>,
+    /// Signatures sessions set, in order.
+    pub signatures: Vec<Vec<u8>>,
+    /// Pool signature in each block's coinbase.
+    pub block_signatures: Vec<Vec<u8>>,
 }
 
 struct PoolJob {
@@ -62,13 +70,13 @@ pub async fn serve(
     }
 }
 
-fn job(chain: &SimChain, payout_script: &[u8], n: u64) -> PoolJob {
+fn job(chain: &SimChain, payout_script: &[u8], n: u64, signature: &[u8]) -> PoolJob {
     let t = chain.template().expect("sim template");
     let outs = [TxOut {
         value: SUBSIDY,
         script: payout_script.to_vec(),
     }];
-    let (coinb1, coinb2) = btc::coinbase_parts_with(t.height, &outs, EN1 + EN2);
+    let (coinb1, coinb2) = btc::coinbase_parts_tagged(t.height, &outs, EN1 + EN2, signature);
     PoolJob {
         id: format!("{n:x}"),
         prev: t.prev_hash,
@@ -103,6 +111,8 @@ async fn session(
     let mut jobs: Vec<PoolJob> = Vec::new();
     let mut n = 0u64;
     let mut authorized = false;
+    let mut signature = DEFAULT_SIGNATURE.to_vec();
+    let mut resend = false;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
@@ -116,6 +126,17 @@ async fn session(
                     "mining.authorize" => {
                         authorized = true;
                         json!({"id": id, "result": true, "error": null})
+                    }
+                    "mining.set_pool_signature" => {
+                        match hex::decode(v["params"][0].as_str().unwrap_or("")) {
+                            Ok(s) if s.len() == DEFAULT_SIGNATURE.len() => {
+                                stats.lock().unwrap().signatures.push(s.clone());
+                                signature = s;
+                                resend = true;
+                                json!({"id": id, "result": true, "error": null})
+                            }
+                            _ => json!({"id": id, "result": null, "error": [20, "bad pool signature", null]}),
+                        }
                     }
                     "mining.submit" => {
                         let p = &v["params"];
@@ -142,6 +163,8 @@ async fn session(
                                         let block = btc::block_bytes(&header, &cb, false, &[]);
                                         if let Ok(None) = chain.submit_block(&block) {
                                             s.blocks.push(Key32(hash));
+                                            // coinb2 opens with the signature push: length, then bytes.
+                                            s.block_signatures.push(j.coinb2[1..1 + DEFAULT_SIGNATURE.len()].to_vec());
                                         }
                                     }
                                     json!({"id": id, "result": true, "error": null})
@@ -162,15 +185,22 @@ async fn session(
                 if authorized && jobs.is_empty() {
                     let d = json!({"id": null, "method": "mining.set_difficulty", "params": [difficulty]});
                     w.write_all((d.to_string() + "\n").as_bytes()).await?;
-                    jobs.push(job(&chain, &payout_script, n));
+                    resend = true;
+                }
+                if authorized && resend {
+                    resend = false;
+                    jobs.push(job(&chain, &payout_script, n, &signature));
                     n += 1;
+                    if jobs.len() > 8 {
+                        jobs.remove(0);
+                    }
                     w.write_all(notify(jobs.last().unwrap()).as_bytes()).await?;
                 }
             }
             _ = poll.tick() => {
                 let Some(last) = jobs.last() else { continue };
                 if chain.tip()?.1 != last.prev {
-                    jobs.push(job(&chain, &payout_script, n));
+                    jobs.push(job(&chain, &payout_script, n, &signature));
                     n += 1;
                     if jobs.len() > 8 {
                         jobs.remove(0);

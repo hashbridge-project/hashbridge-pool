@@ -67,8 +67,18 @@ pub fn coinbase_parts(height: u32, outputs: &[TxOut]) -> (Vec<u8>, Vec<u8>) {
 /// [`coinbase_parts`] with `en_len` bytes of extranonce space (a pool upstream of
 /// the hub hands out more, e.g. P2Poolv2's 4 + 8).
 pub fn coinbase_parts_with(height: u32, outputs: &[TxOut], en_len: usize) -> (Vec<u8>, Vec<u8>) {
+    coinbase_parts_tagged(height, outputs, en_len, COINBASE_TAG)
+}
+
+/// [`coinbase_parts_with`] with `tag` (< 76 bytes) pushed after the extranonce.
+pub fn coinbase_parts_tagged(
+    height: u32,
+    outputs: &[TxOut],
+    en_len: usize,
+    tag: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let height_push = bip34_height(height);
-    let script_len = height_push.len() + 1 + en_len + 1 + COINBASE_TAG.len();
+    let script_len = height_push.len() + 1 + en_len + 1 + tag.len();
 
     let mut c1 = Vec::new();
     c1.extend_from_slice(&1u32.to_le_bytes()); // version
@@ -80,7 +90,7 @@ pub fn coinbase_parts_with(height: u32, outputs: &[TxOut], en_len: usize) -> (Ve
     c1.push(en_len as u8); // push of the extranonce bytes that follow
 
     let mut c2 = Vec::new();
-    push(COINBASE_TAG, &mut c2);
+    push(tag, &mut c2);
     c2.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // sequence
     write_compact_size(outputs.len() as u64, &mut c2);
     for o in outputs {

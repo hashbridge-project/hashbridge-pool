@@ -78,7 +78,12 @@ async fn hub_proxies_miners_into_an_upstream_session() {
     loop {
         let (acc, blocks) = {
             let s = stats.lock().unwrap();
-            (s.accepted.len(), s.blocks.len())
+            let rooted = s
+                .block_signatures
+                .iter()
+                .filter(|x| x.as_slice() != pool_sim::DEFAULT_SIGNATURE)
+                .count();
+            (s.accepted.len(), rooted)
         };
         let acked = engine
             .lock()
@@ -88,7 +93,9 @@ async fn hub_proxies_miners_into_an_upstream_session() {
             .iter()
             .filter(|r| r.accepted == Some(true))
             .count();
-        if acc >= 5 && blocks >= 2 && acked >= 5 {
+        // Enough rooted blocks that some predate the hub's live job set, so the
+        // retention run below has their snapshots to prune if nothing references them.
+        if acc >= 5 && blocks >= 6 && acked >= 5 {
             break;
         }
         assert!(
@@ -101,7 +108,17 @@ async fn hub_proxies_miners_into_an_upstream_session() {
         let s = stats.lock().unwrap();
         assert!(s.accepted.iter().all(|(u, _)| u == "hub-under-test"));
         assert_eq!(s.rejected, 0, "upstream rejected forwarded shares");
-        let e = engine.lock().unwrap();
+        let mut e = engine.lock().unwrap();
+        // Run the retention jobs: snapshots behind accepted hub-shares must survive
+        // them, or the hub could not serve the roots its coinbases committed.
+        let now = hubledger::util::now_ms();
+        for day in 1..=3u64 {
+            e.run_retention(now + day * 86_400_000);
+        }
+        assert!(
+            e.metrics.snapshots_pruned > 0,
+            "retention pruned nothing, so the check below proves nothing"
+        );
         assert!(e.upstream_live);
         assert!(e.metrics.upstream_jobs > 0);
         // Every share the upstream accepted is one the hub forwarded and recorded.
@@ -118,6 +135,31 @@ async fn hub_proxies_miners_into_an_upstream_session() {
             let blk = blocks.iter().find(|x| &x.hash == b).unwrap();
             assert_eq!(blk.coinbase_outputs[0].script, pool_script);
         }
+        // ADR-005 step 2: the hub set its root as the session's pool signature,
+        // and blocks mined after that carry "HBR1" || the hub_ledger_root of a
+        // snapshot the hub serves.
+        assert_eq!(e.upstream_roots_supported, Some(true));
+        assert!(!s.signatures.is_empty());
+        let mut committed = 0;
+        for sig in &s.block_signatures {
+            if sig.as_slice() == pool_sim::DEFAULT_SIGNATURE {
+                continue;
+            }
+            assert_eq!(&sig[..4], hub_api::engine::ROOT_TAG);
+            let root = &sig[4..];
+            let served = (0..e.state.next_snapshot_seq).any(|seq| {
+                e.ledger_body(seq).is_ok_and(|b| {
+                    let h = hex::decode(b["header_hex"].as_str().unwrap()).unwrap();
+                    hubledger::types::SnapshotHeader::from_bytes(&h)
+                        .unwrap()
+                        .hub_ledger_root()
+                        == root
+                })
+            });
+            assert!(served, "block commits a root the hub never served");
+            committed += 1;
+        }
+        assert!(committed > 0, "no block carried the hub's root");
         // The hub's own miner was receipted for its work.
         assert!(e.metrics.receipts_issued >= e.state.hub_shares.len() as u64);
         assert_eq!(e.metrics.receipts_issued, e.metrics.shares_accepted);
