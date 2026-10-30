@@ -1,6 +1,7 @@
 # ADR-003: Consensus payout rule
 
-Status: accepted for v0.1 (provisional until TDR 01-sharechain), 2026-10-28.
+Status: **superseded by [ADR-004](0004-payout-rule-upstream.md)** (2026-10-30). It was
+accepted for v0.1, provisional until TDR 01-sharechain, on 2026-10-28.
 Implementation: `crates/fed-sidecar/src/payout.rs`; vectors: `fixtures/v1/payout.json`.
 
 **Rule.**

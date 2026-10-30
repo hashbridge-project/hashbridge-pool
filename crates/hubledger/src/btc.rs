@@ -346,6 +346,8 @@ pub fn block_bytes(
 pub enum AddressError {
     #[error("not a segwit address: {0}")]
     Decode(String),
+    #[error("not a segwit script")]
+    NotSegwit,
     #[error("address is for {got}, expected {expected}")]
     WrongNetwork { expected: String, got: String },
 }
@@ -376,6 +378,23 @@ pub fn address_to_script(addr: &str, chain: Option<&str>) -> Result<Vec<u8>, Add
     let mut s = vec![if v == 0 { 0 } else { 0x50 + v }, program.len() as u8];
     s.extend_from_slice(&program);
     Ok(s)
+}
+
+/// Segwit scriptPubKey → address (v0 bech32, v1+ bech32m), lowercase as
+/// rust-bitcoin's `Address::to_string` prints it. The federation payout rule sorts
+/// payees by this string (ADR-004).
+pub fn script_to_address(script: &[u8], chain: &str) -> Result<String, AddressError> {
+    if script.len() < 4 || script.len() > 42 || script[1] as usize != script.len() - 2 {
+        return Err(AddressError::NotSegwit);
+    }
+    let v = match script[0] {
+        0 => 0u8,
+        0x51..=0x60 => script[0] - 0x50,
+        _ => return Err(AddressError::NotSegwit),
+    };
+    let hrp = bech32::Hrp::parse(hrp_for_chain(chain)).map_err(|_| AddressError::NotSegwit)?;
+    let version = bech32::Fe32::try_from(v).map_err(|_| AddressError::NotSegwit)?;
+    bech32::segwit::encode(hrp, version, &script[2..]).map_err(|_| AddressError::NotSegwit)
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 """Second, independent implementation of the hubledger formats (Phase plan 1.1, 1.2, 2.2).
 
 Standard library only. Reproduces every hash, signature, Merkle proof, score,
-payout split and coinbase payout in fixtures/v1 bit-for-bit, or exits non-zero.
+payout split and coinbase payout (ADR-004) in fixtures/v1 bit-for-bit, or exits
+non-zero.
 
     python3 tools/pyledger/pyledger.py fixtures/v1
 """
@@ -134,6 +135,35 @@ def bech32_encode(hrp: str, data: bytes) -> str:
     chk = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
     return hrp + "1" + "".join(_CHARSET[d] for d in five + chk)
 
+_BECH32M = 0x2BC830A3
+
+
+def segwit_address(script: bytes, chain: str) -> str:
+    """scriptPubKey -> address as rust-bitcoin prints it (BIP-173 / BIP-350)."""
+    if len(script) < 4 or len(script) > 42 or script[1] != len(script) - 2:
+        raise ValueError("not a segwit script")
+    if script[0] == 0:
+        ver = 0
+    elif 0x51 <= script[0] <= 0x60:
+        ver = script[0] - 0x50
+    else:
+        raise ValueError("not a segwit script")
+    hrp = {"mainnet": "bc", "main": "bc", "bitcoin": "bc", "regtest": "bcrt"}.get(chain, "tb")
+    acc, bits, five = 0, 0, [ver]
+    for byte in script[2:]:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            five.append((acc >> bits) & 31)
+    if bits:
+        five.append((acc << (5 - bits)) & 31)
+    const = 1 if ver == 0 else _BECH32M
+    exp = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    pm = _polymod(exp + five + [0] * 6) ^ const
+    chk = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(_CHARSET[d] for d in five + chk)
+
 # ---------------------------------------------------------------- serialization
 
 def le(v: int, n: int) -> bytes:
@@ -257,36 +287,49 @@ def weighted_bps(pairs):
     return 0 if den == 0 else sum(s * min(b, BPS) for s, b in pairs) // den
 
 
-def payout(hubs, total, max_outputs, dust, project, finder):
-    W = sum(h["w"] for h in hubs)
-    donation = 0
-    if W > 0:
-        donation = total * sum(h["w"] * min(h["bps"], BPS) for h in hubs) // (W * BPS)
-        if donation < dust:
-            donation = 0
-    pool = total - donation
-    ranked = sorted(((h["w"] + h["u"], h) for h in hubs if h["w"] + h["u"] > 0),
-                    key=lambda x: (-x[0], x[1]["script"]))
-    if not ranked:
-        return [(total, finder)], donation, []
-    kept = ranked[:max(max_outputs, 1)]
-    while True:
-        wp = sum(e for e, _ in kept)
-        amounts = [pool * e // wp for e, _ in kept]
-        nxt = [k for k, a in zip(kept, amounts) if a >= dust]
-        if not nxt:
-            kept, amounts = [ranked[0]], [pool]
-            break
-        if len(nxt) == len(kept):
-            break
-        kept = nxt
-    amounts[0] += pool - sum(amounts)
-    outs = [(a, h["script"]) for (_, h), a in zip(kept, amounts)]
-    if donation > 0:
-        outs.append((donation, project))
-    paid = {h["script"] for _, h in kept}
-    unpaid = [[h["script"].hex(), str(0 if h["script"] in paid else e)] for e, h in ranked]
-    return outs, donation, unpaid
+def window_weights(window):
+    """ADR-004 step 1: payee 10*d (+1*d_u per uncle), each uncle's payee 9*d_u."""
+    w = {}
+    for sh in window:
+        bonus = 0
+        for u in sh["uncles"]:
+            w[u["script"]] = min(w.get(u["script"], 0) + min(u["d"] * 9, U128), U128)
+            bonus = min(bonus + u["d"], U128)
+        w[sh["script"]] = min(w.get(sh["script"], 0) + min(min(sh["d"] * 10, U128) + bonus, U128), U128)
+    return w
+
+
+def payout(window, total, donation, fee, chain):
+    """ADR-004 (P2Poolv2's rule): cuts off the top, then a split in address order."""
+    for c in (donation, fee):
+        if c is not None and c["bps"] > BPS:
+            return "cut of %d bps exceeds 10000" % c["bps"]
+    payees = []
+    for script, wt in window_weights(window).items():
+        if wt == 0:
+            continue
+        try:
+            payees.append((segwit_address(script, chain), script, wt))
+        except ValueError:
+            return "payout script %s has no address form" % script.hex()
+    if not payees:
+        return "the window has no payee with weight"
+    payees.sort(key=lambda p: p[0])
+    outs, remaining, taken = [], total, []
+    for c in (donation, fee):
+        a = 0
+        if c is not None and c["bps"] > 0 and remaining * c["bps"] <= U64:
+            a = remaining * c["bps"] // BPS
+            outs.append((a, c["script"]))
+            remaining -= a
+        taken.append(a)
+    W = min(sum(p[2] for p in payees), U128)
+    paid = 0
+    for k, (_, script, wt) in enumerate(payees):
+        v = max(remaining - paid, 0) if k == len(payees) - 1 else remaining * wt // W
+        paid += v
+        outs.append((v, script))
+    return outs, taken[0], taken[1]
 
 # ---------------------------------------------------------------- checks
 
@@ -370,17 +413,31 @@ def main(d):
     check(sorted([k, str(v)] for k, v in led.scores.items()) == sorted(sc["final_scores"]), "final scores")
 
     po = load("payout.json")
+    cut = lambda c: None if c is None else {"script": H(c["script"]), "bps": c["bps"]}
     for i, case in enumerate(po["cases"]):
         inp, out = case["input"], case["output"]
-        hubs = [{"script": H(h["script"]), "w": int(h["window_weight"]), "u": int(h["unpaid_weight"]),
-                 "bps": h["donation_bps"]} for h in inp["hubs"]]
-        outs, donation, unpaid = payout(hubs, inp["total_sats"], inp["params"]["max_outputs"],
-                                        inp["params"]["dust_sats"], H(inp["project_script"]), H(inp["finder_script"]))
-        got = [{"value": v, "script": s.hex()} for v, s in outs]
-        check(got == out["outputs"], f"payout case {i} outputs")
-        check(donation == out["donation_sats"], f"payout case {i} donation")
-        check(unpaid == out["unpaid"], f"payout case {i} unpaid")
+        window = [{"script": H(sh["script"]), "d": int(sh["difficulty"]),
+                   "uncles": [{"script": H(u["script"]), "d": int(u["difficulty"])} for u in sh["uncles"]]}
+                  for sh in inp["window"]]
+        r = payout(window, inp["total_sats"], cut(inp["donation"]), cut(inp["fee"]), inp["chain"])
+        if isinstance(r, str):
+            check(out.get("error") == r, f"payout case {i} refusal")
+            continue
+        outs, donation, fee = r
+        got = [{"script": s.hex(), "value": v} for v, s in outs]
+        check(got == out.get("outputs"), f"payout case {i} outputs")
+        check(donation == out["donation_sats"] and fee == out["fee_sats"], f"payout case {i} cuts")
         check(sum(v for v, _ in outs) == inp["total_sats"], f"payout case {i} sums to total")
+
+    lab = load("payout-lab.json")
+    for c in lab["cases"]:
+        inp = c["input"]
+        window = [{"script": H(sh["script"]), "d": int(sh["difficulty"]),
+                   "uncles": [{"script": H(u["script"]), "d": int(u["difficulty"])} for u in sh["uncles"]]}
+                  for sh in inp["window"]]
+        r = payout(window, inp["total_sats"], cut(inp["donation"]), cut(inp["fee"]), inp["chain"])
+        got = None if isinstance(r, str) else [{"script": s.hex(), "value": v} for v, s in r[0]]
+        check(got == c["coinbase_outputs"], f"lab block {c['height']} coinbase")
 
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")
@@ -389,7 +446,7 @@ def main(d):
         return 1
     n_receipts = len(load("receipts.json")["receipts"])
     print(f"OK: keys, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots, "
-          f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows reproduced bit-for-bit")
+          f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows and {len(lab['cases'])} P2Poolv2 lab coinbases reproduced bit-for-bit")
     return 0
 
 

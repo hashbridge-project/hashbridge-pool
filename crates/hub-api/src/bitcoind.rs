@@ -5,8 +5,7 @@
 use crate::chain::{ChainBackend, Template};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
-use bech32::{Fe32, Hrp};
-use hubledger::btc::{from_display_hex, hrp_for_chain, TxOut};
+use hubledger::btc::{from_display_hex, TxOut};
 use hubledger::Hash32;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -67,22 +66,7 @@ impl BitcoindRpc {
     }
 }
 
-pub fn script_to_address(script: &[u8], chain: &str) -> Result<String> {
-    if script.len() < 4 || script[1] as usize != script.len() - 2 {
-        bail!("not a segwit script");
-    }
-    let v = match script[0] {
-        0 => 0u8,
-        0x51..=0x60 => script[0] - 0x50,
-        _ => bail!("not a segwit script"),
-    };
-    let hrp = Hrp::parse(hrp_for_chain(chain))?;
-    Ok(bech32::segwit::encode(
-        hrp,
-        Fe32::try_from(v)?,
-        &script[2..],
-    )?)
-}
+pub use hubledger::btc::script_to_address;
 
 fn u32_field(v: &Value, k: &str) -> Result<u32> {
     v.get(k)

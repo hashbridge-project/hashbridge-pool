@@ -12,7 +12,7 @@ What is built, what is simulated, and what is not started, against the spec
 | Snapshot Merkle tree + proofs (§6) | `hubledger::merkle` | property test (every leaf proves, n = 1..40) |
 | Integer scoring, Q64.64 `D`, rescale (Phase 1.2) | `hubledger::scoring` | 1,000-share trace reproduced by Python |
 | Per-miner payout split, fee + donation (§7, rule 5) | `hubledger::due` | fixtures; sum never exceeds `V_s` |
-| Consensus payout rule (ADR-003, Phase 2.2) | `fed_sidecar::payout` | 100 fixture windows reproduced by Python; property tests |
+| Consensus payout rule: P2Poolv2's, with uncles (ADR-004, Phase 2.2) | `fed_sidecar::payout` | 100 fixture windows and 3 real P2Poolv2 coinbases from lab 0.2 reproduced by Rust and Python; property tests |
 | Engine↔sidecar IPC (§9) | `fed_sidecar::ipc` | framing tests; every devnet message crosses it |
 | Hub engine: receipt before accounting, snapshot per job refresh, root in coinbase, hub-share to sidecar before accounting, block to bitcoind first (§3, §5) | `hub_api::engine` | devnet tests |
 | Sidecar outage → standalone fallback after one missed refresh, and recovery (§9) | `hub_api::engine` | `tests/hub.rs` |
@@ -92,7 +92,7 @@ placement and the payout rule, uncles included, to the satoshi.
 | --- | --- | --- |
 | Serialization slot | **No slot; a format break is required.** P2Poolv2 has no version field and isolates formats by genesis. Its commitment is an 11-value SHA-256 in the last coinbase output, and peers reject any extra output. | Amendment 6 above (`share_commitment`, `OP_RETURN "HBR1"`) is a stand-in no peer would accept. Phase 2.1 replaces it with upstream's digest plus `hub_ledger_root` (RFC) or the scriptSig `pool_signature` fallback. `SHARE_VERSION` maps to a genesis, not to a wire field. |
 | Scoring arithmetic | **Keep v0.1.** Neither upstream has score/decay PPLNS. Hydrapool uses integer PPLNS over a pruned log, which offers nothing to adopt. | None to `hubledger::scoring`. Amend spec §4 and §6 so they stop attributing α, D and rescale to P2Poolv2. |
-| Payout algorithm | **ADR-003 differs from upstream.** Upstream has no cap, dust floor, roll-over or unpaid weight. It orders by address string, gives the remainder to the last output, applies the paying share's own donation and fee rate, and gives uncles 9/10 and nephews +1/10. | Supersede ADR-003 with an ADR-004 that adopts the upstream rule. Regenerate `fixtures/v1/payout.json`, `fed_sidecar::payout` and the Python payout together. Re-derive rule 5's donation gross-up (amendment 5) against the paying share's rate. |
+| Payout algorithm | **ADR-003 differs from upstream.** Upstream has no cap, dust floor, roll-over or unpaid weight. It orders by address string, gives the remainder to the last output, applies the paying share's own donation and fee rate, and gives uncles 9/10 and nephews +1/10. | **Done: ADR-004** adopts the upstream rule (fixtures, Rust and Python regenerated together; real lab coinbases reproduced). Donations move to the hubs: shares commit none, and each hub pays its miners' rates at distribution. Amendment 5's gross-up goes (follow-up commit). |
 | IPC | **Internal upstream** (in-process tokio channels, no wire format). | None. `fed_sidecar::ipc` stands as HashBridge-defined. Amend spec §9. |
 
 Other spec amendments to fold in:

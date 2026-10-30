@@ -1,18 +1,20 @@
 //! In-memory federation sharechain. Applies spec §5's validation rules 1, 3, 4, 6
-//! and 7 to every hub-share and the ADR-003 payout rule to every coinbase. One
+//! and 7 to every hub-share and the ADR-004 payout rule to every coinbase. One
 //! instance is shared by all hubs of a devnet; each hub talks to it through a
 //! [`crate::ipc`] round trip so the wire format is exercised.
 //!
 //! Simplifications against P2Poolv2, recorded in docs/adr/0002: the chain is linear
 //! (no uncles or orphans), the federation target is fixed (no retarget), and there
-//! is no P2P transport — peers are other hubs in the same process.
+//! is no P2P transport — peers are other hubs in the same process. As upstream, the
+//! chain starts from a genesis share, which pays `project_script` until it leaves
+//! the window. Shares commit no donation: hubs pay it at distribution (ADR-004).
 
 use crate::ipc::{Msg, PaidShare};
-use crate::payout::{self, HubWeight, PayoutParams};
+use crate::payout::{self, WindowShare};
 use hubledger::btc::{self, Header, TxOut};
 use hubledger::hash::{tagged_hash, tags};
 use hubledger::ser::Writer;
-use hubledger::target::{from_compact, meets, share_weight};
+use hubledger::target::{from_compact, meets, p2pool_difficulty};
 use hubledger::util::{now_ms, Key32};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -24,8 +26,9 @@ pub const SHARE_VERSION: u8 = 1;
 pub struct FedParams {
     pub share_version: u8,
     pub window_shares: usize,
-    pub max_outputs: usize,
-    pub dust_sats: u64,
+    /// Network whose proof-of-work limit and address encoding the payout rule uses.
+    pub chain: String,
+    /// The project donation address; also the genesis share's payee.
     #[serde(with = "hubledger::util::hex_vec")]
     pub project_script: Vec<u8>,
     pub federation_bits: u32,
@@ -86,11 +89,9 @@ struct TemplateRecord {
     commitment: Key32,
     snapshot_seq: u32,
     hub_ledger_root: Key32,
-    donation_bps: u16,
     coinbase_value: u64,
     /// The window this coinbase was computed from: `(share index)`.
     window: Vec<u64>,
-    unpaid_after: BTreeMap<Vec<u8>, u128>,
     created_ms: u64,
 }
 
@@ -101,7 +102,6 @@ pub struct Federation {
     shares: Vec<ShareBlock>,
     share_index: HashMap<Key32, u64>,
     templates: HashMap<(Key32, u64), TemplateRecord>,
-    unpaid: BTreeMap<Vec<u8>, u128>,
     blocks: Vec<BlockRecord>,
     outbox: BTreeMap<Key32, VecDeque<Msg>>,
 }
@@ -133,14 +133,30 @@ pub fn share_commitment(
 
 impl Federation {
     pub fn new(params: FedParams, chain: Arc<dyn ChainView>) -> Self {
+        let genesis = ShareBlock {
+            index: 0,
+            share_hash: Key32(tagged_hash(
+                tags::SHARE_COMMIT,
+                &[b"genesis".as_slice(), &params.project_script].concat(),
+            )),
+            prev_share: Key32::default(),
+            hub_npub: Key32::default(),
+            payout_script: params.project_script.clone(),
+            snapshot_seq: 0,
+            hub_ledger_root: Key32::default(),
+            donation_bps: 0,
+            weight: p2pool_difficulty(params.federation_bits, &params.chain),
+            height: 0,
+            is_block: false,
+            received_ms: now_ms(),
+        };
         Self {
+            share_index: HashMap::from([(genesis.share_hash, 0)]),
+            shares: vec![genesis],
             params,
             chain,
             hubs: BTreeMap::new(),
-            shares: Vec::new(),
-            share_index: HashMap::new(),
             templates: HashMap::new(),
-            unpaid: BTreeMap::new(),
             blocks: Vec::new(),
             outbox: BTreeMap::new(),
         }
@@ -183,22 +199,13 @@ impl Federation {
         &self.shares[n.saturating_sub(self.params.window_shares)..]
     }
 
-    fn hub_weights(&self, window: &[ShareBlock]) -> Vec<HubWeight> {
-        let mut agg: BTreeMap<Vec<u8>, (u128, u128)> = BTreeMap::new(); // script -> (weight, weight*bps)
-        for s in window {
-            let e = agg.entry(s.payout_script.clone()).or_default();
-            e.0 += s.weight;
-            e.1 += s.weight * s.donation_bps as u128;
-        }
-        for script in self.unpaid.keys() {
-            agg.entry(script.clone()).or_default();
-        }
-        agg.into_iter()
-            .map(|(script, (w, wb))| HubWeight {
-                unpaid_weight: self.unpaid.get(&script).copied().unwrap_or(0),
-                donation_bps: if w == 0 { 0 } else { (wb / w) as u16 },
-                window_weight: w,
-                script,
+    fn window_shares(window: &[ShareBlock]) -> Vec<WindowShare> {
+        window
+            .iter()
+            .map(|s| WindowShare {
+                script: s.payout_script.clone(),
+                difficulty: s.weight,
+                uncles: vec![],
             })
             .collect()
     }
@@ -256,32 +263,31 @@ impl Federation {
         coinbase_value: u64,
         snapshot_seq: u32,
         hub_ledger_root: Key32,
-        donation_bps: u16,
+        _donation_bps: u16,
     ) -> Msg {
         let script = self.hubs[&hub].clone();
         let window = self.window().to_vec();
-        let weights = self.hub_weights(&window);
-        let result = payout::compute(
-            &weights,
+        let result = match payout::compute(
+            &Self::window_shares(&window),
             coinbase_value,
-            PayoutParams {
-                max_outputs: self.params.max_outputs,
-                dust_sats: self.params.dust_sats,
-            },
-            &self.params.project_script,
-            &script,
-        );
-        let unpaid_after = result
-            .unpaid
-            .iter()
-            .map(|(s, u)| (hex::decode(s).unwrap(), u.parse::<u128>().unwrap()))
-            .collect();
+            None,
+            None,
+            &self.params.chain,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return Msg::Error {
+                    message: format!("payout rule: {e}"),
+                }
+            }
+        };
+        // Shares commit no donation: hubs pay it at distribution (ADR-004).
         let commitment = share_commitment(
             &self.tip(),
             &hub,
             &script,
             &hub_ledger_root,
-            donation_bps,
+            0,
             template_id,
             self.params.federation_bits,
             coinbase_value,
@@ -295,10 +301,8 @@ impl Federation {
                 commitment,
                 snapshot_seq,
                 hub_ledger_root,
-                donation_bps,
                 coinbase_value,
                 window: window.iter().map(|s| s.index).collect(),
-                unpaid_after,
                 created_ms: now_ms(),
             },
         );
@@ -390,8 +394,8 @@ impl Federation {
             payout_script: self.hubs[&hub].clone(),
             snapshot_seq: t.snapshot_seq,
             hub_ledger_root: t.hub_ledger_root,
-            donation_bps: t.donation_bps,
-            weight: share_weight(self.params.federation_bits) as u128,
+            donation_bps: 0,
+            weight: p2pool_difficulty(self.params.federation_bits, &self.params.chain),
             height: t.height,
             is_block,
             received_ms: now_ms(),
@@ -429,17 +433,11 @@ impl Federation {
             let Some(hub) = script_to_hub.get(o.script.as_slice()).copied() else {
                 continue;
             };
-            let mut own: Vec<&ShareBlock> = window
+            let own: Vec<&ShareBlock> = window
                 .iter()
                 .copied()
                 .filter(|s| s.hub_npub == hub)
                 .collect();
-            if own.is_empty() {
-                // Paid from carried-forward weight only: attribute to its latest share.
-                if let Some(s) = self.shares.iter().rev().find(|s| s.hub_npub == hub) {
-                    own.push(s);
-                }
-            }
             let w_sum: u128 = own.iter().map(|s| s.weight).sum();
             let mut shares: Vec<PaidShare> = own
                 .iter()
@@ -470,8 +468,6 @@ impl Federation {
             .filter(|o| o.script == self.params.project_script)
             .map(|o| o.value)
             .sum();
-        self.unpaid = t.unpaid_after.clone();
-        self.unpaid.retain(|_, u| *u > 0);
         self.blocks.push(BlockRecord {
             block_hash,
             height: t.height,

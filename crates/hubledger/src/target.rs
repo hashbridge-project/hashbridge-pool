@@ -99,6 +99,30 @@ pub fn share_weight(compact: u32) -> u64 {
     }
 }
 
+/// rust-bitcoin's `max_attainable_target` (the proof-of-work limit) per chain, compact.
+pub fn pow_limit_bits(chain: &str) -> u32 {
+    match chain {
+        "signet" => 0x1e03_77ae,
+        "regtest" => 0x207f_ffff,
+        _ => 0x1d00_ffff, // mainnet, testnet3, testnet4
+    }
+}
+
+/// P2Poolv2's share weight: `Target::from_compact(bits).difficulty(network)`,
+/// i.e. `floor(max_attainable_target / target)` saturated to u128 (TDR 01 §4).
+pub fn p2pool_difficulty(bits: u32, chain: &str) -> u128 {
+    let t = from_compact(bits);
+    if t.is_zero() {
+        return u128::MAX;
+    }
+    let d = from_compact(pow_limit_bits(chain)) / t;
+    if d > U256::from(u128::MAX) {
+        u128::MAX
+    } else {
+        d.low_u128()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +134,17 @@ mod tests {
         for bits in [0x207fffffu32, 0x1d00ffff, 0x1b0404cb, 0x170331db] {
             assert_eq!(to_compact(from_compact(bits)), bits);
         }
+    }
+
+    #[test]
+    fn p2pool_difficulty_matches_the_lab() {
+        // lab-0.2: shares at MAX_POOL_TARGET on signet, genesis share at 0x1b4188f5.
+        assert_eq!(
+            p2pool_difficulty(0x1b38_4bd7, "signet"),
+            (0x0377aeu128 << 24) / 0x384bd7
+        );
+        assert_eq!(p2pool_difficulty(0x1e03_77ae, "signet"), 1);
+        assert_eq!(p2pool_difficulty(0x1d00_ffff, "mainnet"), 1);
     }
 
     #[test]

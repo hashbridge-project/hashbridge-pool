@@ -1,172 +1,171 @@
-//! Consensus-critical payout rule (ADR-003, Phase plan 2.2). Every node must
-//! compute byte-identical coinbase outputs from the same inputs; the Python
-//! implementation in `tools/pyledger` reproduces `fixtures/v1/payout.json`.
+//! Consensus-critical payout rule (ADR-004, superseding ADR-003): P2Poolv2's rule,
+//! ported exactly so a HashBridge sidecar builds the coinbase every P2Poolv2 peer
+//! rebuilds. Sources (v0.16.2, TDR 01 §4): `include_address_and_cut` and
+//! `append_proportional_distribution` in `accounting/payout/payout_distribution.rs`,
+//! `add_entry_difficulty` in `sharechain_pplns/pplns_window.rs`, and the validator's
+//! `build_expected_outputs`. Confirmed against live coinbases in lab 0.2.
 //!
-//! 1. `W = sum(window_weight)`. Donation `= floor(total * sum(w_i * bps_i) / (W * 10000))`,
-//!    zeroed if below the dust floor. `pool = total - donation`.
-//! 2. Effective weight `e_i = window_weight_i + unpaid_weight_i`; candidates with
-//!    `e_i > 0` ranked by `e_i` descending, ties by payout script bytes ascending;
-//!    keep the top `max_outputs`.
-//! 3. Repeat: `amount_i = floor(pool * e_i / sum(e))` over the kept set; drop every
-//!    candidate whose amount is below the dust floor; until nothing is dropped.
-//!    If everyone was dropped, the top-ranked candidate alone receives the pool.
-//! 4. The rounding remainder goes to the first output.
-//! 5. Outputs: hubs in rank order, then the donation output if non-zero.
-//! 6. New unpaid weight: 0 for paid hubs, `e_i` for every other candidate.
+//! 1. **Weights.** Each window share credits its payee `10·d`, plus `1·d_u` for
+//!    every uncle it includes; each uncle credits its own payee `9·d_u`. `d` is
+//!    `Target::difficulty(network)` of the share target ([`p2pool_difficulty`]).
+//!    Sums saturate at `u128::MAX`. Zero-weight payees are dropped.
+//! 2. **Cuts.** The paying share's donation, then its fee, each
+//!    `floor(remaining · bps / 10000)` and only when its bps is non-zero, taken
+//!    off the top in that order. A cut whose `remaining · bps` overflows u64 is
+//!    skipped, as upstream's `checked_mul` does.
+//! 3. **Split.** What remains goes to the payees sorted by address string: every
+//!    payee but the last gets `floor(remaining · w / W)`, the last gets the rest.
+//!    Every payee gets an output, even of 0 sats.
+//! 4. **Outputs:** `[donation] [fee] [payees in address order]`.
 //!
-//! When `W = 0` and no hub carries unpaid weight, the whole value goes to `finder_script`.
+//! Upstream's producer emits no payee outputs when the cuts leave nothing; its
+//! validator emits zero-value ones. This follows the validator, which is what
+//! decides whether a share is accepted.
+//!
+//! [`p2pool_difficulty`]: hubledger::target::p2pool_difficulty
 
-use hubledger::btc::TxOut;
+use hubledger::btc::{script_to_address, TxOut};
 use primitive_types::U256;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
+const BPS: u64 = 10_000;
+const DIFFICULTY_SCALE: u128 = 10;
+const UNCLE_SCALED_WEIGHT: u128 = 9;
+const NEPHEW_SCALED_BONUS: u128 = 1;
+
+/// One share of the PPLNS window as the payout rule sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubWeight {
+pub struct WindowShare {
     #[serde(with = "hubledger::util::hex_vec")]
     pub script: Vec<u8>,
     #[serde(with = "hubledger::util::u128_str")]
-    pub window_weight: u128,
-    #[serde(with = "hubledger::util::u128_str")]
-    pub unpaid_weight: u128,
-    pub donation_bps: u16,
+    pub difficulty: u128,
+    #[serde(default)]
+    pub uncles: Vec<Uncle>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PayoutParams {
-    pub max_outputs: usize,
-    pub dust_sats: u64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uncle {
+    #[serde(with = "hubledger::util::hex_vec")]
+    pub script: Vec<u8>,
+    #[serde(with = "hubledger::util::u128_str")]
+    pub difficulty: u128,
+}
+
+/// A donation or fee cut from the paying share's header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    #[serde(with = "hubledger::util::hex_vec")]
+    pub script: Vec<u8>,
+    pub bps: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PayoutResult {
     pub outputs: Vec<TxOut>,
     pub donation_sats: u64,
-    /// `(script, new unpaid weight)` for every hub that had effective weight.
-    pub unpaid: Vec<(String, String)>,
+    pub fee_sats: u64,
 }
 
-fn mul_div(a: u64, b: u128, c: u128) -> u64 {
-    let q = U256::from(a) * U256::from(b) / U256::from(c);
-    if q > U256::from(u64::MAX) {
-        u64::MAX
-    } else {
-        q.low_u64()
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PayoutError {
+    #[error("the window has no payee with weight")]
+    EmptyWindow,
+    #[error("payout script {0} has no address form")]
+    NoAddress(String),
+    #[error("cut of {0} bps exceeds 10000")]
+    CutTooLarge(u16),
+}
+
+/// Per-payee weights of a window (step 1), keyed by payout script.
+pub fn window_weights(window: &[WindowShare]) -> BTreeMap<Vec<u8>, u128> {
+    let mut w: BTreeMap<Vec<u8>, u128> = BTreeMap::new();
+    for s in window {
+        let mut bonus: u128 = 0;
+        for u in &s.uncles {
+            let e = w.entry(u.script.clone()).or_default();
+            *e = e.saturating_add(u.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT));
+            bonus = bonus.saturating_add(u.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
+        }
+        let e = w.entry(s.script.clone()).or_default();
+        *e = e.saturating_add(
+            s.difficulty
+                .saturating_mul(DIFFICULTY_SCALE)
+                .saturating_add(bonus),
+        );
     }
+    w
 }
 
+/// Step 2 for one cut: returns the cut amount, or `None` when no output is made.
+fn cut(remaining: u64, c: Option<&Cut>) -> Option<u64> {
+    let c = c.filter(|c| c.bps > 0)?;
+    remaining.checked_mul(c.bps as u64).map(|a| a / BPS)
+}
+
+/// The coinbase outputs for `total_sats` paid over `window` (steps 1-4).
 pub fn compute(
-    hubs: &[HubWeight],
+    window: &[WindowShare],
     total_sats: u64,
-    params: PayoutParams,
-    project_script: &[u8],
-    finder_script: &[u8],
-) -> PayoutResult {
-    let w_total: u128 = hubs.iter().map(|h| h.window_weight).sum();
-
-    let mut donation = 0u64;
-    if w_total > 0 {
-        let num: U256 = hubs
-            .iter()
-            .map(|h| U256::from(h.window_weight) * U256::from(h.donation_bps.min(10_000)))
-            .fold(U256::zero(), |a, b| a + b);
-        let d = U256::from(total_sats) * num / (U256::from(w_total) * U256::from(10_000u64));
-        donation = d.low_u64();
-        if donation < params.dust_sats {
-            donation = 0;
+    donation: Option<&Cut>,
+    fee: Option<&Cut>,
+    chain: &str,
+) -> Result<PayoutResult, PayoutError> {
+    for c in [donation, fee].into_iter().flatten() {
+        if c.bps as u64 > BPS {
+            return Err(PayoutError::CutTooLarge(c.bps));
         }
     }
-    let pool = total_sats - donation;
-
-    let mut ranked: Vec<(u128, &HubWeight)> = hubs
-        .iter()
-        .map(|h| (h.window_weight + h.unpaid_weight, h))
-        .filter(|(e, _)| *e > 0)
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.script.cmp(&b.1.script)));
-
-    if ranked.is_empty() {
-        let mut outputs = vec![TxOut {
-            value: total_sats,
-            script: finder_script.to_vec(),
-        }];
-        if donation > 0 {
-            // Unreachable: donation needs window weight. Kept for clarity.
-            outputs[0].value = pool;
-            outputs.push(TxOut {
-                value: donation,
-                script: project_script.to_vec(),
-            });
+    let mut payees: Vec<(String, Vec<u8>, u128)> = Vec::new();
+    for (script, w) in window_weights(window) {
+        if w == 0 {
+            continue;
         }
-        return PayoutResult {
-            outputs,
-            donation_sats: donation,
-            unpaid: vec![],
+        let addr = script_to_address(&script, chain)
+            .map_err(|_| PayoutError::NoAddress(hex::encode(&script)))?;
+        payees.push((addr, script, w));
+    }
+    if payees.is_empty() {
+        return Err(PayoutError::EmptyWindow);
+    }
+    payees.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut outputs = Vec::with_capacity(payees.len() + 2);
+    let mut remaining = total_sats;
+    let mut take = |c: Option<&Cut>, remaining: &mut u64| -> u64 {
+        match cut(*remaining, c) {
+            Some(a) => {
+                outputs.push(TxOut {
+                    value: a,
+                    script: c.unwrap().script.clone(),
+                });
+                *remaining -= a;
+                a
+            }
+            None => 0,
+        }
+    };
+    let donation_sats = take(donation, &mut remaining);
+    let fee_sats = take(fee, &mut remaining);
+
+    let total_w = payees.iter().fold(0u128, |a, p| a.saturating_add(p.2));
+    let last = payees.len() - 1;
+    let mut paid = 0u64;
+    for (i, (_, script, w)) in payees.into_iter().enumerate() {
+        let value = if i == last {
+            remaining.saturating_sub(paid)
+        } else {
+            (U256::from(remaining) * U256::from(w) / U256::from(total_w)).low_u64()
         };
+        paid += value;
+        outputs.push(TxOut { value, script });
     }
-
-    let mut kept: Vec<(u128, &HubWeight)> = ranked
-        .iter()
-        .take(params.max_outputs.max(1))
-        .cloned()
-        .collect();
-    let mut amounts: Vec<u64>;
-    loop {
-        let w_paid: u128 = kept.iter().map(|k| k.0).sum();
-        amounts = kept.iter().map(|k| mul_div(pool, k.0, w_paid)).collect();
-        let before = kept.len();
-        let next: Vec<(u128, &HubWeight)> = kept
-            .iter()
-            .zip(&amounts)
-            .filter(|(_, a)| **a >= params.dust_sats)
-            .map(|(k, _)| *k)
-            .collect();
-        if next.is_empty() {
-            kept = vec![ranked[0]];
-            amounts = vec![pool];
-            break;
-        }
-        if next.len() == before {
-            break;
-        }
-        kept = next;
-    }
-    let paid_sum: u64 = amounts.iter().sum();
-    amounts[0] += pool - paid_sum;
-
-    let mut outputs: Vec<TxOut> = kept
-        .iter()
-        .zip(&amounts)
-        .map(|((_, h), a)| TxOut {
-            value: *a,
-            script: h.script.clone(),
-        })
-        .collect();
-    if donation > 0 {
-        outputs.push(TxOut {
-            value: donation,
-            script: project_script.to_vec(),
-        });
-    }
-
-    let paid_scripts: std::collections::HashSet<&[u8]> =
-        kept.iter().map(|k| k.1.script.as_slice()).collect();
-    let unpaid = ranked
-        .iter()
-        .map(|(e, h)| {
-            let u = if paid_scripts.contains(h.script.as_slice()) {
-                0
-            } else {
-                *e
-            };
-            (hex::encode(&h.script), u.to_string())
-        })
-        .collect();
-
-    PayoutResult {
+    Ok(PayoutResult {
         outputs,
-        donation_sats: donation,
-        unpaid,
-    }
+        donation_sats,
+        fee_sats,
+    })
 }
 
 /// Deterministic xorshift64* used to generate payout fixtures in both implementations.
@@ -188,90 +187,116 @@ impl XorShift {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PayoutCase {
-    pub hubs: Vec<HubWeight>,
+    pub chain: String,
     pub total_sats: u64,
-    pub params: PayoutParams,
-    #[serde(with = "hubledger::util::hex_vec")]
-    pub project_script: Vec<u8>,
-    #[serde(with = "hubledger::util::hex_vec")]
-    pub finder_script: Vec<u8>,
+    pub donation: Option<Cut>,
+    pub fee: Option<Cut>,
+    pub window: Vec<WindowShare>,
 }
 
-/// The 100 synthetic windows of `fixtures/v1/payout.json`.
+/// Outcome of a fixture case: the outputs, or the error a node would refuse with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CaseOutcome {
+    Ok(PayoutResult),
+    Err { error: String },
+}
+
+const CHAINS: [&str; 4] = ["mainnet", "testnet4", "signet", "regtest"];
+
+/// A segwit script from the case and payee number: P2WPKH, P2WSH or P2TR.
+fn case_script(rng: &mut XorShift, case: usize, payee: u64) -> Vec<u8> {
+    let h =
+        hubledger::sha256(&[(case as u32).to_le_bytes(), (payee as u32).to_le_bytes()].concat());
+    match rng.below(3) {
+        0 => [&[0x00, 0x14][..], &h[..20]].concat(),
+        1 => [&[0x00, 0x20][..], &h[..]].concat(),
+        _ => [&[0x51, 0x20][..], &h[..]].concat(),
+    }
+}
+
+/// The synthetic windows of `fixtures/v1/payout.json`.
 pub fn fixture_cases(seed: u64, n: usize) -> Vec<PayoutCase> {
     let mut rng = XorShift(seed);
     (0..n)
         .map(|i| {
-            let n_hubs = 1 + rng.below(if i % 10 == 0 { 400 } else { 40 }) as usize;
-            let hubs = (0..n_hubs)
-                .map(|j| {
-                    let mut script = vec![0x00, 0x14];
-                    script.extend_from_slice(
-                        &hubledger::sha256(
-                            &[(i as u32).to_le_bytes(), (j as u32).to_le_bytes()].concat(),
-                        )[..20],
-                    );
-                    let window_weight = match rng.below(4) {
-                        0 => 0,
-                        1 => rng.below(10) as u128,
-                        _ => rng.below(1 << 40) as u128,
+            let chain = CHAINS[rng.below(4) as usize].to_string();
+            let n_payees = 1 + rng.below(if i % 10 == 0 { 300 } else { 30 });
+            let scripts: Vec<Vec<u8>> =
+                (0..n_payees).map(|j| case_script(&mut rng, i, j)).collect();
+            let pick = |rng: &mut XorShift| scripts[rng.below(n_payees) as usize].clone();
+            let difficulty = |rng: &mut XorShift| -> u128 {
+                match rng.below(5) {
+                    0 => 0,
+                    1 => rng.below(10) as u128,
+                    2 => (rng.next_u64() as u128) << 8, // large, still well inside u128 arithmetic
+                    _ => 1_000_000 + rng.below(1 << 30) as u128,
+                }
+            };
+            let n_shares = if i % 25 == 3 { 0 } else { 1 + rng.below(200) };
+            let window = (0..n_shares)
+                .map(|_| {
+                    let n_uncles = match rng.below(6) {
+                        0 => 1 + rng.below(3),
+                        _ => 0,
                     };
-                    let unpaid_weight = if rng.below(3) == 0 {
-                        rng.below(1 << 30) as u128
-                    } else {
-                        0
-                    };
-                    let donation_bps = match rng.below(5) {
-                        0 => 0,
-                        1 => rng.below(10_001) as u16,
-                        _ => 100,
-                    };
-                    HubWeight {
-                        script,
-                        window_weight,
-                        unpaid_weight,
-                        donation_bps,
+                    WindowShare {
+                        script: pick(&mut rng),
+                        difficulty: difficulty(&mut rng),
+                        uncles: (0..n_uncles)
+                            .map(|_| Uncle {
+                                script: pick(&mut rng),
+                                difficulty: difficulty(&mut rng),
+                            })
+                            .collect(),
                     }
                 })
                 .collect();
-            let total_sats = match rng.below(3) {
+            let cut_of = |rng: &mut XorShift, tag: u8| -> Option<Cut> {
+                let bps = match rng.below(6) {
+                    0 => return None,
+                    1 => 0,
+                    2 => 10_000,
+                    3 => rng.below(10_001) as u16,
+                    _ => 100,
+                };
+                Some(Cut {
+                    script: [&[0x00, 0x14][..], &[tag; 20][..]].concat(),
+                    bps,
+                })
+            };
+            let donation = cut_of(&mut rng, 0xAB);
+            let fee = cut_of(&mut rng, 0xFE);
+            let total_sats = match rng.below(4) {
                 0 => rng.below(100_000),
+                1 => 0,
                 _ => 312_500_000 + rng.below(50_000_000),
             };
-            let params = PayoutParams {
-                max_outputs: 1 + rng.below(300) as usize,
-                dust_sats: 1000,
-            };
-            let project_script = {
-                let mut s = vec![0x00, 0x14];
-                s.extend_from_slice(&[0xAB; 20]);
-                s
-            };
-            let finder_script = {
-                let mut s = vec![0x00, 0x14];
-                s.extend_from_slice(&[0xCD; 20]);
-                s
-            };
             PayoutCase {
-                hubs,
+                chain,
                 total_sats,
-                params,
-                project_script,
-                finder_script,
+                donation,
+                fee,
+                window,
             }
         })
         .collect()
 }
 
 impl PayoutCase {
-    pub fn run(&self) -> PayoutResult {
-        compute(
-            &self.hubs,
+    pub fn run(&self) -> CaseOutcome {
+        match compute(
+            &self.window,
             self.total_sats,
-            self.params,
-            &self.project_script,
-            &self.finder_script,
-        )
+            self.donation.as_ref(),
+            self.fee.as_ref(),
+            &self.chain,
+        ) {
+            Ok(r) => CaseOutcome::Ok(r),
+            Err(e) => CaseOutcome::Err {
+                error: e.to_string(),
+            },
+        }
     }
 }
 
@@ -280,59 +305,112 @@ mod tests {
     use super::*;
     use rand::{Rng, SeedableRng};
 
-    fn script(n: u8) -> Vec<u8> {
-        vec![
-            0x00, 0x14, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n,
-        ]
+    fn wpkh(n: u8) -> Vec<u8> {
+        [&[0x00, 0x14][..], &[n; 20][..]].concat()
+    }
+
+    fn share(script: Vec<u8>, difficulty: u128) -> WindowShare {
+        WindowShare {
+            script,
+            difficulty,
+            uncles: vec![],
+        }
+    }
+
+    fn addr(s: &[u8]) -> String {
+        script_to_address(s, "signet").unwrap()
     }
 
     #[test]
-    fn simple_split_and_donation() {
-        let hubs = vec![
-            HubWeight {
-                script: script(1),
-                window_weight: 3,
-                unpaid_weight: 0,
-                donation_bps: 100,
-            },
-            HubWeight {
-                script: script(2),
-                window_weight: 1,
-                unpaid_weight: 0,
-                donation_bps: 100,
-            },
-        ];
-        let r = compute(
-            &hubs,
-            100_000_000,
-            PayoutParams {
-                max_outputs: 256,
-                dust_sats: 1000,
-            },
-            &script(9),
-            &script(8),
-        );
-        assert_eq!(r.donation_sats, 1_000_000);
+    fn proportional_split_with_remainder_to_last_address() {
+        let (a, b) = (wpkh(1), wpkh(2));
+        let window = vec![share(a.clone(), 1), share(b.clone(), 2)];
+        let r = compute(&window, 100, None, None, "signet").unwrap();
+        let mut sorted = [a, b];
+        sorted.sort_by_key(|s| addr(s));
+        // Weights 10 and 20 of 30: the first in address order gets its floor, the
+        // last the remainder.
+        let w = |s: &[u8]| if s == wpkh(1).as_slice() { 10u64 } else { 20 };
+        assert_eq!(r.outputs[0].script, sorted[0]);
+        assert_eq!(r.outputs[0].value, 100 * w(&sorted[0]) / 30);
+        assert_eq!(r.outputs[1].value, 100 - r.outputs[0].value);
+    }
+
+    #[test]
+    fn uncle_and_nephew_weights() {
+        let (nephew, uncle) = (wpkh(1), wpkh(2));
+        let window = vec![WindowShare {
+            script: nephew.clone(),
+            difficulty: 100,
+            uncles: vec![Uncle {
+                script: uncle.clone(),
+                difficulty: 50,
+            }],
+        }];
+        let w = window_weights(&window);
+        assert_eq!(w[&nephew], 100 * 10 + 50);
+        assert_eq!(w[&uncle], 50 * 9);
+    }
+
+    #[test]
+    fn cuts_come_off_the_top_in_order() {
+        let window = vec![share(wpkh(1), 7)];
+        let donation = Cut {
+            script: wpkh(9),
+            bps: 100,
+        };
+        let fee = Cut {
+            script: wpkh(8),
+            bps: 200,
+        };
+        let r = compute(&window, 1_000_000, Some(&donation), Some(&fee), "signet").unwrap();
+        assert_eq!(r.donation_sats, 10_000);
+        assert_eq!(r.fee_sats, 19_800); // 2% of what the donation left
+        assert_eq!(r.outputs[0].script, wpkh(9));
+        assert_eq!(r.outputs[1].script, wpkh(8));
+        assert_eq!(r.outputs[2].value, 1_000_000 - 10_000 - 19_800);
+    }
+
+    #[test]
+    fn zero_bps_makes_no_output_and_full_cut_leaves_zero_payees() {
+        let window = vec![share(wpkh(1), 7), share(wpkh(2), 7)];
+        let zero = Cut {
+            script: wpkh(9),
+            bps: 0,
+        };
+        let r = compute(&window, 1000, Some(&zero), None, "signet").unwrap();
+        assert_eq!(r.outputs.len(), 2);
+        let all = Cut {
+            script: wpkh(9),
+            bps: 10_000,
+        };
+        let r = compute(&window, 1000, Some(&all), None, "signet").unwrap();
+        assert_eq!(r.outputs.len(), 3);
+        assert_eq!(r.outputs[1].value + r.outputs[2].value, 0);
+    }
+
+    #[test]
+    fn refusals() {
         assert_eq!(
-            r.outputs[0],
-            TxOut {
-                value: 74_250_000,
-                script: script(1)
-            }
+            compute(&[], 1, None, None, "signet"),
+            Err(PayoutError::EmptyWindow)
         );
         assert_eq!(
-            r.outputs[1],
-            TxOut {
-                value: 24_750_000,
-                script: script(2)
-            }
+            compute(&[share(wpkh(1), 0)], 1, None, None, "signet"),
+            Err(PayoutError::EmptyWindow)
         );
+        let p2pkh = vec![0x76, 0xa9, 0x14];
+        assert!(matches!(
+            compute(&[share(p2pkh, 1)], 1, None, None, "signet"),
+            Err(PayoutError::NoAddress(_))
+        ));
+        let big = Cut {
+            script: wpkh(9),
+            bps: 10_001,
+        };
         assert_eq!(
-            r.outputs[2],
-            TxOut {
-                value: 1_000_000,
-                script: script(9)
-            }
+            compute(&[share(wpkh(1), 1)], 1, Some(&big), None, "signet"),
+            Err(PayoutError::CutTooLarge(10_001))
         );
     }
 
@@ -340,33 +418,25 @@ mod tests {
     fn properties_hold_on_random_windows() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         for _ in 0..500 {
-            let n = rng.gen_range(1..60);
-            let hubs: Vec<HubWeight> = (0..n)
-                .map(|i| HubWeight {
-                    script: script(i as u8),
-                    window_weight: rng.gen_range(0..1_000_000),
-                    unpaid_weight: if rng.gen_bool(0.3) {
-                        rng.gen_range(0..1_000_000)
-                    } else {
-                        0
-                    },
-                    donation_bps: rng.gen_range(0..300),
-                })
+            let n: u8 = rng.gen_range(1..60);
+            let window: Vec<WindowShare> = (0..rng.gen_range(1..100))
+                .map(|_| share(wpkh(rng.gen_range(0..n)), rng.gen_range(1..1_000_000)))
                 .collect();
             let total = rng.gen_range(0..400_000_000u64);
-            let params = PayoutParams {
-                max_outputs: rng.gen_range(1..80),
-                dust_sats: 1000,
+            let donation = Cut {
+                script: wpkh(250),
+                bps: rng.gen_range(0..300),
             };
-            let r = compute(&hubs, total, params, &script(250), &script(251));
+            let r = compute(&window, total, Some(&donation), None, "signet").unwrap();
             let sum: u64 = r.outputs.iter().map(|o| o.value).sum();
             assert_eq!(sum, total, "outputs must sum to total");
-            assert!(r.outputs.len() <= params.max_outputs + 1);
-            // Determinism, independent of input order.
-            let mut shuffled = hubs.clone();
-            shuffled.reverse();
+            // Independent of window order.
+            let mut reversed = window.clone();
+            reversed.reverse();
             assert_eq!(
-                compute(&shuffled, total, params, &script(250), &script(251)).outputs,
+                compute(&reversed, total, Some(&donation), None, "signet")
+                    .unwrap()
+                    .outputs,
                 r.outputs
             );
         }
@@ -374,68 +444,18 @@ mod tests {
 
     #[test]
     fn monotone_in_weight() {
-        let base = vec![
-            HubWeight {
-                script: script(1),
-                window_weight: 100,
-                unpaid_weight: 0,
-                donation_bps: 0,
-            },
-            HubWeight {
-                script: script(2),
-                window_weight: 100,
-                unpaid_weight: 0,
-                donation_bps: 0,
-            },
-        ];
-        let p = PayoutParams {
-            max_outputs: 10,
-            dust_sats: 1000,
-        };
-        let a = compute(&base, 10_000_000, p, &script(9), &script(8));
+        let base = vec![share(wpkh(1), 100), share(wpkh(2), 100)];
+        let a = compute(&base, 10_000_000, None, None, "signet").unwrap();
         let mut more = base.clone();
-        more[0].window_weight = 150;
-        let b = compute(&more, 10_000_000, p, &script(9), &script(8));
+        more.push(share(wpkh(1), 50));
+        let b = compute(&more, 10_000_000, None, None, "signet").unwrap();
         let amt = |r: &PayoutResult| {
             r.outputs
                 .iter()
-                .find(|o| o.script == script(1))
+                .find(|o| o.script == wpkh(1))
                 .unwrap()
                 .value
         };
         assert!(amt(&b) > amt(&a));
-    }
-
-    #[test]
-    fn dust_rolls_into_unpaid() {
-        let hubs = vec![
-            HubWeight {
-                script: script(1),
-                window_weight: 1_000_000,
-                unpaid_weight: 0,
-                donation_bps: 0,
-            },
-            HubWeight {
-                script: script(2),
-                window_weight: 1,
-                unpaid_weight: 0,
-                donation_bps: 0,
-            },
-        ];
-        let r = compute(
-            &hubs,
-            100_000_000,
-            PayoutParams {
-                max_outputs: 10,
-                dust_sats: 1000,
-            },
-            &script(9),
-            &script(8),
-        );
-        assert_eq!(r.outputs.len(), 1);
-        assert_eq!(r.outputs[0].value, 100_000_000);
-        assert!(r
-            .unpaid
-            .contains(&(hex::encode(script(2)), "1".to_string())));
     }
 }

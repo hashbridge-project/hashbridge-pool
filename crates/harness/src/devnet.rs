@@ -123,8 +123,7 @@ impl Devnet {
             FedParams {
                 share_version: SHARE_VERSION,
                 window_shares: cfg.window_shares,
-                max_outputs: 256,
-                dust_sats: 1000,
+                chain: "regtest".into(),
                 project_script,
                 federation_bits: bits(cfg.federation_difficulty),
                 coinbase_maturity: cfg.coinbase_maturity,
