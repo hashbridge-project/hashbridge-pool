@@ -98,14 +98,19 @@ rule failed. "received" can exceed "due": due counts only blocks past maturity p
 The lab has one node, so the auditor reads the same `bitcoind` the hub uses. A
 real miner points `[sources.bitcoind]` at a node of their own.
 
-## P2Poolv2 federation (phase plan 0.2)
+## Federation (phase plan 0.2, ADR-006)
 
 ```bash
 lab/fed-up.sh
 ```
 
-This builds upstream P2Poolv2 v0.16.2 from source and starts two nodes (profile
-`fed`) on the same signet node, with node B peered to node A:
+This builds the HashBridge node, the P2Poolv2 v0.16.2 fork (ADR-006), from
+`~/hashbridge-node` (`NODE_SRC` overrides it, `REBUILD=1` rebuilds the image)
+and starts two nodes (profile `fed`) on the same signet node. Node B dials
+node A by name, and each keeps its peer ID across restarts
+(`fed/node-*.toml`, `node_key_file`). The fork runs its own sharechain in the
+`node-a` and `node-b` volumes. Stock P2Poolv2's chain from lab 0.2 stays in the
+`p2pool-a` and `p2pool-b` volumes, unused.
 
 | Node | Stratum | Dashboard and JSON API |
 | --- | --- | --- |

@@ -1,5 +1,9 @@
 # HashBridge patches to P2Poolv2
 
+**Superseded by the fork (ADR-006).** The patch below is now a commit in the
+HashBridge node repository, and `lab/fed-up.sh` builds that repository. It
+stays here as the form to offer upstream.
+
 The patches here apply on top of P2Poolv2 **v0.16.2**
 (`de1c1c7326e7fbdefca12a09eb168d462658f02e`, the TDR 00 pin), in file order,
 with `git am`. `lab/fed-up.sh` applies them and builds the node image

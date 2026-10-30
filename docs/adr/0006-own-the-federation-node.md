@@ -1,6 +1,6 @@
 # ADR-006: Own the federation node: a HashBridge fork of P2Poolv2
 
-Status: **proposed**, 2026-10-30. Supersedes ADR-001's "fork only if declined"
+Status: **accepted**, 2026-10-30. Supersedes ADR-001's "fork only if declined"
 for the sharechain, and ADR-005's stratum proxy once step 4 below lands (the
 proxy stays as the interim path until then). Keeps ADR-004's payout rule as the
 base of the window weights. Amends spec §11's fixed per-stage upstream ratios
@@ -203,6 +203,111 @@ Hub operators get one command: `docker compose` with Bitcoin Core, the node and
 the hub, and a `join` step that writes the network's seeds and `params.toml`
 (phase plan 3.1).
 
+### 7. What the auditor checks on top of rules 1 to 5
+
+The analyses below need five checks the spec does not have. Each uses only
+signed hub data, the sharechain and the Bitcoin chain:
+
+- **U1, upstream terms.** The hub publishes its upstream terms as a signed
+  Nostr event: pool, payout scheme, arrangement (§5.3), pool fee, hub fee,
+  donation and `effective_from`. A change takes effect no sooner than 24 hours
+  after it is published, like payout script changes (spec §10). Receipts name
+  the terms they were credited under. A credit under terms not published in
+  time fails.
+- **U2, upstream obligation by work.** With an FPPS upstream, what the hub owes
+  a miner is fixed by the miner's receipted difficulty: the pool's FPPS rate
+  for that day (subsidy and difficulty from the chain, the pool's published fee
+  term), less the published hub fee and donation. What the pool actually paid
+  the hub does not enter into it, so the hub carries any shortfall, as any FPPS
+  reseller does. A PPLNS upstream is pass-through and rests on the pool's
+  statements. Arrangement 1 therefore defaults to FPPS upstreams.
+- **U3, split.** Receipts carry their path. Over a day, the miner's receipted
+  difficulty per path must match the declared split, or the `auto` fraction the
+  auditor computes from the sharechain and the hub's published `target` and
+  `floor`, within a statistical bound.
+- **F1, payee list.** Every hub-share's payee list must follow from the
+  snapshot it commits, by a deterministic rule: leaves sorted by score, the
+  largest `max_payees` listed at `score / total`, the rest folded to the
+  fallback script. The miner's script must be the address in their username.
+- **F2, work conservation.** The scores a hub credits over a period must be
+  consistent with the work its hub-shares prove on the sharechain (a Poisson
+  bound on hub-share count for the claimed difficulty). This is what catches
+  scores credited to miners who do not exist.
+
+## Scaling
+
+Rough numbers for a 1 ZH/s network, 10-second shares and the current window.
+
+**The sharechain does not grow with hashrate.** It makes 8,640 shares a day at
+any size, and difficulty absorbs the rest. Bandwidth, storage and validation
+are set by share size, not hashrate.
+
+**Hubs need a minimum size to be paid smoothly.** A hub's miners are paid
+through the hub's shares in the window. About 10 shares per window (±30% per
+block) needs 1/12,000 of the federation: 83 TH/s at 1 EH/s, 830 TH/s at
+10 EH/s. Smaller hubs are paid correctly but lumpily. This pushes small
+miners toward larger hubs, as in any pool.
+
+**The coinbase output cap is the real ceiling on non-custodial payout.**
+
+- 500 P2TR outputs take about 21,500 vB, 2% of a block. At 50 sat/vB the fees
+  displaced are about 0.01 BTC, 0.3% of a block's reward, shared by all payees.
+- A miner's amount per block is about `reward × m / H_fed`. With a
+  10,000-sat dust floor, a miner clears it from 31 TH/s at 1 EH/s of
+  federation and from 310 TH/s at 10 EH/s. A Bitaxe never clears it above
+  40 PH/s.
+- Past 500 payees, the cap rather than the floor decides. With 5,000 equal
+  miners, 90% fold. So the federation pays its largest ~500 payees directly at
+  any size, and the long tail stays with each miner's hub, custodial but
+  bounded per hub. Paying that tail without custody is mode B or Lightning
+  work, not sharechain work.
+
+**Window computation must be incremental.** A window of 120,960 shares with up
+to `max_payees` entries each is millions of terms. The node keeps per-script
+totals per chain tip, adding a new share's payees and evicting the oldest
+share's, with an undo log for reorgs and uncles. `AddressKeys` becomes a hash
+map (TDR 04 §2).
+
+**Share bodies grow.** A payee entry is about 43 bytes. At 256 payees plus a
+500-output coinbase, a share body is about 33 KB, a window's bodies about 4 GB,
+and relay about 285 MB a day per peer link in the worst case. Pruning beyond
+the window already exists. If it matters, a share can reference an unchanged
+payee list by hash.
+
+**The hub's own database is the next limit.** Window crediting goes away, but
+receipts remain: about 5,760 per worker per day at one share every 15 s, so
+1,000 workers make 5.8 million a day. They must be kept until their snapshot's
+window is paid and audited (about three weeks). Snapshots need keeping only if
+a hub-share committed them. Beyond a few hundred workers a hub needs receipt
+aggregation per worker per snapshot, a longer share interval for receipts, or
+Postgres (phase plan load test).
+
+**Upstream.** Arrangement 1 is one SV2 channel per hub. Arrangement 2 is one
+channel per opted-in miner, and pools' per-connection limits are unknown.
+
+## Malicious hub operators
+
+The spec's position stands: the hub stays trusted for a bounded amount, and
+every cheat becomes a signed, publishable contradiction. What ADR-006 changes:
+
+| Cheat | Caught by | What remains |
+| --- | --- | --- |
+| Point the upstream at another account or pool and keep the difference | U2: the hub owes the published FPPS rate on the miner's work, whatever the pool paid. U1: the pool and terms are published in advance. | A PPLNS upstream is pass-through, so the miner trusts the pool's figures. |
+| Change pool, fee or scheme without notice | U1 | None, beyond the 24-hour notice. Miners leave if they object. |
+| Move a miner's work to the path that suits the hub | U3 | Statistical: small skews show only over days. |
+| Undercount or drop a miner's shares | Rules 1 and 2, and the device's accepted count against receipts | A miner who never runs the auditor. |
+| Arrangement 2: open the channel under another username, or skim part of the work | The miner's own pool dashboard, against the device's hashrate | Skims within the pool's hashrate-estimate noise. |
+| Omit, underweight or substitute a miner in the payee list | F1, on the proof-of-work sharechain, from the address alone | None. |
+| Credit fake miners to dilute real ones | F2 | Statistical: ±10% over a day for a hub with 100 hub-shares a day, ±2% over a month. |
+| Inflate the dust or output cap to fold more into its own script | Consensus: both are `params.toml` values peers enforce | None. |
+| Keep folded dust and upstream earnings (exit) | Rule 5 flags overdue balances | One distribution period of upstream earnings plus folded dust. This is the trust the hub keeps. |
+| Change the payout rule in its own node | Peers reject a coinbase that does not match the window | None. |
+| Withhold blocks | Nothing technical, as in any pool | Same as spec §10. |
+
+The two statistical gaps (U3, F2) shrink with time and with the hub's size.
+The only custody left is upstream arrangement 1 and folded dust. The direct
+fixes are arrangement 2 or 3, and mode B for the tail.
+
 ## Consequences
 
 - **We maintain a node.** About 26,000 lines of production Rust before cuts,
@@ -252,7 +357,11 @@ the hub, and a `join` step that writes the network's seeds and `params.toml`
 
 - The window length and maturity skip for low hashrate.
 - `max_payees`, `max_outputs` and `dust_sats` values, sized against the
-  200 KiB share-body limit.
+  200 KiB share-body limit. Starting points from the scaling section: 256,
+  500 and 10,000 sats.
+- Receipt aggregation for large hubs, and whether it changes rule 2's format.
+- How the auditor gets a pool's daily FPPS fee term for U2 (pool API, or a
+  fixed term in the hub's published terms).
 - Whether the sharechain transaction layer has a use for us (code map).
 - How an address-identified miner changes payout address: start a new account,
   or require an npub binding for continuity.
@@ -269,12 +378,19 @@ the hub, and a `join` step that writes the network's seeds and `params.toml`
 ## Build order
 
 1. Code map and cut list (`docs/tdr/04-fork-code-map.md`).
-2. Fork, new genesis, cuts. The node builds and syncs two-node on the lab
-   signet with the hub still on the ADR-005 proxy.
+2. Fork, new genesis and protocol prefix, persistent node key, DNS transport.
+   Share-address HRPs are left alone: share addresses go with the transaction
+   layer in step 4. The
+   node builds and runs two-node on the lab signet with the hub still on the
+   ADR-005 proxy. The stratum server stays until step 6, because the proxy
+   uses it.
 3. IPC seam in the node, where hub-shares enter, and the hub's `SidecarLink`
-   to it.
+   to it. Cut Hydrapool accounting and the dashboard.
 4. Consensus changes 4.1 to 4.3, with fixtures in Rust and `tools/pyledger`.
+   The transaction layer is cut here, since 4.2 repurposes its witness root.
+   `params.toml`.
 5. Address-as-username onboarding, the per-worker split and `split=auto` in
-   the hub. Upstream arrangements 1 and 2 (§5.3) come with the SV2 JD client
-   (phase plan 3.3).
-6. Remove the proxy path; the lab runs entirely on the fork.
+   the hub, and audit checks U1 to U3, F1 and F2 (§7). Upstream arrangements 1
+   and 2 (§5.3) come with the SV2 JD client (phase plan 3.3).
+6. Remove the proxy path and the node's stratum server; the lab runs entirely
+   on the fork.

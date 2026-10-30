@@ -27,10 +27,12 @@ services:
       - hub:/data/hub
     restart: unless-stopped
 
-  # Upstream P2Poolv2 (v0.16.2, built from source by lab/fed-up.sh): two nodes
-  # sharing the signet node, peered with each other. Profile "fed" only.
+  # The HashBridge node (the P2Poolv2 fork, ADR-006, built from source by
+  # lab/fed-up.sh): two nodes sharing the signet node, peered with each other
+  # by name. Profile "fed" only. The service names stay p2pool-a and p2pool-b,
+  # so hub.toml and the audit scripts are unchanged.
   p2pool-a:
-    image: p2poolv2:0.16.2-hb1
+    image: hashbridge-node:0.1
     profiles: [fed]
     depends_on: [bitcoind]
     environment:
@@ -39,15 +41,12 @@ services:
       - "3340:3333"     # Stratum (sharechain shares need a Bitaxe-class miner)
       - "46884:46884"   # API and dashboard
     volumes:
-      - ./fed/a.toml:/etc/p2poolv2/config.toml:ro
-      - p2pool-a:/p2poolv2
-    networks:
-      default: {}
-      fed: { ipv4_address: 172.31.250.10 }   # libp2p here has no DNS transport: peers dial an IP
+      - ./fed/node-a.toml:/etc/p2poolv2/config.toml:ro
+      - node-a:/p2poolv2
     restart: unless-stopped
 
   p2pool-b:
-    image: p2poolv2:0.16.2-hb1
+    image: hashbridge-node:0.1
     profiles: [fed]
     depends_on: [bitcoind, p2pool-a]
     environment:
@@ -56,20 +55,14 @@ services:
       - "3341:3333"
       - "46885:46884"
     volumes:
-      - ./fed/b.toml:/etc/p2poolv2/config.toml:ro
-      - p2pool-b:/p2poolv2
-    networks:
-      default: {}
-      fed: { ipv4_address: 172.31.250.11 }
+      - ./fed/node-b.toml:/etc/p2poolv2/config.toml:ro
+      - node-b:/p2poolv2
     restart: unless-stopped
-
-networks:
-  fed:
-    ipam:
-      config: [{ subnet: 172.31.250.0/24 }]
 
 volumes:
   bitcoin:
   hub:
-  p2pool-a:
+  p2pool-a:   # stock P2Poolv2's sharechain (lab 0.2), kept but unused
   p2pool-b:
+  node-a:     # the fork's sharechain
+  node-b:
