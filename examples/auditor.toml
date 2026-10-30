@@ -10,8 +10,14 @@ chain = "signet"
 api_base = "https://hub.example"
 hub_npub = "npub1..."
 
+# One of these. A federated hub: the sharechain + chain read API.
 [sources]
-network = "http://127.0.0.1:3339"        # sharechain + chain read API
+network = "http://127.0.0.1:3339"
+# A standalone hub: your own node; the hub's blocks and payouts are read from the chain.
+# [sources.bitcoind]
+# rpc_url = "http://127.0.0.1:38332"
+# rpc_cookie = "~/.bitcoin/signet/.cookie"   # or rpc_user + rpc_password
+# from_height = 0                            # first height to scan
 
 [rules]
 credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring

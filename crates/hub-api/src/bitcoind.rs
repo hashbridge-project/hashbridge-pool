@@ -39,6 +39,11 @@ impl BitcoindRpc {
         })
     }
 
+    /// A node-level RPC call (no wallet), for read-only clients such as the auditor.
+    pub fn query(&self, method: &str, params: Value) -> Result<Value> {
+        self.call(method, params, false)
+    }
+
     fn call(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
         let url = match (&self.wallet, use_wallet) {
             (Some(w), true) => format!("{}/wallet/{}", self.url, w),

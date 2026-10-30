@@ -42,15 +42,33 @@ pub struct HttpSources {
     pub publish: bool,
 }
 
+/// Attempts per request while the hub answers 429 (its API is rate limited per client).
+const RATE_LIMIT_RETRIES: u32 = 30;
+
 fn get_json<T: serde::de::DeserializeOwned>(
     url: &str,
     auth: Option<String>,
 ) -> Result<T, SourceError> {
-    let mut req = ureq::get(url).timeout(std::time::Duration::from_secs(20));
-    if let Some(a) = auth {
-        req = req.set("Authorization", &a);
+    let call = || {
+        let mut req = ureq::get(url).timeout(std::time::Duration::from_secs(20));
+        if let Some(a) = &auth {
+            req = req.set("Authorization", a);
+        }
+        req.call()
+    };
+    let mut res = call();
+    for _ in 1..RATE_LIMIT_RETRIES {
+        let Err(ureq::Error::Status(429, r)) = &res else {
+            break;
+        };
+        let wait = r
+            .header("Retry-After")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1);
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        res = call();
     }
-    match req.call() {
+    match res {
         Ok(r) => r
             .into_json()
             .map_err(|e| SourceError::Other(format!("{url}: {e}"))),
@@ -65,12 +83,17 @@ fn get_json<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// GET a signed hub endpoint under `base`; `auth` signs a NIP-98 header.
+pub fn hub_get(base: &str, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let header =
+        auth.map(|k| hub_api::nip98::auth_header(k, "GET", &url, hubledger::util::now_ms() / 1000));
+    get_json(&url, header)
+}
+
 impl Sources for HttpSources {
     fn hub_get(&self, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
-        let url = format!("{}{}", self.hub_api.trim_end_matches('/'), path);
-        let header = auth
-            .map(|k| hub_api::nip98::auth_header(k, "GET", &url, hubledger::util::now_ms() / 1000));
-        get_json(&url, header)
+        hub_get(&self.hub_api, path, auth)
     }
 
     fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {

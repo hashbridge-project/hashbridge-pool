@@ -1,7 +1,7 @@
 //! `auditor run | watch | evidence` (Phase plan 1.6). Exit code 2 when a rule fails.
 
 use anyhow::{bail, Context, Result};
-use auditor::{audit, AuditConfig, HttpSources, Report};
+use auditor::{audit, AuditConfig, HttpSources, NodeSources, Report, Sources};
 use clap::{Parser, Subcommand};
 use hubledger::keys::parse_pubkey;
 use hubledger::SigningKey;
@@ -72,11 +72,26 @@ struct HubCfg {
     hub_npub: String,
 }
 
+/// Set one of `network` (a federated hub) or `bitcoind` (a standalone hub).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourcesCfg {
     /// Sharechain + chain + relay read API.
-    network: String,
+    network: Option<String>,
+    /// The miner's own node; the hub's blocks and payouts are read from the chain.
+    bitcoind: Option<NodeCfg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeCfg {
+    rpc_url: String,
+    rpc_cookie: Option<String>,
+    rpc_user: Option<String>,
+    rpc_password: Option<String>,
+    /// First height to scan; blocks below it are not audited.
+    #[serde(default)]
+    from_height: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -121,7 +136,7 @@ fn expand(p: &str) -> String {
     p.to_string()
 }
 
-fn load(path: &str) -> Result<(AuditConfig, HttpSources, AlertsCfg)> {
+fn load(path: &str) -> Result<(AuditConfig, Box<dyn Sources>, AlertsCfg)> {
     let f: FileCfg =
         toml::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?)?;
     let key = match &f.miner.nsec_file {
@@ -139,6 +154,32 @@ fn load(path: &str) -> Result<(AuditConfig, HttpSources, AlertsCfg)> {
         (None, Some(a)) => Some(hubledger::btc::address_to_script(a, Some(&f.miner.chain))?),
         _ => None,
     };
+    let sources: Box<dyn Sources> = match (f.sources.network, f.sources.bitcoind) {
+        (Some(network), None) => Box::new(HttpSources {
+            hub_api: f.hub.api_base,
+            network_api: network,
+            publish: f.evidence.publish,
+        }),
+        (None, Some(n)) => {
+            let rpc = hub_api::bitcoind::BitcoindRpc::new(
+                &hub_api::config::BitcoindCfg {
+                    rpc_url: n.rpc_url,
+                    rpc_cookie: n.rpc_cookie.map(|c| expand(&c)),
+                    rpc_user: n.rpc_user,
+                    rpc_password: n.rpc_password,
+                    ..Default::default()
+                },
+                &f.miner.chain,
+            )?;
+            Box::new(NodeSources::new(
+                f.hub.api_base,
+                rpc,
+                expected_script.clone(),
+                n.from_height,
+            ))
+        }
+        _ => bail!("set exactly one of sources.network or sources.bitcoind"),
+    };
     Ok((
         AuditConfig {
             miner_npub,
@@ -151,11 +192,7 @@ fn load(path: &str) -> Result<(AuditConfig, HttpSources, AlertsCfg)> {
             credit_tolerance_ppm: f.rules.credit_tolerance_ppm,
             chain: f.miner.chain,
         },
-        HttpSources {
-            hub_api: f.hub.api_base,
-            network_api: f.sources.network,
-            publish: f.evidence.publish,
-        },
+        sources,
         f.alerts,
     ))
 }
@@ -202,7 +239,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Run { accepted, json } => {
             cfg.accepted_shares = accepted;
-            let r = audit(&cfg, &src)?;
+            let r = audit(&cfg, src.as_ref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -214,7 +251,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Evidence => {
-            let r = audit(&cfg, &src)?;
+            let r = audit(&cfg, src.as_ref())?;
             for e in &r.evidence {
                 println!("{}", serde_json::to_string(e)?);
             }
@@ -223,7 +260,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Watch { interval } => loop {
-            match audit(&cfg, &src) {
+            match audit(&cfg, src.as_ref()) {
                 Ok(r) => {
                     if r.ok() {
                         eprintln!(

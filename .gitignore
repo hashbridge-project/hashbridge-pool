@@ -4,3 +4,7 @@
 /data
 lab/.env
 lab/config/
+lab/audit/
+lab/testminer/
+lab/bitaxe/
+lab/fed/

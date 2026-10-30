@@ -24,7 +24,8 @@ What is built, what is simulated, and what is not started, against the spec
 | Cheating-hub harness, all six flags (Phase 1.8) | `harness`, `hub_api::config::CheatFlags` | `tests/cheats.rs`: each caught; honest hub clean |
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
-| bitcoind backend: GBT (segwit witness commitment), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh` (written; not yet run, see below) |
+| bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
+| Auditor against a standalone hub on a real node: hub blocks found by their coinbase, commitments checked against signed headers, payouts read from raw blocks (rules 1–5) | `auditor::node`, `hubledger::btc::parse_block` | `scripts/regtest-smoke.sh` (honest run passes; `CHEAT=underpay`/`substitute_script` caught by rule 5, `stale_proof` by rule 3); `lab/audit.sh` on the signet lab |
 
 ## Simulated (stand-ins until the integrate work lands)
 
@@ -69,6 +70,14 @@ engineering (3.5).
    matured more than `grace_blocks` ago, within the hub's published
    `max(min_sats, dust_sats)`. Payments for recent blocks can mask a shortfall
    on older ones until they too pass the grace period.
+8. **Standalone audit path.** With no sharechain, a standalone hub's blocks are
+   its hub-shares. The auditor finds them on the chain (coinbase pays the hub's
+   `payout_script` from `GET /hub` and carries `OP_RETURN "HBR1" || hub_ledger_root`)
+   and asks `GET /window/:block` which snapshot each committed. `/window` therefore
+   also answers for standalone blocks before maturity, and its body gains
+   `matured: bool`. A hub block that `/window` does not know fails rule 3. The
+   auditor config takes `[sources.bitcoind]` (the miner's own node) in place of
+   `[sources] network`.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

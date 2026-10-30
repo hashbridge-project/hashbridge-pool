@@ -1541,18 +1541,36 @@ impl Engine {
     }
 
     pub fn window_body(&self, block: &Key32) -> Result<Value, ApiError> {
-        let w = self
+        if let Some(w) = self
             .state
             .window_payouts
             .iter()
             .find(|w| &w.block_hash == block)
+        {
+            return Ok(json!({
+                "block_hash": w.block_hash,
+                "height": w.height,
+                "total_sats": w.total_sats,
+                "donation_sats": w.donation_sats,
+                "matured": true,
+                "shares": w.shares.iter().map(|s| json!({"share_hash": s.share_hash, "snapshot_seq": s.snapshot_seq, "sats": s.sats})).collect::<Vec<_>>(),
+            }));
+        }
+        // A standalone block before maturity: the block is the hub-share and names
+        // the snapshot its coinbase committed, so auditors can check it right away.
+        let b = self
+            .state
+            .standalone_blocks
+            .iter()
+            .find(|b| &b.block_hash == block)
             .ok_or_else(|| ApiError::NotFound("no payout for that block".into()))?;
         Ok(json!({
-            "block_hash": w.block_hash,
-            "height": w.height,
-            "total_sats": w.total_sats,
-            "donation_sats": w.donation_sats,
-            "shares": w.shares.iter().map(|s| json!({"share_hash": s.share_hash, "snapshot_seq": s.snapshot_seq, "sats": s.sats})).collect::<Vec<_>>(),
+            "block_hash": b.block_hash,
+            "height": b.height,
+            "total_sats": b.value,
+            "donation_sats": 0,
+            "matured": false,
+            "shares": [{"share_hash": b.block_hash, "snapshot_seq": b.snapshot_seq, "sats": b.value}],
         }))
     }
 

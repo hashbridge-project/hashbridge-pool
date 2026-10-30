@@ -77,6 +77,27 @@ until it binds.
 - **Payouts** begin after 100 confirmations. The hub pays each bound miner's balance
   once it exceeds 100,000 sats, net of the 1% hub fee.
 
+## Audit a miner
+
+The auditor checks the hub using only the chain and the hub's signed responses.
+It finds the hub's blocks by their coinbases, checks each committed root against
+the snapshot header the hub serves, verifies the miner's receipts and Merkle
+proofs, and compares what the chain paid the miner with what the committed
+snapshots say was due (rules 1–5).
+
+```bash
+lab/audit.sh <npub or hex pubkey> <tb1 address or script hex> [donation_bps] [miner.nsec]
+```
+
+Pass `donation_bps` if the binding set one; otherwise the hub's published rate is
+used. With the nsec, failures also produce signed evidence events (`auditor
+evidence`). `WATCH=60 lab/audit.sh ...` re-runs every minute. Exit code 2 means a
+rule failed. "received" can exceed "due": due counts only blocks past maturity plus
+6 blocks of grace, while the hub pays at maturity.
+
+The lab has one node, so the auditor reads the same `bitcoind` the hub uses. A
+real miner points `[sources.bitcoind]` at a node of their own.
+
 ## CPU smoke test
 
 ```bash

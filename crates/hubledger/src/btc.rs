@@ -236,6 +236,79 @@ pub fn parse_outputs(tx: &[u8]) -> Result<Vec<TxOut>, DecodeError> {
     Ok(outs)
 }
 
+/// A transaction read out of a block: its txid and outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockTx {
+    pub txid: Hash32,
+    pub outputs: Vec<TxOut>,
+}
+
+/// Parse a serialized block (as `getblock <hash> 0` returns it) into its header and
+/// transactions, coinbase first. Handles segwit serialization; txids are computed
+/// over the legacy serialization.
+pub fn parse_block(block: &[u8]) -> Result<(Header, Vec<BlockTx>), DecodeError> {
+    let mut r = Reader::new(block);
+    let header = Header::from_bytes(&r.array::<80>()?);
+    let n_tx = r.compact_size()?;
+    let mut txs = Vec::new();
+    for _ in 0..n_tx {
+        let start = r.position();
+        r.take(4)?; // version
+        let mut ins_start = r.position();
+        let mut n_in = r.compact_size()?;
+        let segwit = n_in == 0;
+        if segwit {
+            if r.u8()? != 1 {
+                return Err(DecodeError::Invalid("segwit flag"));
+            }
+            ins_start = r.position();
+            n_in = r.compact_size()?;
+        }
+        for _ in 0..n_in {
+            r.take(36)?;
+            r.var_bytes()?;
+            r.take(4)?;
+        }
+        let n_out = r.compact_size()?;
+        let mut outputs = Vec::new();
+        for _ in 0..n_out {
+            let value = r.u64()?;
+            let script = r.var_bytes()?;
+            outputs.push(TxOut { value, script });
+        }
+        let outs_end = r.position();
+        if segwit {
+            for _ in 0..n_in {
+                for _ in 0..r.compact_size()? {
+                    r.var_bytes()?;
+                }
+            }
+        }
+        let locktime = r.take(4)?;
+        let mut legacy = block[start..start + 4].to_vec();
+        legacy.extend_from_slice(&block[ins_start..outs_end]);
+        legacy.extend_from_slice(locktime);
+        txs.push(BlockTx {
+            txid: txid(&legacy),
+            outputs,
+        });
+    }
+    r.finish()?;
+    Ok((header, txs))
+}
+
+/// The 32-byte commitment in an `OP_RETURN "HBR1" || commitment` output, if `script` is one.
+pub fn parse_commitment(script: &[u8]) -> Option<Hash32> {
+    if script.len() != 38
+        || script[0] != 0x6a
+        || script[1] != 36
+        || &script[2..6] != COMMITMENT_MAGIC
+    {
+        return None;
+    }
+    script[6..].try_into().ok()
+}
+
 /// Serialize a coinbase with the BIP-141 witness (reserved value of 32 zero bytes),
 /// required in blocks whose template includes a witness commitment.
 pub fn coinbase_with_witness(cb: &[u8]) -> Vec<u8> {
@@ -358,6 +431,48 @@ mod tests {
             full
         );
         assert!(merkle_branch(&[]).is_empty());
+    }
+
+    #[test]
+    fn block_parses_with_segwit_coinbase() {
+        let outs = vec![
+            TxOut {
+                value: 5_000_000_000,
+                script: vec![0x51],
+            },
+            TxOut {
+                value: 0,
+                script: commitment_script(&[7; 32]),
+            },
+        ];
+        let (c1, c2) = coinbase_parts(201, &outs);
+        let cb = assemble_coinbase(&c1, &[1, 2, 3, 4], &[5, 6, 7, 8], &c2);
+        // A second legacy tx: one input, one output.
+        let mut other = vec![2, 0, 0, 0, 1];
+        other.extend_from_slice(&[9; 36]);
+        other.extend_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 1]);
+        other.extend_from_slice(&1234u64.to_le_bytes());
+        other.extend_from_slice(&[1, 0x51, 0, 0, 0, 0]);
+        for segwit in [false, true] {
+            let header = Header {
+                version: 0x2000_0000,
+                prev_hash: [3; 32],
+                merkle_root: [4; 32],
+                time: 1,
+                bits: 0x207f_ffff,
+                nonce: 5,
+            };
+            let block = block_bytes(&header, &cb, segwit, std::slice::from_ref(&other));
+            let (h, txs) = parse_block(&block).unwrap();
+            assert_eq!(h.hash(), header.hash());
+            assert_eq!(txs.len(), 2);
+            assert_eq!(txs[0].txid, txid(&cb));
+            assert_eq!(txs[0].outputs, outs);
+            assert_eq!(parse_commitment(&txs[0].outputs[1].script), Some([7; 32]));
+            assert_eq!(parse_commitment(&txs[0].outputs[0].script), None);
+            assert_eq!(txs[1].txid, txid(&other));
+            assert_eq!(txs[1].outputs[0].value, 1234);
+        }
     }
 
     #[test]

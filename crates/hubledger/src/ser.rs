@@ -132,6 +132,9 @@ impl<'a> Reader<'a> {
         }
         Ok(self.take(n as usize)?.to_vec())
     }
+    pub fn position(&self) -> usize {
+        self.pos
+    }
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }

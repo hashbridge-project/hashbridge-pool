@@ -11,6 +11,7 @@
 //! 5. Paid as committed: the leaf carries the miner's bound script and the chain
 //!    shows at least the due amount, net of fee and donation, paid to it.
 
+pub mod node;
 pub mod sources;
 
 use anyhow::{anyhow, Result};
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
+pub use node::NodeSources;
 pub use sources::{HttpSources, Payment, SourceError, Sources};
 
 #[derive(Debug, Clone)]
@@ -356,6 +358,17 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     for (&seq, &(root, share)) in &committed {
         let view = match load_snapshot(src, hub, seq, &npub_hex) {
             Ok(v) => v,
+            Err(_) if seq == node::UNLISTED_SEQ => {
+                cx.fail(
+                    3,
+                    None,
+                    format!(
+                        "block {} pays the hub and commits a root, but the hub does not account for it",
+                        share.short()
+                    ),
+                );
+                continue;
+            }
             Err(e) => {
                 cx.fail(
                     3,

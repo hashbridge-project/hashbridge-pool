@@ -7,6 +7,8 @@
 # Intended for the project server or the dev container:
 #   docker run --rm -v "$PWD":/work -v hb-target:/target -w /work hashbridge-dev:1.88 \
 #     bash -c 'cargo build --bins && scripts/regtest-smoke.sh'
+# With CHEAT=<flag> EXPECT_RULE=<n> (e.g. CHEAT=underpay EXPECT_RULE=5) the hub runs
+# that harness cheat and the run passes only if the auditor catches it by rule n.
 set -euo pipefail
 VER="${BITCOIN_VERSION:-28.1}"
 BIN="${BIN:-/target/debug}"
@@ -67,6 +69,7 @@ rate_limit_rps = 0
 [storage]
 db_path = "$WORK/hub.sqlite"
 EOF
+[ -z "${CHEAT:-}" ] || printf '[cheats]\n%s = true\n' "$CHEAT" >> "$WORK/hub.toml"
 "$BIN/hb-hub" --config "$WORK/hub.toml" config-check | tail -2
 "$BIN/hb-hub" --config "$WORK/hub.toml" run > "$WORK/hub.log" 2>&1 &
 for _ in $(seq 1 50); do curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && break; sleep 0.2; done
@@ -88,7 +91,44 @@ for _ in $(seq 1 60); do
   [ "$R" != "0.00000000" ] && break; sleep 1
 done
 echo "miner received (unconfirmed ok): $R BTC"
-[ "$R" != "0.00000000" ] || { grep -iE "distribution|alert|warn" "$WORK/hub.log" | tail -20; exit 1; }
+[ "$R" != "0.00000000" ] || [ -n "${CHEAT:-}" ] || { grep -iE "distribution|alert|warn" "$WORK/hub.log" | tail -20; exit 1; }
 curl -s http://127.0.0.1:8080/health
 echo
+
+# Audit the hub from the chain alone: its coinbase commitments and the payouts.
+sleep 3
+$CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm the distributions
+HUB_NPUB=$(curl -s http://127.0.0.1:8080/hub | grep -o '"npub":"npub1[^"]*"' | head -1 | cut -d'"' -f4)
+cat > "$WORK/auditor.toml" <<EOF
+[miner]
+npub = "$NPUB"
+nsec_file = "$WORK/miner.nsec"
+payout_address = "$MINER_ADDR"
+donation_bps = 0
+chain = "regtest"
+[hub]
+api_base = "http://127.0.0.1:8080"
+hub_npub = "$HUB_NPUB"
+[sources.bitcoind]
+rpc_url = "http://127.0.0.1:18443"
+rpc_user = "hb"
+rpc_password = "hb"
+from_height = $START
+[rules]
+grace_blocks = 0
+EOF
+set +e
+"$BIN/auditor" --config "$WORK/auditor.toml" run > "$WORK/audit.txt"
+RC=$?
+set -e
+cat "$WORK/audit.txt"
+if [ -n "${CHEAT:-}" ]; then
+  [ "$RC" -eq 2 ] && grep -q "rule ${EXPECT_RULE:?}: fail" "$WORK/audit.txt" \
+    || { echo "cheat $CHEAT was not caught by rule $EXPECT_RULE"; exit 1; }
+  echo "REGTEST CHEAT $CHEAT CAUGHT BY RULE $EXPECT_RULE"
+  exit 0
+fi
+[ "$RC" -eq 0 ] || exit 1
+grep -q "rule 3: pass" "$WORK/audit.txt" && grep -q "rule 5: pass" "$WORK/audit.txt" \
+  || { echo "audit did not check rules 3 and 5"; exit 1; }
 echo "REGTEST SMOKE OK"
