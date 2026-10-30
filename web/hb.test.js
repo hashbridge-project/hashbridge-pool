@@ -1,0 +1,109 @@
+// Checks web/hb.js against the Rust test vectors and fixtures/v1.
+// Run from the repo root: node web/hb.test.js
+'use strict';
+const assert = require('assert');
+const path = require('path');
+const HB = require('./hb.js');
+
+const fx = (name) => require(path.join(__dirname, '..', 'fixtures', 'v1', name));
+const zero = new Uint8Array(32);
+let n = 0;
+const test = (name, f) => {
+  f();
+  n++;
+  console.log('ok', name);
+};
+
+test('sha256 empty', () => {
+  assert.strictEqual(HB.hex(HB.sha256(new Uint8Array())), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  // Crosses a padding boundary.
+  const b = HB.utf8('a'.repeat(119));
+  assert.strictEqual(HB.hex(HB.sha256(b)), require('crypto').createHash('sha256').update(b).digest('hex'));
+});
+
+test('bip340 vector 0 (keys.rs)', () => {
+  const sk = new Uint8Array(32);
+  sk[31] = 3;
+  assert.strictEqual(HB.hex(HB.pubFromSecret(sk)).toUpperCase(), 'F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9');
+  const sig = HB.schnorrSign(sk, zero, zero);
+  assert.strictEqual(
+    HB.hex(sig).toUpperCase(),
+    'E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0',
+  );
+  assert(HB.schnorrVerify(HB.pubFromSecret(sk), zero, sig));
+  sig[0] ^= 1;
+  assert(!HB.schnorrVerify(HB.pubFromSecret(sk), zero, sig));
+});
+
+test('keys.json: npub and seed rule', () => {
+  const k = fx('keys.json');
+  for (const m of [k.hub, ...k.miners]) {
+    assert.strictEqual(HB.hex(HB.pubFromSecret(HB.unhex(m.secret))), m.pubkey);
+    assert.strictEqual(HB.npubEncode(HB.unhex(m.pubkey)), m.npub);
+    assert.strictEqual(HB.hex(HB.parsePubkey(m.npub)), m.pubkey);
+    const nsec = HB.bech32Encode('nsec', HB.unhex(m.secret));
+    assert.strictEqual(HB.hex(HB.parseSecret(nsec)), m.secret);
+  }
+  assert.strictEqual(HB.hex(HB.sha256(HB.utf8('fixture-hub'))), k.hub.secret);
+  assert.throws(() => HB.parsePubkey(k.hub.npub.slice(0, -1) + 'q'));
+});
+
+test('receipts.json: digest, signature, deterministic signing', () => {
+  const k = fx('keys.json');
+  for (const r of fx('receipts.json').receipts) {
+    const rc = HB.decodeReceipt(HB.unhex(r.body_hex + r.sig));
+    assert.strictEqual(HB.hex(rc.digest), r.digest);
+    for (const f of Object.keys(r.fields)) if (f !== 'sig') assert.strictEqual(String(rc[f]), String(r.fields[f]), f);
+    assert(HB.schnorrVerify(HB.unhex(rc.hub_npub), rc.digest, rc.sig));
+    assert.strictEqual(HB.hex(HB.schnorrSign(HB.unhex(k.hub.secret), rc.digest, zero)), r.sig);
+  }
+});
+
+test('snapshots.json: rule 3 hash and rule 4 paths', () => {
+  for (const s of fx('snapshots.json').snapshots) {
+    const hb = HB.unhex(s.header_hex);
+    assert.deepStrictEqual(HB.decodeHeader(hb), s.header);
+    assert.strictEqual(HB.hex(HB.hubLedgerRoot(hb)), s.hub_ledger_root);
+    s.leaves.forEach((l, i) => {
+      assert.deepStrictEqual(HB.decodeLeaf(HB.unhex(l.hex)), l.fields);
+      const h = HB.leafHash(HB.unhex(l.hex));
+      assert.strictEqual(HB.hex(h), l.hash);
+      assert(HB.merkleVerify(h, s.proofs[i], HB.unhex(s.tree_root)));
+      const bad = h.slice();
+      bad[0] ^= 1;
+      assert(!HB.merkleVerify(bad, s.proofs[i], HB.unhex(s.tree_root)));
+    });
+  }
+});
+
+test('canonical JSON (canon.rs sorted_and_compact)', () => {
+  const t = HB.parseRaw('{"b": 1, "a": {"z": [1, {"y": "q", "x": null}], "c": "s"}}');
+  assert.strictEqual(HB.canonicalOf(t), '{"a":{"c":"s","z":[1,{"x":null,"y":"q"}]},"b":1}');
+  // Scalars keep their wire lexemes: serde_json prints 0.0, 1e21 and u64::MAX differently from JS.
+  const u = HB.parseRaw('{"f":0.0,"g":1e21,"m":18446744073709551615,"s":"a\\"\\u0001"}');
+  assert.strictEqual(HB.canonicalOf(u), '{"f":0.0,"g":1e21,"m":18446744073709551615,"s":"a\\"\\u0001"}');
+});
+
+test('envelope round trip', () => {
+  const sk = HB.sha256(HB.utf8('api'));
+  const bodyText = '{"x":"1","h":12.5}';
+  const at = 5n;
+  const le = new Uint8Array(8);
+  le[0] = 5;
+  const d = HB.taggedHash('hubledger/api', HB.concat(HB.utf8(HB.canonicalOf(HB.parseRaw(bodyText))), le));
+  const sig = HB.hex(HB.schnorrSign(sk, d));
+  const text = `{"hub_npub":"${HB.hex(HB.pubFromSecret(sk))}","api_version":1,"signed_at_ms":${at},"body":${bodyText},"sig":"${sig}"}`;
+  assert(HB.verifyEnvelope(text).ok);
+  assert(!HB.verifyEnvelope(text.replace('"1"', '"2"')).ok);
+  assert(!HB.verifyEnvelope(text.replace('"signed_at_ms":5', '"signed_at_ms":6')).ok);
+});
+
+test('nip98 event', () => {
+  const sk = HB.sha256(HB.utf8('m'));
+  const ev = HB.signEvent(sk, HB.nip98Template('https://hub.example/miner/abc?x=1', 'GET', 1000));
+  assert(HB.verifyEvent(ev));
+  assert.strictEqual(ev.kind, 27235);
+  assert.strictEqual(JSON.parse(Buffer.from(HB.nip98Header(ev).slice(6), 'base64')).id, ev.id);
+});
+
+console.log(`${n} passed`);

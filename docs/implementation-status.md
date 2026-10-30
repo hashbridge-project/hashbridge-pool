@@ -1,0 +1,95 @@
+# Implementation status (v0.1, 2026-10-28)
+
+What is built, what is simulated, and what is not started, against the spec
+(`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
+
+## Built and tested
+
+| Spec item | Where | Evidence |
+| --- | --- | --- |
+| Canonical serialization, tagged hashes (§6) | `hubledger::{ser,types,hash}` | unit tests; `fixtures/v1`; Python reproduces |
+| BIP-340 receipts, rescale events (§6) | `hubledger::{keys,types}` | BIP-340 vector 0; fixtures |
+| Snapshot Merkle tree + proofs (§6) | `hubledger::merkle` | property test (every leaf proves, n = 1..40) |
+| Integer scoring, Q64.64 `D`, rescale (Phase 1.2) | `hubledger::scoring` | 1,000-share trace reproduced by Python |
+| Per-miner payout split, fee + donation (§7, rule 5) | `hubledger::due` | fixtures; sum never exceeds `V_s` |
+| Consensus payout rule (ADR-003, Phase 2.2) | `fed_sidecar::payout` | 100 fixture windows reproduced by Python; property tests |
+| Engine↔sidecar IPC (§9) | `fed_sidecar::ipc` | framing tests; every devnet message crosses it |
+| Hub engine: receipt before accounting, snapshot per job refresh, root in coinbase, hub-share to sidecar before accounting, block to bitcoind first (§3, §5) | `hub_api::engine` | devnet tests |
+| Sidecar outage → standalone fallback after one missed refresh, and recovery (§9) | `hub_api::engine` | `tests/hub.rs` |
+| Stratum V1 ingress, vardiff, version rolling, alias usernames (§4) | `hub_api::stratum` | devnet; `hb-miner` client |
+| Hub HTTP API with signed envelope, NIP-98 miner pages, rate limit (§9, Reference schemas) | `hub_api::api` | `tests/hub.rs` |
+| Payout bindings (kind 38380): validation, alias first-come, change delay (Phase 1.5) | `hub_api::engine::apply_binding` | `tests/hub.rs` |
+| Mode A distribution with dust carry-forward (§7) | `hub_api::engine::distribute` | devnet: due == received |
+| Auditor: rules 1–5, receipt parity, evidence events (§6, Phase 1.6) | `auditor` | `tests/cheats.rs`, `scripts/devnet-smoke.sh` |
+| Cheating-hub harness, all six flags (Phase 1.8) | `harness`, `hub_api::config::CheatFlags` | `tests/cheats.rs`: each caught; honest hub clean |
+| `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
+| Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
+| bitcoind backend: GBT (segwit witness commitment), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh` (written; not yet run, see below) |
+
+## Simulated (stand-ins until the integrate work lands)
+
+| Real component | Stand-in | Gap |
+| --- | --- | --- |
+| P2Poolv2 sharechain + P2P (§5) | `fed_sidecar::federation`, in-process | Linear chain: no uncles, no retarget, no P2P, no peer validation by proposal mode. Phase 2.1/2.3. |
+| bitcoind for federated hubs | `harness::chain::SimChain` | Federated hubs run only in the devnet; `hb-hub` runs standalone against a real node. |
+| Esplora / sidecar read API for auditors | devnet `/fed/*`, `/chain/*` | Production auditors need the sidecar's read API and an Esplora adapter. |
+| Nostr relays | devnet `/relay/events`; `POST /binding` | No websocket relay client yet; bindings arrive over HTTP. |
+
+## Not started
+
+Hydrapool integration (Phase 0.5 / 1.3), P2Poolv2 share-format extension and
+upstream RFC (0.6 / 2.1), SV2 translator and Job Declaration upstream path (3.3),
+Cashu mode B (3.4), BDK wallet (1.7; `sendmany` on a bitcoind wallet stands in),
+miner web UI (1.13), Grafana dashboards (1.9), SQL storage and the load test
+(1.10; state is one JSON file today), key rotation (kind 1382), release
+engineering (3.5).
+
+## Spec amendments this build makes (to fold into `01` and `03`)
+
+1. **Receipt** gains `path: u8` after `hub_npub` and `d_fp_after: u128` after
+   `scale_gen`; scores widen to u128 (Phase plan 1.2 already allowed this).
+   Without `D` on the receipt, rule 2 (`credit == w/D`) cannot be checked by
+   the miner alone. The auditor also rejects a `D` that rises within one `scale_gen`.
+2. **SnapshotHeader** gains `path: u8` and `donation_bps_committed: u16`, so
+   rule 5's donation adjustment uses committed data.
+3. **Rescale** gains `path: u8`.
+4. **CoinbaseSpec** returns `outputs` + `commitment` instead of raw coinbase
+   bytes: the engine owns the scriptSig, and the sidecar re-checks the
+   assembled coinbase on `HubShareFound`.
+5. **Per-miner due on the federation path** grosses `V_s` back up by the
+   committed rate `c` and charges each miner its own rate `b_i`:
+   `gross = floor(V_s · score · (10000 − b_i) / (total · (10000 − c)))`, then
+   `fee = floor(gross · fee_bps / 10000)`. The sum never exceeds `V_s`.
+6. **Commitment** (sidecar) = `TaggedHash("hashbridge/share-commit", version ||
+   prev_share || hub || payout_script || hub_ledger_root || donation_bps ||
+   template_id || federation_bits || coinbase_value)`, carried in an
+   `OP_RETURN "HBR1" || commitment` coinbase output. Provisional until TDR 01
+   says where P2Poolv2 puts its commitment.
+7. **Rule 5 timing**: a miner's chain receipts must cover every block that
+   matured more than `grace_blocks` ago, within the hub's published
+   `max(min_sats, dust_sats)`. Payments for recent blocks can mask a shortfall
+   on older ones until they too pass the grace period.
+
+## Phase 0 code reading (TDRs 00–02, 2026-10-28)
+
+This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and
+Hydrapool v2.6.0 (`f7674e4a`). The detail is in `docs/tdr/00-build.md`,
+`01-sharechain.md` and `02-hub.md`. The upstream RFC draft, not yet posted, is
+`docs/tdr/rfc-hub-ledger-root.md`. There have been no lab runs yet.
+
+| Provisional item | Verdict | v0.1 change |
+| --- | --- | --- |
+| Serialization slot | **No slot; a format break is required.** P2Poolv2 has no version field and isolates formats by genesis. Its commitment is an 11-value SHA-256 in the last coinbase output, and peers reject any extra output. | Amendment 6 above (`share_commitment`, `OP_RETURN "HBR1"`) is a stand-in no peer would accept. Phase 2.1 replaces it with upstream's digest plus `hub_ledger_root` (RFC) or the scriptSig `pool_signature` fallback. `SHARE_VERSION` maps to a genesis, not to a wire field. |
+| Scoring arithmetic | **Keep v0.1.** Neither upstream has score/decay PPLNS. Hydrapool uses integer PPLNS over a pruned log, which offers nothing to adopt. | None to `hubledger::scoring`. Amend spec §4 and §6 so they stop attributing α, D and rescale to P2Poolv2. |
+| Payout algorithm | **ADR-003 differs from upstream.** Upstream has no cap, dust floor, roll-over or unpaid weight. It orders by address string, gives the remainder to the last output, applies the paying share's own donation and fee rate, and gives uncles 9/10 and nephews +1/10. | Supersede ADR-003 with an ADR-004 that adopts the upstream rule. Regenerate `fixtures/v1/payout.json`, `fed_sidecar::payout` and the Python payout together. Re-derive rule 5's donation gross-up (amendment 5) against the paying share's rate. |
+| IPC | **Internal upstream** (in-process tokio channels, no wire format). | None. `fed_sidecar::ipc` stands as HashBridge-defined. Amend spec §9. |
+
+Other spec amendments to fold in:
+- **Window and maturity:** 120,960 shares plus a 6,048-share maturity skip, not 25,920. This re-derives the custody bound and retention.
+- **Peer validation:** peers do not check "coinbase total = subsidy + fees" (§5 rule 5).
+- **Peers per node:** 50 + 50 by default, not 1,000.
+- **Licence:** P2Poolv2 became MIT OR Apache-2.0 at v0.15.3. HashBridge stays AGPL, but upstream patches must be MIT/Apache.
+- **SRI:** the role crates have left `stratum-mining/stratum`.
+
+To confirm in lab 0.1: Hydrapool v2.6.0 appears never to enable its
+`mode = "hydrapool"` PPLNS (TDR 02 §0).

@@ -1,0 +1,34 @@
+# Profiles (spec §4 "Deployment"):
+#   devnet - a whole federation with CPU miners on one machine (no node needed)
+#   hub    - a standalone hub against your own bitcoind (bring the node; see examples/hub.toml)
+# The `federation`, `sv2` and `mint` profiles arrive with the P2Poolv2 sidecar,
+# SRI and CDK integrations.
+services:
+  devnet:
+    profiles: ["devnet"]
+    build: { context: ., dockerfile: docker/Dockerfile }
+    image: hashbridge:0.1
+    command: ["hb-devnet", "--bind", "0.0.0.0", "--base-port", "3330"]
+    ports:
+      - "3339:3339"   # network read API (sharechain, chain, relay)
+      - "3340:3340"   # hub 0 stratum
+      - "3341:3341"   # hub 0 API
+      - "3350:3350"
+      - "3351:3351"
+      - "3360:3360"
+      - "3361:3361"
+
+  hub:
+    profiles: ["hub"]
+    build: { context: ., dockerfile: docker/Dockerfile }
+    image: hashbridge:0.1
+    command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
+    network_mode: host          # reaches bitcoind RPC on localhost
+    volumes:
+      - ./config/hub.toml:/etc/hashbridge/hub.toml:ro
+      - ./secrets:/secrets:ro
+      - hubdata:/data/hub
+    restart: unless-stopped
+
+volumes:
+  hubdata:

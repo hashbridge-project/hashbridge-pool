@@ -1,0 +1,185 @@
+//! Bitcoin Core / Knots JSON-RPC backend: `getblocktemplate`, `submitblock`, and
+//! mode A distribution through a bitcoind wallet (`sendmany`). The spec's BDK
+//! wallet (Phase plan 1.7) replaces `sendmany` later; the trait stays the same.
+
+use crate::chain::{ChainBackend, Template};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use bech32::{Fe32, Hrp};
+use hubledger::btc::{from_display_hex, hrp_for_chain, TxOut};
+use hubledger::Hash32;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub struct BitcoindRpc {
+    url: String,
+    auth: String,
+    wallet: Option<String>,
+    chain: String,
+}
+
+impl BitcoindRpc {
+    pub fn new(cfg: &crate::config::BitcoindCfg, chain: &str) -> Result<Self> {
+        let creds = match (&cfg.rpc_cookie, &cfg.rpc_user, &cfg.rpc_password) {
+            (Some(c), _, _) => std::fs::read_to_string(c)
+                .with_context(|| format!("reading cookie {c}"))?
+                .trim()
+                .to_string(),
+            (None, Some(u), Some(p)) => format!("{u}:{p}"),
+            _ => bail!("set bitcoind.rpc_cookie or rpc_user + rpc_password"),
+        };
+        Ok(Self {
+            url: cfg.rpc_url.trim_end_matches('/').to_string(),
+            auth: format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(creds)
+            ),
+            wallet: cfg.wallet.clone(),
+            chain: chain.to_string(),
+        })
+    }
+
+    fn call(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
+        let url = match (&self.wallet, use_wallet) {
+            (Some(w), true) => format!("{}/wallet/{}", self.url, w),
+            _ => self.url.clone(),
+        };
+        let body = json!({ "jsonrpc": "1.0", "id": "hb", "method": method, "params": params });
+        let resp = ureq::post(&url)
+            .set("Authorization", &self.auth)
+            .send_json(body);
+        let v: Value = match resp {
+            Ok(r) => r.into_json()?,
+            Err(ureq::Error::Status(_, r)) => {
+                r.into_json().map_err(|e| anyhow!("{method}: {e}"))?
+            }
+            Err(e) => return Err(anyhow!("{method}: {e}")),
+        };
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            bail!("{method}: {e}");
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+pub fn script_to_address(script: &[u8], chain: &str) -> Result<String> {
+    if script.len() < 4 || script[1] as usize != script.len() - 2 {
+        bail!("not a segwit script");
+    }
+    let v = match script[0] {
+        0 => 0u8,
+        0x51..=0x60 => script[0] - 0x50,
+        _ => bail!("not a segwit script"),
+    };
+    let hrp = Hrp::parse(hrp_for_chain(chain))?;
+    Ok(bech32::segwit::encode(
+        hrp,
+        Fe32::try_from(v)?,
+        &script[2..],
+    )?)
+}
+
+fn u32_field(v: &Value, k: &str) -> Result<u32> {
+    v.get(k)
+        .and_then(|x| x.as_u64())
+        .map(|x| x as u32)
+        .ok_or_else(|| anyhow!("template missing {k}"))
+}
+
+impl ChainBackend for BitcoindRpc {
+    fn template(&self) -> Result<Template> {
+        // Signet nodes refuse templates unless the client acknowledges the signet rule.
+        let rules = if self.chain == "signet" {
+            json!(["segwit", "signet"])
+        } else {
+            json!(["segwit"])
+        };
+        let t = self.call("getblocktemplate", json!([{ "rules": rules }]), false)?;
+        let mut txids = Vec::new();
+        let mut txs = Vec::new();
+        for tx in t["transactions"].as_array().cloned().unwrap_or_default() {
+            txids.push(from_display_hex(
+                tx["txid"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("tx without txid"))?,
+            )?);
+            txs.push(hex::decode(
+                tx["data"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("tx without data"))?,
+            )?);
+        }
+        Ok(Template {
+            height: u32_field(&t, "height")?,
+            prev_hash: from_display_hex(
+                t["previousblockhash"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("no previousblockhash"))?,
+            )?,
+            version: u32_field(&t, "version")?,
+            bits: u32::from_str_radix(t["bits"].as_str().unwrap_or(""), 16).context("bits")?,
+            curtime: u32_field(&t, "curtime")?,
+            mintime: u32_field(&t, "mintime")?,
+            coinbase_value: t["coinbasevalue"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("no coinbasevalue"))?,
+            txids,
+            txs,
+            witness_commitment: t["default_witness_commitment"]
+                .as_str()
+                .map(hex::decode)
+                .transpose()?,
+        })
+    }
+
+    fn tip(&self) -> Result<(u32, Hash32)> {
+        let h = self
+            .call("getblockcount", json!([]), false)?
+            .as_u64()
+            .ok_or_else(|| anyhow!("getblockcount"))? as u32;
+        let hash = self.call("getbestblockhash", json!([]), false)?;
+        Ok((h, from_display_hex(hash.as_str().unwrap_or(""))?))
+    }
+
+    fn submit_block(&self, block: &[u8]) -> Result<Option<String>> {
+        let r = self.call("submitblock", json!([hex::encode(block)]), false)?;
+        Ok(match r {
+            Value::Null => None,
+            Value::String(s) if s == "duplicate" => None,
+            other => Some(other.to_string()),
+        })
+    }
+
+    fn send_payments(&self, _from_script: &[u8], outputs: &[TxOut]) -> Result<Hash32> {
+        if self.wallet.is_none() {
+            bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
+        }
+        let mut amounts: BTreeMap<String, u64> = BTreeMap::new();
+        for o in outputs {
+            *amounts
+                .entry(script_to_address(&o.script, &self.chain)?)
+                .or_default() += o.value;
+        }
+        let obj: serde_json::Map<String, Value> = amounts
+            .into_iter()
+            .map(|(a, s)| (a, json!(s as f64 / 100_000_000.0)))
+            .collect();
+        let txid = self.call("sendmany", json!(["", obj]), true)?;
+        Ok(from_display_hex(
+            txid.as_str()
+                .ok_or_else(|| anyhow!("sendmany returned no txid"))?,
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_round_trip() {
+        let a = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let s = hubledger::btc::address_to_script(a, Some("mainnet")).unwrap();
+        assert_eq!(script_to_address(&s, "mainnet").unwrap(), a);
+    }
+}

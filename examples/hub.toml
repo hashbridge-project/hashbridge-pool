@@ -1,0 +1,54 @@
+# hb-hub configuration (Reference schemas, "hub.toml"). Keys this build does not
+# implement are rejected; see docs/implementation-status.md.
+[network]
+chain = "signet"                     # mainnet | testnet4 | signet | regtest
+
+[bitcoind]
+rpc_url = "http://127.0.0.1:38332"
+rpc_cookie = "/data/bitcoin/signet/.cookie"   # or rpc_user + rpc_password
+wallet = "hub"                       # bitcoind wallet used for mode A distribution
+template_refresh_secs = 30           # job-set refresh; also the snapshot cadence
+tip_poll_ms = 1000
+
+[identity]
+hub_nsec_file = "/secrets/hub.nsec"  # hot key: receipts, snapshots, API
+payout_address = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
+payout_change_delay_blocks = 144
+fee_bps = 100
+donation_bps = 100
+relays = ["wss://relay.example"]
+
+[[stratum]]
+listen = "0.0.0.0:3333"
+path = "federation"
+version_rolling = true
+vardiff_target_secs = 15
+start_difficulty = 1024.0
+min_difficulty = 1.0
+max_difficulty = 0.0                 # 0 = no cap
+alias_usernames = true
+
+[ledger]
+alpha_fp = "18446462598732840960"    # 1 - 2^-16, published in GET /hub
+rescale_log2_threshold = 32
+
+[sidecar]
+fallback_after_missed_refreshes = 1
+
+[wallet]
+distribution_interval_days = 7.0
+distribution_min_sats = 50000
+dust_sats = 1000
+coinbase_maturity = 100
+
+[api]
+listen = "0.0.0.0:8080"              # put Caddy in front for TLS
+public_base_url = "https://hub.example"
+nip98_for_miner_pages = true
+rate_limit_rps = 20
+
+[storage]
+db_path = "/data/hub/hub.sqlite"     # SQLite, WAL mode; back up with `sqlite3 hub.sqlite ".backup ..."`
+synchronous = "normal"               # normal: crash-safe | full: also power-loss-safe, needs fast fsync
+retention_shares = "max(2 windows, 24h)"   # Reference schemas retention.shares
+receipts_days_after_maturity = 30    # published; auditors depend on it (see docs/operator.md)

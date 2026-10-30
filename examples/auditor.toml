@@ -1,0 +1,25 @@
+# auditor configuration (Reference schemas, "auditor.toml").
+[miner]
+npub = "npub1..."
+nsec_file = "~/.hashbridge/miner.nsec"   # signs NIP-98 requests and evidence
+payout_address = "tb1q..."               # what your binding says
+donation_bps = 100                       # what your binding says
+chain = "signet"
+
+[hub]
+api_base = "https://hub.example"
+hub_npub = "npub1..."
+
+[sources]
+network = "http://127.0.0.1:3339"        # sharechain + chain read API
+
+[rules]
+credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring
+grace_blocks = 1008                      # ~7 days, the hub's distribution policy
+
+[alerts]
+webhook = ""
+exit_nonzero_on_violation = true
+
+[evidence]
+publish = true

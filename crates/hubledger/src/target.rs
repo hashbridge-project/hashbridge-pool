@@ -1,0 +1,129 @@
+//! Difficulty targets: compact `nBits` encoding, difficulty conversion and the
+//! integer share weight `w = floor(2^16 * T_diff1 / target)` (Phase plan 1.2).
+
+pub use primitive_types::U256;
+use primitive_types::U512;
+
+/// Bitcoin's difficulty-1 target, 0x00000000FFFF0000...0.
+pub fn diff1_target() -> U256 {
+    U256::from(0xFFFFu64) << 208
+}
+
+pub fn from_compact(bits: u32) -> U256 {
+    let exp = bits >> 24;
+    let mant = bits & 0x007f_ffff;
+    if bits & 0x0080_0000 != 0 {
+        return U256::zero(); // negative targets are invalid; treat as unreachable
+    }
+    if exp <= 3 {
+        U256::from(mant >> (8 * (3 - exp)))
+    } else if exp > 34 {
+        U256::MAX
+    } else {
+        let m = U256::from(mant);
+        let shift = 8 * (exp - 3) as usize;
+        if m.bits() + shift > 256 {
+            U256::MAX
+        } else {
+            m << shift
+        }
+    }
+}
+
+pub fn to_compact(t: U256) -> u32 {
+    let mut size = t.bits().div_ceil(8) as u32;
+    let mut compact: u32 = if size <= 3 {
+        (t.low_u64() << (8 * (3 - size))) as u32
+    } else {
+        (t >> (8 * (size - 3) as usize)).low_u64() as u32
+    };
+    if compact & 0x0080_0000 != 0 {
+        compact >>= 8;
+        size += 1;
+    }
+    compact | (size << 24)
+}
+
+/// Round a target through compact encoding so every party computes the same weight.
+pub fn normalize(t: U256) -> U256 {
+    from_compact(to_compact(t))
+}
+
+/// Interpret a block/header hash (internal byte order) as a little-endian number.
+pub fn hash_value(h: &[u8; 32]) -> U256 {
+    U256::from_little_endian(h)
+}
+
+pub fn meets(h: &[u8; 32], target: U256) -> bool {
+    hash_value(h) <= target
+}
+
+/// Target for a (possibly fractional) pool difficulty: `T_diff1 / diff`.
+pub fn target_from_difficulty(diff: f64) -> U256 {
+    assert!(
+        diff > 0.0 && diff.is_finite(),
+        "difficulty must be positive"
+    );
+    let scaled = (diff * 4_294_967_296.0).round().max(1.0) as u128;
+    let num = U512::from(diff1_target()) << 32;
+    let q = num / U512::from(scaled);
+    U256::try_from(q).unwrap_or(U256::MAX)
+}
+
+pub fn difficulty_from_target(t: U256) -> f64 {
+    if t.is_zero() {
+        return f64::INFINITY;
+    }
+    u256_to_f64(diff1_target()) / u256_to_f64(t)
+}
+
+fn u256_to_f64(v: U256) -> f64 {
+    let mut out = 0.0f64;
+    for (i, limb) in v.0.iter().enumerate() {
+        out += (*limb as f64) * 2f64.powi(64 * i as i32);
+    }
+    out
+}
+
+/// Share weight for a local target given in compact form. Saturates at u64::MAX.
+pub fn share_weight(compact: u32) -> u64 {
+    let t = from_compact(compact);
+    if t.is_zero() {
+        return u64::MAX;
+    }
+    let w = (diff1_target() << 16) / t;
+    if w > U256::from(u64::MAX) {
+        u64::MAX
+    } else {
+        w.low_u64()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_round_trips_known_values() {
+        assert_eq!(to_compact(diff1_target()), 0x1d00ffff);
+        assert_eq!(from_compact(0x1d00ffff), diff1_target());
+        for bits in [0x207fffffu32, 0x1d00ffff, 0x1b0404cb, 0x170331db] {
+            assert_eq!(to_compact(from_compact(bits)), bits);
+        }
+    }
+
+    #[test]
+    fn weight_at_difficulty() {
+        assert_eq!(share_weight(to_compact(diff1_target())), 65536);
+        let t = normalize(target_from_difficulty(1.0 / 65536.0));
+        assert_eq!(share_weight(to_compact(t)), 1);
+        let t = normalize(target_from_difficulty(4.0));
+        assert_eq!(share_weight(to_compact(t)), 262144);
+    }
+
+    #[test]
+    fn difficulty_inverse() {
+        let d = difficulty_from_target(target_from_difficulty(1024.0));
+        assert!((d - 1024.0).abs() < 1e-6);
+    }
+}

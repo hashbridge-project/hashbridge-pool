@@ -1,0 +1,29 @@
+flowchart TB
+    subgraph TierA["Tier A — Hub (self-hosted, one Compose file; one validating node per operator)"]
+        ASIC["ASICs<br/>Bitaxe, S19, S21, any firmware<br/>Stratum V1 or SV2 on the LAN"]
+        BTC["bitcoind (pruned is fine)<br/>Core IPC / sv2-tp, or Knots<br/>Own templates, own policy"]
+        ING["Stratum ingress<br/>port 3333 = federation path, port 3334 = upstream path<br/>Per-worker local difficulty (vardiff)"]
+        TB["Template builder<br/>Takes the local template<br/>Adds the federation coinbase"]
+        ENG["Hub share engine (NEW CODE)<br/>Local share DB · PPLNS score ledger with exponential decay<br/>Signs a receipt for every accepted share<br/>Publishes the ledger Merkle root and inclusion proofs"]
+        PAY["Payout<br/>Coinbase output lands at hub<br/>Direct batched tx (A) or Cashu eHash (B)<br/>Custody ≤ one PPLNS window"]
+        FED["Federation node (sidecar)<br/>P2Poolv2 crates + extension<br/>Hub-shares at global target<br/>Ledger root in the coinbase<br/>Found block → submitblock"]
+        UI["Miner web UI + hb-miner init<br/>NIP-98 per-npub pages; Grafana for aggregates"]
+    end
+    subgraph TierB["Tier B — Federation (P2Poolv2 sharechain, up to 1,000 peers)"]
+        HB["Hub B (another operator)"]
+        HC["Hub C (a mining farm)"]
+        HN["Hub N (any self-hosted node)"]
+        RULES["Sharechain rules<br/>1 share every 10 s · ≤3 uncles per share<br/>PPLNS window, no operator · share ≥ Bitcoin target = block<br/>every hub validates every other hub's share"]
+    end
+    ASIC <-->|jobs / shares| ING
+    BTC -->|templates| TB
+    TB -->|jobs| ING
+    ING -->|accepted shares| ENG
+    TB -->|job set| ENG
+    ENG -->|ledger split| PAY
+    ENG -->|hub share + ledger root| FED
+    FED -->|coinbase spec| TB
+    FED <-->|share blocks| HB
+    FED <-->|share blocks| HC
+    FED <-->|share blocks| HN
+    ENG --> UI

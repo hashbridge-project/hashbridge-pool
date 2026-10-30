@@ -1,0 +1,22 @@
+sequenceDiagram
+    participant A as ASIC
+    participant B as bitcoind
+    participant E as Hub engine
+    participant S as Sidecar
+    participant P as Peers
+    B->>E: getblocktemplate (new tip or every 30 s)
+    Note over E: freeze snapshot S, compute hub_ledger_root for the coinbase
+    E->>S: TemplateUpdate {snapshot_seq, root, donation_bps}
+    S->>E: CoinbaseSpec {coinbase, commitment, federation_target}
+    E->>A: mining.notify (job J on template T)
+    A->>E: mining.submit (nonce, extranonce2, ntime)
+    E->>S: HubShareFound (only if share ≥ federation target, sent BEFORE accounting)
+    Note over E: sign receipt (every share), credit stored score by w/D
+    S->>P: share block (its commitment carries the root of S)
+    S->>E: HubShareAck + SnapshotReferenced(S)
+    E->>B: submitblock (only if share ≥ Bitcoin target)
+    E->>S: BlockSubmitted
+    Note over A,P: ... a window block pays hub H, 100 confirmations later ...
+    S->>E: WindowPayout {V_s per hub-share, donation_sats, total_sats}
+    Note over E: split each V_s by snapshot S, net hub fee and donation
+    E->>B: sendrawtransaction (batched miner payouts)

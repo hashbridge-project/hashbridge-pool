@@ -1,0 +1,6 @@
+/target
+*.tmp
+*.nsec
+/data
+lab/.env
+lab/config/

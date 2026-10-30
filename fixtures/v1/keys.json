@@ -1,0 +1,30 @@
+{
+  "hub": {
+    "npub": "npub1vdnp0342v99gzfzqq8ehxn0tglxdjnzl75vhpy0ygwhx8mdmfcgqljntw0",
+    "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+    "secret": "1034818529f2cd32ce86347194e9c0b7dd3cac7dfff9e80d585cebb6f2e0a717"
+  },
+  "miners": [
+    {
+      "npub": "npub12jgnhwtj55ju0xg7haha73t5e99wfzvrf8tcmutju0pg7k7pvk4s2ucjc3",
+      "pubkey": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "secret": "3ecbb6b5594149e02fc1cabbe667f92b5630ad0bcb8fa7ce76290594dd5cae2c"
+    },
+    {
+      "npub": "npub13n094ckapagwz3es7mjw9ghs5nlta4j9qw6z7f24xn9nw83q9ges92k0uv",
+      "pubkey": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "secret": "57d54edc69f763edfe40ab3f3e558559f5c4d0a5312c7470b534f3d8b546dd2e"
+    },
+    {
+      "npub": "npub1sqct5pfhwxvpk3z9rkms5vcgm6a0cp3vf0fc4rh0la20eqkls8msahm7yh",
+      "pubkey": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "secret": "343f0273245965a2ded313d0df76c70cf319cc15be65c089ceedf92c60db3625"
+    },
+    {
+      "npub": "npub1pufr0uzmx8fc6ajr2n62pzd9ymqa8yxspeduz7djq88z9hjcw39s06v6pe",
+      "pubkey": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b",
+      "secret": "991926ba623d07284ba925036c992bbcdaffd4b4dd9ffd00981b4568b31269a9"
+    }
+  ],
+  "seed_rule": "secret = SHA256(seed), seeds 'fixture-hub' and 'fixture-miner-<i>'"
+}

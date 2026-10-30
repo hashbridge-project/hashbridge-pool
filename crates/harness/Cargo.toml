@@ -1,0 +1,39 @@
+[package]
+name = "harness"
+description = "HashBridge devnet (simulated chain + federation + hubs + CPU miners), cheating-hub harness, fixture generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hb-devnet"
+path = "src/bin/hb_devnet.rs"
+
+[[bin]]
+name = "gen-fixtures"
+path = "src/bin/gen_fixtures.rs"
+
+[[bin]]
+name = "hb-loadtest"
+path = "src/bin/hb_loadtest.rs"
+
+[dependencies]
+hubledger.workspace = true
+fed-sidecar.workspace = true
+hub-api.workspace = true
+auditor.workspace = true
+hb-miner.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2 = { workspace = true, features = ["compress"] }
+tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ureq.workspace = true

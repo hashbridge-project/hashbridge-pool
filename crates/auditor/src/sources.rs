@@ -1,0 +1,126 @@
+//! Where the auditor reads from. The hub API is the only hub-controlled source.
+//! The sharechain and chain endpoints follow the devnet read API (`hb-devnet`);
+//! against a production federation they map onto a sidecar's read API and an
+//! Esplora instance.
+
+use fed_sidecar::federation::{BlockRecord, ShareBlock};
+use hubledger::canon::Envelope;
+use hubledger::nostr::Event;
+use hubledger::{Key32, SigningKey};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SourceError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Payment {
+    pub txid: Key32,
+    pub vout: u32,
+    pub sats: u64,
+    pub height: u32,
+}
+
+pub trait Sources {
+    /// GET a signed hub endpoint. `auth` signs a NIP-98 header.
+    fn hub_get(&self, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError>;
+    fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError>;
+    fn fed_blocks(&self) -> Result<Vec<BlockRecord>, SourceError>;
+    fn chain_tip(&self) -> Result<u32, SourceError>;
+    fn chain_payments(&self, script: &[u8]) -> Result<Vec<Payment>, SourceError>;
+    fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError>;
+}
+
+pub struct HttpSources {
+    pub hub_api: String,
+    /// Base URL of the sharechain/chain/relay read API.
+    pub network_api: String,
+    pub publish: bool,
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(
+    url: &str,
+    auth: Option<String>,
+) -> Result<T, SourceError> {
+    let mut req = ureq::get(url).timeout(std::time::Duration::from_secs(20));
+    if let Some(a) = auth {
+        req = req.set("Authorization", &a);
+    }
+    match req.call() {
+        Ok(r) => r
+            .into_json()
+            .map_err(|e| SourceError::Other(format!("{url}: {e}"))),
+        Err(ureq::Error::Status(404, r)) | Err(ureq::Error::Status(410, r)) => {
+            Err(SourceError::NotFound(r.into_string().unwrap_or_default()))
+        }
+        Err(ureq::Error::Status(code, r)) => Err(SourceError::Other(format!(
+            "{url}: HTTP {code}: {}",
+            r.into_string().unwrap_or_default()
+        ))),
+        Err(e) => Err(SourceError::Other(format!("{url}: {e}"))),
+    }
+}
+
+impl Sources for HttpSources {
+    fn hub_get(&self, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
+        let url = format!("{}{}", self.hub_api.trim_end_matches('/'), path);
+        let header = auth
+            .map(|k| hub_api::nip98::auth_header(k, "GET", &url, hubledger::util::now_ms() / 1000));
+        get_json(&url, header)
+    }
+
+    fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
+        get_json(
+            &format!(
+                "{}/fed/shares?hub={}",
+                self.network_api.trim_end_matches('/'),
+                hub.hex()
+            ),
+            None,
+        )
+    }
+
+    fn fed_blocks(&self) -> Result<Vec<BlockRecord>, SourceError> {
+        get_json(
+            &format!("{}/fed/blocks", self.network_api.trim_end_matches('/')),
+            None,
+        )
+    }
+
+    fn chain_tip(&self) -> Result<u32, SourceError> {
+        let v: serde_json::Value = get_json(
+            &format!("{}/chain/tip", self.network_api.trim_end_matches('/')),
+            None,
+        )?;
+        v["height"]
+            .as_u64()
+            .map(|h| h as u32)
+            .ok_or_else(|| SourceError::Other("tip without height".into()))
+    }
+
+    fn chain_payments(&self, script: &[u8]) -> Result<Vec<Payment>, SourceError> {
+        get_json(
+            &format!(
+                "{}/chain/payments/{}",
+                self.network_api.trim_end_matches('/'),
+                hex::encode(script)
+            ),
+            None,
+        )
+    }
+
+    fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError> {
+        if !self.publish {
+            return Ok(());
+        }
+        let url = format!("{}/relay/events", self.network_api.trim_end_matches('/'));
+        ureq::post(&url)
+            .send_json(serde_json::to_value(ev).unwrap())
+            .map(|_| ())
+            .map_err(|e| SourceError::Other(format!("{url}: {e}")))
+    }
+}

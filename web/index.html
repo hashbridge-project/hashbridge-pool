@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>HashBridge Miner</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">HashBridge <span class="muted">miner</span></div>
+    <nav id="nav" hidden>
+      <a href="#/workers">Workers</a>
+      <a href="#/earnings">Earnings</a>
+      <a href="#/audit">Audit</a>
+      <a href="#/payouts">Payouts</a>
+    </nav>
+    <div class="right">
+      <span id="verify-badge" class="badge" title="Envelope signatures checked in this browser">no responses yet</span>
+      <span id="who" class="mono muted"></span>
+      <button id="refresh" class="ghost" hidden>Refresh</button>
+      <button id="logout" class="ghost" hidden>Log out</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main>
+    <section id="hub-strip" class="strip" hidden></section>
+
+    <section id="login" class="card login" hidden>
+      <h1>Sign in with your miner key</h1>
+      <p class="muted">Per-miner pages are private. The hub checks a NIP-98 signed request (kind 27235) for every load of <code>/miner/{npub}</code>.</p>
+      <div class="login-opt">
+        <h2>Nostr extension (NIP-07)</h2>
+        <p class="muted" id="nip07-status">Looking for <code>window.nostr</code>…</p>
+        <button id="login-nip07" disabled>Sign in with extension</button>
+      </div>
+      <div class="login-opt">
+        <h2>Paste your nsec</h2>
+        <p class="muted">Kept in this tab's memory only: never stored, never sent. Reloading the page forgets it.</p>
+        <form id="login-nsec-form" autocomplete="off">
+          <input id="nsec" type="password" placeholder="nsec1… or 64 hex" autocomplete="off" spellcheck="false">
+          <button type="submit">Sign in</button>
+        </form>
+      </div>
+      <div class="login-opt">
+        <h2>Public page</h2>
+        <p class="muted">If a miner opted in to a public page, it loads without a signature.</p>
+        <form id="login-public-form" autocomplete="off">
+          <input id="npub" type="text" placeholder="npub1…" spellcheck="false">
+          <button type="submit" class="ghost">View</button>
+        </form>
+      </div>
+      <p id="login-error" class="error" hidden></p>
+    </section>
+
+    <section id="page" hidden></section>
+  </main>
+
+  <footer class="muted">
+    Every response from this hub is a BIP-340 signed envelope, checked in this browser before it is shown.
+    <span id="grafana-link"></span>
+  </footer>
+
+  <script src="hb.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

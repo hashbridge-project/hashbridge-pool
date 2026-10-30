@@ -1,0 +1,415 @@
+{
+  "snapshots": [
+    {
+      "dues": [
+        {
+          "fee": 1735354,
+          "fee_bps": 150,
+          "gross": 115690330,
+          "miner_bps": 100,
+          "net": 113954976,
+          "v_s": 312499999
+        },
+        {
+          "fee": 963441,
+          "fee_bps": 150,
+          "gross": 64229443,
+          "miner_bps": 0,
+          "net": 63266002,
+          "v_s": 312499999
+        },
+        {
+          "fee": 1988669,
+          "fee_bps": 150,
+          "gross": 132577948,
+          "miner_bps": 250,
+          "net": 130589279,
+          "v_s": 312499999
+        },
+        {
+          "fee": 0,
+          "fee_bps": 150,
+          "gross": 0,
+          "miner_bps": 100,
+          "net": 0,
+          "v_s": 312499999
+        }
+      ],
+      "header": {
+        "d_at_snapshot": "14904652753625294337",
+        "donation_bps_committed": 144,
+        "hub_npub": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+        "leaf_count": 4,
+        "path": "federation",
+        "scale_gen": 0,
+        "snapshot_seq": 1,
+        "taken_at_ms": 1761600006500,
+        "total_stored": "1476",
+        "tree_root": "7bebe65b753ab47062b4d24857625704b53a7c4547dae08b8d9d7cb01926f138"
+      },
+      "header_hex": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e100001000000000001266210b6f6d7ce0000000000000000c4050000000000000000000000000000040000007bebe65b753ab47062b4d24857625704b53a7c4547dae08b8d9d7cb01926f138900064e98a279a010000",
+      "hub_ledger_root": "f180a595c6168d5917cf36a0a92e8ee234943144a75e9c27d1be7d149ee75e50",
+      "leaves": [
+        {
+          "fields": {
+            "miner_npub": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b",
+            "payout_script": "",
+            "stored_score": "544"
+          },
+          "hash": "25201377745b011ef8c023de8597876de995880a298454fde558efa45e1afd43",
+          "hex": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b0020020000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+            "payout_script": "00146e340b9cffb37a989ca544e6bb780a2c78901d3f",
+            "stored_score": "299"
+          },
+          "hash": "e1596b001a03c29277469829bc54e95baa5e4aaeed1bcd2044b931253794dc1f",
+          "hex": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab1600146e340b9cffb37a989ca544e6bb780a2c78901d3f2b010000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+            "payout_script": "0014dbc1b4c900ffe48d575b5da5c638040125f65db0",
+            "stored_score": "633"
+          },
+          "hash": "317d9c2928f744fff4d342dbb159eac8013020d128b720117b8e7962f6946931",
+          "hex": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7160014dbc1b4c900ffe48d575b5da5c638040125f65db079020000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+            "payout_script": "00144bf5122f344554c53bde2ebb8cd2b7e3d1600ad6",
+            "stored_score": "0"
+          },
+          "hash": "465e8e3737a9da4e95d7b84081a5c19ed3e5ddd3f667c8ed4ab62d3dc4921471",
+          "hex": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a331600144bf5122f344554c53bde2ebb8cd2b7e3d1600ad600000000000000000000000000000000"
+        }
+      ],
+      "miner_bps": [
+        100,
+        0,
+        250,
+        100
+      ],
+      "proofs": [
+        [
+          {
+            "h": "e1596b001a03c29277469829bc54e95baa5e4aaeed1bcd2044b931253794dc1f",
+            "side": "R"
+          },
+          {
+            "h": "fb565eb3220591ac840e5b16a12479d9c8113844380647b62af13331cfee62f4",
+            "side": "R"
+          }
+        ],
+        [
+          {
+            "h": "25201377745b011ef8c023de8597876de995880a298454fde558efa45e1afd43",
+            "side": "L"
+          },
+          {
+            "h": "fb565eb3220591ac840e5b16a12479d9c8113844380647b62af13331cfee62f4",
+            "side": "R"
+          }
+        ],
+        [
+          {
+            "h": "465e8e3737a9da4e95d7b84081a5c19ed3e5ddd3f667c8ed4ab62d3dc4921471",
+            "side": "R"
+          },
+          {
+            "h": "69f41b0c2a19adb377d6d24a4f05561bdcbd27efa8ba72f181313889d49dfa21",
+            "side": "L"
+          }
+        ],
+        [
+          {
+            "h": "317d9c2928f744fff4d342dbb159eac8013020d128b720117b8e7962f6946931",
+            "side": "L"
+          },
+          {
+            "h": "69f41b0c2a19adb377d6d24a4f05561bdcbd27efa8ba72f181313889d49dfa21",
+            "side": "L"
+          }
+        ]
+      ],
+      "tree_root": "7bebe65b753ab47062b4d24857625704b53a7c4547dae08b8d9d7cb01926f138"
+    },
+    {
+      "dues": [
+        {
+          "fee": 1634323,
+          "fee_bps": 150,
+          "gross": 108954880,
+          "miner_bps": 100,
+          "net": 107320557,
+          "v_s": 312499999
+        },
+        {
+          "fee": 555835,
+          "fee_bps": 150,
+          "gross": 37055702,
+          "miner_bps": 0,
+          "net": 36499867,
+          "v_s": 312499999
+        },
+        {
+          "fee": 1145299,
+          "fee_bps": 150,
+          "gross": 76353273,
+          "miner_bps": 250,
+          "net": 75207974,
+          "v_s": 312499999
+        },
+        {
+          "fee": 1351847,
+          "fee_bps": 150,
+          "gross": 90123172,
+          "miner_bps": 100,
+          "net": 88771325,
+          "v_s": 312499999
+        }
+      ],
+      "header": {
+        "d_at_snapshot": "12042703732349068028",
+        "donation_bps_committed": 125,
+        "hub_npub": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+        "leaf_count": 4,
+        "path": "federation",
+        "scale_gen": 0,
+        "snapshot_seq": 2,
+        "taken_at_ms": 1761600013500,
+        "total_stored": "2562",
+        "tree_root": "142e58f9a5a62edfb328234df5ad026f90648d8e5316db5f980d01fe8919da21"
+      },
+      "header_hex": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e1000020000000000fce2ef553d4720a70000000000000000020a000000000000000000000000000004000000142e58f9a5a62edfb328234df5ad026f90648d8e5316db5f980d01fe8919da217d00bc048b279a010000",
+      "hub_ledger_root": "c92cc338f80d69f84b4132ce101669764230f8811bb7b96db2cd9caf2caab9b2",
+      "leaves": [
+        {
+          "fields": {
+            "miner_npub": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b",
+            "payout_script": "",
+            "stored_score": "891"
+          },
+          "hash": "f206fec27337a7b812ba58debcaa0e500407b6da335c34d20e4177c55651b25d",
+          "hex": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b007b030000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+            "payout_script": "00146e340b9cffb37a989ca544e6bb780a2c78901d3f",
+            "stored_score": "300"
+          },
+          "hash": "140279fa70f831b73d217e8be9ae8503dd7809eb1988bcd2c26a8d775ac15e86",
+          "hex": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab1600146e340b9cffb37a989ca544e6bb780a2c78901d3f2c010000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+            "payout_script": "0014dbc1b4c900ffe48d575b5da5c638040125f65db0",
+            "stored_score": "634"
+          },
+          "hash": "b5864ab57c053e333ea6376a87d0f27f2fca412593b55a184e84ea683b16d889",
+          "hex": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7160014dbc1b4c900ffe48d575b5da5c638040125f65db07a020000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+            "payout_script": "00144bf5122f344554c53bde2ebb8cd2b7e3d1600ad6",
+            "stored_score": "737"
+          },
+          "hash": "e327bbf23bb1e4618737797b310fada54a4ca78bcc083c615d799a0b7443bdda",
+          "hex": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a331600144bf5122f344554c53bde2ebb8cd2b7e3d1600ad6e1020000000000000000000000000000"
+        }
+      ],
+      "miner_bps": [
+        100,
+        0,
+        250,
+        100
+      ],
+      "proofs": [
+        [
+          {
+            "h": "140279fa70f831b73d217e8be9ae8503dd7809eb1988bcd2c26a8d775ac15e86",
+            "side": "R"
+          },
+          {
+            "h": "b63ce4a5699981b6d73980d82fa6b09086d00c6a7c9f0489d2219ad47c015e3d",
+            "side": "R"
+          }
+        ],
+        [
+          {
+            "h": "f206fec27337a7b812ba58debcaa0e500407b6da335c34d20e4177c55651b25d",
+            "side": "L"
+          },
+          {
+            "h": "b63ce4a5699981b6d73980d82fa6b09086d00c6a7c9f0489d2219ad47c015e3d",
+            "side": "R"
+          }
+        ],
+        [
+          {
+            "h": "e327bbf23bb1e4618737797b310fada54a4ca78bcc083c615d799a0b7443bdda",
+            "side": "R"
+          },
+          {
+            "h": "ff05973972a20ec03e4e87afc45ad81c62fa43264ffece149aacb56d9d9b9be0",
+            "side": "L"
+          }
+        ],
+        [
+          {
+            "h": "b5864ab57c053e333ea6376a87d0f27f2fca412593b55a184e84ea683b16d889",
+            "side": "L"
+          },
+          {
+            "h": "ff05973972a20ec03e4e87afc45ad81c62fa43264ffece149aacb56d9d9b9be0",
+            "side": "L"
+          }
+        ]
+      ],
+      "tree_root": "142e58f9a5a62edfb328234df5ad026f90648d8e5316db5f980d01fe8919da21"
+    },
+    {
+      "dues": [
+        {
+          "fee": 974401,
+          "fee_bps": 150,
+          "gross": 64960102,
+          "miner_bps": 100,
+          "net": 63985701,
+          "v_s": 312499999
+        },
+        {
+          "fee": 1276648,
+          "fee_bps": 150,
+          "gross": 85109886,
+          "miner_bps": 0,
+          "net": 83833238,
+          "v_s": 312499999
+        },
+        {
+          "fee": 1116708,
+          "fee_bps": 150,
+          "gross": 74447243,
+          "miner_bps": 250,
+          "net": 73330535,
+          "v_s": 312499999
+        },
+        {
+          "fee": 1319593,
+          "fee_bps": 150,
+          "gross": 87972873,
+          "miner_bps": 100,
+          "net": 86653280,
+          "v_s": 312499999
+        }
+      ],
+      "header": {
+        "d_at_snapshot": "10031235072700754585",
+        "donation_bps_committed": 109,
+        "hub_npub": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+        "leaf_count": 4,
+        "path": "federation",
+        "scale_gen": 0,
+        "snapshot_seq": 3,
+        "taken_at_ms": 1761600019500,
+        "total_stored": "4295",
+        "tree_root": "155f1031e736cd68e00a56f1bb13320af85747bbe8c02e09191ae0e269f2c8e7"
+      },
+      "header_hex": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e100003000000000099aac49e261b368b0000000000000000c710000000000000000000000000000004000000155f1031e736cd68e00a56f1bb13320af85747bbe8c02e09191ae0e269f2c8e76d002c1c8b279a010000",
+      "hub_ledger_root": "b24896c3280fb9440436ab48da723add1e5b035ae8f486a1bad7f3be91462ce3",
+      "leaves": [
+        {
+          "fields": {
+            "miner_npub": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b",
+            "payout_script": "",
+            "stored_score": "892"
+          },
+          "hash": "988107abe8bd6c4cae4e6f5b67efcb5d37769a5ab8d8fb0b9edc2449394e0356",
+          "hex": "0f1237f05b31d38d764354f4a089a526c1d390d00e5bc179b201ce22de58744b007c030000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+            "payout_script": "00146e340b9cffb37a989ca544e6bb780a2c78901d3f",
+            "stored_score": "1157"
+          },
+          "hash": "96b0e71a1af6b706b3176a0d91ee11e63c879dc4bf0974466d8ccdc2cd818b25",
+          "hex": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab1600146e340b9cffb37a989ca544e6bb780a2c78901d3f85040000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+            "payout_script": "0014dbc1b4c900ffe48d575b5da5c638040125f65db0",
+            "stored_score": "1038"
+          },
+          "hash": "7bb5d0e4c12601a704f907e1cf8504a766e67d6e2f13d1ac424a2663e67f59e9",
+          "hex": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7160014dbc1b4c900ffe48d575b5da5c638040125f65db00e040000000000000000000000000000"
+        },
+        {
+          "fields": {
+            "miner_npub": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+            "payout_script": "00144bf5122f344554c53bde2ebb8cd2b7e3d1600ad6",
+            "stored_score": "1208"
+          },
+          "hash": "4eaf318b44586f643dbb20068df19dc318ced83e774117bb20ea756d5aaa707e",
+          "hex": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a331600144bf5122f344554c53bde2ebb8cd2b7e3d1600ad6b8040000000000000000000000000000"
+        }
+      ],
+      "miner_bps": [
+        100,
+        0,
+        250,
+        100
+      ],
+      "proofs": [
+        [
+          {
+            "h": "96b0e71a1af6b706b3176a0d91ee11e63c879dc4bf0974466d8ccdc2cd818b25",
+            "side": "R"
+          },
+          {
+            "h": "d6030dd3a4600b562e076e0924dbc3b4611764642faca2a0fd143abec97a29fe",
+            "side": "R"
+          }
+        ],
+        [
+          {
+            "h": "988107abe8bd6c4cae4e6f5b67efcb5d37769a5ab8d8fb0b9edc2449394e0356",
+            "side": "L"
+          },
+          {
+            "h": "d6030dd3a4600b562e076e0924dbc3b4611764642faca2a0fd143abec97a29fe",
+            "side": "R"
+          }
+        ],
+        [
+          {
+            "h": "4eaf318b44586f643dbb20068df19dc318ced83e774117bb20ea756d5aaa707e",
+            "side": "R"
+          },
+          {
+            "h": "fca5e0c8e1b19f68feb2f0b6d96d08d7cb0d200c522ad1c5b2171b4d401b0c77",
+            "side": "L"
+          }
+        ],
+        [
+          {
+            "h": "7bb5d0e4c12601a704f907e1cf8504a766e67d6e2f13d1ac424a2663e67f59e9",
+            "side": "L"
+          },
+          {
+            "h": "fca5e0c8e1b19f68feb2f0b6d96d08d7cb0d200c522ad1c5b2171b4d401b0c77",
+            "side": "L"
+          }
+        ]
+      ],
+      "tree_root": "155f1031e736cd68e00a56f1bb13320af85747bbe8c02e09191ae0e269f2c8e7"
+    }
+  ]
+}

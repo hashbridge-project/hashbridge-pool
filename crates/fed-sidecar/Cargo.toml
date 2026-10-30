@@ -1,0 +1,20 @@
+[package]
+name = "fed-sidecar"
+description = "Federation side: consensus payout rule, engine<->sidecar IPC, and a sharechain simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hubledger.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ciborium.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+tracing.workspace = true
+primitive-types.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

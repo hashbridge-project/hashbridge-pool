@@ -1,0 +1,662 @@
+//! The auditor (spec §6 "Audit rules", Phase plan 1.6). Only the receipts and the
+//! proofs come from the hub, and every hub response is a signed envelope checked
+//! against the hub's key. Committed roots come from the sharechain, payouts from
+//! the Bitcoin chain.
+//!
+//! 1. Share recorded: a later snapshot's leaf >= every earlier receipt's score.
+//! 2. Share counted: consecutive receipts differ by exactly `w / D`; signatures
+//!    verify; receipt count matches the miner's accepted-share count when known.
+//! 3. Snapshot is public: `TaggedHash(root, header)` equals the sharechain commitment.
+//! 4. Inclusion: the Merkle path from the leaf reaches the header's tree root.
+//! 5. Paid as committed: the leaf carries the miner's bound script and the chain
+//!    shows at least the due amount, net of fee and donation, paid to it.
+
+pub mod sources;
+
+use anyhow::{anyhow, Result};
+use fed_sidecar::federation::{BlockRecord, ShareBlock};
+use hubledger::canon::Envelope;
+use hubledger::due::miner_due;
+use hubledger::merkle::{self, ProofStep};
+use hubledger::nostr::{kinds, tag, Event};
+use hubledger::scoring::{apply_rescale, credit_for};
+use hubledger::target::share_weight;
+use hubledger::types::{LedgerLeaf, Receipt, Rescale, SnapshotHeader};
+use hubledger::util::now_ms;
+use hubledger::{Key32, SigningKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+
+pub use sources::{HttpSources, Payment, SourceError, Sources};
+
+#[derive(Debug, Clone)]
+pub struct AuditConfig {
+    pub miner_npub: Key32,
+    pub miner_key: Option<SigningKey>,
+    pub hub_npub: Key32,
+    /// The payout script the miner's binding names; enables rule 5.
+    pub expected_script: Option<Vec<u8>>,
+    /// The miner's donation rate; defaults to the hub's published rate.
+    pub donation_bps: Option<u16>,
+    /// Shares the miner saw accepted (from its own stratum log), for receipt parity.
+    pub accepted_shares: Option<u64>,
+    /// Blocks after maturity before an unpaid balance counts as a violation.
+    pub grace_blocks: u32,
+    pub credit_tolerance_ppm: u64,
+    pub chain: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pass,
+    Fail,
+    #[serde(rename = "n/a")]
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule: u8,
+    pub snapshot_seq: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub hub_npub: Key32,
+    pub miner_npub: Key32,
+    pub checked_ms: u64,
+    pub rules: BTreeMap<u8, Status>,
+    pub failures: Vec<Finding>,
+    pub receipts: usize,
+    pub snapshots_checked: usize,
+    pub blocks_checked: usize,
+    pub expected_sats: u64,
+    pub received_sats: u64,
+    pub evidence: Vec<Event>,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        self.failures.is_empty()
+    }
+    pub fn failed_rules(&self) -> Vec<u8> {
+        let mut r: Vec<u8> = self.failures.iter().map(|f| f.rule).collect();
+        r.sort();
+        r.dedup();
+        r
+    }
+}
+
+struct Ctx {
+    report: Report,
+    touched: BTreeMap<u8, bool>,
+}
+
+impl Ctx {
+    fn pass(&mut self, rule: u8) {
+        self.touched.entry(rule).or_insert(true);
+    }
+    fn fail(&mut self, rule: u8, seq: Option<u32>, detail: impl Into<String>) {
+        self.touched.insert(rule, false);
+        let detail = detail.into();
+        tracing::warn!(rule, ?seq, "{detail}");
+        if self
+            .report
+            .failures
+            .iter()
+            .filter(|f| f.rule == rule)
+            .count()
+            < 20
+        {
+            self.report.failures.push(Finding {
+                rule,
+                snapshot_seq: seq,
+                detail,
+            });
+        }
+    }
+}
+
+fn verified(env: Envelope, hub: &Key32) -> Result<Value> {
+    if &env.hub_npub != hub {
+        return Err(anyhow!(
+            "response signed by {}, expected hub {}",
+            env.hub_npub,
+            hub
+        ));
+    }
+    if !env.verify() {
+        return Err(anyhow!("response signature does not verify"));
+    }
+    Ok(env.body)
+}
+
+fn str_u64(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(|x| x.as_u64()).unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct SnapView {
+    header: SnapshotHeader,
+    header_hex: String,
+    leaf: Option<LedgerLeaf>,
+}
+
+/// Run all five rules once.
+pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
+    let mut cx = Ctx {
+        report: Report {
+            hub_npub: cfg.hub_npub,
+            miner_npub: cfg.miner_npub,
+            checked_ms: now_ms(),
+            rules: BTreeMap::new(),
+            failures: vec![],
+            receipts: 0,
+            snapshots_checked: 0,
+            blocks_checked: 0,
+            expected_sats: 0,
+            received_sats: 0,
+            evidence: vec![],
+        },
+        touched: BTreeMap::new(),
+    };
+    let hub = &cfg.hub_npub;
+    let npub_hex = cfg.miner_npub.hex();
+
+    let info = verified(src.hub_get("/hub", None)?, hub)?;
+    let fee_bps = str_u64(&info, "fee_bps") as u16;
+    let hub_donation = str_u64(&info, "donation_bps") as u16;
+    let my_bps = cfg.donation_bps.unwrap_or(hub_donation);
+    let maturity = str_u64(&info, "coinbase_maturity") as u32;
+    let tolerance_sats =
+        str_u64(&info["distribution"], "min_sats").max(str_u64(&info["distribution"], "dust_sats"));
+
+    // ---- receipts (rule 2) ----
+    let mut receipts: Vec<(u64, Receipt)> = Vec::new();
+    let mut since = 0u64;
+    loop {
+        let body = verified(
+            src.hub_get(
+                &format!("/receipts/{npub_hex}?since={since}&limit=1000"),
+                None,
+            )?,
+            hub,
+        )?;
+        let page = body["receipts"].as_array().cloned().unwrap_or_default();
+        for r in &page {
+            let seq = r["seq"].as_u64().unwrap_or(0);
+            let bytes = hex::decode(r["hex"].as_str().unwrap_or("")).unwrap_or_default();
+            match Receipt::from_bytes(&bytes) {
+                Ok(rc) if rc.verify() && &rc.hub_npub == hub && rc.miner_npub == cfg.miner_npub => {
+                    receipts.push((seq, rc))
+                }
+                Ok(_) => cx.fail(
+                    2,
+                    None,
+                    format!("receipt seq {seq} has a bad signature or wrong keys"),
+                ),
+                Err(e) => cx.fail(2, None, format!("receipt seq {seq} does not decode: {e}")),
+            }
+        }
+        match body["next"].as_u64() {
+            Some(n) if !page.is_empty() => since = n,
+            _ => break,
+        }
+    }
+    receipts.sort_by_key(|r| r.0);
+    cx.report.receipts = receipts.len();
+
+    let rescales_body = verified(src.hub_get("/rescales", None)?, hub)?;
+    let mut factors: HashMap<u16, u128> = HashMap::new(); // scale_gen_new -> factor
+    for r in rescales_body["rescales"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let bytes = hex::decode(r["hex"].as_str().unwrap_or("")).unwrap_or_default();
+        match Rescale::from_bytes(&bytes) {
+            Ok(rs) if rs.verify() && &rs.hub_npub == hub => {
+                factors.insert(rs.scale_gen_new, rs.factor_fp);
+            }
+            _ => cx.fail(2, None, "rescale event with a bad signature"),
+        }
+    }
+    let lift = |score: u128, from: u16, to: u16| -> Option<u128> {
+        let mut s = score;
+        for g in from + 1..=to {
+            s = apply_rescale(s, *factors.get(&g)?);
+        }
+        Some(s)
+    };
+
+    let mut prev: Option<&Receipt> = None;
+    for (seq, r) in &receipts {
+        let before = match prev {
+            None => 0,
+            Some(p) if p.scale_gen == r.scale_gen => p.stored_score_after,
+            Some(p) => match lift(p.stored_score_after, p.scale_gen, r.scale_gen) {
+                Some(v) => v,
+                None => {
+                    cx.fail(
+                        2,
+                        Some(r.snapshot_seq),
+                        format!(
+                            "receipt {seq}: no published rescale to scale_gen {}",
+                            r.scale_gen
+                        ),
+                    );
+                    prev = Some(r);
+                    continue;
+                }
+            },
+        };
+        if let Some(p) = prev {
+            if p.scale_gen == r.scale_gen && r.d_fp_after > p.d_fp_after {
+                cx.fail(
+                    2,
+                    Some(r.snapshot_seq),
+                    format!("receipt {seq}: D increased without a rescale"),
+                );
+            }
+        }
+        let expected = credit_for(share_weight(r.local_target), r.d_fp_after);
+        let tol = (expected / 1_000_000 * cfg.credit_tolerance_ppm as u128).max(1);
+        if r.stored_score_after < before {
+            cx.fail(
+                2,
+                Some(r.snapshot_seq),
+                format!(
+                    "receipt {seq}: stored score went down ({} -> {})",
+                    before, r.stored_score_after
+                ),
+            );
+            let pair: Vec<String> = prev
+                .iter()
+                .map(|p| hex::encode(p.to_bytes()))
+                .chain([hex::encode(r.to_bytes())])
+                .collect();
+            emit_evidence(
+                cfg,
+                &mut cx,
+                2,
+                r.snapshot_seq,
+                None,
+                json!({ "receipts": pair, "note": "stored score decreased" }),
+                src,
+            );
+        } else {
+            let actual = r.stored_score_after - before;
+            if actual.abs_diff(expected) > tol {
+                let what = if actual > expected {
+                    "more than one credit (a receipt is missing)"
+                } else {
+                    "less than w/D (under-credited)"
+                };
+                cx.fail(
+                    2,
+                    Some(r.snapshot_seq),
+                    format!("receipt {seq}: credit {actual} vs expected {expected}: {what}"),
+                );
+                let pair: Vec<String> = prev
+                    .iter()
+                    .map(|p| hex::encode(p.to_bytes()))
+                    .chain([hex::encode(r.to_bytes())])
+                    .collect();
+                emit_evidence(
+                    cfg,
+                    &mut cx,
+                    2,
+                    r.snapshot_seq,
+                    None,
+                    json!({ "receipts": pair, "expected_credit": expected.to_string(), "actual_credit": actual.to_string() }),
+                    src,
+                );
+            } else {
+                cx.pass(2);
+            }
+        }
+        prev = Some(r);
+    }
+    if let Some(n) = cfg.accepted_shares {
+        if (receipts.len() as u64) < n {
+            cx.fail(
+                2,
+                None,
+                format!(
+                    "receipt parity: {n} shares accepted, {} receipts issued",
+                    receipts.len()
+                ),
+            );
+            emit_evidence(
+                cfg,
+                &mut cx,
+                2,
+                0,
+                None,
+                json!({ "accepted_shares": n, "receipts_issued": receipts.len(), "note": "receipts withheld" }),
+                src,
+            );
+        } else {
+            cx.pass(2);
+        }
+    }
+
+    // ---- snapshots the sharechain says this hub committed (rules 1, 3, 4) ----
+    let hub_shares: Vec<ShareBlock> = src.fed_hub_shares(hub)?;
+    let mut committed: BTreeMap<u32, (Key32, Key32)> = BTreeMap::new(); // seq -> (root, share)
+    for s in &hub_shares {
+        committed
+            .entry(s.snapshot_seq)
+            .or_insert((s.hub_ledger_root, s.share_hash));
+    }
+    let mut snaps: HashMap<u32, SnapView> = HashMap::new();
+    for (&seq, &(root, share)) in &committed {
+        let view = match load_snapshot(src, hub, seq, &npub_hex) {
+            Ok(v) => v,
+            Err(e) => {
+                cx.fail(
+                    3,
+                    Some(seq),
+                    format!(
+                        "snapshot {seq} (committed by share {}) not served: {e}",
+                        share.short()
+                    ),
+                );
+                continue;
+            }
+        };
+        cx.report.snapshots_checked += 1;
+        if Key32(view.0.header.hub_ledger_root()) != root {
+            cx.fail(
+                3,
+                Some(seq),
+                format!(
+                    "snapshot {seq}: header hash does not match the root committed in share {}",
+                    share.short()
+                ),
+            );
+            emit_evidence(
+                cfg,
+                &mut cx,
+                3,
+                seq,
+                Some(share),
+                json!({ "header": view.0.header_hex, "committed_root": root }),
+                src,
+            );
+            continue;
+        }
+        cx.pass(3);
+        let preceding: Vec<&Receipt> = receipts
+            .iter()
+            .map(|r| &r.1)
+            .filter(|r| r.snapshot_seq < seq)
+            .collect();
+        match &view.0.leaf {
+            None => {
+                if preceding
+                    .iter()
+                    .any(|r| r.scale_gen <= view.0.header.scale_gen)
+                {
+                    cx.fail(1, Some(seq), format!("snapshot {seq} has no leaf for this miner although {} receipts precede it", preceding.len()));
+                    let rs: Vec<String> = preceding
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .map(|r| hex::encode(r.to_bytes()))
+                        .collect();
+                    emit_evidence(
+                        cfg,
+                        &mut cx,
+                        1,
+                        seq,
+                        Some(share),
+                        json!({ "receipts": rs, "header": view.0.header_hex }),
+                        src,
+                    );
+                } else {
+                    cx.pass(1);
+                }
+            }
+            Some(leaf) => {
+                if !view.1 {
+                    cx.fail(
+                        4,
+                        Some(seq),
+                        format!("snapshot {seq}: Merkle path does not reach the tree root"),
+                    );
+                    emit_evidence(
+                        cfg,
+                        &mut cx,
+                        4,
+                        seq,
+                        Some(share),
+                        json!({ "header": view.0.header_hex, "leaf": hex::encode(leaf.to_bytes()) }),
+                        src,
+                    );
+                } else {
+                    cx.pass(4);
+                }
+                let mut max_receipt = (0u128, None::<&Receipt>);
+                for r in &preceding {
+                    if r.scale_gen > view.0.header.scale_gen {
+                        continue;
+                    }
+                    if let Some(v) =
+                        lift(r.stored_score_after, r.scale_gen, view.0.header.scale_gen)
+                    {
+                        if v > max_receipt.0 {
+                            max_receipt = (v, Some(r));
+                        }
+                    }
+                }
+                if leaf.stored_score < max_receipt.0 {
+                    cx.fail(
+                        1,
+                        Some(seq),
+                        format!(
+                            "snapshot {seq}: leaf score {} below receipted score {}",
+                            leaf.stored_score, max_receipt.0
+                        ),
+                    );
+                    let r = max_receipt.1.map(|r| hex::encode(r.to_bytes()));
+                    emit_evidence(
+                        cfg,
+                        &mut cx,
+                        1,
+                        seq,
+                        Some(share),
+                        json!({ "receipts": [r], "header": view.0.header_hex, "leaf": hex::encode(leaf.to_bytes()) }),
+                        src,
+                    );
+                } else {
+                    cx.pass(1);
+                }
+                if let Some(exp) = &cfg.expected_script {
+                    if &leaf.payout_script != exp {
+                        cx.fail(
+                            5,
+                            Some(seq),
+                            format!(
+                                "snapshot {seq}: leaf pays script {} instead of the bound {}",
+                                hex::encode(&leaf.payout_script),
+                                hex::encode(exp)
+                            ),
+                        );
+                        emit_evidence(
+                            cfg,
+                            &mut cx,
+                            5,
+                            seq,
+                            Some(share),
+                            json!({ "header": view.0.header_hex, "leaf": hex::encode(leaf.to_bytes()), "bound_script": hex::encode(exp) }),
+                            src,
+                        );
+                    }
+                }
+            }
+        }
+        snaps.insert(seq, view.0);
+    }
+
+    // ---- rule 5: paid as committed ----
+    if let Some(script) = &cfg.expected_script {
+        let tip = src.chain_tip()?;
+        let blocks: Vec<BlockRecord> = src.fed_blocks()?;
+        let mut expected = 0u64;
+        let mut first_block: Option<Key32> = None;
+        for b in blocks
+            .iter()
+            .filter(|b| b.matured && b.height + maturity + cfg.grace_blocks <= tip)
+        {
+            let Some(hp) = b.hubs.iter().find(|h| &h.hub_npub == hub) else {
+                continue;
+            };
+            cx.report.blocks_checked += 1;
+            first_block.get_or_insert(b.block_hash);
+            for ps in &hp.shares {
+                let view = match snaps.get(&ps.snapshot_seq) {
+                    Some(v) => Some(v.clone()),
+                    None => load_snapshot(src, hub, ps.snapshot_seq, &npub_hex)
+                        .ok()
+                        .map(|v| v.0),
+                };
+                let Some(view) = view else {
+                    cx.fail(
+                        5,
+                        Some(ps.snapshot_seq),
+                        format!("paying snapshot {} not served", ps.snapshot_seq),
+                    );
+                    continue;
+                };
+                if let Some(leaf) = &view.leaf {
+                    expected += miner_due(
+                        ps.sats,
+                        leaf.stored_score,
+                        view.header.total_stored,
+                        my_bps,
+                        view.header.donation_bps_committed,
+                        fee_bps,
+                    )
+                    .net;
+                }
+            }
+        }
+        let received: u64 = src.chain_payments(script)?.iter().map(|p| p.sats).sum();
+        cx.report.expected_sats = expected;
+        cx.report.received_sats = received;
+        if cx.report.blocks_checked > 0 {
+            if received + tolerance_sats < expected {
+                cx.fail(5, None, format!("underpaid: due {expected} sats net of fee and donation, received {received}"));
+                emit_evidence(
+                    cfg,
+                    &mut cx,
+                    5,
+                    0,
+                    None,
+                    json!({ "expected_sats": expected, "received_sats": received, "block": first_block, "note": "payout below committed due after maturity + grace" }),
+                    src,
+                );
+            } else {
+                cx.pass(5);
+            }
+        }
+    }
+
+    for rule in 1..=5u8 {
+        let st = match cx.touched.get(&rule) {
+            Some(true) => Status::Pass,
+            Some(false) => Status::Fail,
+            None => Status::NotApplicable,
+        };
+        cx.report.rules.insert(rule, st);
+    }
+    Ok(cx.report)
+}
+
+/// Fetch header + proof; returns the view and whether the Merkle path verified.
+fn load_snapshot(
+    src: &dyn Sources,
+    hub: &Key32,
+    seq: u32,
+    npub_hex: &str,
+) -> Result<(SnapView, bool)> {
+    let lb = verified(src.hub_get(&format!("/ledger/{seq}"), None)?, hub)?;
+    let header_hex = lb["header_hex"].as_str().unwrap_or("").to_string();
+    let header = SnapshotHeader::from_bytes(&hex::decode(&header_hex)?)?;
+    if header.snapshot_seq != seq || &header.hub_npub != hub {
+        return Err(anyhow!("header is for another snapshot or hub"));
+    }
+    match src.hub_get(&format!("/proof/{seq}/{npub_hex}"), None) {
+        Ok(env) => {
+            let pb = verified(env, hub)?;
+            let leaf =
+                LedgerLeaf::from_bytes(&hex::decode(pb["leaf_hex"].as_str().unwrap_or(""))?)?;
+            let path: Vec<ProofStep> = serde_json::from_value(pb["path"].clone())?;
+            let proof_header = pb["header_hex"].as_str().unwrap_or("");
+            let ok = proof_header == header_hex
+                && merkle::verify(&leaf.hash(), &path, &header.tree_root.0);
+            Ok((
+                SnapView {
+                    header,
+                    header_hex,
+                    leaf: Some(leaf),
+                },
+                ok,
+            ))
+        }
+        Err(SourceError::NotFound(_)) => Ok((
+            SnapView {
+                header,
+                header_hex,
+                leaf: None,
+            },
+            true,
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn emit_evidence(
+    cfg: &AuditConfig,
+    cx: &mut Ctx,
+    rule: u8,
+    seq: u32,
+    share: Option<Key32>,
+    content: Value,
+    src: &dyn Sources,
+) {
+    let Some(key) = &cfg.miner_key else { return };
+    if cx
+        .report
+        .evidence
+        .iter()
+        .any(|e| e.tag("rule") == Some(&rule.to_string()))
+    {
+        return; // one event per rule per run
+    }
+    let mut tags = vec![
+        tag("p", cfg.hub_npub.hex()),
+        tag("rule", rule.to_string()),
+        tag("path", "federation"),
+        tag("seq", seq.to_string()),
+        tag("chain", cfg.chain.clone()),
+    ];
+    if let Some(s) = share {
+        tags.push(tag("share", s.hex()));
+    }
+    let ev = Event::new_signed(
+        key,
+        kinds::EVIDENCE,
+        tags,
+        content.to_string(),
+        now_ms() / 1000,
+    );
+    if let Err(e) = src.publish_evidence(&ev) {
+        tracing::warn!("publishing evidence: {e}");
+    }
+    cx.report.evidence.push(ev);
+}

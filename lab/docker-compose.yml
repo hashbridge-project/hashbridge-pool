@@ -1,0 +1,32 @@
+# HashBridge miner lab: a private signet node and a standalone hub.
+# Bring up with lab/up.sh (it generates keys, the wallet and hub.toml first).
+name: hashbridge-lab
+services:
+  bitcoind:
+    image: hashbridge-bitcoind:28.1
+    build: { context: ../docker, dockerfile: bitcoind.Dockerfile }
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}"]
+    volumes:
+      - ./bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
+      - bitcoin:/home/bitcoin/.bitcoin
+    restart: unless-stopped
+
+  hub:
+    image: hashbridge:0.1
+    build: { context: .., dockerfile: docker/Dockerfile }
+    command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
+    depends_on: [bitcoind]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "3333:3333"   # Stratum for ASICs (Bitaxe, S19, S21): starts at difficulty 1024
+      - "3334:3334"   # Stratum for CPU miners: starts at difficulty 1/4096
+      - "8080:8080"   # Hub API, miner web UI at /ui/, Prometheus at /metrics
+    volumes:
+      - ./config:/etc/hashbridge:ro
+      - hub:/data/hub
+    restart: unless-stopped
+
+volumes:
+  bitcoin:
+  hub:

@@ -1,0 +1,691 @@
+// HashBridge miner web UI (Phase plan 1.13, spec §8 "Dashboard").
+// Reads the hub API, verifies every signed envelope with hb.js before use, and
+// signs NIP-98 requests for /miner/{npub} with a NIP-07 extension or an
+// in-memory nsec.
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) =>
+    String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+  // ---- session (nothing secret is ever written to storage) ----
+
+  let hub = null; // GET /hub body, from a verified envelope
+  let session = null; // { npub, pk, signer: 'nip07'|'nsec'|'public', sk? }
+  const verified = { ok: 0, bad: 0 };
+
+  const store = {
+    get(k, d) {
+      try {
+        const v = localStorage.getItem('hb.' + k);
+        return v === null ? d : v;
+      } catch (e) {
+        return d;
+      }
+    },
+    set(k, v) {
+      try {
+        localStorage.setItem('hb.' + k, v);
+      } catch (e) {
+        /* storage blocked: settings just don't persist */
+      }
+    },
+  };
+
+  // ---- API ----
+
+  class ApiError extends Error {
+    constructor(status, code, message) {
+      super(message);
+      this.status = status;
+      this.code = code;
+    }
+  }
+
+  async function nip98(url) {
+    const tmpl = HB.nip98Template(url, 'GET', Math.floor(Date.now() / 1000));
+    let ev;
+    if (session.signer === 'nip07') {
+      ev = await window.nostr.signEvent(tmpl);
+      if (!ev || ev.pubkey !== session.pk) throw new Error('the extension signed with a different key');
+    } else {
+      ev = HB.signEvent(session.sk, tmpl);
+    }
+    if (!HB.verifyEvent(ev)) throw new Error('the NIP-98 event does not verify');
+    return HB.nip98Header(ev);
+  }
+
+  /** GET a signed endpoint; throws unless the envelope verifies against the pinned hub key. */
+  async function api(path, { auth = false } = {}) {
+    const headers = {};
+    if (auth) headers.Authorization = await nip98(location.origin + path);
+    const res = await fetch(path, { headers, cache: 'no-store' });
+    const text = await res.text();
+    if (!res.ok) {
+      let code = 'http_' + res.status;
+      let msg = text;
+      try {
+        const e = JSON.parse(text).error;
+        code = e.code;
+        msg = e.message;
+      } catch (e) {
+        /* not a JSON error body */
+      }
+      throw new ApiError(res.status, code, msg);
+    }
+    const v = HB.verifyEnvelope(text);
+    const expect = hub ? hub.pubkey : v.envelope && v.envelope.hub_npub;
+    if (!v.ok || v.envelope.hub_npub !== expect) {
+      verified.bad++;
+      badge();
+      throw new Error(`${path}: ${v.ok ? 'signed by a different key than this hub' : v.reason}`);
+    }
+    verified.ok++;
+    badge();
+    return { body: v.body, signedAt: v.envelope.signed_at_ms };
+  }
+
+  function badge() {
+    const b = $('verify-badge');
+    if (verified.bad) {
+      b.className = 'badge bad';
+      b.textContent = `${verified.bad} envelope${verified.bad > 1 ? 's' : ''} failed verification`;
+    } else {
+      b.className = 'badge ok';
+      b.textContent = `✓ ${verified.ok} signed response${verified.ok === 1 ? '' : 's'} verified`;
+    }
+  }
+
+  function banner(msg, kind) {
+    const b = $('banner');
+    b.hidden = !msg;
+    b.className = 'banner' + (kind ? ' ' + kind : '');
+    b.textContent = msg || '';
+  }
+
+  // ---- hub ----
+
+  async function loadHub() {
+    const { body } = await api('/hub');
+    if (body.pubkey !== HB.hex(HB.parsePubkey(body.npub))) throw new Error('/hub npub and pubkey disagree');
+    // Trust on first use: warn if this origin's hub key changes.
+    const pinKey = 'pin.' + location.origin;
+    const pinned = store.get(pinKey, null);
+    if (pinned && pinned !== body.pubkey) {
+      banner(
+        `This hub's signing key changed since your last visit (was ${pinned.slice(0, 12)}…, now ${body.pubkey.slice(0, 12)}…). ` +
+          'Check the operator announced a key rotation (kind 1382) before trusting these pages.',
+      );
+    } else if (!pinned) {
+      store.set(pinKey, body.pubkey);
+    }
+    hub = body;
+    const s = $('hub-strip');
+    s.hidden = false;
+    s.innerHTML = [
+      ['hub', `<span class="mono" title="${esc(hub.npub)}">${esc(short(hub.npub, 14))}</span>`],
+      ['chain', esc(hub.chain)],
+      ['mode', esc(hub.mode)],
+      ['payout mode', esc(hub.payout_mode)],
+      ['fee', bps(hub.fee_bps)],
+      ['donation default', bps(hub.donation_bps)],
+      ['distribution', `${Number(hub.distribution.interval_days) > 0 ? `every ${esc(hub.distribution.interval_days)} d or ` : ''}≥ ${sats(hub.distribution.min_sats)}`],
+      ['template', `${esc(hub.template_policy.node)} (${esc(hub.template_source)})`],
+      ['version', esc(hub.software_version)],
+    ]
+      .map(([k, v]) => `<span>${k} <b>${v}</b></span>`)
+      .join('');
+  }
+
+  // ---- formatting ----
+
+  const short = (s, n = 10) => (s && s.length > n + 4 ? s.slice(0, n) + '…' + s.slice(-4) : s || '');
+  const bps = (b) => `${(Number(b) / 100).toFixed(2)}%`;
+  const num = (n) => Number(n).toLocaleString();
+  const sats = (n) => `${Number(n).toLocaleString()} sat`;
+  const diff = (d) => (Number(d) >= 1000 ? num(Math.round(d)) : Number(d).toPrecision(3));
+  // A binding without its own rate uses the hub default (spec §7).
+  const donation = (b) => (b && b.donation_bps != null ? bps(b.donation_bps) : `${bps(hub.donation_bps)} (hub default)`);
+
+  function hashrate(h) {
+    const u = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s', 'ZH/s'];
+    let i = 0;
+    h = Number(h);
+    while (h >= 1000 && i < u.length - 1) {
+      h /= 1000;
+      i++;
+    }
+    return `${h.toFixed(h < 10 ? 2 : 1)} ${u[i]}`;
+  }
+
+  function duration(secs) {
+    if (!isFinite(secs)) return '∞';
+    const units = [
+      ['year', 365.25 * 86400],
+      ['day', 86400],
+      ['h', 3600],
+      ['min', 60],
+      ['s', 1],
+    ];
+    for (const [name, s] of units) {
+      if (secs >= s || name === 's') {
+        const v = secs / s;
+        const t = v >= 10 ? Math.round(v).toLocaleString() : v.toFixed(1);
+        return name === 'year' || name === 'day' ? `${t} ${name}${t === '1.0' ? '' : 's'}` : `${t} ${name}`;
+      }
+    }
+  }
+
+  function ago(ms) {
+    if (!ms) return 'never';
+    const s = (Date.now() - ms) / 1000;
+    return s < 1 ? 'just now' : `${duration(s)} ago`;
+  }
+
+  const time = (ms) => (ms ? new Date(ms).toLocaleString() : '—');
+  const pill = (state, text) => `<span class="pill ${state}">${esc(text || state)}</span>`;
+  const stat = (k, v, s) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
+  const table = (head, rows, empty) =>
+    rows.length
+      ? `<div class="table-wrap"><table><thead><tr>${head.map((h) => (h.startsWith('#') ? `<th class="num">${h.slice(1)}</th>` : `<th>${h}</th>`)).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+      : `<p class="muted">${empty}</p>`;
+
+  // ---- login ----
+
+  function showLogin(err) {
+    session = null;
+    $('nav').hidden = true;
+    $('logout').hidden = true;
+    $('refresh').hidden = true;
+    $('who').textContent = '';
+    $('page').hidden = true;
+    $('login').hidden = false;
+    const e = $('login-error');
+    e.hidden = !err;
+    e.textContent = err || '';
+  }
+
+  async function login(s) {
+    session = s;
+    try {
+      await loadMiner(true);
+    } catch (e) {
+      const msg =
+        e.status === 401
+          ? s.signer === 'public'
+            ? 'This miner page is not public. Sign in with the miner key.'
+            : `The hub rejected the signed request: ${e.message}`
+          : e.message;
+      showLogin(msg);
+      return;
+    }
+    $('login').hidden = true;
+    $('nav').hidden = false;
+    $('logout').hidden = false;
+    $('refresh').hidden = false;
+    $('who').textContent = short(session.npub, 12) + (session.signer === 'public' ? ' (public view)' : '');
+    $('who').title = session.npub;
+    if (!/^#\/(workers|earnings|audit|payouts)/.test(location.hash)) location.hash = '#/workers';
+    else route();
+  }
+
+  function setupLogin() {
+    const status = $('nip07-status');
+    const btn = $('login-nip07');
+    const detect = () => {
+      if (window.nostr && typeof window.nostr.signEvent === 'function') {
+        status.textContent = 'Extension found. It will ask you to sign one kind-27235 event per page load.';
+        btn.disabled = false;
+        return true;
+      }
+      return false;
+    };
+    // Extensions inject window.nostr shortly after load.
+    if (!detect()) {
+      setTimeout(() => {
+        if (!detect()) status.textContent = 'No NIP-07 extension found (nos2x, Alby, …). Use the nsec option below instead.';
+      }, 800);
+    }
+    btn.onclick = async () => {
+      try {
+        const pk = await window.nostr.getPublicKey();
+        HB.parsePubkey(pk);
+        await login({ npub: HB.npubEncode(HB.unhex(pk)), pk, signer: 'nip07' });
+      } catch (e) {
+        showLogin(e.message || String(e));
+      }
+    };
+    $('login-nsec-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const input = $('nsec');
+      let sk;
+      try {
+        sk = HB.parseSecret(input.value);
+      } catch (e) {
+        showLogin('That is not a valid nsec or hex secret key.');
+        return;
+      } finally {
+        input.value = '';
+      }
+      const pk = HB.hex(HB.pubFromSecret(sk));
+      await login({ npub: HB.npubEncode(HB.unhex(pk)), pk, signer: 'nsec', sk });
+    };
+    $('login-public-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const pk = HB.hex(HB.parsePubkey($('npub').value));
+        await login({ npub: HB.npubEncode(HB.unhex(pk)), pk, signer: 'public' });
+      } catch (e) {
+        showLogin(e.message);
+      }
+    };
+    $('logout').onclick = () => {
+      if (session && session.sk) session.sk.fill(0);
+      cache.miner = null;
+      showLogin();
+    };
+    $('refresh').onclick = () => {
+      cache.miner = null;
+      route();
+    };
+  }
+
+  // ---- data ----
+
+  const cache = { miner: null, at: 0 };
+
+  async function loadMiner(force) {
+    if (!force && cache.miner && Date.now() - cache.at < 15000) return cache.miner;
+    const { body } = await api(`/miner/${session.npub}`, { auth: session.signer !== 'public' });
+    if (HB.hex(HB.parsePubkey(body.npub)) !== session.pk) throw new Error('/miner returned a different npub');
+    cache.miner = body;
+    cache.at = Date.now();
+    return body;
+  }
+
+  // ---- pages ----
+
+  function pageWorkers(m) {
+    const ws = m.workers.slice().sort((a, b) => a.name.localeCompare(b.name));
+    const online = ws.filter((w) => w.online).length;
+    const sum = (k) => ws.reduce((n, w) => n + Number(w[k] || 0), 0);
+    const best = ws.reduce((n, w) => Math.max(n, Number(w.best_share_diff || 0)), 0);
+    const rows = ws.map(
+      (w) => `<tr>
+        <td><span class="dot ${w.online ? 'on' : 'off'}"></span><span class="mono">${esc(m.alias || short(m.npub, 10))}.${esc(w.name || '(default)')}</span></td>
+        <td>${w.online ? '<span class="ok">online</span>' : '<span class="bad">offline</span>'}</td>
+        <td>${esc(w.path)}</td>
+        <td title="${esc(time(w.last_share_ms))}">${esc(ago(w.last_share_ms))}</td>
+        <td class="num">${hashrate(w.hashrate_5m)}</td>
+        <td class="num">${hashrate(w.hashrate_1h)}</td>
+        <td class="num">${hashrate(w.hashrate_24h)}</td>
+        <td class="num">${num(w.accepted)}</td>
+        <td class="num">${num(w.stale)}</td>
+        <td class="num">${num(w.rejected)}</td>
+        <td class="num">${diff(w.best_share_diff)}</td>
+      </tr>`,
+    );
+    return `
+      ${m.warning ? `<div class="card warn"><b>⚠ ${esc(m.warning)}</b> Bind one with <code>hb-miner init</code>.</div>` : ''}
+      <div class="stats">
+        ${stat('Workers online', `${online} / ${ws.length}`, 'share within 2× expected interval, ≤ 10 min')}
+        ${stat('Hashrate, 1 h', hashrate(sum('hashrate_1h')), 'estimate from accepted share difficulty')}
+        ${stat('Hashrate, 24 h', hashrate(sum('hashrate_24h')), 'estimate')}
+        ${stat('Accepted', num(sum('accepted')), `${num(sum('stale'))} stale · ${num(sum('rejected'))} rejected`)}
+        ${stat('Best share', diff(best), 'difficulty')}
+      </div>
+      <div class="card">
+        <h2>Workers</h2>
+        ${table(['Worker', 'Status', 'Path', 'Last share', '#5 m', '#1 h', '#24 h', '#Accepted', '#Stale', '#Rejected', '#Best share'], rows, 'No workers have submitted shares yet. Point a miner at the stratum URL as <code>' + esc(m.npub) + '.worker</code>.')}
+        <p class="note">Hashrates are estimates from accepted share difficulty over each window, the standard pool method (spec §8).</p>
+      </div>`;
+  }
+
+  const UNITS = { 'TH/s': 1e12, 'PH/s': 1e15, 'EH/s': 1e18 };
+
+  function readHashInput(id, def, unit) {
+    const v = Number(store.get(id, def));
+    return { v: v > 0 ? v : Number(def), unit: store.get(id + '.unit', unit) };
+  }
+
+  function nextPayout(m) {
+    const fed = readHashInput('hfed', '100', 'PH/s');
+    const net = readHashInput('hnet', '900', 'EH/s');
+    const Hfed = fed.v * UNITS[fed.unit];
+    const Hnet = net.v * UNITS[net.unit];
+    const blocksPerDay = (144 * Hfed) / Hnet; // spec §2, constraint 2
+    const tBlock = (600 * Hnet) / Hfed;
+    const tMature = Number(hub.coinbase_maturity) * 600;
+    const interval = Number(hub.distribution.interval_days) * 86400;
+    const mine = m.workers.reduce((n, w) => n + Number(w.hashrate_1h || 0), 0);
+    const tShare = mine > 0 ? (10 * Hfed) / mine : Infinity; // spec §2, constraint 1
+    const pAtLeastOne = (days) => 1 - Math.exp(-blocksPerDay * days);
+    const led = m.ledgers.federation;
+    const hasScore = BigInt(led.stored_score) > 0n;
+    const pending = Number(m.balance.pending_sats);
+    const opt = (sel) => Object.keys(UNITS).map((u) => `<option${u === sel ? ' selected' : ''}>${u}</option>`).join('');
+    return `
+      <div class="card">
+        <h2>Expected time to next payout</h2>
+        <div class="inputs">
+          <label>Federation hashrate<span><input id="hfed" type="number" min="0" step="any" value="${esc(fed.v)}"> <select id="hfed.unit">${opt(fed.unit)}</select></span></label>
+          <label>Network hashrate<span><input id="hnet" type="number" min="0" step="any" value="${esc(net.v)}"> <select id="hnet.unit">${opt(net.unit)}</select></span></label>
+        </div>
+        <div class="formula">
+          <span class="big">${hasScore ? '≈ ' + duration(tBlock + tMature) : '—'}</span>
+          <span>${
+            hasScore
+              ? `expected wait for the next federation block (${duration(tBlock)}) plus coinbase maturity (${esc(hub.coinbase_maturity)} blocks ≈ ${duration(tMature)}); ${interval > 0 ? `the hub then sends the batch within ${duration(interval)}, or sooner once your balance reaches ${sats(hub.distribution.min_sats)}` : `the hub then pays in its next batch once your balance reaches ${sats(hub.distribution.min_sats)}`}.`
+              : 'You have no score in the current window, so the next block pays you nothing. Submit shares to earn a slice.'
+          }</span>
+        </div>
+        <h3>Block-finding variance</h3>
+        <div class="table-wrap"><table>
+          <tr><td>Expected federation blocks per day</td><td class="num">${blocksPerDay.toPrecision(3)}</td><td class="muted">144 × H<sub>fed</sub> / H<sub>network</sub></td></tr>
+          <tr><td>Mean time between federation blocks</td><td class="num">${duration(tBlock)}</td><td class="muted">600 s × H<sub>network</sub> / H<sub>fed</sub></td></tr>
+          <tr><td>Chance of at least one block in 1 / 7 / 30 days</td><td class="num">${[1, 7, 30].map((d) => (100 * pAtLeastOne(d)).toFixed(1) + '%').join(' / ')}</td><td class="muted">1 − e<sup>−rate × t</sup></td></tr>
+          <tr><td>If you self-hosted: one federation share every</td><td class="num">${duration(tShare)}</td><td class="muted">10 s × H<sub>fed</sub> / m, m = your 1 h hashrate (${hashrate(mine)})</td></tr>
+        </table></div>
+        ${pending > 0 ? `<p class="note">You already have <b>${sats(pending)}</b> pending from blocks found; it goes out in the next distribution batch.</p>` : ''}
+        <p class="note">Mode A pays only when a block is found, so this page shows the expected wait and its odds, not a sats-per-day figure: a smoothed daily income would imply FPPS, which this pool does not offer (spec §7, "Variance presentation"). The hub API does not publish live federation hashrate yet, so enter it from the sharechain or Grafana; the values are remembered in this browser.</p>
+      </div>`;
+  }
+
+  function pageEarnings(m) {
+    const led = m.ledgers.federation;
+    const ppm = Number(led.share_of_hub_ppm);
+    const blocks = m.balance.by_block.map(
+      (b) => `<tr><td class="mono" title="${esc(b.block_hash)}">${esc(short(b.block_hash, 16))}</td><td>${esc(b.path)}</td><td class="num">${sats(b.sats)}</td><td>${b.matured ? '<span class="ok">matured</span>' : '<span class="warn">immature</span>'}</td></tr>`,
+    );
+    return `
+      <div class="stats">
+        ${stat('Stored score', `<span class="mono">${esc(num(led.stored_score))}</span>`, `scale generation ${esc(led.scale_gen)}`)}
+        ${stat('Real score', `<span class="mono">${esc(num(led.real_score))}</span>`, 'stored × D (Q64.64)')}
+        ${stat('Slice of the next hub-share', `${(ppm / 1e4).toFixed(4)}%`, `score / total = ${num(ppm)} ppm`)}
+        ${stat('Pending balance', sats(m.balance.pending_sats), 'awaiting the next distribution')}
+        ${stat('Latest snapshot', `#${esc(led.snapshot_seq)}`, 'committed in the coinbase before jobs go out')}
+      </div>
+      ${nextPayout(m)}
+      <div class="grid2">
+        <div class="card">
+          <h2>Credited per paid block</h2>
+          ${table(['Block', 'Path', '#Amount', 'State'], blocks, 'No paid blocks yet.')}
+        </div>
+        <div class="card">
+          <h2>Upstream path</h2>
+          ${m.ledgers.upstream ? `<pre>${esc(JSON.stringify(m.ledgers.upstream, null, 2))}</pre>` : '<p class="muted">This hub has no upstream (Stage 0) path; all your work earns on the federation path.</p>'}
+          <p class="muted">Payout history is on the <a href="#/payouts">Payouts</a> page.</p>
+        </div>
+      </div>`;
+  }
+
+  function wireEarnings() {
+    for (const id of ['hfed', 'hnet']) {
+      for (const el of [$(id), $(id + '.unit')]) {
+        el.onchange = () => {
+          store.set(id, $(id).value);
+          store.set(id + '.unit', $(id + '.unit').value);
+          render(pageEarnings, wireEarnings);
+        };
+      }
+    }
+  }
+
+  async function checkReceipts(m) {
+    const all = [];
+    let since = 0;
+    for (let page = 0; page < 10; page++) {
+      const { body } = await api(`/receipts/${session.npub}?since=${since}&limit=1000`);
+      all.push(...body.receipts);
+      if (body.next == null) break;
+      since = body.next;
+    }
+    let good = 0;
+    const problems = [];
+    for (const r of all) {
+      try {
+        const rc = HB.decodeReceipt(HB.unhex(r.hex));
+        const why =
+          rc.hub_npub !== hub.pubkey
+            ? 'issued by another hub'
+            : rc.miner_npub !== session.pk
+              ? 'credits another miner'
+              : rc.share_hash !== r.share_hash || rc.stored_score_after !== r.stored_score_after || rc.snapshot_seq !== r.snapshot_seq
+                ? 'JSON fields disagree with the signed bytes'
+                : !HB.schnorrVerify(HB.unhex(hub.pubkey), rc.digest, rc.sig)
+                  ? 'bad signature'
+                  : null;
+        if (why) problems.push(`receipt ${r.seq}: ${why}`);
+        else good++;
+      } catch (e) {
+        problems.push(`receipt ${r.seq}: ${e.message}`);
+      }
+    }
+    const accepted = m.workers.reduce((n, w) => n + Number(w.accepted || 0), 0);
+    return { total: all.length, good, problems, accepted };
+  }
+
+  async function checkSnapshot(seq) {
+    const out = { seq, rule3: 'na', rule4: 'na', notes: [] };
+    let led;
+    try {
+      led = (await api(`/ledger/${seq}`)).body;
+    } catch (e) {
+      out.notes.push(e.status === 410 ? 'pruned by the hub' : e.message);
+      return out;
+    }
+    const hb = HB.unhex(led.header_hex);
+    const header = HB.decodeHeader(hb);
+    out.header = header;
+    out.referencedBy = led.referenced_by;
+    const fieldsMatch = Object.keys(header).every((k) => String(header[k]) === String(led.header[k]));
+    const rootOk = HB.hex(HB.hubLedgerRoot(hb)) === led.hub_ledger_root;
+    const ours = header.hub_npub === hub.pubkey && header.snapshot_seq === seq;
+    out.rule3 = rootOk && fieldsMatch && ours ? 'pass' : 'fail';
+    if (!rootOk) out.notes.push('TaggedHash(root, header) ≠ hub_ledger_root');
+    if (!fieldsMatch) out.notes.push('header JSON disagrees with header_hex');
+    if (!ours) out.notes.push('header names another hub or sequence');
+    if (!led.referenced_by) out.notes.push('not yet committed in a hub-share');
+    try {
+      const p = (await api(`/proof/${seq}/${session.npub}`)).body;
+      const leafBytes = HB.unhex(p.leaf_hex);
+      const leaf = HB.decodeLeaf(leafBytes);
+      out.leaf = leaf;
+      const reaches = HB.merkleVerify(HB.leafHash(leafBytes), p.path, HB.unhex(header.tree_root));
+      const sameHeader = p.header_hex === led.header_hex && p.tree_root === header.tree_root;
+      const mine = leaf.miner_npub === session.pk;
+      out.rule4 = reaches && sameHeader && mine ? 'pass' : 'fail';
+      if (!reaches) out.notes.push('Merkle path does not reach header.tree_root');
+      if (!sameHeader) out.notes.push('/proof and /ledger serve different headers');
+      if (!mine) out.notes.push('leaf belongs to another miner');
+    } catch (e) {
+      if (e.status === 404) out.notes.push('no leaf for you in this snapshot');
+      else {
+        out.rule4 = 'fail';
+        out.notes.push(e.message);
+      }
+    }
+    return out;
+  }
+
+  async function pageAudit(m) {
+    const n = Math.max(1, Math.min(50, Number(store.get('audit.n', '5'))));
+    const latest = Number(m.ledgers.federation.snapshot_seq);
+    const seqs = [];
+    for (let s = latest; s >= 0 && seqs.length < n; s--) seqs.push(s);
+    const [rc, snaps] = await Promise.all([checkReceipts(m), Promise.all(seqs.map(checkSnapshot))]);
+    const rows = snaps.map(
+      (s) => `<tr>
+        <td class="num">#${s.seq}</td>
+        <td>${pill(s.rule3, s.rule3 === 'na' ? 'n/a' : s.rule3)}</td>
+        <td>${pill(s.rule4, s.rule4 === 'na' ? 'n/a' : s.rule4)}</td>
+        <td class="num mono">${s.leaf ? esc(num(s.leaf.stored_score)) : '—'}</td>
+        <td class="num mono">${s.header ? esc(num(s.header.total_stored)) : '—'}</td>
+        <td class="num">${s.header ? esc(s.header.leaf_count) : '—'}</td>
+        <td class="mono">${s.referencedBy ? `<span class="trunc" title="${esc(s.referencedBy)}">${esc(s.referencedBy)}</span>` : '—'}</td>
+        <td class="muted">${s.header ? esc(time(s.header.taken_at_ms)) : ''}${s.notes.length ? '<br>' + s.notes.map(esc).join('<br>') : ''}</td>
+      </tr>`,
+    );
+    const hubRules = Object.entries(m.audit.rules || {});
+    const parityGap = rc.accepted - rc.total;
+    const auditorToml = `[miner]
+npub = "${session.npub}"
+nsec_file = "~/.hashbridge/miner.nsec"
+payout_address = "${m.binding && m.binding.addr ? m.binding.addr : '…'}"
+donation_bps = ${m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : hub.donation_bps}
+chain = "${hub.chain}"
+
+[hub]
+api_base = "${location.origin}"
+hub_npub = "${hub.npub}"
+
+[sources]
+network = "http://127.0.0.1:3339"   # sharechain + chain read API`;
+    return `
+      <div class="stats">
+        ${stat('Envelopes verified', `${verified.ok}`, verified.bad ? `<span class="bad">${verified.bad} failed</span>` : 'none failed this session')}
+        ${stat('Receipts verified', `${rc.good} / ${rc.total}`, rc.problems.length ? `<span class="bad">${rc.problems.length} problems</span>` : 'hub signature on every receipt')}
+        ${stat('Receipt parity', parityGap <= 0 ? '<span class="ok">ok</span>' : `<span class="warn">${num(parityGap)} missing</span>`, `${num(rc.total)} receipts held vs ${num(rc.accepted)} shares accepted`)}
+        ${stat('Hub-side auditor', m.audit.last_run_ms ? esc(ago(m.audit.last_run_ms)) : 'not reported', hubRules.length ? hubRules.map(([k, v]) => `rule ${esc(k)}: ${esc(v)}`).join(' · ') : 'run your own below')}
+      </div>
+      <div class="card">
+        <h2>Snapshot checks in this browser (audit rules 3 and 4)</h2>
+        <div class="inputs"><label>Snapshots to check<input id="audit-n" type="number" min="1" max="50" value="${n}"></label></div>
+        ${table(['#Snapshot', 'Rule 3', 'Rule 4', '#Your leaf score', '#Total stored', '#Leaves', 'Committed in hub-share', 'Taken · notes'], rows, 'No snapshots yet.')}
+        <p class="note"><b>Rule 3</b> here checks <code>TaggedHash("hubledger/root", header) = hub_ledger_root</code> and that the header bytes match what the hub reports. <b>Rule 4</b> checks your leaf's Merkle path reaches <code>header.tree_root</code>. Comparing the root with the coinbase commitment on the sharechain, and rules 1, 2 and 5, need the sharechain and the chain: run the auditor for those.</p>
+        ${rc.problems.length ? `<h3>Receipt problems</h3><pre>${esc(rc.problems.slice(0, 50).join('\n'))}</pre>` : ''}
+        ${parityGap > 0 ? `<p class="note warn">Fewer receipts than accepted shares. Some may have aged out of the hub's ${esc(hub.receipts_retention_days)}-day retention; a persistent gap means the hub is withholding receipts (spec §10).</p>` : ''}
+      </div>
+      <div class="card">
+        <h2>Full audit: the <code>auditor</code> CLI</h2>
+        <p>The auditor runs all five rules against independent sources (sharechain, chain, relays), keeps your receipts, and publishes kind-1381 evidence when a rule fails. Save this as <code>auditor.toml</code>:</p>
+        <pre>${esc(auditorToml)}</pre>
+        <pre>auditor -c auditor.toml run --accepted ${rc.accepted}
+auditor -c auditor.toml watch --interval 60
+auditor -c auditor.toml evidence</pre>
+        <p class="muted">The auditor ships in the hub image (<code>/usr/local/bin/auditor</code>) and builds with <code>cargo build -p auditor</code>. Relays for evidence: ${(hub.relays || []).map((r) => `<code>${esc(r)}</code>`).join(' ') || 'none published'}.</p>
+      </div>`;
+  }
+
+  function wireAudit() {
+    $('audit-n').onchange = () => {
+      store.set('audit.n', $('audit-n').value);
+      route();
+    };
+  }
+
+  async function pagePayouts(m) {
+    const windows = await Promise.all(
+      m.balance.by_block.map((b) =>
+        api(`/window/${b.block_hash}`)
+          .then((r) => r.body)
+          .catch((e) => ({ block_hash: b.block_hash, error: e.message })),
+      ),
+    );
+    const pays = m.payouts.map(
+      (p) => `<tr><td class="mono"><span class="trunc" title="${esc(p.txid)}">${esc(p.txid)}</span></td><td class="num">${esc(p.vout)}</td><td class="num">${sats(p.sats)}</td><td>${p.confirmed_height == null ? '<span class="warn">unconfirmed</span>' : 'height ' + esc(p.confirmed_height)}</td></tr>`,
+    );
+    const wrows = windows.map((w) => {
+      const mineSats = (m.balance.by_block.find((b) => b.block_hash === w.block_hash) || {}).sats;
+      return w.error
+        ? `<tr><td class="mono">${esc(short(w.block_hash, 16))}</td><td colspan="5" class="bad">${esc(w.error)}</td></tr>`
+        : `<tr><td class="mono" title="${esc(w.block_hash)}">${esc(short(w.block_hash, 16))}</td><td class="num">${esc(w.height)}</td><td class="num">${sats(w.total_sats)}</td><td class="num">${sats(w.donation_sats)}</td><td class="num">${esc(w.shares.length)}</td><td class="num">${sats(mineSats)}</td></tr>`;
+    });
+    const b = m.binding;
+    const bind = b
+      ? `<table>
+          <tr><td>Address</td><td class="mono">${esc(b.addr || '—')}</td></tr>
+          <tr><td>Script</td><td class="mono" style="word-break:break-all">${esc(b.script)}</td></tr>
+          <tr><td>Donation</td><td>${donation(b)}</td></tr>
+          <tr><td>Effective from block</td><td>${esc(b.effective_block)}</td></tr>
+          <tr><td>Binding event</td><td class="mono"><span class="trunc" title="${esc(b.event_id)}">${esc(b.event_id)}</span></td></tr>
+          ${b.pending ? `<tr><td class="warn">Pending change</td><td class="mono">${esc(b.pending.addr || b.pending.script)} from block ${esc(b.pending.effective_block)}</td></tr>` : ''}
+        </table>`
+      : `<p class="bad">${esc(m.warning || 'No payout binding.')}</p>`;
+    return `
+      <div class="grid2">
+        <div class="card"><h2>Payout binding</h2>${bind}</div>
+        <div class="card">
+          <h2>Distribution policy</h2>
+          <table>
+            <tr><td>Payout mode</td><td>${esc(hub.payout_mode)} (direct, batched by the hub)</td></tr>
+            <tr><td>Batch interval</td><td>${Number(hub.distribution.interval_days) > 0 ? `every ${esc(hub.distribution.interval_days)} days, or once a balance reaches ${sats(hub.distribution.min_sats)}` : `as soon as a balance reaches ${sats(hub.distribution.min_sats)}`}</td></tr>
+            <tr><td>Dust carried forward below</td><td>${sats(hub.distribution.dust_sats)}</td></tr>
+            <tr><td>Coinbase maturity</td><td>${esc(hub.coinbase_maturity)} blocks</td></tr>
+            <tr><td>Hub fee</td><td>${bps(hub.fee_bps)}</td></tr>
+            <tr><td>Pending now</td><td><b>${sats(m.balance.pending_sats)}</b></td></tr>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Payout history</h2>
+        ${table(['Transaction', '#Output', '#Amount', 'Confirmation'], pays, 'No distributions to you yet.')}
+      </div>
+      <div class="card">
+        <h2>Blocks that paid this hub</h2>
+        ${table(['Block', '#Height', '#Hub paid', '#Donation', '#Hub-shares', '#Your due'], wrows, 'No blocks have paid you yet.')}
+        <p class="note">Each row is the hub's signed <code>/window</code> record of what the block paid it per hub-share. Your due is split by the snapshot each hub-share committed (audit rule 5); the auditor checks it against the coinbase.</p>
+      </div>`;
+  }
+
+  // ---- router ----
+
+  const PAGES = {
+    workers: [pageWorkers],
+    earnings: [pageEarnings, wireEarnings],
+    audit: [pageAudit, wireAudit],
+    payouts: [pagePayouts],
+  };
+
+  let renderSeq = 0;
+
+  async function render(page, wire) {
+    const mySeq = ++renderSeq;
+    const el = $('page');
+    el.hidden = false;
+    try {
+      const m = await loadMiner(false);
+      const html = await page(m);
+      if (mySeq !== renderSeq) return;
+      el.innerHTML = html;
+      if (wire) wire();
+    } catch (e) {
+      if (mySeq !== renderSeq) return;
+      if (e.status === 401) {
+        showLogin(`Session rejected by the hub: ${e.message}`);
+        return;
+      }
+      el.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`;
+    }
+  }
+
+  function route() {
+    if (!session) return;
+    const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || 'workers';
+    const [page, wire] = PAGES[name] || PAGES.workers;
+    for (const a of document.querySelectorAll('#nav a')) a.classList.toggle('active', a.getAttribute('href') === '#/' + name);
+    $('page').innerHTML = '<div class="card muted">Loading and verifying…</div>';
+    render(page, wire);
+  }
+
+  window.addEventListener('hashchange', route);
+
+  // ---- boot ----
+
+  async function boot() {
+    const g = store.get('grafana', '');
+    if (g && /^https?:\/\//.test(g)) $('grafana-link').innerHTML = ` Aggregate pool panels: <a href="${esc(g)}" rel="noopener">Grafana</a>.`;
+    setupLogin();
+    try {
+      await loadHub();
+    } catch (e) {
+      banner(`Cannot load a verified /hub: ${e.message}`);
+      $('login').hidden = true;
+      return;
+    }
+    showLogin();
+  }
+
+  boot();
+})();

@@ -1,0 +1,11 @@
+//! Federation side of HashBridge (spec §5, §7, §9; Phase plan 2.2–2.3).
+//!
+//! - [`payout`]: the consensus-critical coinbase split among hubs (ADR-003).
+//! - [`ipc`]: the engine <-> sidecar message set, length-prefixed CBOR.
+//! - [`federation`]: an in-memory sharechain that applies the validation rules and
+//!   the payout rule. It stands in for the P2Poolv2 node until the share-format
+//!   extension lands upstream (Phase 2.1); it has no P2P layer, uncles or retarget.
+
+pub mod federation;
+pub mod ipc;
+pub mod payout;

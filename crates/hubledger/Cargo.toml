@@ -1,0 +1,18 @@
+[package]
+name = "hubledger"
+description = "Canonical serialization, tagged hashes, receipts, snapshots, Merkle proofs and integer scoring for HashBridge hubs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true
+secp256k1.workspace = true
+bech32.workspace = true
+primitive-types.workspace = true
+rand.workspace = true

@@ -1,0 +1,21 @@
+sequenceDiagram
+    participant U as Auditor (miner side)
+    participant H as Hub API
+    participant C as Sharechain
+    participant B as bitcoind
+    participant R as Relays
+    U->>H: GET /receipts/{npub}?since=last_seen
+    H->>U: receipts, hub-signed
+    Note over U: verify signatures, rule 2: each credit = w/D
+    U->>C: hub H's shares (headers) gives committed roots R_s
+    C->>U: R_s and window weights
+    U->>H: GET /ledger/{seq}, GET /proof/{seq}/{npub}
+    H->>U: SnapshotHeader, leaf, Merkle path
+    Note over U: rule 3: hash(header) = R_s, rule 4: path reaches root
+    Note over U: rule 1: leaf ≥ every receipt before S with the same scale_gen
+    U->>B: paying block's coinbase gives V_s for hub H per hub-share
+    B->>U: hub output, payout txids
+    Note over U: rule 5: V_s · score / total, net fee + donation, equals what was paid?
+    U->>R: evidence event (kind 1381) if a rule fails, receipts + proof, tagged hub H
+    Note over R: other auditors subscribe and alert
+    U->>R: hub silent? read its snapshot headers (kind 38381) from relays, absence is evidence

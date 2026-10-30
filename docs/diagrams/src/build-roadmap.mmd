@@ -1,0 +1,11 @@
+flowchart LR
+    P0["Phase 0 · Stand up (~3 weeks)<br/>Signet Hydrapool + P2Poolv2 nodes<br/>TDR code reading · RFC to upstream"]
+    G1{"Gate 1<br/>Upstream RFC acked, or fork decided"}
+    P1["Phase 1 · Hub additions (~13 weeks)<br/>Receipts · snapshot + proofs<br/>HTTP API · auditor · wallet · onboarding CLI · web UI"]
+    G2{"Gate 2<br/>Auditor catches every cheat of the test hub"}
+    P2["Phase 2 · Federation (~11 weeks)<br/>Share format v+1 · payout rule (ADR-003)<br/>Sidecar IPC · 3-hub signet soak"]
+    G3{"Gate 3<br/>3 hubs, 72 h, no valid share lost, identical coinbases"}
+    P3["Phase 3 · Testnet4 (~8 weeks)<br/>Public federation · SV2 JD upstream port<br/>Cashu mint (B) · security review · legal"]
+    G4{"Gate 4<br/>≥5 external hubs, 1 block paid end-to-end"}
+    P4["Phase 4 · Mainnet Stage 0 (ongoing)<br/>Upstream ratio · external hubs<br/>Mode C deferred until 100 PH/s"]
+    P0 --> G1 --> P1 --> G2 --> P2 --> G3 --> P3 --> G4 --> P4

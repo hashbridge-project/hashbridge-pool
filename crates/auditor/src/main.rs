@@ -1,0 +1,244 @@
+//! `auditor run | watch | evidence` (Phase plan 1.6). Exit code 2 when a rule fails.
+
+use anyhow::{bail, Context, Result};
+use auditor::{audit, AuditConfig, HttpSources, Report};
+use clap::{Parser, Subcommand};
+use hubledger::keys::parse_pubkey;
+use hubledger::SigningKey;
+use serde::Deserialize;
+
+#[derive(Parser)]
+#[command(
+    name = "auditor",
+    version,
+    about = "Audit a HashBridge hub's accounting"
+)]
+struct Cli {
+    #[arg(long, short, default_value = "auditor.toml")]
+    config: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the five rules once and print a report.
+    Run {
+        /// Shares your miner saw accepted, for the receipt-parity check.
+        #[arg(long)]
+        accepted: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-run every N seconds; alert on new violations.
+    Watch {
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+    },
+    /// Run once and print the evidence events (kind 1381) for any failure.
+    Evidence,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCfg {
+    miner: MinerCfg,
+    hub: HubCfg,
+    sources: SourcesCfg,
+    #[serde(default)]
+    rules: RulesCfg,
+    #[serde(default)]
+    alerts: AlertsCfg,
+    #[serde(default)]
+    evidence: EvidenceCfg,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinerCfg {
+    npub: String,
+    nsec_file: Option<String>,
+    payout_script: Option<String>,
+    payout_address: Option<String>,
+    donation_bps: Option<u16>,
+    #[serde(default = "d_chain")]
+    chain: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HubCfg {
+    api_base: String,
+    hub_npub: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourcesCfg {
+    /// Sharechain + chain + relay read API.
+    network: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RulesCfg {
+    credit_tolerance_ppm: u64,
+    grace_blocks: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct AlertsCfg {
+    webhook: String,
+    exit_nonzero_on_violation: bool,
+}
+
+impl Default for AlertsCfg {
+    fn default() -> Self {
+        Self {
+            webhook: String::new(),
+            exit_nonzero_on_violation: true,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct EvidenceCfg {
+    publish: bool,
+}
+
+fn d_chain() -> String {
+    "regtest".into()
+}
+
+fn expand(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Ok(h) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return format!("{h}/{rest}");
+        }
+    }
+    p.to_string()
+}
+
+fn load(path: &str) -> Result<(AuditConfig, HttpSources, AlertsCfg)> {
+    let f: FileCfg =
+        toml::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?)?;
+    let key = match &f.miner.nsec_file {
+        Some(p) => Some(SigningKey::parse(&std::fs::read_to_string(expand(p))?)?),
+        None => None,
+    };
+    let miner_npub = parse_pubkey(&f.miner.npub)?;
+    if let Some(k) = &key {
+        if k.pubkey() != miner_npub {
+            bail!("nsec_file does not match miner.npub");
+        }
+    }
+    let expected_script = match (&f.miner.payout_script, &f.miner.payout_address) {
+        (Some(s), _) => Some(hex::decode(s)?),
+        (None, Some(a)) => Some(hubledger::btc::address_to_script(a, Some(&f.miner.chain))?),
+        _ => None,
+    };
+    Ok((
+        AuditConfig {
+            miner_npub,
+            miner_key: key,
+            hub_npub: parse_pubkey(&f.hub.hub_npub)?,
+            expected_script,
+            donation_bps: f.miner.donation_bps,
+            accepted_shares: None,
+            grace_blocks: f.rules.grace_blocks,
+            credit_tolerance_ppm: f.rules.credit_tolerance_ppm,
+            chain: f.miner.chain,
+        },
+        HttpSources {
+            hub_api: f.hub.api_base,
+            network_api: f.sources.network,
+            publish: f.evidence.publish,
+        },
+        f.alerts,
+    ))
+}
+
+fn print(r: &Report) {
+    println!("hub    {}", r.hub_npub);
+    println!("miner  {}", r.miner_npub);
+    println!(
+        "receipts {}  snapshots {}  blocks {}",
+        r.receipts, r.snapshots_checked, r.blocks_checked
+    );
+    if r.blocks_checked > 0 {
+        println!(
+            "due {} sats, received {} sats",
+            r.expected_sats, r.received_sats
+        );
+    }
+    for (rule, st) in &r.rules {
+        println!(
+            "rule {rule}: {}",
+            serde_json::to_string(st).unwrap().trim_matches('"')
+        );
+    }
+    for f in &r.failures {
+        println!("  FAIL rule {} {:?}: {}", f.rule, f.snapshot_seq, f.detail);
+    }
+}
+
+fn alert(cfg: &AlertsCfg, r: &Report) {
+    if !cfg.webhook.is_empty() && !r.ok() {
+        let _ = ureq::post(&cfg.webhook).send_json(serde_json::to_value(r).unwrap());
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    let (mut cfg, src, alerts) = load(&cli.config)?;
+    match cli.cmd {
+        Cmd::Run { accepted, json } => {
+            cfg.accepted_shares = accepted;
+            let r = audit(&cfg, &src)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print(&r);
+            }
+            alert(&alerts, &r);
+            if !r.ok() && alerts.exit_nonzero_on_violation {
+                std::process::exit(2);
+            }
+        }
+        Cmd::Evidence => {
+            let r = audit(&cfg, &src)?;
+            for e in &r.evidence {
+                println!("{}", serde_json::to_string(e)?);
+            }
+            if !r.ok() && alerts.exit_nonzero_on_violation {
+                std::process::exit(2);
+            }
+        }
+        Cmd::Watch { interval } => loop {
+            match audit(&cfg, &src) {
+                Ok(r) => {
+                    if r.ok() {
+                        eprintln!(
+                            "ok: {} receipts, {} snapshots, {} blocks",
+                            r.receipts, r.snapshots_checked, r.blocks_checked
+                        );
+                    } else {
+                        print(&r);
+                        alert(&alerts, &r);
+                    }
+                }
+                Err(e) => eprintln!("audit failed to run: {e:#}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(interval));
+        },
+    }
+    Ok(())
+}
