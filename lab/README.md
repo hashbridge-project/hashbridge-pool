@@ -124,7 +124,19 @@ aliases don't apply) and the password can be anything. Shares need difficulty
 coinbases and payout splits against TDR 01. Findings are in
 `docs/tdr/lab-0.2-p2poolv2-signet.md`.
 
-To run the hub federated (ADR-005), add to `config/hub.toml` and restart the hub:
+To run the hub on the node's IPC link (ADR-006 step 3), add to `config/hub.toml`
+and restart the hub:
+
+```toml
+[sidecar]
+node_url = "p2pool-a:7070"
+node_token = "<the contents of fed/hub-ipc-token>"
+api_url = "p2pool-a:46884"
+```
+
+Node A listens for the hub on the compose network only (`[hub_ipc]` in
+`fed/node-a.toml`). The older Stratum proxy (ADR-005) still works against the
+fork, with `stratum_url` in place of `node_url`:
 
 ```toml
 [sidecar]

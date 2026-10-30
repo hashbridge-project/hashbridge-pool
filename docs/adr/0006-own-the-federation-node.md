@@ -75,6 +75,31 @@ proxy, `mining.set_pool_signature`, window reconstruction from the read API
 (`fedwatch`) and `/hubshare` proofs become unnecessary on this path. The hub
 validates nothing the node validates.
 
+**Amendment to spec §9 (step 3).** The node owns the template, not the engine.
+P2Poolv2 builds its coinbase, commitment and template merkle branches from its
+own `getblocktemplate`, and its peers check them, so an engine-owned template
+would mean rewriting that pipeline for no gain. Hub and node share a bitcoind
+in every deployment. The IPC keeps spec §9's framing (4-byte big-endian length,
+CBOR envelope `{v, id, msg}`, refuse a version mismatch) with this message set,
+version 2:
+
+| Direction | Message | Purpose |
+| --- | --- | --- |
+| hub → node | `Hello {token, payout_address, agent}` | Authenticate (shared token) and name the hub's payout address |
+| node → hub | `Welcome {extranonce1, extranonce2_size, version_mask, network, genesis}` | The hub splits `extranonce2` between itself and its miners, as the proxy did |
+| hub → node | `SetRoot {snapshot_seq, root}` | Commit this snapshot root in every job until the next one |
+| node → hub | `Work {job_id, …notify fields…, share_bits, snapshot_seq}` | Pushed after each `SetRoot` and on every new template or share-chain tip, never before the first root |
+| hub → node | `Submit {job_id, extranonce2, ntime, nonce, version}` | A miner share that meets `share_bits` |
+| node → hub | `SubmitResult {job_id, hash, share, block, reason}` | Whether it became a share and whether it met the bitcoin target |
+| node → hub | `Error {message}` | Before closing |
+
+Work names the snapshot it commits, so the hub never guesses from the coinbase
+and never holds jobs. On the hub, the link calls the engine's existing upstream
+hooks, so the ordering invariants and hub-share proofs are unchanged. Until
+step 4 the root still travels in the coinbase scriptSig as `"HBR1" || root`.
+The simulated sidecar's version-1 message set stays for the devnet until
+step 6.
+
 ### 4. Consensus changes
 
 1. **`hub_ledger_root` in the share header**, committed and validated for

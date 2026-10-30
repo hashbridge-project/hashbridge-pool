@@ -9,6 +9,7 @@ pub mod config;
 pub mod engine;
 pub mod fedwatch;
 pub mod nip98;
+pub mod node_link;
 pub mod p2pool_api;
 pub mod sidecar;
 pub mod state;

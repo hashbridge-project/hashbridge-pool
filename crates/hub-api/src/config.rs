@@ -166,6 +166,12 @@ pub struct SidecarCfg {
     /// Basic auth for that API, when the node sets `[api] auth_user`.
     pub api_user: Option<String>,
     pub api_password: Option<String>,
+    /// IPC address (`host:port`) of the hub's HashBridge node (ADR-006 step 3),
+    /// instead of `stratum_url`. The hub serves the node's work and commits its
+    /// ledger root in each job through the link.
+    pub node_url: Option<String>,
+    /// The token the node's `[hub_ipc]` expects.
+    pub node_token: Option<String>,
 }
 
 impl Default for SidecarCfg {
@@ -178,6 +184,8 @@ impl Default for SidecarCfg {
             api_url: None,
             api_user: None,
             api_password: None,
+            node_url: None,
+            node_token: None,
         }
     }
 }
@@ -366,6 +374,12 @@ impl HubConfig {
             if s.min_difficulty < 1.0 / 65536.0 {
                 bail!("min_difficulty below 1/65536 gives shares zero weight");
             }
+        }
+        if self.sidecar.stratum_url.is_some() && self.sidecar.node_url.is_some() {
+            bail!("set sidecar.stratum_url (a P2Poolv2 node) or sidecar.node_url (a HashBridge node), not both");
+        }
+        if self.sidecar.node_url.is_some() && self.sidecar.node_token.is_none() {
+            bail!("sidecar.node_url needs sidecar.node_token, the token in the node's [hub_ipc]");
         }
         self.alpha_fp()?;
         self.payout_script()?;

@@ -1,0 +1,215 @@
+//! Hub <-> HashBridge node IPC, version 2 (ADR-006 step 3, amending spec §9).
+//!
+//! The node owns the template. The hub names its payout address once and its
+//! snapshot root before each job refresh; the node pushes work that commits
+//! that root and takes the hub-shares that meet the share chain target.
+//! Framing is the same as [`crate::ipc`]: a 4-byte big-endian length and a CBOR
+//! envelope `{v, id, msg}`. Bytes travel as lowercase hex, and the work and
+//! submit fields use their `mining.notify` / `mining.submit` encodings.
+//! `fixtures/node-ipc-v2.txt` pins the bytes; the node's codec is checked
+//! against the same file.
+
+use serde::{Deserialize, Serialize};
+
+pub const NODE_IPC_VERSION: u16 = 2;
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Msg {
+    // hub -> node
+    Hello {
+        token: String,
+        payout_address: String,
+        agent: String,
+    },
+    SetRoot {
+        snapshot_seq: u32,
+        root: String,
+    },
+    Submit {
+        job_id: String,
+        extranonce2: String,
+        ntime: String,
+        nonce: String,
+        version: String,
+    },
+
+    // node -> hub
+    Welcome {
+        extranonce1: String,
+        extranonce2_size: u8,
+        version_mask: u32,
+        network: String,
+        genesis: String,
+    },
+    Work {
+        job_id: String,
+        prevhash: String,
+        coinb1: String,
+        coinb2: String,
+        merkle_branch: Vec<String>,
+        version: String,
+        nbits: String,
+        ntime: String,
+        clean: bool,
+        share_bits: u32,
+        snapshot_seq: u32,
+    },
+    SubmitResult {
+        job_id: String,
+        hash: String,
+        share: bool,
+        block: bool,
+        reason: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub v: u16,
+    pub id: u64,
+    pub msg: Msg,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NodeIpcError {
+    #[error("frame too large: {0} bytes")]
+    TooLarge(usize),
+    #[error("cbor: {0}")]
+    Cbor(String),
+    #[error("version mismatch: got {0}, speak {NODE_IPC_VERSION}")]
+    Version(u16),
+}
+
+pub fn encode(id: u64, msg: Msg) -> Vec<u8> {
+    let env = Envelope {
+        v: NODE_IPC_VERSION,
+        id,
+        msg,
+    };
+    let mut body = Vec::new();
+    ciborium::ser::into_writer(&env, &mut body).expect("serializing to a Vec cannot fail");
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// The body length a frame header announces, refused above [`MAX_FRAME`].
+pub fn frame_len(header: [u8; 4]) -> Result<usize, NodeIpcError> {
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_FRAME {
+        return Err(NodeIpcError::TooLarge(len));
+    }
+    Ok(len)
+}
+
+/// Decode a frame body, refusing other versions.
+pub fn decode_body(body: &[u8]) -> Result<Envelope, NodeIpcError> {
+    let env: Envelope =
+        ciborium::de::from_reader(body).map_err(|e| NodeIpcError::Cbor(e.to_string()))?;
+    if env.v != NODE_IPC_VERSION {
+        return Err(NodeIpcError::Version(env.v));
+    }
+    Ok(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The messages behind `fixtures/node-ipc-v2.txt`, in its order.
+    fn samples() -> Vec<Msg> {
+        vec![
+            Msg::Hello {
+                token: "secret".into(),
+                payout_address: "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k".into(),
+                agent: "hashbridge-hub/0.1".into(),
+            },
+            Msg::Welcome {
+                extranonce1: "0a0b0c0d".into(),
+                extranonce2_size: 8,
+                version_mask: 0x1fffe000,
+                network: "signet".into(),
+                genesis: "f4b9c349ee321f9c06dfaa641d31ea1e4210c98fc1cc071b1c386eff4c31709c".into(),
+            },
+            Msg::SetRoot {
+                snapshot_seq: 42,
+                root: "11".repeat(32),
+            },
+            Msg::Work {
+                job_id: "1a2b".into(),
+                prevhash: "00".repeat(32),
+                coinb1: "01000000".into(),
+                coinb2: "ffffffff".into(),
+                merkle_branch: vec!["22".repeat(32)],
+                version: "20000000".into(),
+                nbits: "1d00ffff".into(),
+                ntime: "6720a1b0".into(),
+                clean: true,
+                share_bits: 0x1b384bd7,
+                snapshot_seq: 42,
+            },
+            Msg::Submit {
+                job_id: "1a2b".into(),
+                extranonce2: "0000000100000002".into(),
+                ntime: "6720a1b0".into(),
+                nonce: "deadbeef".into(),
+                version: "00002000".into(),
+            },
+            Msg::SubmitResult {
+                job_id: "1a2b".into(),
+                hash: "33".repeat(32),
+                share: true,
+                block: false,
+                reason: None,
+            },
+            Msg::Error {
+                message: "bad token".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn frames_match_the_shared_vectors() {
+        let vectors: Vec<&str> = include_str!("../../../fixtures/node-ipc-v2.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .collect();
+        let msgs = samples();
+        assert_eq!(vectors.len(), msgs.len());
+        for (id, (msg, vector)) in msgs.into_iter().zip(vectors).enumerate() {
+            let frame = encode(id as u64, msg.clone());
+            assert_eq!(hex::encode(&frame), vector);
+            let len = frame_len(frame[..4].try_into().unwrap()).unwrap();
+            assert_eq!(len, frame.len() - 4);
+            let env = decode_body(&frame[4..]).unwrap();
+            assert_eq!((env.id, env.msg), (id as u64, msg));
+        }
+    }
+
+    #[test]
+    fn refuses_large_frames_and_other_versions() {
+        assert!(matches!(
+            frame_len([0xff; 4]),
+            Err(NodeIpcError::TooLarge(_))
+        ));
+        let mut v1 = Vec::new();
+        ciborium::ser::into_writer(
+            &Envelope {
+                v: 1,
+                id: 0,
+                msg: Msg::Error {
+                    message: "old".into(),
+                },
+            },
+            &mut v1,
+        )
+        .unwrap();
+        assert!(matches!(decode_body(&v1), Err(NodeIpcError::Version(1))));
+    }
+}

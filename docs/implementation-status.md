@@ -83,6 +83,14 @@ engineering (3.5).
    `matured: bool`. A hub block that `/window` does not know fails rule 3. The
    auditor config takes `[sources.bitcoind]` (the miner's own node) in place of
    `[sources] network`.
+9. **Hub <-> node IPC, version 2** (ADR-006 step 3). The node owns the
+   template; the hub sends `Hello`, `SetRoot` and `Submit`, and the node sends
+   `Welcome`, `Work`, `SubmitResult` and `Error`, over §9's framing. The hub
+   side is `fed_sidecar::node_ipc` and `hub_api::node_link`
+   (`[sidecar] node_url`, `node_token`); the node side is `p2poolv2_lib::hub_ipc`
+   in the node repository (`[hub_ipc] listen`, `token`). Both codecs are
+   pinned by `fixtures/node-ipc-v2.txt`. Version 1 (amendment 4) remains for
+   the simulated sidecar until ADR-006 step 6.
 
 ## Phase 0 code reading (TDRs 00â€“02, 2026-10-28)
 

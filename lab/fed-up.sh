@@ -88,6 +88,16 @@ EOF
 node_cfg a "HBR1-HashBridge-lab-node-A-signature" ""
 node_cfg b "HBR1-HashBridge-lab-node-B-signature" '"/dns4/p2pool-a/tcp/6884"'
 
+# Node A takes a hub over the IPC link (ADR-006 step 3) on the compose network
+# only; the hub's [sidecar] node_url = "p2pool-a:7070" and node_token = the
+# token in fed/hub-ipc-token.
+if [ ! -s fed/hub-ipc-token ]; then
+  (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > fed/hub-ipc-token)
+fi
+if ! grep -q '^\[hub_ipc\]' fed/node-a.toml; then
+  printf '\n[hub_ipc]\nlisten = "tcp://0.0.0.0:7070"\ntoken = "%s"\n' "$(cat fed/hub-ipc-token)" >> fed/node-a.toml
+fi
+
 docker compose --profile fed up -d p2pool-a p2pool-b
 cat <<EOF
 

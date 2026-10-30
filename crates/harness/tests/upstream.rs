@@ -7,31 +7,61 @@
 //! snapshots their hub-shares committed (step 3), and the miner's auditor,
 //! reading only the chain, the node's API and the hub's signed answers, passes
 //! every rule. When the upstream goes away, the hub falls back to standalone jobs.
+//!
+//! The same run covers both links to the node: Stratum into a P2Poolv2 node
+//! (ADR-005) and the HashBridge node's IPC (ADR-006 step 3).
 
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
 use hub_api::state::EntryKind;
-use hub_api::{api, fedwatch, stratum, upstream, Engine};
+use hub_api::{api, fedwatch, node_link, stratum, upstream, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Stratum,
+    NodeIpc,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_proxies_miners_into_an_upstream_session() {
+    run(Link::Stratum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hub_serves_work_from_a_hashbridge_node() {
+    run(Link::NodeIpc).await;
+}
+
+const TOKEN: &str = "test-token";
+
+async fn run(link: Link) {
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 256.0), 2));
     let pool_script = harness::devnet::p2wpkh_for(b"upstream pool");
     let stats = Arc::new(Mutex::new(PoolStats::default()));
     let sharechain = pool_sim::Sharechain::new(pool_script.clone(), 3);
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = pl.local_addr().unwrap().to_string();
-    let pool = tokio::spawn(pool_sim::serve(
-        pl,
-        chain.clone(),
-        sharechain.clone(),
-        1.0 / 2048.0,
-        stats.clone(),
-    ));
+    let pool = match link {
+        Link::Stratum => tokio::spawn(pool_sim::serve(
+            pl,
+            chain.clone(),
+            sharechain.clone(),
+            1.0 / 2048.0,
+            stats.clone(),
+        )),
+        Link::NodeIpc => tokio::spawn(pool_sim::serve_ipc(
+            pl,
+            chain.clone(),
+            sharechain.clone(),
+            1.0 / 2048.0,
+            stats.clone(),
+            TOKEN.into(),
+        )),
+    };
     let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_api = nl.local_addr().unwrap().to_string();
     tokio::spawn(pool_sim::serve_api(nl, sharechain.clone()));
@@ -43,7 +73,14 @@ async fn hub_proxies_miners_into_an_upstream_session() {
     cfg.stratum[0].start_difficulty = 1.0 / 16384.0;
     cfg.stratum[0].min_difficulty = 1.0 / 16384.0;
     cfg.stratum[0].max_difficulty = 1.0 / 16384.0;
-    cfg.sidecar.stratum_url = Some(pool_addr.clone());
+    match link {
+        Link::Stratum => cfg.sidecar.stratum_url = Some(pool_addr.clone()),
+        Link::NodeIpc => {
+            cfg.sidecar.node_url = Some(pool_addr.clone());
+            cfg.sidecar.node_token = Some(TOKEN.into());
+        }
+    }
+    cfg.validate().unwrap();
     // The sim chain's own maturity, so federated blocks mature within the test.
     cfg.wallet.coinbase_maturity = 2;
     let key = cfg.hub_key().unwrap();
@@ -54,15 +91,26 @@ async fn hub_proxies_miners_into_an_upstream_session() {
         Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap(),
     ));
     let (tx, rx) = tokio::sync::watch::channel(None);
-    tokio::spawn(upstream::run(
-        engine.clone(),
-        tx.clone(),
-        upstream::UpstreamCfg {
-            url: pool_addr,
-            user: hub_user.clone(),
-            password: "x".into(),
-        },
-    ));
+    match link {
+        Link::Stratum => tokio::spawn(upstream::run(
+            engine.clone(),
+            tx.clone(),
+            upstream::UpstreamCfg {
+                url: pool_addr,
+                user: hub_user.clone(),
+                password: "x".into(),
+            },
+        )),
+        Link::NodeIpc => tokio::spawn(node_link::run(
+            engine.clone(),
+            tx.clone(),
+            node_link::NodeLinkCfg {
+                url: pool_addr,
+                token: TOKEN.into(),
+                payout_address: hub_user.clone(),
+            },
+        )),
+    };
     tokio::spawn(fedwatch::run(
         engine.clone(),
         fedwatch::FedWatchCfg {
@@ -163,6 +211,12 @@ async fn hub_proxies_miners_into_an_upstream_session() {
         );
         assert!(e.upstream_live);
         assert!(e.metrics.upstream_jobs > 0);
+        if link == Link::NodeIpc {
+            // The node sends no work before it has the hub's root, so the hub
+            // never holds a job waiting for one.
+            assert_eq!(e.metrics.upstream_held_jobs, 0);
+            assert_eq!(e.metrics.upstream_uncommitted_jobs, 0);
+        }
         // Every share the upstream accepted is one the hub forwarded and recorded.
         for (_, h) in &s.accepted {
             assert!(

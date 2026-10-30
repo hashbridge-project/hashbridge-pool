@@ -165,7 +165,7 @@ async fn session(
                 let e = engine.clone();
                 let root = tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_root_due()).await?;
                 match root {
-                    Ok(Some(sig)) => {
+                    Ok(Some((_, sig))) => {
                         tracing::debug!(root = %hex::encode(&sig[4..8]), "sending the node a root");
                         let req = json!({"id": SIGNATURE_ID, "method": "mining.set_pool_signature", "params": [hex::encode(sig)]});
                         w.write_all(line(req).as_bytes()).await?;
@@ -215,7 +215,7 @@ fn parse_notify(p: &Value) -> Result<UpstreamNotify> {
 }
 
 /// Hand the node's work to the engine and broadcast the resulting job.
-async fn publish(
+pub(crate) async fn publish(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
     n: UpstreamNotify,

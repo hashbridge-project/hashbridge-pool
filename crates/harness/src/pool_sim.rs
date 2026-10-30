@@ -16,6 +16,9 @@
 //! `other_every` is set, every that many shares a share paying [`other_address`]
 //! follows, so windows have more than one payee. No uncles.
 //!
+//! **The hub IPC** ([`serve_ipc`]): the same pool behind the HashBridge node's
+//! version 2 link (ADR-006 step 3) instead of Stratum.
+//!
 //! **The read API** ([`serve_api`]): `/chain_info`, `/shares`, `/share_headers`
 //! and `/share?hash=` in P2Poolv2 v0.16.2's JSON shapes, as far as
 //! `hub_api::p2pool_api` reads them.
@@ -24,10 +27,12 @@ use crate::chain::{SimChain, SUBSIDY};
 use axum::extract::{Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
+use fed_sidecar::node_ipc;
 use fed_sidecar::p2pool::{self, NodeShare, ShareIndex, WindowParams};
 use fed_sidecar::payout;
 use hub_api::chain::ChainBackend;
 use hubledger::btc::{self, display_hex, script_to_address, Header, TxOut};
+use hubledger::target::U256;
 use hubledger::target::{meets, target_from_difficulty, to_compact};
 use hubledger::Key32;
 use serde::Deserialize;
@@ -36,7 +41,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const EN1: usize = 4;
@@ -290,33 +296,13 @@ async fn session(
                         let en2 = hex::decode(p[2].as_str().unwrap_or("")).unwrap_or_default();
                         match (found, hexu32(3), hexu32(4), hexu32(5)) {
                             (Some(j), Some(ntime), Some(nonce), Some(vbits)) if en2.len() == EN2 => {
-                                let cb = btc::assemble_coinbase(&j.coinb1, &en1, &en2, &j.coinb2);
-                                let header = Header {
-                                    version: (j.version & !MASK) | (vbits & MASK),
-                                    prev_hash: j.prev,
-                                    merkle_root: btc::txid(&cb),
-                                    time: ntime,
-                                    bits: j.bits,
-                                    nonce,
-                                };
-                                let hash = header.hash();
-                                if meets(&hash, target) {
-                                    let mut s = stats.lock().unwrap();
-                                    s.accepted.push((user.clone(), Key32(hash)));
-                                    let added = sharechain.lock().unwrap().add(j.parent, user, header, share_bits);
-                                    resend |= added;
-                                    if added && meets(&hash, hubledger::target::from_compact(j.bits)) {
-                                        let block = btc::block_bytes(&header, &cb, false, &[]);
-                                        if let Ok(None) = chain.submit_block(&block) {
-                                            s.blocks.push(Key32(hash));
-                                            // coinb2 opens with the signature push: length, then bytes.
-                                            s.block_signatures.push(j.coinb2[1..1 + DEFAULT_SIGNATURE.len()].to_vec());
-                                        }
+                                let sub = Submission { en1, en2, ntime, nonce, vbits };
+                                match take_share(&chain, &sharechain, &stats, j, &sub, user, target, share_bits) {
+                                    Ok((_, added)) => {
+                                        resend |= added;
+                                        json!({"id": id, "result": true, "error": null})
                                     }
-                                    json!({"id": id, "result": true, "error": null})
-                                } else {
-                                    stats.lock().unwrap().rejected += 1;
-                                    json!({"id": id, "result": null, "error": [23, "Low difficulty share", null]})
+                                    Err(_) => json!({"id": id, "result": null, "error": [23, "Low difficulty share", null]}),
                                 }
                             }
                             _ => {
@@ -355,6 +341,227 @@ async fn session(
                     }
                     w.write_all(notify(jobs.last().unwrap()).as_bytes()).await?;
                 }
+            }
+        }
+    }
+}
+
+/// A share's submitted fields.
+struct Submission {
+    en1: [u8; EN1],
+    en2: Vec<u8>,
+    ntime: u32,
+    nonce: u32,
+    vbits: u32,
+}
+
+/// Check a share against its job. Meeting the session target, it is recorded
+/// and added to the sharechain, and at the block target submitted as a block.
+/// Returns its hash and whether it extended the chain.
+#[allow(clippy::too_many_arguments)]
+fn take_share(
+    chain: &SimChain,
+    sharechain: &Mutex<Sharechain>,
+    stats: &Mutex<PoolStats>,
+    j: &PoolJob,
+    sub: &Submission,
+    user: String,
+    target: U256,
+    share_bits: u32,
+) -> Result<(Key32, bool), &'static str> {
+    let cb = btc::assemble_coinbase(&j.coinb1, &sub.en1, &sub.en2, &j.coinb2);
+    let header = Header {
+        version: (j.version & !MASK) | (sub.vbits & MASK),
+        prev_hash: j.prev,
+        merkle_root: btc::txid(&cb),
+        time: sub.ntime,
+        bits: j.bits,
+        nonce: sub.nonce,
+    };
+    let hash = header.hash();
+    let mut s = stats.lock().unwrap();
+    if !meets(&hash, target) {
+        s.rejected += 1;
+        return Err("below the share chain target");
+    }
+    s.accepted.push((user.clone(), Key32(hash)));
+    let added = sharechain
+        .lock()
+        .unwrap()
+        .add(j.parent, user, header, share_bits);
+    if added && meets(&hash, hubledger::target::from_compact(j.bits)) {
+        let block = btc::block_bytes(&header, &cb, false, &[]);
+        if let Ok(None) = chain.submit_block(&block) {
+            s.blocks.push(Key32(hash));
+            // coinb2 opens with the signature push: length, then bytes.
+            s.block_signatures
+                .push(j.coinb2[1..1 + DEFAULT_SIGNATURE.len()].to_vec());
+        }
+    }
+    Ok((Key32(hash), added))
+}
+
+/// Serve the HashBridge node's hub IPC (ADR-006 step 3, version 2) on
+/// `listener`: the same sharechain and checks as [`serve`], with work pushed
+/// only after the hub's `SetRoot` and the root committed as the scriptSig's
+/// `"HBR1" || root`. `token` must match the hub's `Hello`.
+pub async fn serve_ipc(
+    listener: TcpListener,
+    chain: Arc<SimChain>,
+    sharechain: Arc<Mutex<Sharechain>>,
+    difficulty: f64,
+    stats: Arc<Mutex<PoolStats>>,
+    token: String,
+) {
+    let en1 = Arc::new(AtomicU32::new(0x0b00_0000));
+    let mut sessions = tokio::task::JoinSet::new();
+    loop {
+        let Ok((sock, _)) = listener.accept().await else {
+            return;
+        };
+        let s = (
+            chain.clone(),
+            sharechain.clone(),
+            stats.clone(),
+            token.clone(),
+        );
+        let id = en1.fetch_add(1, Ordering::Relaxed);
+        sessions.spawn(async move {
+            let _ = ipc_session(sock, id.to_be_bytes(), s.0, s.1, difficulty, s.2, s.3).await;
+        });
+    }
+}
+
+async fn ipc_send(w: &mut OwnedWriteHalf, id: u64, msg: node_ipc::Msg) -> anyhow::Result<()> {
+    w.write_all(&node_ipc::encode(id, msg)).await?;
+    Ok(())
+}
+
+async fn ipc_recv(r: &mut OwnedReadHalf) -> anyhow::Result<Option<node_ipc::Envelope>> {
+    let mut header = [0u8; 4];
+    if r.read_exact(&mut header).await.is_err() {
+        return Ok(None);
+    }
+    let mut body = vec![0u8; node_ipc::frame_len(header)?];
+    r.read_exact(&mut body).await?;
+    Ok(Some(node_ipc::decode_body(&body)?))
+}
+
+fn work_msg(j: &PoolJob, share_bits: u32, snapshot_seq: u32) -> node_ipc::Msg {
+    node_ipc::Msg::Work {
+        job_id: j.id.clone(),
+        prevhash: btc::stratum_prevhash(&j.prev),
+        coinb1: hex::encode(&j.coinb1),
+        coinb2: hex::encode(&j.coinb2),
+        merkle_branch: vec![],
+        version: format!("{:08x}", j.version),
+        nbits: format!("{:08x}", j.bits),
+        ntime: format!("{:08x}", j.time),
+        clean: true,
+        share_bits,
+        snapshot_seq,
+    }
+}
+
+async fn ipc_session(
+    sock: TcpStream,
+    en1: [u8; EN1],
+    chain: Arc<SimChain>,
+    sharechain: Arc<Mutex<Sharechain>>,
+    difficulty: f64,
+    stats: Arc<Mutex<PoolStats>>,
+    token: String,
+) -> anyhow::Result<()> {
+    use node_ipc::Msg;
+    let (mut r, mut w) = sock.into_split();
+    let target = target_from_difficulty(difficulty);
+    let share_bits = to_compact(target);
+    let Some(hello) = ipc_recv(&mut r).await? else {
+        return Ok(());
+    };
+    let user = match hello.msg {
+        Msg::Hello {
+            token: t,
+            payout_address,
+            ..
+        } if t == token => payout_address,
+        _ => {
+            let refusal = Msg::Error {
+                message: "bad token".into(),
+            };
+            return ipc_send(&mut w, 0, refusal).await;
+        }
+    };
+    let welcome = Msg::Welcome {
+        extranonce1: hex::encode(en1),
+        extranonce2_size: EN2 as u8,
+        version_mask: MASK,
+        network: CHAIN.into(),
+        genesis: "00".repeat(32),
+    };
+    ipc_send(&mut w, hello.id, welcome).await?;
+    let mut jobs: Vec<PoolJob> = Vec::new();
+    let mut n = 0u64;
+    let mut root: Option<(u32, Vec<u8>)> = None;
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        // Some(envelope id) when the hub gets new work.
+        let mut resend = None;
+        tokio::select! {
+            env = ipc_recv(&mut r) => {
+                let Some(env) = env? else { return Ok(()) };
+                match env.msg {
+                    Msg::SetRoot { snapshot_seq, root: hex_root } => {
+                        let mut sig = b"HBR1".to_vec();
+                        sig.extend(hex::decode(&hex_root)?);
+                        anyhow::ensure!(sig.len() == DEFAULT_SIGNATURE.len(), "root is not 32 bytes");
+                        stats.lock().unwrap().signatures.push(sig.clone());
+                        root = Some((snapshot_seq, sig));
+                        resend = Some(env.id);
+                    }
+                    Msg::Submit { job_id, extranonce2, ntime, nonce, version } => {
+                        let hexu32 = |v: &str| u32::from_str_radix(v, 16).ok();
+                        let en2 = hex::decode(&extranonce2).unwrap_or_default();
+                        let found = jobs.iter().find(|j| j.id == job_id);
+                        let result = match (found, hexu32(&ntime), hexu32(&nonce), hexu32(&version)) {
+                            (Some(j), Some(ntime), Some(nonce), Some(vbits)) if en2.len() == EN2 => {
+                                let sub = Submission { en1, en2, ntime, nonce, vbits };
+                                take_share(&chain, &sharechain, &stats, j, &sub, user.clone(), target, share_bits)
+                            }
+                            _ => {
+                                stats.lock().unwrap().rejected += 1;
+                                Err("job not found")
+                            }
+                        };
+                        let reply = match result {
+                            Ok((hash, added)) => {
+                                if added {
+                                    resend = Some(0);
+                                }
+                                Msg::SubmitResult { job_id, hash: display_hex(&hash.0), share: true, block: false, reason: None }
+                            }
+                            Err(why) => Msg::SubmitResult { job_id, hash: String::new(), share: false, block: false, reason: Some(why.into()) },
+                        };
+                        ipc_send(&mut w, env.id, reply).await?;
+                    }
+                    other => anyhow::bail!("unexpected {other:?}"),
+                }
+            }
+            _ = poll.tick() => {
+                if let Some(last) = jobs.last() {
+                    if chain.tip()?.1 != last.prev {
+                        resend = Some(0);
+                    }
+                }
+            }
+        }
+        if let (Some(id), Some((seq, sig))) = (resend, &root) {
+            let j = job(&chain, &sharechain.lock().unwrap(), n, sig);
+            n += 1;
+            ipc_send(&mut w, id, work_msg(&j, share_bits, *seq)).await?;
+            jobs.push(j);
+            if jobs.len() > 8 {
+                jobs.remove(0);
             }
         }
     }

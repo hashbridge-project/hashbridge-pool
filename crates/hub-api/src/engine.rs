@@ -684,9 +684,10 @@ impl Engine {
         Ok(None)
     }
 
-    /// Whether the hub proxies its miners into a P2Poolv2 node's session (ADR-005).
+    /// Whether the hub serves its node's work: a P2Poolv2 Stratum session
+    /// (ADR-005) or a HashBridge node link (ADR-006).
     pub fn upstream_configured(&self) -> bool {
-        self.cfg.sidecar.stratum_url.is_some()
+        self.cfg.sidecar.stratum_url.is_some() || self.cfg.sidecar.node_url.is_some()
     }
 
     pub fn upstream_set_target(&mut self, target: U256) {
@@ -694,11 +695,12 @@ impl Engine {
     }
 
     /// When a fresh root is due (first job, a new block, or the refresh interval),
-    /// freeze a snapshot and return the pool signature `"HBR1" || root` for the
-    /// upstream link to send with `mining.set_pool_signature`. The node's next
-    /// notify then carries it, and [`Self::upstream_job`] binds that job to the
-    /// snapshot, so its root is in the coinbase before the job is issued.
-    pub fn upstream_root_due(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+    /// freeze a snapshot and return its sequence and the pool signature
+    /// `"HBR1" || root` for the upstream link to send (`mining.set_pool_signature`,
+    /// or `SetRoot` to a HashBridge node). The node's next work then carries it,
+    /// and [`Self::upstream_job`] binds that job to the snapshot, so its root is
+    /// in the coinbase before the job is issued.
+    pub fn upstream_root_due(&mut self) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
         if !self.upstream_live || self.upstream_roots_supported == Some(false) {
             return Ok(None);
         }
@@ -722,7 +724,10 @@ impl Engine {
         self.upstream_root_ms = now;
         self.upstream_root_tip = self.last_tip;
         self.persist();
-        Ok(Some([ROOT_TAG.as_slice(), &root.0].concat()))
+        Ok(Some((
+            header.snapshot_seq,
+            [ROOT_TAG.as_slice(), &root.0].concat(),
+        )))
     }
 
     /// The node's answer to `mining.set_pool_signature`.
@@ -859,6 +864,15 @@ impl Engine {
         self.last_refresh_ms = now_ms();
         self.persist();
         Ok(Some(notify))
+    }
+
+    /// A HashBridge node accepted the link (ADR-006 step 3). It sends no work
+    /// before it has a root, so the link is live now and the next driver tick
+    /// freezes a snapshot and sends its root.
+    pub fn upstream_link_up(&mut self) {
+        self.upstream_live = true;
+        self.upstream_roots_supported = Some(true);
+        tracing::info!("node link up: sending the first ledger root");
     }
 
     /// The upstream session dropped: serve standalone jobs until it is back.
