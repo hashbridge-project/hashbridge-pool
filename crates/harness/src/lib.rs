@@ -8,5 +8,6 @@ pub mod chain;
 pub mod devnet;
 pub mod load;
 pub mod netapi;
+pub mod pool_sim;
 
 pub use devnet::{Devnet, DevnetConfig};

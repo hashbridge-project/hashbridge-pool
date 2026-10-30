@@ -61,8 +61,13 @@ pub fn commitment_script(commitment: &Hash32) -> Vec<u8> {
 
 /// Returns `(coinb1, coinb2)`; the full coinbase is `coinb1 || en1 || en2 || coinb2`.
 pub fn coinbase_parts(height: u32, outputs: &[TxOut]) -> (Vec<u8>, Vec<u8>) {
+    coinbase_parts_with(height, outputs, EXTRANONCE1_SIZE + EXTRANONCE2_SIZE)
+}
+
+/// [`coinbase_parts`] with `en_len` bytes of extranonce space (a pool upstream of
+/// the hub hands out more, e.g. P2Poolv2's 4 + 8).
+pub fn coinbase_parts_with(height: u32, outputs: &[TxOut], en_len: usize) -> (Vec<u8>, Vec<u8>) {
     let height_push = bip34_height(height);
-    let en_len = EXTRANONCE1_SIZE + EXTRANONCE2_SIZE;
     let script_len = height_push.len() + 1 + en_len + 1 + COINBASE_TAG.len();
 
     let mut c1 = Vec::new();
@@ -234,6 +239,30 @@ pub fn parse_outputs(tx: &[u8]) -> Result<Vec<TxOut>, DecodeError> {
     r.take(4)?; // locktime
     r.finish()?;
     Ok(outs)
+}
+
+/// The BIP-34 height pushed at the start of a coinbase scriptSig, read from the
+/// coinbase's legacy serialization or any prefix of it that reaches the push
+/// (Stratum's `coinb1`).
+pub fn coinbase_height(coinbase_prefix: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(coinbase_prefix);
+    r.take(4).ok()?; // version
+    if r.compact_size().ok()? != 1 {
+        return None;
+    }
+    r.take(36).ok()?; // null prevout
+    r.compact_size().ok()?; // scriptSig length
+    match r.u8().ok()? {
+        0x00 => Some(0),
+        op @ 0x51..=0x60 => Some((op - 0x50) as u32),
+        n @ 1..=4 => {
+            let b = r.take(n as usize).ok()?;
+            let mut v = [0u8; 4];
+            v[..b.len()].copy_from_slice(b);
+            Some(u32::from_le_bytes(v))
+        }
+        _ => None,
+    }
 }
 
 /// A transaction read out of a block: its txid and outputs.
@@ -438,6 +467,8 @@ mod tests {
         let (c1, c2) = coinbase_parts(840_000, &outs);
         let cb = assemble_coinbase(&c1, &[1, 2, 3, 4], &[5, 6, 7, 8], &c2);
         assert_eq!(parse_outputs(&cb).unwrap(), outs);
+        assert_eq!(coinbase_height(&c1), Some(840_000));
+        assert_eq!(coinbase_height(&coinbase_parts(5, &outs).0), Some(5));
 
         let txids: Vec<Hash32> = (1u8..=5).map(|i| [i; 32]).collect();
         let cb_id = txid(&cb);

@@ -152,12 +152,23 @@ impl Default for LedgerCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct SidecarCfg {
     pub fallback_after_missed_refreshes: u32,
+    /// Stratum `host:port` of the hub's P2Poolv2 node (ADR-005). Set, the hub
+    /// proxies its miners into that session and falls back to standalone while it
+    /// is down; unset, the hub runs standalone.
+    pub stratum_url: Option<String>,
+    /// Username for that session; default: the hub's payout address, which is
+    /// what P2Poolv2 pays.
+    pub stratum_user: Option<String>,
+    pub stratum_password: String,
 }
 
 impl Default for SidecarCfg {
     fn default() -> Self {
         Self {
             fallback_after_missed_refreshes: 1,
+            stratum_url: None,
+            stratum_user: None,
+            stratum_password: "x".into(),
         }
     }
 }

@@ -12,6 +12,7 @@ pub mod sidecar;
 pub mod state;
 pub mod store;
 pub mod stratum;
+pub mod upstream;
 
 pub use config::HubConfig;
 pub use engine::Engine;

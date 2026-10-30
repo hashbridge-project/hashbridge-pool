@@ -54,6 +54,43 @@ pub struct Job {
     pub fed_bits: u32,
     pub federated: bool,
     pub clean: bool,
+    /// Set when the job came from the hub's P2Poolv2 node (ADR-005).
+    pub upstream: Option<UpstreamJob>,
+}
+
+/// Where an upstream job came from: the node's job id and the extranonce1 it gave
+/// the hub's session. The hub's miners fill the node's 8-byte extranonce2 with the
+/// hub's extranonce1 (4) and their own extranonce2 (4).
+#[derive(Debug, Clone)]
+pub struct UpstreamJob {
+    pub job_id: String,
+    pub extranonce1: Vec<u8>,
+}
+
+/// `mining.notify` parameters received from the upstream node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamNotify {
+    pub job_id: String,
+    pub prevhash: String,
+    pub coinb1: String,
+    pub coinb2: String,
+    pub branch: Vec<String>,
+    pub version: String,
+    pub nbits: String,
+    pub ntime: String,
+    pub clean: bool,
+}
+
+/// A hub-share to forward to the upstream node as `mining.submit`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamSubmit {
+    pub share_hash: Key32,
+    pub job_id: String,
+    /// The node's extranonce2: hub extranonce1 then miner extranonce2.
+    pub extranonce2: Vec<u8>,
+    pub ntime: u32,
+    pub nonce: u32,
+    pub version: u32,
 }
 
 /// `mining.notify` parameters for a job.
@@ -159,6 +196,7 @@ pub struct Metrics {
     pub snapshots_taken: u64,
     pub proof_requests: u64,
     pub sidecar_failures: u64,
+    pub upstream_jobs: u64,
     pub shares_pruned: u64,
     pub receipts_pruned: u64,
     pub snapshots_pruned: u64,
@@ -192,6 +230,13 @@ pub struct Engine {
     project_script: Option<Vec<u8>>,
     federation_id: Option<String>,
     started_ms: u64,
+    /// Session target the upstream node set (`mining.set_difficulty`).
+    upstream_target: Option<U256>,
+    /// True while the upstream session is delivering jobs.
+    pub upstream_live: bool,
+    upstream_outbox: Vec<UpstreamSubmit>,
+    /// Hub-shares sent upstream, awaiting the node's answer.
+    upstream_pending: BTreeMap<Key32, HubShareRow>,
 }
 
 /// Ledger account of the project donation. All zeros is not a valid x-only key,
@@ -297,6 +342,10 @@ impl Engine {
             project_script,
             federation_id,
             started_ms: now_ms(),
+            upstream_target: None,
+            upstream_live: false,
+            upstream_outbox: Vec::new(),
+            upstream_pending: BTreeMap::new(),
             cfg,
         })
     }
@@ -559,6 +608,7 @@ impl Engine {
             fed_bits,
             federated,
             clean,
+            upstream: None,
         };
         self.last_tip = Some(job.template.prev_hash);
         let notify = Self::notify_for(&job);
@@ -586,6 +636,9 @@ impl Engine {
 
     /// Refresh if the tip moved, a peer found a block, or the refresh interval passed.
     pub fn maybe_refresh(&mut self) -> anyhow::Result<Option<JobNotify>> {
+        if self.upstream_live {
+            return Ok(None);
+        }
         let (_, tip) = self.chain.tip()?;
         let due = now_ms().saturating_sub(self.last_refresh_ms)
             >= self.cfg.bitcoind.template_refresh_secs * 1000;
@@ -593,6 +646,141 @@ impl Engine {
             return self.refresh();
         }
         Ok(None)
+    }
+
+    /// Whether the hub proxies its miners into a P2Poolv2 node's session (ADR-005).
+    pub fn upstream_configured(&self) -> bool {
+        self.cfg.sidecar.stratum_url.is_some()
+    }
+
+    pub fn upstream_set_target(&mut self, target: U256) {
+        self.upstream_target = Some(target);
+    }
+
+    /// Turn an upstream `mining.notify` into a job for the hub's miners. The snapshot
+    /// is frozen first; its root rides in the node's scriptSig once the node supports
+    /// a per-session `pool_signature` (ADR-005 step 2).
+    pub fn upstream_job(
+        &mut self,
+        n: &UpstreamNotify,
+        extranonce1: &[u8],
+    ) -> anyhow::Result<JobNotify> {
+        if let Some(e) = &self.storage_error {
+            anyhow::bail!("hub stopped: {e}");
+        }
+        let target = self
+            .upstream_target
+            .ok_or_else(|| anyhow::anyhow!("upstream sent work before a difficulty"))?;
+        let hexu32 = |s: &str, what: &str| {
+            u32::from_str_radix(s, 16).map_err(|_| anyhow::anyhow!("upstream {what} is not hex"))
+        };
+        let coinb1_up = hex::decode(&n.coinb1)?;
+        let mut coinb1 = coinb1_up.clone();
+        coinb1.extend_from_slice(extranonce1);
+        let curtime = hexu32(&n.ntime, "ntime")?;
+        let template = Template {
+            height: btc::coinbase_height(&coinb1_up).unwrap_or(0),
+            prev_hash: btc::prevhash_from_stratum(&n.prevhash)?,
+            version: hexu32(&n.version, "version")?,
+            bits: hexu32(&n.nbits, "nbits")?,
+            curtime,
+            mintime: curtime.saturating_sub(3600),
+            coinbase_value: 0,
+            txids: vec![],
+            txs: vec![],
+            witness_commitment: None,
+        };
+        let branch = n
+            .branch
+            .iter()
+            .map(|h| {
+                let mut b = [0u8; 32];
+                hex::decode_to_slice(h, &mut b).map(|_| b)
+            })
+            .collect::<Result<Vec<Hash32>, _>>()?;
+        let template_id = self.state.next_template_id;
+        self.state.next_template_id += 1;
+        let header = self.take_snapshot(template_id)?;
+        let clean = n.clean || self.last_tip != Some(template.prev_hash);
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        let job = Job {
+            job_id,
+            template_id,
+            snapshot_seq: header.snapshot_seq,
+            template,
+            coinb1,
+            coinb2: hex::decode(&n.coinb2)?,
+            branch,
+            fed_bits: to_compact(target),
+            federated: true,
+            clean,
+            upstream: Some(UpstreamJob {
+                job_id: n.job_id.clone(),
+                extranonce1: extranonce1.to_vec(),
+            }),
+        };
+        if !self.upstream_live {
+            tracing::info!("upstream session live: serving the node's jobs");
+        }
+        self.upstream_live = true;
+        self.standalone_fallback = false;
+        self.metrics.upstream_jobs += 1;
+        self.last_tip = Some(job.template.prev_hash);
+        let notify = Self::notify_for(&job);
+        self.jobs.insert(job_id, job);
+        while self.jobs.len() > JOBS_KEPT {
+            let oldest = *self.jobs.keys().next().unwrap();
+            self.jobs.remove(&oldest);
+        }
+        let first_live = self.jobs.keys().next().copied().unwrap_or(0);
+        self.seen.retain(|id, _| *id >= first_live);
+        self.evict_snapshots();
+        self.last_refresh_ms = now_ms();
+        self.persist();
+        Ok(notify)
+    }
+
+    /// The upstream session dropped: serve standalone jobs until it is back.
+    pub fn upstream_down(&mut self, why: &str) {
+        if self.upstream_live {
+            self.alert(format!(
+                "upstream node lost ({why}); falling back to standalone"
+            ));
+        }
+        self.upstream_live = false;
+        self.standalone_fallback = true;
+        self.force_refresh = true;
+        for (_, mut row) in std::mem::take(&mut self.upstream_pending) {
+            row.accepted = Some(false);
+            row.reason = Some(format!("upstream lost: {why}"));
+            self.record_hub_share(row);
+        }
+    }
+
+    /// Hub-shares queued for the upstream node, oldest first.
+    pub fn take_upstream_submits(&mut self) -> Vec<UpstreamSubmit> {
+        std::mem::take(&mut self.upstream_outbox)
+    }
+
+    /// The node's answer to a forwarded hub-share.
+    pub fn upstream_ack(&mut self, share_hash: &Key32, accepted: bool, reason: Option<String>) {
+        let Some(mut row) = self.upstream_pending.remove(share_hash) else {
+            return;
+        };
+        row.accepted = Some(accepted);
+        if !accepted {
+            self.metrics.hub_shares_rejected += 1;
+            tracing::warn!(share = %share_hash.short(), ?reason, "upstream rejected hub-share");
+        }
+        row.reason = reason;
+        self.record_hub_share(row);
+    }
+
+    fn record_hub_share(&mut self, row: HubShareRow) {
+        let r = self.store.put_hub_share(&row);
+        self.check_store("hub-share", r);
+        self.state.hub_shares.push(row);
     }
 
     /// Resolve a stratum username (`npub.worker`, `hex.worker` or `alias.worker`).
@@ -709,9 +897,12 @@ impl Engine {
         let meets_bitcoin = meets(&hash, from_compact(job.template.bits));
         let meets_federation = meets(&hash, from_compact(job.fed_bits));
 
-        // 1. A block goes to bitcoind first.
+        // 1. A block goes to bitcoind first. Upstream jobs carry no transactions:
+        // the node submits the block when the hub-share reaches it.
         let mut block_result = None;
-        if meets_bitcoin {
+        if meets_bitcoin && job.upstream.is_some() {
+            tracing::info!(hash = %btc::display_hex(&hash), height = job.template.height, "block-level share forwarded to the node");
+        } else if meets_bitcoin {
             let segwit = job.template.witness_commitment.is_some();
             let block = btc::block_bytes(&header, &coinbase, segwit, &job.template.txs);
             let res = match self.chain.submit_block(&block) {
@@ -745,7 +936,21 @@ impl Engine {
                 reason: None,
                 block: meets_bitcoin && matches!(block_result, Some(None)),
             };
-            if job.federated {
+            if let Some(up) = &job.upstream {
+                self.metrics.hub_shares_sent += 1;
+                row.block = meets_bitcoin;
+                let mut extranonce2 = p.extranonce1.clone();
+                extranonce2.extend_from_slice(&p.extranonce2);
+                self.upstream_outbox.push(UpstreamSubmit {
+                    share_hash,
+                    job_id: up.job_id.clone(),
+                    extranonce2,
+                    ntime: p.ntime,
+                    nonce: p.nonce,
+                    version: p.version,
+                });
+                self.upstream_pending.insert(share_hash, row.clone());
+            } else if job.federated {
                 if let Some(sc) = self.sidecar.clone() {
                     self.metrics.hub_shares_sent += 1;
                     let msg = Msg::HubShareFound {
@@ -797,10 +1002,8 @@ impl Engine {
                 self.check_store("standalone block", r);
                 self.state.standalone_blocks.push(b);
             }
-            if job.federated || row.block {
-                let r = self.store.put_hub_share(&row);
-                self.check_store("hub-share", r);
-                self.state.hub_shares.push(row);
+            if job.upstream.is_none() && (job.federated || row.block) {
+                self.record_hub_share(row);
             }
         }
 
@@ -1754,6 +1957,9 @@ impl Engine {
              # TYPE hb_snapshots_taken_total counter\nhb_snapshots_taken_total {}\n\
              # TYPE hb_proof_requests_total counter\nhb_proof_requests_total {}\n\
              # TYPE hb_sidecar_failures_total counter\nhb_sidecar_failures_total {}\n\
+             # TYPE hb_upstream_jobs_total counter\nhb_upstream_jobs_total {}\n\
+             # TYPE hb_upstream_live gauge\nhb_upstream_live {}\n\
+             # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
              # TYPE hb_snapshot_age_seconds gauge\nhb_snapshot_age_seconds {lag}\n\
              # TYPE hb_standalone_fallback gauge\nhb_standalone_fallback {}\n\
              # TYPE hb_miners gauge\nhb_miners {}\n",
@@ -1766,6 +1972,9 @@ impl Engine {
             m.snapshots_taken,
             m.proof_requests,
             m.sidecar_failures,
+            m.upstream_jobs,
+            self.upstream_live as u8,
+            m.stale_blocks,
             self.standalone_fallback as u8,
             self.state.miners.len(),
         )

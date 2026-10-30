@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
 async fn run(cfg: HubConfig) -> Result<()> {
     let key = cfg.hub_key()?;
     let chain = Arc::new(BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?);
-    tracing::info!(npub = %key.npub(), chain = %cfg.network.chain, "starting hub (standalone)");
+    tracing::info!(npub = %key.npub(), chain = %cfg.network.chain, "starting hub");
     let engine = Arc::new(Mutex::new(Engine::new(
         cfg.clone(),
         key,
@@ -59,6 +59,24 @@ async fn run(cfg: HubConfig) -> Result<()> {
     )?));
 
     let (tx, rx) = tokio::sync::watch::channel(None);
+    if let Some(url) = &cfg.sidecar.stratum_url {
+        let user = match &cfg.sidecar.stratum_user {
+            Some(u) => u.clone(),
+            None => {
+                hub_api::bitcoind::script_to_address(&cfg.payout_script()?, &cfg.network.chain)?
+            }
+        };
+        tracing::info!(%url, %user, "proxying miners into the P2Poolv2 node (ADR-005)");
+        tokio::spawn(hub_api::upstream::run(
+            engine.clone(),
+            tx.clone(),
+            hub_api::upstream::UpstreamCfg {
+                url: url.clone(),
+                user,
+                password: cfg.sidecar.stratum_password.clone(),
+            },
+        ));
+    }
     tokio::spawn(stratum::run_driver(
         engine.clone(),
         tx,
