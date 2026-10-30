@@ -42,7 +42,7 @@ services:
       - "46884:46884"   # API and dashboard
     volumes:
       - ./fed/node-a.toml:/etc/p2poolv2/config.toml:ro
-      - node-a:/p2poolv2
+      - node-a-2:/p2poolv2
     restart: unless-stopped
 
   p2pool-b:
@@ -56,7 +56,7 @@ services:
       - "46885:46884"
     volumes:
       - ./fed/node-b.toml:/etc/p2poolv2/config.toml:ro
-      - node-b:/p2poolv2
+      - node-b-2:/p2poolv2
     restart: unless-stopped
 
 volumes:
@@ -64,5 +64,7 @@ volumes:
   hub:
   p2pool-a:   # stock P2Poolv2's sharechain (lab 0.2), kept but unused
   p2pool-b:
-  node-a:     # the fork's sharechain
+  node-a:     # the fork's first sharechain (ADR-006 step 2), kept but unused
   node-b:
+  node-a-2:   # the share format with hub_ledger_root (ADR-006 4.1), a new genesis
+  node-b-2:
