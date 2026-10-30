@@ -27,6 +27,49 @@ services:
       - hub:/data/hub
     restart: unless-stopped
 
+  # Upstream P2Poolv2 (v0.16.2, built from source by lab/fed-up.sh): two nodes
+  # sharing the signet node, peered with each other. Profile "fed" only.
+  p2pool-a:
+    image: p2poolv2:0.16.2
+    profiles: [fed]
+    depends_on: [bitcoind]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "3340:3333"     # Stratum (sharechain shares need a Bitaxe-class miner)
+      - "46884:46884"   # API and dashboard
+    volumes:
+      - ./fed/a.toml:/etc/p2poolv2/config.toml:ro
+      - p2pool-a:/p2poolv2
+    networks:
+      default: {}
+      fed: { ipv4_address: 172.31.250.10 }   # libp2p here has no DNS transport: peers dial an IP
+    restart: unless-stopped
+
+  p2pool-b:
+    image: p2poolv2:0.16.2
+    profiles: [fed]
+    depends_on: [bitcoind, p2pool-a]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "3341:3333"
+      - "46885:46884"
+    volumes:
+      - ./fed/b.toml:/etc/p2poolv2/config.toml:ro
+      - p2pool-b:/p2poolv2
+    networks:
+      default: {}
+      fed: { ipv4_address: 172.31.250.11 }
+    restart: unless-stopped
+
+networks:
+  fed:
+    ipam:
+      config: [{ subnet: 172.31.250.0/24 }]
+
 volumes:
   bitcoin:
   hub:
+  p2pool-a:
+  p2pool-b:

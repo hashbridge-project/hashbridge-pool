@@ -98,6 +98,27 @@ rule failed. "received" can exceed "due": due counts only blocks past maturity p
 The lab has one node, so the auditor reads the same `bitcoind` the hub uses. A
 real miner points `[sources.bitcoind]` at a node of their own.
 
+## P2Poolv2 federation (phase plan 0.2)
+
+```bash
+lab/fed-up.sh
+```
+
+This builds upstream P2Poolv2 v0.16.2 from source and starts two nodes (profile
+`fed`) on the same signet node, with node B peered to node A:
+
+| Node | Stratum | Dashboard and JSON API |
+| --- | --- | --- |
+| A | 3340 | `http://<host>:46884/dashboard` |
+| B | 3341 | `http://<host>:46885/dashboard` |
+
+For the miner, the username is a `tb1` address (P2Poolv2 pays it directly; hub
+aliases don't apply) and the password can be anything. Shares need difficulty
+≥ ~1,164, so use an ASIC; a CPU miner can't produce any.
+`lab/fed-inspect.sh` and `python3 -I lab/fed-payout-check.py` check the
+coinbases and payout splits against TDR 01. Findings are in
+`docs/tdr/lab-0.2-p2poolv2-signet.md`.
+
 ## CPU smoke test
 
 ```bash

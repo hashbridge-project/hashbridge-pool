@@ -84,7 +84,9 @@ engineering (3.5).
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and
 Hydrapool v2.6.0 (`f7674e4a`). The detail is in `docs/tdr/00-build.md`,
 `01-sharechain.md` and `02-hub.md`. The upstream RFC draft, not yet posted, is
-`docs/tdr/rfc-hub-ledger-root.md`. There have been no lab runs yet.
+`docs/tdr/rfc-hub-ledger-root.md`. Lab 0.2 (two P2Poolv2 v0.16.2 nodes on the
+private signet, `docs/tdr/lab-0.2-p2poolv2-signet.md`) confirmed the commitment
+placement and the payout rule, uncles included, to the satoshi.
 
 | Provisional item | Verdict | v0.1 change |
 | --- | --- | --- |
