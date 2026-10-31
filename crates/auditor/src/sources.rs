@@ -42,6 +42,11 @@ pub trait Sources {
     fn share_bits(&self, _share: &Key32) -> Option<u32> {
         None
     }
+    /// A hub-share's proof from `/hubshare`: the snapshot it names and the root
+    /// its coinbase commits, when its header, coinbase and branch agree.
+    fn prove_hub_share(&self, _hub: &Key32, _share: &Key32) -> Option<(u32, Key32)> {
+        None
+    }
 }
 
 pub struct HttpSources {

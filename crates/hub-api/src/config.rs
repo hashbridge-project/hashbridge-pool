@@ -152,23 +152,16 @@ impl Default for LedgerCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct SidecarCfg {
     pub fallback_after_missed_refreshes: u32,
-    /// Stratum `host:port` of the hub's P2Poolv2 node (ADR-005). Set, the hub
-    /// proxies its miners into that session and falls back to standalone while it
-    /// is down; unset, the hub runs standalone.
-    pub stratum_url: Option<String>,
-    /// Username for that session; default: the hub's payout address, which is
-    /// what P2Poolv2 pays.
-    pub stratum_user: Option<String>,
-    pub stratum_password: String,
-    /// The node's JSON API (`host:port` or URL). Set with `stratum_url`, the hub
+    /// The node's JSON API (`host:port` or URL). Set with `node_url`, the hub
     /// pays federated blocks from the node's sharechain window (ADR-005 step 3).
     pub api_url: Option<String>,
     /// Basic auth for that API, when the node sets `[api] auth_user`.
     pub api_user: Option<String>,
     pub api_password: Option<String>,
-    /// IPC address (`host:port`) of the hub's HashBridge node (ADR-006 step 3),
-    /// instead of `stratum_url`. The hub serves the node's work and commits its
-    /// ledger root in each job through the link.
+    /// IPC address (`host:port`) of the hub's HashBridge node (ADR-006 step 3).
+    /// Set, the hub serves the node's work, commits its ledger root in each job
+    /// through the link, and falls back to standalone while the link is down;
+    /// unset, the hub runs standalone.
     pub node_url: Option<String>,
     /// The token the node's `[hub_ipc]` expects.
     pub node_token: Option<String>,
@@ -178,9 +171,6 @@ impl Default for SidecarCfg {
     fn default() -> Self {
         Self {
             fallback_after_missed_refreshes: 1,
-            stratum_url: None,
-            stratum_user: None,
-            stratum_password: "x".into(),
             api_url: None,
             api_user: None,
             api_password: None,
@@ -353,7 +343,17 @@ fn d_100() -> u16 {
 
 impl HubConfig {
     pub fn from_toml(s: &str) -> Result<Self> {
-        let cfg: HubConfig = toml::from_str(s).context("parsing hub.toml")?;
+        let cfg: HubConfig = match toml::from_str(s) {
+            Ok(cfg) => cfg,
+            // The ADR-005 Stratum proxy's keys (ADR-006 step 6 removed it).
+            Err(e) if e.message().starts_with("unknown field `stratum_") => {
+                return Err(e).context(
+                    "sidecar.stratum_url, stratum_user and stratum_password are gone with the \
+                     Stratum proxy: set sidecar.node_url and node_token for a HashBridge node",
+                )
+            }
+            Err(e) => return Err(e).context("parsing hub.toml"),
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -381,9 +381,6 @@ impl HubConfig {
             if s.min_difficulty < 1.0 / 65536.0 {
                 bail!("min_difficulty below 1/65536 gives shares zero weight");
             }
-        }
-        if self.sidecar.stratum_url.is_some() && self.sidecar.node_url.is_some() {
-            bail!("set sidecar.stratum_url (a P2Poolv2 node) or sidecar.node_url (a HashBridge node), not both");
         }
         if self.sidecar.node_url.is_some() && self.sidecar.node_token.is_none() {
             bail!("sidecar.node_url needs sidecar.node_token, the token in the node's [hub_ipc]");
@@ -461,6 +458,23 @@ mod tests {
             "#,
         );
         assert!(e.is_err());
+    }
+
+    #[test]
+    fn proxy_keys_point_to_the_node_link() {
+        let e = HubConfig::from_toml(
+            r#"
+            [identity]
+            hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
+            payout_script = "00"
+            [sidecar]
+            stratum_url = "127.0.0.1:3333"
+            "#,
+        );
+        assert!(e
+            .unwrap_err()
+            .to_string()
+            .contains("node_url and node_token"));
     }
 
     #[test]

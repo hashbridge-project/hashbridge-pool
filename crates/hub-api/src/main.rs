@@ -59,24 +59,6 @@ async fn run(cfg: HubConfig) -> Result<()> {
     )?));
 
     let (tx, rx) = tokio::sync::watch::channel(None);
-    if let Some(url) = &cfg.sidecar.stratum_url {
-        let user = match &cfg.sidecar.stratum_user {
-            Some(u) => u.clone(),
-            None => {
-                hub_api::bitcoind::script_to_address(&cfg.payout_script()?, &cfg.network.chain)?
-            }
-        };
-        tracing::info!(%url, %user, "proxying miners into the P2Poolv2 node (ADR-005)");
-        tokio::spawn(hub_api::upstream::run(
-            engine.clone(),
-            tx.clone(),
-            hub_api::upstream::UpstreamCfg {
-                url: url.clone(),
-                user,
-                password: cfg.sidecar.stratum_password.clone(),
-            },
-        ));
-    }
     if let Some(url) = &cfg.sidecar.node_url {
         let payout_address =
             hub_api::bitcoind::script_to_address(&cfg.payout_script()?, &cfg.network.chain)?;
@@ -91,7 +73,7 @@ async fn run(cfg: HubConfig) -> Result<()> {
             },
         ));
     }
-    if cfg.sidecar.stratum_url.is_some() || cfg.sidecar.node_url.is_some() {
+    if cfg.sidecar.node_url.is_some() {
         match &cfg.sidecar.api_url {
             Some(api_url) => {
                 tracing::info!(%api_url, "paying federated blocks from the node's window");

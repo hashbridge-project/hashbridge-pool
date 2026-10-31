@@ -30,7 +30,7 @@ use hubledger::due::miner_due;
 use hubledger::merkle::{self, ProofStep};
 use hubledger::nostr::{kinds, tag, Event};
 use hubledger::scoring::{apply_rescale, credit_for};
-use hubledger::target::{share_weight, U256};
+use hubledger::target::{from_compact, meets, share_weight, U256};
 use hubledger::types::{LedgerLeaf, Receipt, Rescale, SnapshotHeader};
 use hubledger::util::now_ms;
 use hubledger::{Key32, SigningKey};
@@ -596,7 +596,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     }
 
     // ---- rule 7: work conserved (F2) ----
-    work_conserved(&hub_shares, &snaps, src, &mut cx);
+    work_conserved(hub, &hub_shares, &snaps, src, &mut cx);
 
     // ---- rule 5: paid as committed ----
     if let Some(script) = &cfg.expected_script {
@@ -684,17 +684,28 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
 /// weight credited between snapshots `a < b` is at least
 /// `(total_b - total_a) · d_b / 2^64`. A hub-share proves `share_weight` of its
 /// share chain target, so the hub-shares committing snapshots in `[a, b)`
-/// should number about that weight over their mean weight. The rule fails when
-/// they number fewer than `0.9 λ - 5 √λ`, which allows for hub-shares the chain
-/// dropped (stale, or past median time) and is far out in the tail for an
-/// honest hub; a bound at or below zero is not enough work to judge.
+/// should number about that weight over their mean weight. Hub-shares the
+/// sharechain does not show count too (in a burst, many fall past median time
+/// or are orphaned): the hub lists all its hub-shares, and one counts when its
+/// proof holds, it commits the root of the snapshot it names, and its hash
+/// meets the easiest share chain target among the span's hub-shares, so it is
+/// real work for this hub. The rule fails when they number fewer than
+/// `0.9 λ - 5 √λ`, far out in the tail for an honest hub; a bound at or below
+/// zero is not enough work to judge.
 fn work_conserved(
+    hub: &Key32,
     hub_shares: &[ShareBlock],
     snaps: &HashMap<u32, SnapView>,
     src: &dyn Sources,
     cx: &mut Ctx,
 ) {
-    let mut proven: BTreeMap<u32, (u64, u128)> = BTreeMap::new(); // seq -> (count, work)
+    // seq -> (count, work, easiest target)
+    let mut proven: BTreeMap<u32, (u64, u128, U256)> = BTreeMap::new();
+    let on_chain: std::collections::HashSet<Key32> = hub_shares
+        .iter()
+        .filter(|s| !s.is_block)
+        .map(|s| s.share_hash)
+        .collect();
     for s in hub_shares.iter().filter(|s| !s.is_block) {
         let Some(bits) = src.share_bits(&s.share_hash) else {
             continue;
@@ -702,6 +713,7 @@ fn work_conserved(
         let e = proven.entry(s.snapshot_seq).or_default();
         e.0 += 1;
         e.1 = e.1.saturating_add(u128::from(share_weight(bits)));
+        e.2 = e.2.max(from_compact(bits));
     }
     // Spans of committed snapshots within one scale generation.
     let mut seqs: Vec<u32> = proven
@@ -718,16 +730,35 @@ fn work_conserved(
             end += 1;
         }
         let (a, b) = (&snaps[&seqs[start]].header, &snaps[&seqs[end]].header);
-        let (count, work) = seqs[start..end].iter().fold((0u64, 0u128), |acc, q| {
-            (acc.0 + proven[q].0, acc.1.saturating_add(proven[q].1))
-        });
+        let (count, work, easiest) =
+            seqs[start..end]
+                .iter()
+                .fold((0u64, 0u128, U256::zero()), |acc, q| {
+                    (
+                        acc.0 + proven[q].0,
+                        acc.1.saturating_add(proven[q].1),
+                        acc.2.max(proven[q].2),
+                    )
+                });
         start = end + 1;
         if count == 0 || b.total_stored <= a.total_stored {
             continue;
         }
+        let refused = off_chain_proven(
+            hub,
+            a.snapshot_seq,
+            b.snapshot_seq,
+            easiest,
+            &on_chain,
+            snaps,
+            src,
+        );
+        // The mean weight comes from the shares whose target the chain shows;
+        // off-chain ones add to the count only.
+        let mean = work / u128::from(count);
+        let count = count + refused;
         let credited =
             (U256::from(b.total_stored - a.total_stored) * U256::from(b.d_at_snapshot)) >> 64;
-        let mean = work / u128::from(count);
         let lambda = (credited / U256::from(mean.max(1))).low_u128() as f64;
         let bound = 0.9 * lambda - 5.0 * lambda.sqrt();
         if bound <= 0.0 {
@@ -738,7 +769,7 @@ fn work_conserved(
                 7,
                 Some(b.snapshot_seq),
                 format!(
-                    "snapshots {}..{}: the hub credited work for about {lambda:.0} hub-shares, the sharechain shows {count}",
+                    "snapshots {}..{}: the hub credited work for about {lambda:.0} hub-shares, the sharechain and its proofs show {count} ({refused} of them off the chain)",
                     a.snapshot_seq, b.snapshot_seq
                 ),
             );
@@ -746,6 +777,49 @@ fn work_conserved(
             cx.pass(7);
         }
     }
+}
+
+/// The hub's hub-shares committing snapshots in `[a, b)` that the sharechain
+/// does not show, whose proof holds: the root of the snapshot it names, and a
+/// hash meeting `easiest`.
+fn off_chain_proven(
+    hub: &Key32,
+    a: u32,
+    b: u32,
+    easiest: U256,
+    on_chain: &std::collections::HashSet<Key32>,
+    snaps: &HashMap<u32, SnapView>,
+    src: &dyn Sources,
+) -> u64 {
+    let Ok(env) = src.hub_get(
+        &format!("/hubshares?from_seq={a}&to_seq={}", b.saturating_sub(1)),
+        None,
+    ) else {
+        return 0;
+    };
+    let Ok(body) = verified(env, hub) else {
+        return 0;
+    };
+    let mut n = 0;
+    for r in body["hub_shares"].as_array().into_iter().flatten() {
+        let Ok(share) = Key32::from_hex(r["share_hash"].as_str().unwrap_or("")) else {
+            continue;
+        };
+        if on_chain.contains(&share) {
+            continue;
+        }
+        let seq = r["snapshot_seq"].as_u64().unwrap_or(u64::MAX);
+        let Some(view) = u32::try_from(seq).ok().and_then(|s| snaps.get(&s)) else {
+            continue;
+        };
+        let holds = src.prove_hub_share(hub, &share).is_some_and(|(s, root)| {
+            u64::from(s) == seq && root == Key32(view.header.hub_ledger_root())
+        });
+        if holds && meets(&share.0, easiest) {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Fetch header + proof; returns the view and whether the Merkle path verified.

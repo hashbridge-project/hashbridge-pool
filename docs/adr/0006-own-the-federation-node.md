@@ -71,9 +71,11 @@ The hub talks to its node over the spec §9 CBOR IPC (`fed_sidecar::ipc`, alread
 built and tested against the simulated sharechain). It no longer acts as a
 Stratum client. The hub sends a snapshot root and its payee list, receives the
 coinbase spec, submits hub-shares, and receives acks, blocks and payouts. The
-proxy, `mining.set_pool_signature`, window reconstruction from the read API
-(`fedwatch`) and `/hubshare` proofs become unnecessary on this path. The hub
-validates nothing the node validates.
+proxy and `mining.set_pool_signature` become unnecessary on this path (removed
+in step 6). As built, two pieces stay: window reconstruction from the read API
+(`fedwatch`), because the IPC carries no payouts and the hub attributes each
+block's window itself (TDR 05 §4), and `/hubshare` proofs, which audit rule 3
+reads. The hub validates nothing the node validates.
 
 **Amendment to spec §9 (step 3).** The node owns the template, not the engine.
 P2Poolv2 builds its coinbase, commitment and template merkle branches from its
@@ -422,3 +424,9 @@ fixes are arrangement 2 or 3, and mode B for the tail.
    wait for the upstream path.
 6. Remove the proxy path and the node's stratum server; the lab runs entirely
    on the fork.
+   Status: done. The hub side is amendment 13. In `hashbridge-node` the
+   stratum server, Hydrapool accounting, the dashboard and WebSocket API,
+   Kademlia and the DNS seeds are cut (§2's list; peers come from
+   `dial_peers` only), and the hub link waits for the share chain to be
+   current unless `[hub_ipc] wait_for_chain_sync = false`, which a
+   federation's first node needs. The lab runs entirely on the fork.

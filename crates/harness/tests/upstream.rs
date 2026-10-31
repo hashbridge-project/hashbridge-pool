@@ -1,37 +1,28 @@
-//! ADR-005: a hub proxies its miners into an upstream pool session with
-//! P2Poolv2's layout (4-byte extranonce1, 8-byte extranonce2). The upstream sees
-//! the hub as one user, accepts its forwarded hub-shares and finds blocks with
-//! them, while the hub keeps issuing receipts to its own miners (step 1). Its
-//! coinbases carry the hub's ledger roots (step 2). When those blocks mature,
-//! the hub reads their windows from the node's API and pays its miners by the
-//! snapshots their hub-shares committed (step 3), and the miner's auditor,
+//! A hub serves its miners its HashBridge node's work over the node IPC
+//! (ADR-006 steps 3 and 4), with P2Poolv2's layout (4-byte extranonce1, 8-byte
+//! extranonce2). The node sees the hub as one payee, accepts its forwarded
+//! hub-shares and finds blocks with them, while the hub keeps issuing receipts
+//! to its own miners. Its coinbases carry the hub's ledger roots, and each
+//! hub-share commits the snapshot's payee list (TDR 05), so the coinbase pays
+//! the miner directly. When those blocks mature, the hub reads their windows
+//! from the node's API and credits what the coinbase did not pay by the
+//! snapshots its hub-shares committed (ADR-005 step 3). The miner's auditor,
 //! reading only the chain, the node's API and the hub's signed answers, passes
-//! every rule. When the upstream goes away, the hub falls back to standalone jobs.
+//! every rule, including its place in each list (rule 6). When the node goes
+//! away, the hub falls back to standalone jobs.
 //!
-//! The same run covers both links to the node: Stratum into a P2Poolv2 node
-//! (ADR-005) and the HashBridge node's IPC (ADR-006 steps 3 and 4). Over the
-//! IPC each hub-share also commits the snapshot's payee list (TDR 05): the
-//! coinbase pays the miner directly, the hub credits only what it did not pay,
-//! and the auditor checks the miner's place in each list (rule 6).
-//!
-//! The miner binds an npub, except in one IPC run where it mines as its
-//! address (ADR-006 §6) with no key and no binding step, and its auditor runs
-//! from the address alone.
+//! The miner binds an npub, except in one run where it mines as its address
+//! (ADR-006 §6) with no key and no binding step, and its auditor runs from the
+//! address alone.
 
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
 use hub_api::state::EntryKind;
-use hub_api::{api, fedwatch, node_link, stratum, upstream, Engine};
+use hub_api::{api, fedwatch, node_link, stratum, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Link {
-    Stratum,
-    NodeIpc,
-}
 
 /// How the hub's miner names itself.
 #[derive(Clone, Copy, PartialEq)]
@@ -51,13 +42,8 @@ enum Cheat {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hub_proxies_miners_into_an_upstream_session() {
-    run(Link::Stratum, Cheat::None, Ident::Npub).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_serves_work_from_a_hashbridge_node() {
-    run(Link::NodeIpc, Cheat::None, Ident::Npub).await;
+    run(Cheat::None, Ident::Npub).await;
 }
 
 /// ADR-006 §6: a miner that mines as `<address>.cpu0` is receipted under its
@@ -65,26 +51,26 @@ async fn hub_serves_work_from_a_hashbridge_node() {
 /// pay it in the coinbase, and its auditor passes from the address alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn address_miner_needs_no_binding() {
-    run(Link::NodeIpc, Cheat::None, Ident::Address).await;
+    run(Cheat::None, Ident::Address).await;
 }
 
 /// A hub that lists its miners at half their part is caught by rule 6 (F1),
 /// and only by it: rule 5 leaves what the coinbase paid to rule 6.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catches_short_payee_lists() {
-    run(Link::NodeIpc, Cheat::ShortList, Ident::Npub).await;
+    run(Cheat::ShortList, Ident::Npub).await;
 }
 
 /// A hub that credits a miner who does not exist dilutes every real one, and
 /// its hub-shares are too few for the work it credited: rule 7 (F2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catches_phantom_miners() {
-    run(Link::NodeIpc, Cheat::PhantomMiner, Ident::Npub).await;
+    run(Cheat::PhantomMiner, Ident::Npub).await;
 }
 
 const TOKEN: &str = "test-token";
 
-async fn run(link: Link, cheat: Cheat, ident: Ident) {
+async fn run(cheat: Cheat, ident: Ident) {
     let short_list = cheat == Cheat::ShortList;
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 256.0), 2));
     let pool_script = harness::devnet::p2wpkh_for(b"upstream pool");
@@ -92,23 +78,14 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
     let sharechain = pool_sim::Sharechain::new(pool_script.clone(), 3);
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = pl.local_addr().unwrap().to_string();
-    let pool = match link {
-        Link::Stratum => tokio::spawn(pool_sim::serve(
-            pl,
-            chain.clone(),
-            sharechain.clone(),
-            1.0 / 2048.0,
-            stats.clone(),
-        )),
-        Link::NodeIpc => tokio::spawn(pool_sim::serve_ipc(
-            pl,
-            chain.clone(),
-            sharechain.clone(),
-            1.0 / 2048.0,
-            stats.clone(),
-            TOKEN.into(),
-        )),
-    };
+    let pool = tokio::spawn(pool_sim::serve_ipc(
+        pl,
+        chain.clone(),
+        sharechain.clone(),
+        1.0 / 2048.0,
+        stats.clone(),
+        TOKEN.into(),
+    ));
     let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_api = nl.local_addr().unwrap().to_string();
     tokio::spawn(pool_sim::serve_api(nl, sharechain.clone()));
@@ -120,13 +97,8 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
     cfg.stratum[0].start_difficulty = 1.0 / 16384.0;
     cfg.stratum[0].min_difficulty = 1.0 / 16384.0;
     cfg.stratum[0].max_difficulty = 1.0 / 16384.0;
-    match link {
-        Link::Stratum => cfg.sidecar.stratum_url = Some(pool_addr.clone()),
-        Link::NodeIpc => {
-            cfg.sidecar.node_url = Some(pool_addr.clone());
-            cfg.sidecar.node_token = Some(TOKEN.into());
-        }
-    }
+    cfg.sidecar.node_url = Some(pool_addr.clone());
+    cfg.sidecar.node_token = Some(TOKEN.into());
     cfg.cheats.short_list = short_list;
     cfg.cheats.phantom_miner = cheat == Cheat::PhantomMiner;
     cfg.validate().unwrap();
@@ -140,26 +112,15 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
         Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap(),
     ));
     let (tx, rx) = tokio::sync::watch::channel(None);
-    match link {
-        Link::Stratum => tokio::spawn(upstream::run(
-            engine.clone(),
-            tx.clone(),
-            upstream::UpstreamCfg {
-                url: pool_addr,
-                user: hub_user.clone(),
-                password: "x".into(),
-            },
-        )),
-        Link::NodeIpc => tokio::spawn(node_link::run(
-            engine.clone(),
-            tx.clone(),
-            node_link::NodeLinkCfg {
-                url: pool_addr,
-                token: TOKEN.into(),
-                payout_address: hub_user.clone(),
-            },
-        )),
-    };
+    tokio::spawn(node_link::run(
+        engine.clone(),
+        tx.clone(),
+        node_link::NodeLinkCfg {
+            url: pool_addr,
+            token: TOKEN.into(),
+            payout_address: hub_user.clone(),
+        },
+    ));
     tokio::spawn(fedwatch::run(
         engine.clone(),
         fedwatch::FedWatchCfg {
@@ -237,12 +198,7 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
     loop {
         let (acc, blocks) = {
             let s = stats.lock().unwrap();
-            let rooted = s
-                .block_signatures
-                .iter()
-                .filter(|x| x.as_slice() != pool_sim::DEFAULT_SIGNATURE)
-                .count();
-            (s.accepted.len(), rooted)
+            (s.accepted.len(), s.block_signatures.len())
         };
         let acked = engine
             .lock()
@@ -282,12 +238,6 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
         );
         assert!(e.upstream_live);
         assert!(e.metrics.upstream_jobs > 0);
-        if link == Link::NodeIpc {
-            // The node sends no work before it has the hub's root, so the hub
-            // never holds a job waiting for one.
-            assert_eq!(e.metrics.upstream_held_jobs, 0);
-            assert_eq!(e.metrics.upstream_uncommitted_jobs, 0);
-        }
         // Every share the upstream accepted is one the hub forwarded and recorded.
         for (_, h) in &s.accepted {
             assert!(
@@ -306,7 +256,7 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
             assert!(blk.coinbase_outputs.iter().all(|o| o.script == hub_script
                 || o.script == other
                 || o.script == pool_script
-                || (link == Link::NodeIpc && o.script == miner_script)));
+                || o.script == miner_script));
         }
         // ADR-005 step 3: every matured block that paid the hub was split across
         // hub-shares it knows, the parts summing to what the coinbase paid
@@ -314,7 +264,6 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
         // and each part credited the miners of the snapshot its hub-share
         // committed that the coinbase did not pay (TDR 05 §4).
         assert_eq!(e.metrics.upstream_unattributed_sats, 0);
-        let mut credited_blocks = 0;
         let mut listed_blocks = 0;
         assert!(e.state.window_payouts.len() >= 3);
         for w in &e.state.window_payouts {
@@ -377,29 +326,17 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
                 w.block_hash.short(),
                 w.shares
             );
-            credited_blocks += (credited > 0) as usize;
         }
-        match link {
-            Link::Stratum => assert!(
-                credited_blocks >= 2,
-                "only {credited_blocks} payouts credited miners"
-            ),
-            // TDR 05: the hub's lists pay its miner in the coinbase.
-            Link::NodeIpc => assert!(
-                listed_blocks >= 2,
-                "only {listed_blocks} coinbases paid the miner from a payee list"
-            ),
-        }
-        // ADR-005 step 2: the hub set its root as the session's pool signature,
-        // and blocks mined after that carry "HBR1" || the hub_ledger_root of a
-        // snapshot the hub serves.
-        assert_eq!(e.upstream_roots_supported, Some(true));
+        // TDR 05: the hub's lists pay its miner in the coinbase.
+        assert!(
+            listed_blocks >= 2,
+            "only {listed_blocks} coinbases paid the miner from a payee list"
+        );
+        // The hub named its roots with `SetRoot`, and blocks carry "HBR1" ||
+        // the hub_ledger_root of a snapshot the hub serves.
         assert!(!s.signatures.is_empty());
         let mut committed = 0;
         for sig in &s.block_signatures {
-            if sig.as_slice() == pool_sim::DEFAULT_SIGNATURE {
-                continue;
-            }
             assert_eq!(&sig[..4], hub_api::engine::ROOT_TAG);
             let root = &sig[4..];
             let served = (0..e.state.next_snapshot_seq).any(|seq| {
@@ -520,14 +457,9 @@ async fn run(link: Link, cheat: Cheat, ident: Ident) {
         Cheat::None => {}
     }
     assert!(report.ok(), "audit failed: {:?}", report.failures);
-    for rule in [3u8, 5] {
+    for rule in [3u8, 5, 6] {
         assert_eq!(report.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
-    let listed = match link {
-        Link::Stratum => auditor::Status::NotApplicable,
-        Link::NodeIpc => auditor::Status::Pass,
-    };
-    assert_eq!(report.rules[&6], listed, "rule 6");
     assert!(report.blocks_checked > 0 && report.snapshots_checked > 0);
 
     // Upstream gone: the hub falls back to standalone jobs and keeps serving.

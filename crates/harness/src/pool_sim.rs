@@ -1,25 +1,22 @@
-//! A minimal P2Poolv2 node on the simulated chain, for tests of the hub's
-//! upstream mode (ADR-005).
+//! A minimal HashBridge node on the simulated chain, for tests of the hub's
+//! node link (ADR-006).
 //!
-//! **Stratum** with P2Poolv2's session layout: a 4-byte extranonce1 and an
-//! 8-byte extranonce2, version rolling as `(job_version & !mask) | (bits & mask)`,
-//! and a fixed session difficulty. Like the HashBridge P2Poolv2 patch, it
-//! pushes a 36-byte pool signature in the scriptSig, which a session may
-//! replace with `mining.set_pool_signature` (same length only).
+//! **The hub IPC** ([`serve_ipc`]): the node's version 3 link (ADR-006 steps 3
+//! and 4) with P2Poolv2's session layout: a 4-byte extranonce1 and an 8-byte
+//! extranonce2, version rolling as `(job_version & !mask) | (bits & mask)`, and
+//! a fixed share difficulty. Work follows the hub's first `SetRoot` and pushes
+//! `"HBR1" || root` in the scriptSig. Its shares carry the payee list of the
+//! hub's latest `SetRoot`, and coinbases pay windows by the lists, with the
+//! dust fold and output cap (TDR 05).
 //!
 //! **A linear sharechain.** Every accepted share extends the share its job was
-//! built on and pays to the session's username, a Bitcoin address. A job's
+//! built on and pays to the hub's payout address (its `Hello`). A job's
 //! coinbase pays the window of its parent share by the ADR-004 rule
 //! ([`fed_sidecar::p2pool::window`] with [`SIM_PARAMS`]); before the first share
 //! it pays `genesis_script`. A share meeting the chain target is submitted as a
 //! block (only when it extends the tip; the sim keeps no orphans). When
 //! `other_every` is set, every that many shares a share paying [`other_address`]
 //! follows, so windows have more than one payee. No uncles.
-//!
-//! **The hub IPC** ([`serve_ipc`]): the same pool behind the HashBridge node's
-//! version 3 link (ADR-006 steps 3 and 4) instead of Stratum. Its shares carry
-//! the payee list of the hub's latest `SetRoot`, and coinbases pay windows by
-//! the lists, with the dust fold and output cap (TDR 05).
 //!
 //! **The read API** ([`serve_api`]): `/chain_info`, `/shares`, `/share_headers`
 //! and `/share?hash=` in P2Poolv2 v0.16.2's JSON shapes, as far as
@@ -43,15 +40,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const EN1: usize = 4;
 pub const EN2: usize = 8;
 const MASK: u32 = 0x1fff_e000;
-/// The configured signature: 36 bytes, the size of `"HBR1" || root`.
-pub const DEFAULT_SIGNATURE: &[u8; 36] = b"HBR1-pool-sim-configured-signature..";
+/// The pool signature's size, that of `"HBR1" || root`.
+const SIGNATURE_LEN: usize = 36;
 /// A short window so tests reach the maturity skip.
 pub const SIM_PARAMS: WindowParams = WindowParams {
     maturity_skip: 4,
@@ -72,7 +69,7 @@ pub struct PoolStats {
     pub accepted: Vec<(String, Key32)>,
     pub rejected: u64,
     pub blocks: Vec<Key32>,
-    /// Signatures sessions set, in order.
+    /// Pool signatures the hub's `SetRoot`s named, in order.
     pub signatures: Vec<Vec<u8>>,
     /// Pool signature in each block's coinbase.
     pub block_signatures: Vec<Vec<u8>>,
@@ -210,29 +207,6 @@ struct PoolJob {
     time: u32,
 }
 
-/// Serve the pool on `listener` until the process ends.
-pub async fn serve(
-    listener: TcpListener,
-    chain: Arc<SimChain>,
-    sharechain: Arc<Mutex<Sharechain>>,
-    difficulty: f64,
-    stats: Arc<Mutex<PoolStats>>,
-) {
-    let en1 = Arc::new(AtomicU32::new(0x0a00_0000));
-    // Sessions live in a JoinSet so aborting `serve` drops every connection.
-    let mut sessions = tokio::task::JoinSet::new();
-    loop {
-        let Ok((sock, _)) = listener.accept().await else {
-            return;
-        };
-        let s = (chain.clone(), sharechain.clone(), stats.clone());
-        let id = en1.fetch_add(1, Ordering::Relaxed);
-        sessions.spawn(async move {
-            let _ = session(sock, id.to_be_bytes(), s.0, s.1, difficulty, s.2).await;
-        });
-    }
-}
-
 fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8], payees: &[Payee]) -> PoolJob {
     let t = chain.template().expect("sim template");
     let parent = sc.tip().map(|s| s.share.hash);
@@ -248,115 +222,6 @@ fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8], payees: &[Pa
         version: t.version,
         bits: t.bits,
         time: t.curtime,
-    }
-}
-
-fn notify(j: &PoolJob) -> String {
-    json!({"id": null, "method": "mining.notify", "params": [
-        j.id, btc::stratum_prevhash(&j.prev), hex::encode(&j.coinb1), hex::encode(&j.coinb2),
-        [], format!("{:08x}", j.version), format!("{:08x}", j.bits), format!("{:08x}", j.time), true
-    ]})
-    .to_string()
-        + "\n"
-}
-
-async fn session(
-    sock: TcpStream,
-    en1: [u8; EN1],
-    chain: Arc<SimChain>,
-    sharechain: Arc<Mutex<Sharechain>>,
-    difficulty: f64,
-    stats: Arc<Mutex<PoolStats>>,
-) -> anyhow::Result<()> {
-    let (r, mut w) = sock.into_split();
-    let mut lines = BufReader::new(r).lines();
-    let target = target_from_difficulty(difficulty);
-    let share_bits = to_compact(target);
-    let mut jobs: Vec<PoolJob> = Vec::new();
-    let mut n = 0u64;
-    let mut authorized = false;
-    let mut signature = DEFAULT_SIGNATURE.to_vec();
-    let mut resend = false;
-    let mut poll = tokio::time::interval(Duration::from_millis(100));
-    loop {
-        tokio::select! {
-            l = lines.next_line() => {
-                let Some(l) = l? else { return Ok(()) };
-                let v: Value = serde_json::from_str(&l)?;
-                let id = v["id"].clone();
-                let reply = match v["method"].as_str().unwrap_or("") {
-                    "mining.configure" => json!({"id": id, "result": {"version-rolling": true, "version-rolling.mask": format!("{MASK:08x}")}, "error": null}),
-                    "mining.subscribe" => json!({"id": id, "result": [[], hex::encode(en1), EN2], "error": null}),
-                    "mining.authorize" => {
-                        authorized = true;
-                        json!({"id": id, "result": true, "error": null})
-                    }
-                    "mining.set_pool_signature" => {
-                        match hex::decode(v["params"][0].as_str().unwrap_or("")) {
-                            Ok(s) if s.len() == DEFAULT_SIGNATURE.len() => {
-                                stats.lock().unwrap().signatures.push(s.clone());
-                                signature = s;
-                                resend = true;
-                                json!({"id": id, "result": true, "error": null})
-                            }
-                            _ => json!({"id": id, "result": null, "error": [20, "bad pool signature", null]}),
-                        }
-                    }
-                    "mining.submit" => {
-                        let p = &v["params"];
-                        let user = p[0].as_str().unwrap_or("").to_string();
-                        let found = jobs.iter().find(|j| Some(j.id.as_str()) == p[1].as_str());
-                        let hexu32 = |i: usize| u32::from_str_radix(p[i].as_str().unwrap_or(""), 16).ok();
-                        let en2 = hex::decode(p[2].as_str().unwrap_or("")).unwrap_or_default();
-                        match (found, hexu32(3), hexu32(4), hexu32(5)) {
-                            (Some(j), Some(ntime), Some(nonce), Some(vbits)) if en2.len() == EN2 => {
-                                let sub = Submission { en1, en2, ntime, nonce, vbits };
-                                match take_share(&chain, &sharechain, &stats, j, &sub, user, target, share_bits) {
-                                    Ok((_, added)) => {
-                                        resend |= added;
-                                        json!({"id": id, "result": true, "error": null})
-                                    }
-                                    Err(_) => json!({"id": id, "result": null, "error": [23, "Low difficulty share", null]}),
-                                }
-                            }
-                            _ => {
-                                stats.lock().unwrap().rejected += 1;
-                                json!({"id": id, "result": null, "error": [21, "Job not found", null]})
-                            }
-                        }
-                    }
-                    _ => json!({"id": id, "result": null, "error": [20, "unknown method", null]}),
-                };
-                w.write_all((reply.to_string() + "\n").as_bytes()).await?;
-                if authorized && jobs.is_empty() {
-                    let d = json!({"id": null, "method": "mining.set_difficulty", "params": [difficulty]});
-                    w.write_all((d.to_string() + "\n").as_bytes()).await?;
-                    resend = true;
-                }
-                if authorized && resend {
-                    resend = false;
-                    let j = job(&chain, &sharechain.lock().unwrap(), n, &signature, &[]);
-                    jobs.push(j);
-                    n += 1;
-                    if jobs.len() > 8 {
-                        jobs.remove(0);
-                    }
-                    w.write_all(notify(jobs.last().unwrap()).as_bytes()).await?;
-                }
-            }
-            _ = poll.tick() => {
-                let Some(last) = jobs.last() else { continue };
-                if chain.tip()?.1 != last.prev {
-                    let j = job(&chain, &sharechain.lock().unwrap(), n, &signature, &[]);
-                    jobs.push(j);
-                    n += 1;
-                    if jobs.len() > 8 {
-                        jobs.remove(0);
-                    }
-                    w.write_all(notify(jobs.last().unwrap()).as_bytes()).await?;
-                }
-            }
-        }
     }
 }
 
@@ -410,16 +275,16 @@ fn take_share(
             s.blocks.push(Key32(hash));
             // coinb2 opens with the signature push: length, then bytes.
             s.block_signatures
-                .push(j.coinb2[1..1 + DEFAULT_SIGNATURE.len()].to_vec());
+                .push(j.coinb2[1..1 + SIGNATURE_LEN].to_vec());
         }
     }
     Ok((Key32(hash), added))
 }
 
-/// Serve the HashBridge node's hub IPC (ADR-006 step 3, version 2) on
-/// `listener`: the same sharechain and checks as [`serve`], with work pushed
-/// only after the hub's `SetRoot` and the root committed as the scriptSig's
-/// `"HBR1" || root`. `token` must match the hub's `Hello`.
+/// Serve the HashBridge node's hub IPC (version 3) on `listener` until the
+/// process ends, with work pushed only after the hub's `SetRoot` and the root
+/// committed as the scriptSig's `"HBR1" || root`. `token` must match the
+/// hub's `Hello`.
 pub async fn serve_ipc(
     listener: TcpListener,
     chain: Arc<SimChain>,
@@ -429,6 +294,7 @@ pub async fn serve_ipc(
     token: String,
 ) {
     let en1 = Arc::new(AtomicU32::new(0x0b00_0000));
+    // Sessions live in a JoinSet so aborting `serve_ipc` drops every connection.
     let mut sessions = tokio::task::JoinSet::new();
     loop {
         let Ok((sock, _)) = listener.accept().await else {
@@ -529,7 +395,7 @@ async fn ipc_session(
                     Msg::SetRoot { snapshot_seq, root: hex_root, payees } => {
                         let mut sig = b"HBR1".to_vec();
                         sig.extend(hex::decode(&hex_root)?);
-                        anyhow::ensure!(sig.len() == DEFAULT_SIGNATURE.len(), "root is not 32 bytes");
+                        anyhow::ensure!(sig.len() == SIGNATURE_LEN, "root is not 32 bytes");
                         let list = payees
                             .iter()
                             .map(|p| Ok(Payee { script: hex::decode(&p.script)?, part: p.part }))

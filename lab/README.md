@@ -133,22 +133,22 @@ This builds the HashBridge node, the P2Poolv2 v0.16.2 fork (ADR-006), from
 and starts two nodes (profile `fed`) on the same signet node. Node B dials
 node A by name, and each keeps its peer ID across restarts
 (`fed/node-*.toml`, `node_key_file`). The fork runs its own sharechain in the
-`node-a-3` and `node-b-3` volumes: each share format change (4.1, then the
-payee lists of TDR 05) starts a new genesis, and the older chains stay in
-`node-a`/`node-b` and `node-a-2`/`node-b-2`. Stock P2Poolv2's chain from lab
-0.2 stays in the `p2pool-a` and `p2pool-b` volumes, unused.
+`node-a-4` and `node-b-4` volumes. Each share format change (4.1, then the
+payee lists of TDR 05) started a new genesis; the older chains stay in
+`node-a`/`node-b` and `node-a-2`/`node-b-2`, and `node-a-3`/`node-b-3` hold
+the payee-list chain from before the hub capped session difficulty at the
+share chain's (audit rule 7 flags that history). Stock P2Poolv2's chain from
+lab 0.2 stays in the `p2pool-a` and `p2pool-b` volumes, unused.
 
-| Node | Stratum | Dashboard and JSON API |
-| --- | --- | --- |
-| A | 3340 | `http://<host>:46884/dashboard` |
-| B | 3341 | `http://<host>:46885/dashboard` |
+| Node | JSON API |
+| --- | --- |
+| A | `http://<host>:46884` (`/chain_info`, `/shares`, `/share`, …) |
+| B | `http://<host>:46885` |
 
-For the miner, the username is a `tb1` address (P2Poolv2 pays it directly; hub
-aliases don't apply) and the password can be anything. Shares need difficulty
-≥ ~1,164, so use an ASIC; a CPU miner can't produce any.
-`lab/fed-inspect.sh` and `python3 -I lab/fed-payout-check.py` check the
-coinbases and payout splits against TDR 01. Findings are in
-`docs/tdr/lab-0.2-p2poolv2-signet.md`.
+The nodes have no stratum server (ADR-006 step 6): miners connect to the hub,
+and the hub mines into node A over its IPC link. `lab/fed-inspect.sh` and
+`python3 -I lab/fed-payout-check.py` date from stock P2Poolv2 (lab 0.2,
+`docs/tdr/lab-0.2-p2poolv2-signet.md`) and predate payee lists.
 
 To run the hub on the node's IPC link (ADR-006 steps 3 and 4), add to
 `config/hub.toml` and restart the hub. Each hub-share then commits the
@@ -163,17 +163,10 @@ api_url = "p2pool-a:46884"
 ```
 
 Node A listens for the hub on the compose network only (`[hub_ipc]` in
-`fed/node-a.toml`). The older Stratum proxy (ADR-005) still works against the
-fork, with `stratum_url` in place of `node_url`:
-
-```toml
-[sidecar]
-stratum_url = "p2pool-a:3333"
-api_url = "p2pool-a:46884"
-```
-
-The hub proxies its miners into node A, commits its ledger roots in node A's
-coinbases, and pays matured federated blocks from node A's window.
+`fed/node-a.toml`). The hub serves its miners node A's work, commits its
+ledger roots in node A's coinbases, and pays matured federated blocks from
+node A's window. The older Stratum proxy (ADR-005, `stratum_url`) is gone
+(ADR-006 step 6); a `hub.toml` that still sets it does not load.
 `lab/fed-window-check.sh <from-height>` rebuilds each paid block's window
 independently and compares the hub's split with its `/window` answer. It
 predates payee lists, so it only holds for blocks whose shares carry none; with

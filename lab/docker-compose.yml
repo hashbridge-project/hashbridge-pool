@@ -38,11 +38,10 @@ services:
     environment:
       RUST_LOG: info
     ports:
-      - "3340:3333"     # Stratum (sharechain shares need a Bitaxe-class miner)
-      - "46884:46884"   # API and dashboard
+      - "46884:46884"   # read API (hubs and auditors); hubs mine over [hub_ipc]
     volumes:
       - ./fed/node-a.toml:/etc/p2poolv2/config.toml:ro
-      - node-a-3:/p2poolv2
+      - node-a-4:/p2poolv2
     restart: unless-stopped
 
   p2pool-b:
@@ -52,11 +51,10 @@ services:
     environment:
       RUST_LOG: info
     ports:
-      - "3341:3333"
       - "46885:46884"
     volumes:
       - ./fed/node-b.toml:/etc/p2poolv2/config.toml:ro
-      - node-b-3:/p2poolv2
+      - node-b-4:/p2poolv2
     restart: unless-stopped
 
 volumes:
@@ -68,5 +66,7 @@ volumes:
   node-b:
   node-a-2:   # the share format with hub_ledger_root (ADR-006 4.1), kept but unused
   node-b-2:
-  node-a-3:   # payee lists, no share chain address (TDR 05), a new genesis
-  node-b-3:
+  node-a-3:   # payee lists, no share chain address (TDR 05), a new genesis; its
+  node-b-3:   # history predates the hub's share chain difficulty cap
+  node-a-4:   # the same genesis, restarted after the cap (ADR-006 F2, audit rule 7)
+  node-b-4:

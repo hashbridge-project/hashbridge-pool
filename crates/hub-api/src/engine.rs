@@ -55,23 +55,20 @@ pub struct Job {
     pub fed_bits: u32,
     pub federated: bool,
     pub clean: bool,
-    /// Set when the job came from the hub's P2Poolv2 node (ADR-005).
+    /// Set when the job came from the hub's HashBridge node (ADR-006).
     pub upstream: Option<UpstreamJob>,
 }
 
 /// Where an upstream job came from: the node's job id and the extranonce1 it gave
-/// the hub's session. The hub's miners fill the node's 8-byte extranonce2 with the
+/// the hub's link. The hub's miners fill the node's 8-byte extranonce2 with the
 /// hub's extranonce1 (4) and their own extranonce2 (4).
 #[derive(Debug, Clone)]
 pub struct UpstreamJob {
     pub job_id: String,
     pub extranonce1: Vec<u8>,
-    /// The node's coinbase carries this job's snapshot root (`"HBR1" || root` in
-    /// the scriptSig). False for an unpatched node, or before it applied the root.
-    pub root_committed: bool,
 }
 
-/// Tag before the hub ledger root in the scriptSig pool signature (ADR-005).
+/// Tag before the hub ledger root in the node's coinbase scriptSig.
 pub const ROOT_TAG: &[u8; 4] = b"HBR1";
 
 /// The root in a coinbase2 or scriptSig that carries `PUSH36 "HBR1" || root`.
@@ -92,7 +89,7 @@ pub struct Username {
     pub address_script: Option<Vec<u8>>,
 }
 
-/// `mining.notify` parameters received from the upstream node.
+/// The node's `Work`, in its `mining.notify` encodings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamNotify {
     pub job_id: String,
@@ -104,9 +101,11 @@ pub struct UpstreamNotify {
     pub nbits: String,
     pub ntime: String,
     pub clean: bool,
+    /// The snapshot the node says this work commits (`Work.snapshot_seq`).
+    pub snapshot_seq: u32,
 }
 
-/// A hub-share to forward to the upstream node as `mining.submit`.
+/// A hub-share to forward to the node as `Submit`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamSubmit {
     pub share_hash: Key32,
@@ -130,6 +129,12 @@ pub struct JobNotify {
     pub nbits: String,
     pub ntime: String,
     pub clean: bool,
+    /// The highest session difficulty this job may be mined at: the share
+    /// chain's, for work from the node. A share there earns the hub the share
+    /// chain difficulty and no more, so crediting a miner a higher local
+    /// difficulty would over-credit it (audit rule 7 sees it). `None` for
+    /// standalone jobs.
+    pub max_difficulty: Option<f64>,
 }
 
 impl JobNotify {
@@ -222,10 +227,6 @@ pub struct Metrics {
     pub proof_requests: u64,
     pub sidecar_failures: u64,
     pub upstream_jobs: u64,
-    /// Upstream jobs served without their snapshot root in the coinbase.
-    pub upstream_uncommitted_jobs: u64,
-    /// Upstream notifies held because their coinbase carried no hub root yet.
-    pub upstream_held_jobs: u64,
     /// Federated blocks paid out from the node's window (ADR-005 step 3).
     pub upstream_window_payouts: u64,
     /// Sats paid to the hub for window shares it has no accepted hub-share for.
@@ -266,9 +267,9 @@ pub struct Engine {
     project_script: Option<Vec<u8>>,
     federation_id: Option<String>,
     started_ms: u64,
-    /// Session target the upstream node set (`mining.set_difficulty`).
+    /// Share chain target of the node's latest work.
     upstream_target: Option<U256>,
-    /// True while the upstream session is delivering jobs.
+    /// True while the node link is up.
     pub upstream_live: bool,
     upstream_outbox: Vec<UpstreamSubmit>,
     /// Hub-shares sent upstream, awaiting the node's answer.
@@ -277,8 +278,6 @@ pub struct Engine {
     upstream_roots: std::collections::VecDeque<(Key32, u64, u32)>,
     upstream_root_ms: u64,
     upstream_root_tip: Option<Hash32>,
-    /// Whether the node took `mining.set_pool_signature`; None until it answers.
-    pub upstream_roots_supported: Option<bool>,
 }
 
 /// Ledger account of the project donation. All zeros is not a valid x-only key,
@@ -395,7 +394,6 @@ impl Engine {
             upstream_roots: std::collections::VecDeque::new(),
             upstream_root_ms: 0,
             upstream_root_tip: None,
-            upstream_roots_supported: None,
             cfg,
         })
     }
@@ -469,6 +467,7 @@ impl Engine {
             nbits: u32_hex(job.template.bits),
             ntime: u32_hex(job.template.curtime),
             clean: job.clean,
+            max_difficulty: None,
         }
     }
 
@@ -744,10 +743,9 @@ impl Engine {
         Ok(None)
     }
 
-    /// Whether the hub serves its node's work: a P2Poolv2 Stratum session
-    /// (ADR-005) or a HashBridge node link (ADR-006).
+    /// Whether the hub serves its HashBridge node's work (ADR-006).
     pub fn upstream_configured(&self) -> bool {
-        self.cfg.sidecar.stratum_url.is_some() || self.cfg.sidecar.node_url.is_some()
+        self.cfg.sidecar.node_url.is_some()
     }
 
     pub fn upstream_set_target(&mut self, target: U256) {
@@ -755,13 +753,12 @@ impl Engine {
     }
 
     /// When a fresh root is due (first job, a new block, or the refresh interval),
-    /// freeze a snapshot and return its sequence and the pool signature
-    /// `"HBR1" || root` for the upstream link to send (`mining.set_pool_signature`,
-    /// or `SetRoot` to a HashBridge node). The node's next work then carries it,
-    /// and [`Self::upstream_job`] binds that job to the snapshot, so its root is
-    /// in the coinbase before the job is issued.
-    pub fn upstream_root_due(&mut self) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
-        if !self.upstream_live || self.upstream_roots_supported == Some(false) {
+    /// freeze a snapshot and return its sequence and root for the node link to
+    /// send (`SetRoot`). The node's next work then carries it, and
+    /// [`Self::upstream_job`] binds that job to the snapshot, so its root is in
+    /// the coinbase before the job is issued.
+    pub fn upstream_root_due(&mut self) -> anyhow::Result<Option<(u32, Key32)>> {
+        if !self.upstream_live {
             return Ok(None);
         }
         let now = now_ms();
@@ -784,40 +781,18 @@ impl Engine {
         self.upstream_root_ms = now;
         self.upstream_root_tip = self.last_tip;
         self.persist();
-        Ok(Some((
-            header.snapshot_seq,
-            [ROOT_TAG.as_slice(), &root.0].concat(),
-        )))
+        Ok(Some((header.snapshot_seq, root)))
     }
 
-    /// The node's answer to `mining.set_pool_signature`.
-    pub fn upstream_root_answer(&mut self, accepted: bool, reason: Option<String>) {
-        if accepted {
-            self.upstream_roots_supported = Some(true);
-        } else if self.upstream_roots_supported != Some(false) {
-            self.upstream_roots_supported = Some(false);
-            self.alert(format!(
-                "the node refused mining.set_pool_signature ({}): an unpatched P2Poolv2? \
-                 Ledger roots are not committed and audit rule 3 will fail",
-                reason.unwrap_or_default()
-            ));
-        }
-    }
-
-    /// Turn an upstream `mining.notify` into a job for the hub's miners. The job
-    /// pays the snapshot whose root the node put in its coinbase.
-    ///
-    /// A notify without a known root (the node's configured signature, at the
-    /// start of a session) is held, `Ok(None)`: a share on it would pay a
-    /// snapshot it never committed, which audit rule 3 rightly fails. Miners keep
-    /// their previous job until the node's coinbase carries a hub root. Only a
-    /// node that refused `mining.set_pool_signature` gets such jobs issued; they
-    /// pay the newest snapshot and are counted as uncommitted.
+    /// Turn the node's work into a job for the hub's miners. The job pays the
+    /// snapshot whose root the node put in its coinbase. Work whose coinbase
+    /// carries no root the hub sent is refused: a share on it would pay a
+    /// snapshot it never committed, which audit rule 3 rightly fails.
     pub fn upstream_job(
         &mut self,
         n: &UpstreamNotify,
         extranonce1: &[u8],
-    ) -> anyhow::Result<Option<JobNotify>> {
+    ) -> anyhow::Result<JobNotify> {
         if let Some(e) = &self.storage_error {
             anyhow::bail!("hub stopped: {e}");
         }
@@ -852,39 +827,19 @@ impl Engine {
             })
             .collect::<Result<Vec<Hash32>, _>>()?;
         let coinb2 = hex::decode(&n.coinb2)?;
-        let committed = root_in(&coinb2).and_then(|r| {
-            self.upstream_roots
-                .iter()
-                .find(|(root, _, _)| *root == r)
-                .map(|(_, t, s)| (*t, *s))
-        });
-        let root_committed = committed.is_some();
-        if !root_committed && self.upstream_roots_supported != Some(false) {
-            // Live, so the next driver tick sends the node a root.
-            if !self.upstream_live {
-                tracing::info!("upstream session live: waiting for the node to commit a hub root");
-            }
-            self.upstream_live = true;
-            self.metrics.upstream_held_jobs += 1;
-            tracing::debug!(
-                root = ?root_in(&coinb2).map(|r| r.short()),
-                known = self.upstream_roots.len(),
-                "upstream job held"
-            );
-            return Ok(None);
-        }
-        let (template_id, snapshot_seq) =
-            match committed.or_else(|| self.upstream_roots.back().map(|(_, t, s)| (*t, *s))) {
-                Some(ids) => ids,
-                None => {
-                    let template_id = self.state.next_template_id;
-                    self.state.next_template_id += 1;
-                    (template_id, self.take_snapshot(template_id)?.snapshot_seq)
-                }
-            };
-        if !root_committed {
-            self.metrics.upstream_uncommitted_jobs += 1;
-        }
+        let (template_id, snapshot_seq) = root_in(&coinb2)
+            .and_then(|r| {
+                self.upstream_roots
+                    .iter()
+                    .find(|(root, _, _)| *root == r)
+                    .map(|(_, t, s)| (*t, *s))
+            })
+            .ok_or_else(|| anyhow::anyhow!("the node's coinbase commits no root the hub sent"))?;
+        anyhow::ensure!(
+            snapshot_seq == n.snapshot_seq,
+            "the node's work names snapshot {} but its coinbase commits snapshot {snapshot_seq}",
+            n.snapshot_seq
+        );
         let clean = n.clean || self.last_tip != Some(template.prev_hash);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
@@ -902,17 +857,15 @@ impl Engine {
             upstream: Some(UpstreamJob {
                 job_id: n.job_id.clone(),
                 extranonce1: extranonce1.to_vec(),
-                root_committed,
             }),
         };
-        if !self.upstream_live {
-            tracing::info!("upstream session live: serving the node's jobs");
-        }
-        self.upstream_live = true;
         self.standalone_fallback = false;
         self.metrics.upstream_jobs += 1;
         self.last_tip = Some(job.template.prev_hash);
-        let notify = Self::notify_for(&job);
+        let notify = JobNotify {
+            max_difficulty: self.upstream_target.map(difficulty_from_target),
+            ..Self::notify_for(&job)
+        };
         self.jobs.insert(job_id, job);
         while self.jobs.len() > JOBS_KEPT {
             let oldest = *self.jobs.keys().next().unwrap();
@@ -923,7 +876,7 @@ impl Engine {
         self.evict_snapshots();
         self.last_refresh_ms = now_ms();
         self.persist();
-        Ok(Some(notify))
+        Ok(notify)
     }
 
     /// A HashBridge node accepted the link (ADR-006 step 3). It sends no work
@@ -931,11 +884,10 @@ impl Engine {
     /// freezes a snapshot and sends its root.
     pub fn upstream_link_up(&mut self) {
         self.upstream_live = true;
-        self.upstream_roots_supported = Some(true);
         tracing::info!("node link up: sending the first ledger root");
     }
 
-    /// The upstream session dropped: serve standalone jobs until it is back.
+    /// The node link dropped: serve standalone jobs until it is back.
     pub fn upstream_down(&mut self, why: &str) {
         if self.upstream_live {
             self.alert(format!(
@@ -945,9 +897,8 @@ impl Engine {
         self.upstream_live = false;
         self.standalone_fallback = true;
         self.force_refresh = true;
-        // A new session starts with the node's configured signature again.
+        // A new link sends a root before the node sends work.
         self.upstream_root_ms = 0;
-        self.upstream_roots_supported = None;
         for (_, mut row) in std::mem::take(&mut self.upstream_pending) {
             row.accepted = Some(false);
             row.reason = Some(format!("upstream lost: {why}"));
@@ -966,12 +917,13 @@ impl Engine {
             return;
         };
         row.accepted = Some(accepted);
-        if accepted {
-            // The node took the hub-share, so its snapshot is now referenced by
-            // the sharechain (the sidecar's `SnapshotReferenced`): retention must
-            // keep it, or the hub could not serve the root its coinbase committed.
-            self.mark_referenced(row.snapshot_seq, share_hash);
-        } else {
+        // A hub-share's snapshot is referenced by the sharechain once the node
+        // has it (the sidecar's `SnapshotReferenced`): retention must keep it, or
+        // the hub could not serve the root its coinbase committed. That holds for
+        // a share the node first refused too, since one can still enter the
+        // chain later, as an uncle (lab, 2026-10-31).
+        self.mark_referenced(row.snapshot_seq, share_hash);
+        if !accepted {
             self.metrics.hub_shares_rejected += 1;
             tracing::warn!(share = %share_hash.short(), ?reason, "upstream rejected hub-share");
         }
@@ -1778,7 +1730,9 @@ impl Engine {
             .state
             .hub_shares
             .iter()
-            .filter(|r| r.accepted == Some(true))
+            // Every hub-share the node answered, even one it first refused:
+            // the sharechain's window, not that answer, says what was paid.
+            .filter(|r| r.accepted.is_some())
             .map(|r| (r.share_hash, r.snapshot_seq))
             .collect();
         let mut paid = Vec::new();
@@ -2211,6 +2165,35 @@ impl Engine {
 
     /// A hub-share sent to the P2Poolv2 node: the snapshot it committed, and the
     /// header, coinbase and merkle branch that prove the commitment.
+    /// The hub-shares that committed a snapshot in `from..=to`, oldest first,
+    /// at most `limit`, whatever the node made of them. Each has its proof at
+    /// `/hubshare`: audit rule 7 counts the proven work of those the sharechain
+    /// does not show, since a share the node refused (past median time in a
+    /// burst) or the chain orphaned was still mined, and still credited.
+    pub fn hub_shares_body(&self, from: u32, to: u32, limit: usize) -> Value {
+        let rows: Vec<Value> = self
+            .state
+            .hub_shares
+            .iter()
+            .filter(|r| (from..=to).contains(&r.snapshot_seq))
+            .take(limit)
+            .map(|r| {
+                json!({
+                    "share_hash": r.share_hash,
+                    "snapshot_seq": r.snapshot_seq,
+                    "accepted": r.accepted,
+                    "reason": r.reason,
+                })
+            })
+            .collect();
+        json!({
+            "from_seq": from,
+            "to_seq": to,
+            "truncated": rows.len() == limit,
+            "hub_shares": rows,
+        })
+    }
+
     pub fn hubshare_body(&self, share: &Key32) -> Result<Value, ApiError> {
         let row = self
             .state
@@ -2375,8 +2358,6 @@ impl Engine {
              # TYPE hb_sidecar_failures_total counter\nhb_sidecar_failures_total {}\n\
              # TYPE hb_upstream_jobs_total counter\nhb_upstream_jobs_total {}\n\
              # TYPE hb_upstream_live gauge\nhb_upstream_live {}\n\
-             # TYPE hb_upstream_uncommitted_jobs_total counter\nhb_upstream_uncommitted_jobs_total {}\n\
-             # TYPE hb_upstream_held_jobs_total counter\nhb_upstream_held_jobs_total {}\n\
              # TYPE hb_upstream_window_payouts_total counter\nhb_upstream_window_payouts_total {}\n\
              # TYPE hb_upstream_unattributed_sats_total counter\nhb_upstream_unattributed_sats_total {}\n\
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
@@ -2394,8 +2375,6 @@ impl Engine {
             m.sidecar_failures,
             m.upstream_jobs,
             self.upstream_live as u8,
-            m.upstream_uncommitted_jobs,
-            m.upstream_held_jobs,
             m.upstream_window_payouts,
             m.upstream_unattributed_sats,
             m.stale_blocks,

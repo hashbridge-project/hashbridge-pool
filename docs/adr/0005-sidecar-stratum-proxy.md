@@ -1,8 +1,11 @@
 # ADR-005: The hub reaches its P2Poolv2 node over Stratum
 
-Status: **proposed**, 2026-10-30. Pending the federation-substrate evaluation
-(`docs/tdr/03-federation-substrate.md`). Amends spec §4 and §9 ("Share engine ↔
-sidecar IPC").
+Status: **superseded** by ADR-006, 2026-10-31 (its build order step 6). The hub
+reaches its node over the node IPC; the Stratum client (`hub_api::upstream`),
+`[sidecar] stratum_url` and `patches/p2poolv2/` are removed (implementation
+status, amendment 13). Step 3's window attribution and step 4's `/hubshare`
+proofs stay on the IPC path. Proposed 2026-10-30, amending spec §4 and §9
+("Share engine ↔ sidecar IPC").
 
 ## Context
 

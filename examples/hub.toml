@@ -37,13 +37,11 @@ rescale_log2_threshold = 32
 
 [sidecar]
 fallback_after_missed_refreshes = 1
-# The hub's own federation node. Unset, the hub runs standalone.
-# A HashBridge node (ADR-006): its [hub_ipc] listener and token.
+# The hub's own HashBridge node (ADR-006): its [hub_ipc] listener and token.
+# Unset, the hub runs standalone.
 # node_url = "127.0.0.1:7070"
 # node_token = "the token in the node's [hub_ipc]"
-# Or a stock P2Poolv2 node over Stratum (ADR-005), never with node_url:
-# stratum_url = "127.0.0.1:3333"
-# Either way, pay federated blocks from the node's sharechain window:
+# With it, pay federated blocks from the node's sharechain window:
 # api_url = "127.0.0.1:46884"
 
 [wallet]

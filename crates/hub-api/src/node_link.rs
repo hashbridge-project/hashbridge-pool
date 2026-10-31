@@ -1,18 +1,16 @@
 //! The hub's link to its HashBridge node (ADR-006 steps 3 and 4), over the
-//! version 3 IPC in [`fed_sidecar::node_ipc`]. Each root goes with its
-//! snapshot's payee list (TDR 05), which the node's shares commit. It replaces the Stratum proxy of ADR-005
-//! and drives the same engine hooks: the node's work becomes the hub's jobs,
-//! with the node's 8-byte extranonce2 split into the hub's extranonce1 and its
-//! miners' extranonce2, and hub-shares go back as `Submit`.
+//! version 3 IPC in [`fed_sidecar::node_ipc`]. The node's work becomes the
+//! hub's jobs, with the node's 8-byte extranonce2 split into the hub's
+//! extranonce1 and its miners' extranonce2, and hub-shares go back as `Submit`.
+//! Each root goes with its snapshot's payee list (TDR 05), which the node's
+//! shares commit.
 //!
-//! The differences are what the proxy could not do. The node sends no work
-//! until the hub has named a root, so no job is held; each `Work` names the
-//! snapshot it commits; the share chain target arrives as compact bits with the
-//! work; and each `SubmitResult` says whether the share went onto the share
-//! chain, not just whether it met a session difficulty.
+//! The node sends no work until the hub has named a root, and each `Work`
+//! names the snapshot it commits; the share chain target arrives as compact
+//! bits with the work; and each `SubmitResult` says whether the share went onto
+//! the share chain. While the link is down the engine serves standalone jobs.
 
 use crate::engine::{JobNotify, UpstreamNotify, UpstreamSubmit};
-use crate::upstream::publish;
 use crate::SharedEngine;
 use anyhow::{anyhow, bail, Context, Result};
 use fed_sidecar::node_ipc::{self, Msg};
@@ -139,7 +137,7 @@ async fn session(
                 match env.msg {
                     Msg::Work { job_id, prevhash, coinb1, coinb2, merkle_branch, version, nbits, ntime, clean, share_bits, snapshot_seq } => {
                         tracing::debug!(%job_id, snapshot_seq, "work from the node");
-                        let n = UpstreamNotify { job_id, prevhash, coinb1, coinb2, branch: merkle_branch, version, nbits, ntime, clean };
+                        let n = UpstreamNotify { job_id, prevhash, coinb1, coinb2, branch: merkle_branch, version, nbits, ntime, clean, snapshot_seq };
                         let e = engine.clone();
                         tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_set_target(from_compact(share_bits))).await?;
                         publish(engine, jobs, n, extranonce1.clone()).await?;
@@ -162,22 +160,22 @@ async fn session(
                 let root = tokio::task::spawn_blocking(move || {
                     let mut e = e.lock().unwrap();
                     let due = e.upstream_root_due()?;
-                    Ok::<_, anyhow::Error>(due.map(|(seq, sig)| {
+                    Ok::<_, anyhow::Error>(due.map(|(seq, root)| {
                         // TDR 05 §4. Without a list the fallback takes the whole
                         // share and the hub owes every leaf from its ledger.
                         let list = e.payee_list(seq).unwrap_or_else(|err| {
                             tracing::warn!(seq, "no payee list for the node: {err:#}");
                             Vec::new()
                         });
-                        (seq, sig, list)
+                        (seq, root, list)
                     }))
                 })
                 .await?;
                 match root {
-                    Ok(Some((snapshot_seq, sig, list))) => {
-                        tracing::debug!(snapshot_seq, root = %hex::encode(&sig[4..8]), payees = list.len(), "sending the node a root");
+                    Ok(Some((snapshot_seq, root, list))) => {
+                        tracing::debug!(snapshot_seq, root = %root.short(), payees = list.len(), "sending the node a root");
                         let payees = list.iter().map(node_ipc::IpcPayee::from).collect();
-                        let msg = Msg::SetRoot { snapshot_seq, root: hex::encode(&sig[4..]), payees };
+                        let msg = Msg::SetRoot { snapshot_seq, root: root.hex(), payees };
                         send(&mut w, next_id, msg).await?;
                         next_id += 1;
                     }
@@ -201,4 +199,21 @@ async fn session(
             }
         }
     }
+}
+
+/// Hand the node's work to the engine and broadcast the resulting job.
+async fn publish(
+    engine: &SharedEngine,
+    jobs: &watch::Sender<Option<Arc<JobNotify>>>,
+    n: UpstreamNotify,
+    en1: Vec<u8>,
+) -> Result<()> {
+    let e = engine.clone();
+    match tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_job(&n, &en1)).await? {
+        Ok(job) => {
+            let _ = jobs.send(Some(Arc::new(job)));
+        }
+        Err(e) => tracing::warn!("node work not served: {e:#}"),
+    }
+    Ok(())
 }

@@ -81,6 +81,8 @@ struct Session {
     window_shares: u32,
     window_start: Instant,
     last_share: Instant,
+    /// The current job's `max_difficulty`.
+    ceiling: Option<f64>,
 }
 
 impl Session {
@@ -95,16 +97,37 @@ impl Session {
             window_shares: 0,
             window_start: Instant::now(),
             last_share: Instant::now(),
+            ceiling: None,
         }
     }
 
     fn clamp(&self, d: f64, cfg: &StratumCfg) -> f64 {
         let d = d.max(cfg.min_difficulty);
-        if cfg.max_difficulty > 0.0 {
+        let d = if cfg.max_difficulty > 0.0 {
             d.min(cfg.max_difficulty)
         } else {
             d
+        };
+        // Above the job's ceiling even the configured minimum gives way.
+        match self.ceiling {
+            Some(c) if c > 0.0 => d.min(c),
+            _ => d,
         }
+    }
+
+    /// Take a new job's ceiling; returns the lowered difficulty when the
+    /// session's is above it.
+    fn set_ceiling(&mut self, ceiling: Option<f64>, cfg: &StratumCfg) -> Option<f64> {
+        self.ceiling = ceiling;
+        let d = self.clamp(self.diff, cfg);
+        if d < self.diff {
+            self.prev_diff = Some(self.diff);
+            self.diff = d;
+            self.window_shares = 0;
+            self.window_start = Instant::now();
+            return Some(d);
+        }
+        None
     }
 
     /// Returns a new difficulty when vardiff wants to change it.
@@ -193,6 +216,9 @@ async fn handle(
                     let n = jobs.borrow().clone();
                     if let Some(n) = n {
                         s.prev_diff = None;
+                        if let Some(d) = s.set_ceiling(n.max_difficulty, &cfg) {
+                            w.write_all(diff_line(d).as_bytes()).await?;
+                        }
                         w.write_all(notify_line(&n).as_bytes()).await?;
                     }
                 }
@@ -272,8 +298,12 @@ fn handle_request(
             match resolved {
                 Ok(r) => {
                     s.workers.insert(user.to_string(), r);
+                    let n = jobs.borrow().clone();
+                    if let Some(n) = &n {
+                        s.set_ceiling(n.max_difficulty, cfg);
+                    }
                     let mut out = vec![ok(&id, json!(true)), diff_line(s.diff)];
-                    if let Some(n) = jobs.borrow().clone() {
+                    if let Some(n) = n {
                         out.push(notify_line(&n));
                     }
                     out
@@ -395,7 +425,31 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
-    use super::check_password;
+    use super::{check_password, Session};
+    use crate::config::StratumCfg;
+
+    /// Work from the node is never mined above the share chain difficulty, so
+    /// a share is credited no more than the share chain pays for it.
+    #[test]
+    fn session_difficulty_stays_under_the_jobs_ceiling() {
+        let cfg = StratumCfg {
+            start_difficulty: 1024.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            ..StratumCfg::default()
+        };
+        let mut s = Session::new(1, &cfg);
+        assert_eq!(s.set_ceiling(None, &cfg), None);
+        assert_eq!(s.set_ceiling(Some(100.0), &cfg), Some(100.0));
+        assert_eq!((s.diff, s.prev_diff), (100.0, Some(1024.0)));
+        // Vardiff wants 4x; the ceiling holds it, so nothing changes.
+        s.window_shares = 64;
+        assert_eq!(s.vardiff(&cfg, false), None);
+        assert_eq!(s.diff, 100.0);
+        // A higher ceiling lifts the cap without raising the difficulty itself.
+        assert_eq!(s.set_ceiling(Some(5000.0), &cfg), None);
+        assert_eq!(s.diff, 100.0);
+    }
 
     #[test]
     fn password_options() {

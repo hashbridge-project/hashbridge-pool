@@ -109,7 +109,13 @@ engineering (3.5).
    the weight it credited is at least `(total_b - total_a) * d_b / 2^64`;
    divided by the hub-shares' mean `share_weight`, that is the expected
    hub-share count `lambda`, and the rule fails below `0.9 lambda - 5
-   sqrt(lambda)` hub-shares. The `phantom_miner` cheat (credits a miner who
+   sqrt(lambda)` hub-shares. Hub-shares the sharechain does not show count
+   too: in a burst many are refused past median time or orphaned, yet were
+   mined and credited. The hub lists all of its hub-shares by snapshot
+   (`GET /hubshares?from_seq=&to_seq=`, signed), and the auditor counts one
+   whose `/hubshare` proof holds, commits the root of the snapshot it names,
+   and meets the span's easiest share target; the mean weight comes from
+   the on-chain shares only. The `phantom_miner` cheat (credits a miner who
    does not exist) is caught by it alone, `short_list` by rule 6 alone
    (`tests/upstream.rs`).
 12. **Address miners** (ADR-006 section 6, build order step 5). A Stratum
@@ -133,6 +139,30 @@ engineering (3.5).
    the miner id is derived from it, and rule 5's bound script is the
    address's by construction. `fixtures/v1/keys.json` pins three ids
    (P2WPKH, P2WSH, P2TR) for Rust and pyledger.
+13. **No Stratum proxy** (ADR-006 build order step 6, hub side). The hub
+   reaches its node only over the node IPC (amendment 9). ADR-005's Stratum
+   client of a P2Poolv2 node (`hub_api::upstream`) is removed, with
+   `[sidecar] stratum_url`, `stratum_user` and `stratum_password` (a
+   `hub.toml` that sets one fails to load and names `node_url` and
+   `node_token`), the `mining.set_pool_signature` root handshake, held
+   jobs, and the `hb_upstream_held_jobs_total` and
+   `hb_upstream_uncommitted_jobs_total` metrics. Node work whose coinbase
+   carries no root the hub sent is refused, not held. `fedwatch` and
+   `/hubshare` stay: the hub still rebuilds each window from the node's read
+   API to credit what the coinbase did not pay (TDR 05 section 4).
+   `harness::pool_sim` keeps only the IPC and the read API, and
+   `patches/p2poolv2/` is gone (the patch is in git history and the node
+   repository). The node's own stratum server is a separate change there.
+14. **Federation work is mined at no more than the share chain difficulty.**
+   A hub-share earns the hub the share chain difficulty and no more, so a
+   miner whose vardiff rose above it was credited more than its work
+   earned, diluting everyone else. Jobs from the node carry
+   `max_difficulty` (the share chain's), and a session's difficulty never
+   exceeds it, even below `min_difficulty`. Audit rule 7 found this on the
+   lab (2026-10-31), where the share chain difficulty is tiny. Also, a
+   hub-share the node first refused still marks its snapshot referenced and
+   is still attributed if a window pays it: one can enter the chain later as
+   an uncle, and the lab had two whose snapshots retention then pruned.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

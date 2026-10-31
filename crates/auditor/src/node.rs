@@ -551,6 +551,12 @@ impl Sources for NodeSources {
         fed.index.by_btc_hash(share).map(|s| s.payees.clone())
     }
 
+    fn prove_hub_share(&self, hub: &Key32, share: &Key32) -> Option<(u32, Key32)> {
+        self.prove(hub, share)
+            .ok()
+            .filter(|(_, root)| *root != Key32::default())
+    }
+
     fn share_bits(&self, share: &Key32) -> Option<u32> {
         let fed = self.fed.as_ref()?.lock().unwrap();
         fed.index.by_btc_hash(share).map(|s| s.bits)

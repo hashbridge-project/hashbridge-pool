@@ -96,6 +96,12 @@ struct PathQ {
 }
 
 #[derive(Deserialize)]
+struct HubSharesQ {
+    from_seq: u32,
+    to_seq: u32,
+}
+
+#[derive(Deserialize)]
 struct ReceiptsQ {
     path: Option<String>,
     since: Option<u64>,
@@ -156,6 +162,19 @@ async fn window(State(s): State<ApiState>, AxPath(block): AxPath<String>) -> Api
     let body = s.engine.lock().unwrap().window_body(&block)?;
     signed(&s.engine, body)
 }
+
+/// The hub's hub-shares by the snapshot they committed (audit rule 7).
+async fn hubshares(State(s): State<ApiState>, Query(q): Query<HubSharesQ>) -> ApiResult {
+    let body = s
+        .engine
+        .lock()
+        .unwrap()
+        .hub_shares_body(q.from_seq, q.to_seq, HUB_SHARES_PAGE);
+    signed(&s.engine, body)
+}
+
+/// Most hub-shares one `/hubshares` answer lists.
+const HUB_SHARES_PAGE: usize = 20_000;
 
 async fn hubshare(State(s): State<ApiState>, AxPath(share): AxPath<String>) -> ApiResult {
     let share = Key32::from_hex(&share).map_err(|_| {
@@ -282,6 +301,7 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/rescales", get(rescales))
         .route("/window/:block", get(window))
         .route("/hubshare/:share", get(hubshare))
+        .route("/hubshares", get(hubshares))
         .route("/binding", post(binding))
         .route("/ehash/blind", post(ehash))
         .route("/ehash/:npub", get(ehash))

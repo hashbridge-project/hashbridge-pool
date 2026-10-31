@@ -183,6 +183,18 @@ answer for height 13,482 gives the hub-share `V_s` = 26.9 BTC against a
 for the miner (6,349 receipts, 106 snapshots, 0 sats due through the
 ledger). The node's share_sync fixture is re-recorded from this chain.
 
+**Lab, 2026-10-31, second run** (node without its stratum server, hub with
+address onboarding and audit rules 6 and 7). A CPU miner mined as
+`tb1p…lgryw.cpu0` with no binding step next to the S21; every hub-share listed
+it at one part, which folded as dust, and the hub owes it from the ledger.
+Rule 7 caught two real faults on the first pass: vardiff credited the S21 at
+more than the share chain difficulty, and the hub forgot snapshots of
+hub-shares the node first refused but the chain later took as uncles
+(`implementation-status.md` amendment 14). On a fresh chain after those fixes
+(696 shares, 662 uncles, 1,135 hub-shares refused past median time in the
+post-idle burst, all counted through their proofs), `lab/audit.sh` passed
+rules 1 to 7 for the S21 by npub and for the CPU miner from its address alone.
+
 ## Open
 - Sorting outputs by script bytes instead of address strings, which would make
   non-address scripts possible. Kept as ADR-004 for now.
