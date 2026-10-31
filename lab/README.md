@@ -146,9 +146,7 @@ lab 0.2 stays in the `p2pool-a` and `p2pool-b` volumes, unused.
 | B | `http://<host>:46885` |
 
 The nodes have no stratum server (ADR-006 step 6): miners connect to the hub,
-and the hub mines into node A over its IPC link. `lab/fed-inspect.sh` and
-`python3 -I lab/fed-payout-check.py` date from stock P2Poolv2 (lab 0.2,
-`docs/tdr/lab-0.2-p2poolv2-signet.md`) and predate payee lists.
+and the hub mines into node A over its IPC link.
 
 To run the hub on the node's IPC link (ADR-006 steps 3 and 4), add to
 `config/hub.toml` and restart the hub. Each hub-share then commits the
@@ -167,11 +165,9 @@ Node A listens for the hub on the compose network only (`[hub_ipc]` in
 ledger roots in node A's coinbases, and pays matured federated blocks from
 node A's window. The older Stratum proxy (ADR-005, `stratum_url`) is gone
 (ADR-006 step 6); a `hub.toml` that still sets it does not load.
-`lab/fed-window-check.sh <from-height>` rebuilds each paid block's window
-independently and compares the hub's split with its `/window` answer. It
-predates payee lists, so it only holds for blocks whose shares carry none; with
-lists, the auditor below checks the windows (rules 3, 5, 6 and 7). A miner
-audits the federated path with
+The auditor rebuilds each paid block's window independently, payee lists,
+dust fold and output cap included, and checks the coinbase against it
+(rules 3, 5, 6 and 7). A miner audits the federated path with
 `P2POOL_API=http://p2pool-a:46884 lab/audit.sh <npub|-> <address>` (add
 `FROM_HEIGHT=<h>` to skip old blocks).
 

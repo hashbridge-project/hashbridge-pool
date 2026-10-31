@@ -1,6 +1,12 @@
 # TDR 04: P2Poolv2 v0.16.2 code map for the HashBridge fork
 
 Date: 2026-10-30. Input to [ADR-006](../adr/0006-own-the-federation-node.md).
+
+**Status (2026-10-31): the cut list is done** in `hashbridge-node`: the share
+transaction layer (66af46c), the share chain address (1cc915d), the stratum
+server, Hydrapool accounting, the dashboard and WebSocket API (bcf85ba), and
+Kademlia, the DNS seeds and external-address detection (5e4747d and after).
+The map below describes upstream v0.16.2 as read before the fork.
 Source: P2Poolv2 `de1c1c73` (v0.16.2). This map comes from reading the code;
 nothing was built or run for it. Paths are relative to `p2poolv2_lib/src/`
 unless they name a crate. Line counts are non-test lines (code before each

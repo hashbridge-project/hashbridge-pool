@@ -44,3 +44,8 @@ earlier findings came from code reading only.
 - `python3 -I lab/fed-payout-check.py [n]`: checks finding 5.
 - Dashboards at `http://<host>:46884/dashboard` (A) and `:46885/dashboard` (B).
   The JSON API is on the same ports: `/chain_info`, `/shares`, `/dag`, `/share`.
+
+Both scripts, and `lab/fed-window-check.sh`, were removed on 2026-10-31: they
+read stock P2Poolv2's coinbases, which carry no payee lists (TDR 05), and the
+auditor now checks the federated windows. They are in git history before
+that date. The node no longer serves a dashboard (ADR-006 step 6).
