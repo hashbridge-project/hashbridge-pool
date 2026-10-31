@@ -38,6 +38,10 @@ pub trait Sources {
     fn share_payees(&self, _share: &Key32) -> Option<Vec<fed_sidecar::payee::Payee>> {
         None
     }
+    /// The share chain target (compact) of that share; `None` where unknown.
+    fn share_bits(&self, _share: &Key32) -> Option<u32> {
+        None
+    }
 }
 
 pub struct HttpSources {

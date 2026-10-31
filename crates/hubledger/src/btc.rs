@@ -430,6 +430,18 @@ pub fn address_to_script(addr: &str, chain: Option<&str>) -> Result<Vec<u8>, Add
     Ok(s)
 }
 
+/// A standard output script of at most 34 bytes, which a payee list can carry
+/// (TDR 05): P2PKH, P2SH, P2WPKH, P2WSH or P2TR.
+pub fn is_standard_payout_script(s: &[u8]) -> bool {
+    match s {
+        [0x76, 0xa9, 0x14, .., 0x88, 0xac] => s.len() == 25,
+        [0xa9, 0x14, .., 0x87] => s.len() == 23,
+        [0x00, 0x14, ..] => s.len() == 22,
+        [0x00, 0x20, ..] | [0x51, 0x20, ..] => s.len() == 34,
+        _ => false,
+    }
+}
+
 /// Segwit scriptPubKey → address (v0 bech32, v1+ bech32m), lowercase as
 /// rust-bitcoin's `Address::to_string` prints it. The federation payout rule sorts
 /// payees by this string (ADR-004).
@@ -567,6 +579,33 @@ mod tests {
             address_to_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Some("signet"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn standard_payout_scripts() {
+        let h20 = [7u8; 20];
+        let h32 = [7u8; 32];
+        let p2pkh = [&[0x76, 0xa9, 0x14][..], &h20, &[0x88, 0xac]].concat();
+        let p2sh = [&[0xa9, 0x14][..], &h20, &[0x87]].concat();
+        for s in [
+            p2pkh.clone(),
+            p2sh,
+            [&[0x00, 0x14][..], &h20].concat(),
+            [&[0x00, 0x20][..], &h32].concat(),
+            [&[0x51, 0x20][..], &h32].concat(),
+        ] {
+            assert!(is_standard_payout_script(&s), "{}", hex::encode(&s));
+        }
+        for s in [
+            vec![],
+            p2pkh[..24].to_vec(),
+            [&[0x00, 0x14][..], &h32].concat(),
+            [&[0x51, 0x14][..], &h20].concat(),
+            [&[0x52, 0x20][..], &h32].concat(),
+            [&[0x00, 0x20][..], &h32, &[0]].concat(),
+        ] {
+            assert!(!is_standard_payout_script(&s), "{}", hex::encode(&s));
+        }
     }
 
     #[test]

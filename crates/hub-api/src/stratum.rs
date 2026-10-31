@@ -264,7 +264,11 @@ fn handle_request(
         }
         "mining.authorize" => {
             let user = params.first().and_then(|u| u.as_str()).unwrap_or("");
-            let resolved = engine.lock().unwrap().resolve_username(user);
+            let password = params.get(1).and_then(|p| p.as_str()).unwrap_or("");
+            if let Err(e) = check_password(password) {
+                return vec![err(&id, 24, &e)];
+            }
+            let resolved = engine.lock().unwrap().authorize(user);
             match resolved {
                 Ok(r) => {
                     s.workers.insert(user.to_string(), r);
@@ -283,6 +287,38 @@ fn handle_request(
         "mining.submit" => submit(&id, &params, s, engine, cfg),
         _ => vec![err(&id, 20, "unknown method")],
     }
+}
+
+/// The worker options a password may carry (ADR-006 §6), separated by commas:
+/// `x` or nothing takes the hub's defaults, and `split=`, `path=` and
+/// `upstream=` choose between the federation and upstream paths. This hub has
+/// only the federation path (the upstream one comes with the SV2 JD client), so
+/// `split=0`, `split=auto`, `path=federation` and the defaults all mine there,
+/// and anything that needs the upstream path is refused. `d=` and other
+/// passwords are accepted and ignored, as before.
+pub fn check_password(password: &str) -> Result<(), String> {
+    const NO_UPSTREAM: &str =
+        "the upstream path is not available on this hub; use path=federation, split=0 or x";
+    for opt in password.split([',', ';', ' ']) {
+        let Some((k, v)) = opt.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        match (k.as_str(), v.as_str()) {
+            ("path", "federation") | ("split", "auto") => {}
+            ("path", "upstream") | ("upstream", _) => {
+                return Err(format!("{opt}: {NO_UPSTREAM}"));
+            }
+            ("path", _) => return Err(format!("{opt}: path is federation or upstream")),
+            ("split", n) => match n.parse::<u8>() {
+                Ok(0) => {}
+                Ok(1..=100) => return Err(format!("{opt}: {NO_UPSTREAM}")),
+                _ => return Err(format!("{opt}: split is auto or 0 to 100")),
+            },
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn submit(
@@ -353,6 +389,42 @@ fn submit(
         Err(e) => {
             let (c, m) = e.stratum();
             vec![err(id, c, &m)]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_password;
+
+    #[test]
+    fn password_options() {
+        for ok in [
+            "",
+            "x",
+            "123",
+            "d=1024",
+            "path=federation",
+            "split=0",
+            "split=auto",
+            "path=federation,d=512",
+            "PATH=federation; split=0",
+            "x,d=1e3",
+        ] {
+            assert_eq!(check_password(ok), Ok(()), "{ok:?}");
+        }
+        for (bad, says) in [
+            ("path=upstream", "upstream path is not available"),
+            ("split=70", "upstream path is not available"),
+            ("split=100", "upstream path is not available"),
+            ("upstream=alice.rig", "upstream path is not available"),
+            ("d=512,split=1", "upstream path is not available"),
+            ("split=101", "split is auto or 0 to 100"),
+            ("split=", "split is auto or 0 to 100"),
+            ("path=both", "path is federation or upstream"),
+        ] {
+            let e = check_password(bad).unwrap_err();
+            assert!(e.contains(says), "{bad:?}: {e}");
         }
     }
 }

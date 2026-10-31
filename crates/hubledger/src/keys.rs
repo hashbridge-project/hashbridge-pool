@@ -144,6 +144,30 @@ pub fn parse_pubkey(s: &str) -> Result<Key32, KeyError> {
     Ok(Key32(bytes))
 }
 
+/// A miner's ledger id from `npub1...` or 64 hex characters. Unlike
+/// [`parse_pubkey`] it does not require a curve point, because an address
+/// miner's id ([`address_miner_id`]) is a hash, not a key.
+pub fn parse_miner_id(s: &str) -> Result<Key32, KeyError> {
+    let s = s.trim();
+    if s.starts_with("npub1") {
+        return decode_bech32(s, "npub").map(Key32);
+    }
+    let mut b = [0u8; 32];
+    hex::decode_to_slice(s, &mut b).map_err(|_| KeyError::BadPubkey)?;
+    Ok(Key32(b))
+}
+
+/// The ledger identity of a miner that mines as its payout address (ADR-006
+/// §6): `TaggedHash("hashbridge/address-miner", script)` over the address's
+/// output script. It stands wherever an npub does (receipts, snapshot leaves,
+/// the API's miner paths), but it is not a public key and nothing signs with it.
+pub fn address_miner_id(script: &[u8]) -> Key32 {
+    Key32(crate::hash::tagged_hash(
+        crate::hash::tags::ADDRESS_MINER,
+        script,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +192,32 @@ mod tests {
         assert_eq!(parse_pubkey(&k.pubkey().hex()).unwrap(), k.pubkey());
         let k2 = SigningKey::parse(&k.nsec()).unwrap();
         assert_eq!(k2.pubkey(), k.pubkey());
+    }
+
+    #[test]
+    fn address_miner_id_is_a_tagged_hash_and_parses_back() {
+        let script = crate::btc::address_to_script(
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            Some("mainnet"),
+        )
+        .unwrap();
+        let id = address_miner_id(&script);
+        assert_eq!(
+            id.0,
+            crate::hash::tagged_hash("hashbridge/address-miner", &script)
+        );
+        assert_ne!(address_miner_id(&script[..21]), id);
+        // Ids parse back from hex and npub form whether or not they are curve
+        // points; parse_pubkey refuses those that are not.
+        assert_eq!(parse_miner_id(&id.hex()).unwrap(), id);
+        assert_eq!(parse_miner_id(&npub_encode(&id)).unwrap(), id);
+        let off_curve = (0u8..)
+            .map(|i| address_miner_id(&[i]))
+            .find(|k| XOnlyPublicKey::from_slice(&k.0).is_err())
+            .unwrap();
+        assert!(parse_pubkey(&off_curve.hex()).is_err());
+        assert_eq!(parse_miner_id(&off_curve.hex()).unwrap(), off_curve);
+        assert!(parse_miner_id("tb1qxyz").is_err());
     }
 
     /// BIP-340 test vector 0 (secret key 3, aux_rand zero, message zero).

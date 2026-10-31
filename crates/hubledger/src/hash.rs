@@ -11,6 +11,8 @@ pub mod tags {
     pub const API: &str = "hubledger/api";
     /// Sharechain commitment carried in the coinbase (federation side).
     pub const SHARE_COMMIT: &str = "hashbridge/share-commit";
+    /// The ledger id of a miner that mines as its payout address (ADR-006 §6).
+    pub const ADDRESS_MINER: &str = "hashbridge/address-miner";
 }
 
 pub fn sha256(data: &[u8]) -> Hash32 {

@@ -1,7 +1,8 @@
 //! SQLite persistence (Phase plan 1.10): a hub killed without a clean shutdown
 //! reloads exactly the ledger, receipts, snapshots, bindings and payouts it had
 //! committed, and keeps issuing from where it stopped; the retention jobs delete
-//! only what the Reference schemas allow.
+//! only what the Reference schemas allow. One miner mines as its address
+//! (ADR-006 §6), so its implicit binding is among what must survive.
 
 use harness::chain::SimChain;
 use harness::devnet::p2wpkh_for;
@@ -9,6 +10,8 @@ use harness::load::{bits_for, grind, hub_config, hub_key, MIN_DIFFICULTY};
 use hb_miner::{binding_event, BindingSpec};
 use hub_api::api::ApiError;
 use hub_api::{Engine, HubConfig};
+use hubledger::btc::script_to_address;
+use hubledger::keys::address_miner_id;
 use hubledger::target::{normalize, target_from_difficulty};
 use hubledger::util::now_ms;
 use hubledger::{Key32, SigningKey};
@@ -34,6 +37,8 @@ fn cleanup(db: &str) {
 
 struct Miners {
     keys: Vec<SigningKey>,
+    /// A miner that mines as its payout address, with no binding event.
+    address: Vec<u8>,
     en2: u32,
 }
 
@@ -43,8 +48,20 @@ impl Miners {
             keys: (0..n)
                 .map(|i| SigningKey::from_seed(&format!("storage-miner-{i}")))
                 .collect(),
+            address: [&[0x51, 0x20][..], &hubledger::sha256(b"storage-address")].concat(),
             en2: 0,
         }
+    }
+
+    fn address_id(&self) -> Key32 {
+        address_miner_id(&self.address)
+    }
+
+    /// Every miner's ledger id: the npubs, then the address miner's.
+    fn ids(&self) -> Vec<Key32> {
+        let mut ids: Vec<Key32> = self.keys.iter().map(|k| k.pubkey()).collect();
+        ids.push(self.address_id());
+        ids
     }
 
     fn bind(&self, e: &mut Engine) {
@@ -67,22 +84,25 @@ impl Miners {
             );
             e.apply_binding(&ev).unwrap();
         }
+        let addr = script_to_address(&self.address, "regtest").unwrap();
+        let (id, _) = e.authorize(&format!("{addr}.rig")).unwrap();
+        assert_eq!(id, self.address_id());
     }
 
     /// Submit `n` shares round-robin, refreshing every `refresh_every` shares and
     /// after each block. Returns how many were blocks.
     fn mine(&mut self, e: &mut Engine, n: usize, refresh_every: usize) -> usize {
         let target = normalize(target_from_difficulty(MIN_DIFFICULTY));
+        let ids = self.ids();
         let mut blocks = 0;
         for i in 0..n {
             if i % refresh_every == 0 {
                 e.refresh().unwrap();
             }
-            let k = &self.keys[i % self.keys.len()];
             let job = e.current_job().cloned().unwrap();
             self.en2 += 1;
             let p = grind(&job, [0, 0, 0, (i % 4) as u8], self.en2, target);
-            let a = e.submit(k.pubkey(), "rig", &p).unwrap();
+            let a = e.submit(ids[i % ids.len()], "rig", &p).unwrap();
             if a.meets_bitcoin {
                 blocks += 1;
                 e.maybe_refresh().unwrap();
@@ -124,8 +144,7 @@ fn durable_view(e: &mut Engine, miners: &Miners) -> Value {
     });
     let newest = st.next_snapshot_seq - 1;
     v["ledger_newest"] = e.ledger_body(newest).unwrap();
-    for k in &miners.keys {
-        let pk = k.pubkey();
+    for pk in miners.ids() {
         v[format!("receipts_{}", pk.short())] = e.receipts_body(&pk, 0, 1000);
         v[format!("proof_{}", pk.short())] = e.proof_body(newest, &pk).unwrap();
         let mut m = e.miner_body(&pk);
@@ -167,6 +186,20 @@ fn restart_reloads_committed_state_and_continues() {
     let mut e = engine(&db, &chain);
     let after = durable_view(&mut e, &miners);
     assert_eq!(before, after, "state after restart differs");
+    // The address miner's binding came back without an event, its leaf pays
+    // its address, and the hub paid it there.
+    let id = miners.address_id();
+    let b = e.state.bindings[&id].active.clone().unwrap();
+    assert!(b.raw_event.is_none() && b.payout_script == miners.address);
+    let newest = e.state.next_snapshot_seq - 1;
+    let leaf = e.proof_body(newest, &id).unwrap()["leaf"].clone();
+    assert_eq!(leaf["payout_script"], hex::encode(&miners.address));
+    assert!(e
+        .state
+        .distributions
+        .iter()
+        .flat_map(|d| &d.outputs)
+        .any(|o| o.npub == id && o.script == miners.address));
     for (k, w) in &e.state.workers {
         let b = &workers_before[k];
         assert!(w.accepted <= b.accepted && w.accepted > 0, "worker {k}");

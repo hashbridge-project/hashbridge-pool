@@ -21,7 +21,7 @@ use fed_sidecar::ipc::{Msg, PaidShare};
 use fed_sidecar::payee;
 use hubledger::btc::{self, Header, TxOut};
 use hubledger::due::{miner_due, weighted_donation_bps};
-use hubledger::keys::{npub_encode, parse_pubkey};
+use hubledger::keys::{address_miner_id, npub_encode, parse_pubkey};
 use hubledger::merkle;
 use hubledger::nostr::{kinds, Event};
 use hubledger::scoring::{mul_q64, ScoreLedger};
@@ -80,6 +80,16 @@ pub fn root_in(coinb2: &[u8]) -> Option<Key32> {
         .windows(5)
         .position(|w| w[0] == 36 && &w[1..] == ROOT_TAG)?;
     coinb2.get(at + 5..at + 37)?.try_into().ok().map(Key32)
+}
+
+/// A stratum username resolved by [`Engine::resolve_username`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Username {
+    /// The miner's ledger id: its npub, or its address's [`address_miner_id`].
+    pub miner: Key32,
+    pub worker: String,
+    /// The address's output script, when the username is an address (ADR-006 §6).
+    pub address_script: Option<Vec<u8>>,
 }
 
 /// `mining.notify` parameters received from the upstream node.
@@ -274,6 +284,9 @@ pub struct Engine {
 /// Ledger account of the project donation. All zeros is not a valid x-only key,
 /// so it cannot collide with a miner.
 pub const PROJECT_ACCOUNT: Key32 = Key32([0; 32]);
+
+/// The miner the `phantom_miner` cheat credits; no one mines as it.
+const PHANTOM_MINER: Key32 = Key32([0x50; 32]);
 
 fn u32_hex(v: u32) -> String {
     format!("{v:08x}")
@@ -980,24 +993,95 @@ impl Engine {
         self.state.hub_shares.push(row);
     }
 
-    /// Resolve a stratum username (`npub.worker`, `hex.worker` or `alias.worker`).
-    pub fn resolve_username(&self, user: &str) -> Result<(Key32, String), String> {
+    /// Resolve a stratum username: `npub.worker` or `hex.worker`, then
+    /// `address.worker` (ADR-006 §6), then `alias.worker`. An address must be
+    /// on the hub's chain and pay a standard script a payee list can carry. No
+    /// alias parses as an address ([`Engine::apply_binding`] refuses them).
+    pub fn resolve_username(&self, user: &str) -> Result<Username, String> {
         let (id, worker) = match user.split_once('.') {
             Some((a, b)) => (a, b.to_string()),
             None => (user, "default".to_string()),
         };
+        let found = |miner, address_script| Username {
+            miner,
+            worker: worker.clone(),
+            address_script,
+        };
         if let Ok(pk) = parse_pubkey(id) {
-            return Ok((pk, worker));
+            return Ok(found(pk, None));
+        }
+        if btc::address_to_script(id, None).is_ok() {
+            let script = btc::address_to_script(id, Some(&self.cfg.network.chain))
+                .map_err(|e| format!("{id}: {e}"))?;
+            if !btc::is_standard_payout_script(&script) {
+                return Err(format!(
+                    "{id} pays a non-standard script: use a P2WPKH, P2WSH or P2TR address"
+                ));
+            }
+            return Ok(found(address_miner_id(&script), Some(script)));
         }
         let alias_ok = self.cfg.stratum.iter().any(|s| s.alias_usernames);
         if alias_ok {
             if let Some(pk) = self.state.aliases.get(&id.to_lowercase()) {
-                return Ok((*pk, worker));
+                return Ok(found(*pk, None));
             }
         }
         Err(format!(
-            "unknown user {id}: use npub.worker or a registered alias"
+            "unknown user {id}: use address.worker, npub.worker or a registered alias"
         ))
+    }
+
+    /// `mining.authorize`: resolve the username and, the first time an address
+    /// mines, give it its implicit binding. Returns the miner id and worker.
+    pub fn authorize(&mut self, user: &str) -> Result<(Key32, String), String> {
+        let u = self.resolve_username(user)?;
+        if let Some(script) = u.address_script {
+            self.bind_address(u.miner, script)?;
+        }
+        Ok((u.miner, u.worker))
+    }
+
+    /// The implicit binding of an address miner (ADR-006 §6): active at once,
+    /// the hub's default donation, public, and persisted like an event binding
+    /// but without an event. Its id is the script's hash, so it never changes.
+    fn bind_address(&mut self, miner: Key32, script: Vec<u8>) -> Result<(), String> {
+        let st = self.state.bindings.get(&miner);
+        if st.and_then(|b| b.active.as_ref()).is_some() {
+            return Ok(());
+        }
+        if self.storage_error.is_some() {
+            return Err("hub storage unavailable".into());
+        }
+        let now = now_ms();
+        let b = Binding {
+            event_id: miner.hex(),
+            payout_script: script,
+            donation_bps: None,
+            alias: None,
+            public: true,
+            created_at: now / 1000,
+            effective_block: self.chain.tip().map(|t| t.0).unwrap_or(0),
+            raw_event: None,
+        };
+        let row = self.state.miners.get(&miner).cloned().unwrap_or(MinerRow {
+            alias: None,
+            first_seen_ms: now,
+            last_seen_ms: now,
+        });
+        let st = BindingState {
+            active: Some(b.clone()),
+            pending: None,
+        };
+        if let Err(e) = self
+            .store
+            .put_binding(&miner, &b, &st, &self.state.aliases, &row)
+        {
+            self.storage_failed("address binding", e);
+            return Err("hub storage unavailable".into());
+        }
+        self.state.miners.insert(miner, row);
+        self.state.bindings.insert(miner, st);
+        Ok(())
     }
 
     fn worker_key(npub: &Key32, worker: &str) -> String {
@@ -1263,13 +1347,23 @@ impl Engine {
             weight = (weight / 2).max(1);
         }
         let drop = self.cfg.cheats.drop_share && self.share_counter % 4 == 0;
+        // Before the real credit, so the miner's receipt is unchanged. At most
+        // one of the two credits rescales: a rescale resets D.
+        let phantom_rescale = if self.cfg.cheats.phantom_miner && !drop {
+            self.state
+                .ledger
+                .credit(PHANTOM_MINER, weight.saturating_mul(3))
+                .rescale
+        } else {
+            None
+        };
         let outcome = if drop {
             self.state.ledger.preview(npub, weight)
         } else {
             self.state.ledger.credit(npub, weight)
         };
         let mut rescale = None;
-        if let (Some(r), false) = (outcome.rescale, drop) {
+        if let (Some(r), false) = (phantom_rescale.or(outcome.rescale), drop) {
             let mut ev = Rescale {
                 hub_npub: self.hub,
                 path: Path::Federation,
@@ -1851,6 +1945,9 @@ impl Engine {
             if parse_pubkey(a).is_ok() {
                 return Err("alias must not look like a key".into());
             }
+            if btc::address_to_script(a, None).is_ok() {
+                return Err("alias must not look like an address".into());
+            }
             if let Some(owner) = self.state.aliases.get(a) {
                 if *owner != npub {
                     return Err(format!("alias {a} is taken"));
@@ -1885,7 +1982,7 @@ impl Engine {
             public: ev.tag("public") == Some("true"),
             created_at: ev.created_at,
             effective_block,
-            raw_event: ev.clone(),
+            raw_event: Some(ev.clone()),
         };
         if let Some(a) = &alias {
             self.state.aliases.retain(|k, v| !(*v == npub && k != a));
@@ -2149,10 +2246,15 @@ impl Engine {
         let now = now_ms();
         let binding = self.state.bindings.get(npub).cloned().unwrap_or_default();
         let bview = |b: &Binding| {
+            // An address miner's binding has no event; its address is its script's.
+            let addr = match &b.raw_event {
+                Some(ev) => ev.tag("addr").map(str::to_string),
+                None => btc::script_to_address(&b.payout_script, &self.cfg.network.chain).ok(),
+            };
             json!({
-                "event_id": b.event_id,
+                "event_id": b.raw_event.as_ref().map(|_| &b.event_id),
                 "script": hex::encode(&b.payout_script),
-                "addr": b.raw_event.tag("addr"),
+                "addr": addr,
                 "donation_bps": b.donation_bps,
                 "effective_block": b.effective_block,
             })

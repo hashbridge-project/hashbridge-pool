@@ -433,6 +433,11 @@ def main(d):
     for i, m in enumerate(keys["miners"]):
         check(H(m["secret"]) == sha256(f"fixture-miner-{i}".encode()), f"miner {i} seed rule")
         check(pubkey(H(m["secret"])).hex() == m["pubkey"], f"miner {i} pubkey")
+    # ADR-006 section 6: an address miner's ledger id is the tagged hash of its script.
+    for i, a in enumerate(keys["address_miners"]):
+        check(segwit_address(H(a["script"]), "signet") == a["address"], f"address miner {i} address")
+        check(tagged_hash("hashbridge/address-miner", H(a["script"])).hex() == a["miner_id"],
+              f"address miner {i} id")
 
     for i, r in enumerate(load("receipts.json")["receipts"]):
         body = receipt_body(r["fields"])
@@ -553,7 +558,7 @@ def main(d):
             print("  " + f)
         return 1
     n_receipts = len(load("receipts.json")["receipts"])
-    print(f"OK: keys, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots, "
+    print(f"OK: keys, {len(keys['address_miners'])} address miner ids, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots, "
           f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows, {len(pl['windows'])} payee-list windows, "
           f"{len(pl['derive'])} hub lists and {len(lab['cases'])} P2Poolv2 lab coinbases reproduced bit-for-bit")
     return 0

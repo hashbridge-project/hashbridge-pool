@@ -171,6 +171,18 @@ One format break, in this order of work:
    taken. The hub's side, the ledger rule (§4) and audit rule 6 (F1) are in
    `implementation-status.md` amendment 10.
 
+**Lab, 2026-10-31.** An Antminer S21 mined through the lab hub into node A
+on a new chain (genesis `e8c85565…`); node B synced it. Every hub-share
+listed the bound miner at 4,209,497,444 / 2^32 (its score net of 1% donation
+and 1% fee), the project at 1%, and a second bound miner at one part, which
+folded as dust. The signet coinbases paid the miner about 98% directly, the
+project 1%, and the hub's fallback the fee and the fold. The hub attributed
+12 matured windows with no mismatch and nothing unattributed; its `/window`
+answer for height 13,482 gives the hub-share `V_s` = 26.9 BTC against a
+0.27 BTC hub output. `lab/audit.sh` with `P2POOL_API` passed rules 1 to 6
+for the miner (6,349 receipts, 106 snapshots, 0 sats due through the
+ledger). The node's share_sync fixture is re-recorded from this chain.
+
 ## Open
 - Sorting outputs by script bytes instead of address strings, which would make
   non-address scripts possible. Kept as ADR-004 for now.

@@ -15,6 +15,10 @@
 //! 6. Listed as committed (ADR-006 F1): each hub-share with a payee list lists
 //!    the miner at no less than `floor(2^32 · score · (1 − b)(1 − fee) / total)`
 //!    of the snapshot it commits, unless a full list's every part is larger.
+//! 7. Work conserved (ADR-006 F2): the work the hub credited between the first
+//!    and last snapshot its hub-shares commit is matched by hub-shares on the
+//!    sharechain, within a Poisson bound. Credits to miners who do not exist
+//!    leave too few hub-shares.
 
 pub mod node;
 pub mod sources;
@@ -26,8 +30,7 @@ use hubledger::due::miner_due;
 use hubledger::merkle::{self, ProofStep};
 use hubledger::nostr::{kinds, tag, Event};
 use hubledger::scoring::{apply_rescale, credit_for};
-use hubledger::target::share_weight;
-use hubledger::target::U256;
+use hubledger::target::{share_weight, U256};
 use hubledger::types::{LedgerLeaf, Receipt, Rescale, SnapshotHeader};
 use hubledger::util::now_ms;
 use hubledger::{Key32, SigningKey};
@@ -592,6 +595,9 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         }
     }
 
+    // ---- rule 7: work conserved (F2) ----
+    work_conserved(&hub_shares, &snaps, src, &mut cx);
+
     // ---- rule 5: paid as committed ----
     if let Some(script) = &cfg.expected_script {
         let tip = src.chain_tip()?;
@@ -663,7 +669,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         }
     }
 
-    for rule in 1..=6u8 {
+    for rule in 1..=7u8 {
         let st = match cx.touched.get(&rule) {
             Some(true) => Status::Pass,
             Some(false) => Status::Fail,
@@ -672,6 +678,74 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         cx.report.rules.insert(rule, st);
     }
     Ok(cx.report)
+}
+
+/// Rule 7 (ADR-006 F2). Within one scale generation, `D` only falls, so the
+/// weight credited between snapshots `a < b` is at least
+/// `(total_b - total_a) · d_b / 2^64`. A hub-share proves `share_weight` of its
+/// share chain target, so the hub-shares committing snapshots in `[a, b)`
+/// should number about that weight over their mean weight. The rule fails when
+/// they number fewer than `0.9 λ - 5 √λ`, which allows for hub-shares the chain
+/// dropped (stale, or past median time) and is far out in the tail for an
+/// honest hub; a bound at or below zero is not enough work to judge.
+fn work_conserved(
+    hub_shares: &[ShareBlock],
+    snaps: &HashMap<u32, SnapView>,
+    src: &dyn Sources,
+    cx: &mut Ctx,
+) {
+    let mut proven: BTreeMap<u32, (u64, u128)> = BTreeMap::new(); // seq -> (count, work)
+    for s in hub_shares.iter().filter(|s| !s.is_block) {
+        let Some(bits) = src.share_bits(&s.share_hash) else {
+            continue;
+        };
+        let e = proven.entry(s.snapshot_seq).or_default();
+        e.0 += 1;
+        e.1 = e.1.saturating_add(u128::from(share_weight(bits)));
+    }
+    // Spans of committed snapshots within one scale generation.
+    let mut seqs: Vec<u32> = proven
+        .keys()
+        .copied()
+        .filter(|q| snaps.contains_key(q))
+        .collect();
+    seqs.sort();
+    let mut start = 0;
+    while start < seqs.len() {
+        let gen = snaps[&seqs[start]].header.scale_gen;
+        let mut end = start;
+        while end + 1 < seqs.len() && snaps[&seqs[end + 1]].header.scale_gen == gen {
+            end += 1;
+        }
+        let (a, b) = (&snaps[&seqs[start]].header, &snaps[&seqs[end]].header);
+        let (count, work) = seqs[start..end].iter().fold((0u64, 0u128), |acc, q| {
+            (acc.0 + proven[q].0, acc.1.saturating_add(proven[q].1))
+        });
+        start = end + 1;
+        if count == 0 || b.total_stored <= a.total_stored {
+            continue;
+        }
+        let credited =
+            (U256::from(b.total_stored - a.total_stored) * U256::from(b.d_at_snapshot)) >> 64;
+        let mean = work / u128::from(count);
+        let lambda = (credited / U256::from(mean.max(1))).low_u128() as f64;
+        let bound = 0.9 * lambda - 5.0 * lambda.sqrt();
+        if bound <= 0.0 {
+            continue;
+        }
+        if (count as f64) < bound {
+            cx.fail(
+                7,
+                Some(b.snapshot_seq),
+                format!(
+                    "snapshots {}..{}: the hub credited work for about {lambda:.0} hub-shares, the sharechain shows {count}",
+                    a.snapshot_seq, b.snapshot_seq
+                ),
+            );
+        } else {
+            cx.pass(7);
+        }
+    }
 }
 
 /// Fetch header + proof; returns the view and whether the Merkle path verified.

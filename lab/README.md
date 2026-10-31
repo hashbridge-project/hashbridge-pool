@@ -37,8 +37,11 @@ cd lab && docker compose down -v && rm -rf .env config testminer
 
 ## Point a miner at it
 
-1. **Get an identity and bind a payout address.** The address must be a signet/testnet
-   bech32 address (`tb1...`). Get one from the lab node, then run the binding step:
+The username is the miner's payout address, and that is the whole setup
+(ADR-006 §6): there is no app, key or binding step.
+
+1. **Get a payout address.** It must be a signet/testnet bech32 address (`tb1...`).
+   Get one from the lab node:
    ```bash
    cd lab && P=$(grep ^RPCPASS= .env | cut -d"'" -f2)
    ```
@@ -48,24 +51,42 @@ cd lab && docker compose down -v && rm -rf .env config testminer
    ```bash
    docker compose exec -T bitcoind bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcuser=hb -rpcpassword="$P" -rpcwallet=bitaxe getnewaddress bitaxe bech32
    ```
-   ```bash
-   mkdir -p bitaxe && chmod 777 bitaxe && docker run --rm --network host -v "$PWD/bitaxe:/m" hashbridge:0.1 hb-miner init --hub-api http://127.0.0.1:8080 --payout-address <tb1 address> --alias bitaxe-1 --key-file /m/miner.nsec --worker rig
-   ```
-   Keep `bitaxe/miner.nsec`: it is the miner's identity and signs its audits.
+   A `bech32` address (`tb1q...`) is 42 characters. A taproot one (`tb1p...`)
+   works too, but with a worker name it is as long as a full `npub1...`
+   username, which some firmware truncates.
 2. **Configure the miner** (AxeOS → Settings, or the ASIC's pool page):
    - URL `192.168.10.22`, port `3333` (AxeOS takes host and port separately; elsewhere use `stratum+tcp://192.168.10.22:3333`)
-   - User `bitaxe-1.rig`. Use the alias form: a full `npub1...` username is 63+
-     characters, which some firmware truncates.
-   - Password: anything.
+   - User `<tb1 address>.rig`. The address is both the miner's identity and where
+     it is paid; `.rig` names the worker. The hub binds the address the first time
+     the miner authorizes, at the hub's donation rate.
+   - Password `x`. `path=federation` and `split=0` are accepted too (and `d=` is
+     ignored); `path=upstream`, `split=<n>` above 0 and `upstream=` are refused,
+     because this hub has no upstream path yet.
 3. **Watch it work:**
    - `curl -s 192.168.10.22:8080/metrics`: shares accepted, receipts issued (should
      match), blocks found.
+   - `curl -s 192.168.10.22:8080/miner/<tb1 address>`: workers, receipts, balance
+     and payouts. An address miner's page is public, since its address is on the
+     chain anyway.
    - `docker compose logs -f hub`
-   - Web UI `http://192.168.10.22:8080/ui/`: log in with the miner's nsec (kept in the
-     browser's memory only) to see workers, receipts, balance and audit checks.
 
-A miner without a binding is still credited and receipted, but nothing is paid
-until it binds.
+### Optional: an npub identity
+
+For privacy, a short alias username, your own donation rate, or one identity
+across payout address changes, bind the address to a Nostr key instead and
+mine as the alias:
+
+```bash
+mkdir -p bitaxe && chmod 777 bitaxe && docker run --rm --network host -v "$PWD/bitaxe:/m" hashbridge:0.1 hb-miner init --hub-api http://127.0.0.1:8080 --payout-address <tb1 address> --alias bitaxe-1 --key-file /m/miner.nsec --worker rig
+```
+
+Keep `bitaxe/miner.nsec`: it is the miner's identity and signs its audits. Then
+use User `bitaxe-1.rig` (the alias form: a full `npub1...` username is 63+
+characters, which some firmware truncates). The web UI at
+`http://192.168.10.22:8080/ui/` logs in with the nsec (kept in the browser's
+memory only) to show workers, receipts, balance and audit checks; an npub
+miner's page needs that login. An npub miner without a binding is still
+credited and receipted, but nothing is paid until it binds.
 
 ## What to expect
 
@@ -83,13 +104,16 @@ The auditor checks the hub using only the chain and the hub's signed responses.
 It finds the hub's blocks by their coinbases, checks each committed root against
 the snapshot header the hub serves, verifies the miner's receipts and Merkle
 proofs, and compares what the chain paid the miner with what the committed
-snapshots say was due (rules 1–6).
+snapshots say was due (rules 1–7).
 
 ```bash
+lab/audit.sh <tb1 address>
 lab/audit.sh <npub or hex pubkey> <tb1 address or script hex> [donation_bps] [miner.nsec]
 ```
 
-Pass `donation_bps` if the binding set one; otherwise the hub's published rate is
+The first form is for a miner whose username is its address: the auditor derives
+the miner's id from the address (`-` in place of the npub does the same). Pass
+`donation_bps` if an npub binding set one; otherwise the hub's published rate is
 used. With the nsec, failures also produce signed evidence events (`auditor
 evidence`). `WATCH=60 lab/audit.sh ...` re-runs every minute. Exit code 2 means a
 rule failed. "received" can exceed "due": due counts only blocks past maturity plus
@@ -153,9 +177,9 @@ coinbases, and pays matured federated blocks from node A's window.
 `lab/fed-window-check.sh <from-height>` rebuilds each paid block's window
 independently and compares the hub's split with its `/window` answer. It
 predates payee lists, so it only holds for blocks whose shares carry none; with
-lists, the auditor below checks the windows (rules 3, 5 and 6). A miner
+lists, the auditor below checks the windows (rules 3, 5, 6 and 7). A miner
 audits the federated path with
-`P2POOL_API=http://p2pool-a:46884 lab/audit.sh <npub> <address>` (add
+`P2POOL_API=http://p2pool-a:46884 lab/audit.sh <npub|-> <address>` (add
 `FROM_HEIGHT=<h>` to skip old blocks).
 
 ## CPU smoke test

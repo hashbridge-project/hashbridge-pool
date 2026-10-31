@@ -1,24 +1,32 @@
 #!/usr/bin/env bash
 # Audit the lab hub for one miner, from the chain and the hub's signed API only.
-#   lab/audit.sh <npub|hex> <tb1 address|script hex> [donation_bps] [nsec file]  (one run)
-#   WATCH=60 lab/audit.sh ...                                            (re-run every 60 s)
+#   lab/audit.sh <npub|hex|-> <tb1 address|script hex> [donation_bps] [nsec file]  (one run)
+#   lab/audit.sh <tb1 address>                  (a miner that mines as its address)
+#   WATCH=60 lab/audit.sh ...                                              (re-run every 60 s)
 #   P2POOL_API=http://p2pool-a:46884 lab/audit.sh ...   (also audit the hub's P2Poolv2 blocks)
+# A miner whose username is its address (ADR-006 §6) has no npub: pass `-` or the
+# address itself as the first argument and the auditor derives its id from the address.
 # The nsec is optional; with it the auditor also signs evidence events (kind 1381).
 # Exit code 2 means a rule failed.
 set -euo pipefail
 cd "$(dirname "$0")"
-NPUB="${1:?usage: lab/audit.sh <npub> <payout address> [donation_bps] [nsec file]}"
-ADDR="${2:?payout address required}"
+USAGE="usage: lab/audit.sh <npub|hex|-> <tb1 address|script hex> [donation_bps] [nsec file]"
+NPUB="${1:?$USAGE}"
+ADDR="${2:-}"
+if [ -z "$ADDR" ] && [[ "$NPUB" == tb1* ]]; then ADDR="$NPUB"; fi
+[ -n "$ADDR" ] || { echo "$USAGE" >&2; exit 1; }
+if [ "$NPUB" = "-" ] || [ "$NPUB" = "$ADDR" ]; then NPUB=""; fi
 BPS="${3:-}"
 NSEC="${4:-}"
 P="$(grep '^RPCPASS=' .env | cut -d"'" -f2)"
 HUB_NPUB="$(curl -s localhost:8080/hub | grep -o '"npub":"npub1[^"]*"' | head -1 | cut -d'"' -f4)"
 
 mkdir -p audit && chmod 777 audit
-CFG="audit/${NPUB:0:16}.toml"
+ID="${NPUB:-$ADDR}"
+CFG="audit/${ID:0:16}.toml"
 {
   echo "[miner]"
-  echo "npub = \"$NPUB\""
+  [ -z "$NPUB" ] || echo "npub = \"$NPUB\""
   [ -z "$NSEC" ] || echo "nsec_file = \"/m/miner.nsec\""
   if [[ "$ADDR" =~ ^[0-9a-f]+$ ]]; then echo "payout_script = \"$ADDR\""; else echo "payout_address = \"$ADDR\""; fi
   [ -z "$BPS" ] || echo "donation_bps = $BPS"

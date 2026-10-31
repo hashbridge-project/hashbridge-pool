@@ -213,5 +213,8 @@ async fn binding_over_http_with_alias_and_change_delay() {
         "script change applied before the delay"
     );
     assert_eq!(b.pending.as_ref().unwrap().payout_script, s2);
-    assert_eq!(e.resolve_username("bitaxe-7.rig").unwrap().0, k.pubkey());
+    assert_eq!(
+        e.resolve_username("bitaxe-7.rig").unwrap().miner,
+        k.pubkey()
+    );
 }

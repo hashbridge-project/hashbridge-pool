@@ -1,8 +1,8 @@
 # auditor configuration (Reference schemas, "auditor.toml").
 [miner]
-npub = "npub1..."
+npub = "npub1..."                        # leave out if you mine as tb1q...: the address is the miner
 nsec_file = "~/.hashbridge/miner.nsec"   # signs NIP-98 requests and evidence
-payout_address = "tb1q..."               # what your binding says
+payout_address = "tb1q..."               # what your binding says, or your username's address
 donation_bps = 100                       # what your binding says
 chain = "signet"
 

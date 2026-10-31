@@ -173,10 +173,29 @@ fn main() -> Result<()> {
         }
     }
 
+    // ADR-006 §6: a miner that mines as its address is identified by the
+    // tagged hash of the address's script. P2WPKH, P2WSH and P2TR.
+    let address_scripts = [
+        scripts[0].clone(),
+        [&[0x00, 0x20][..], &hubledger::sha256(b"fixture-p2wsh")].concat(),
+        [&[0x51, 0x20][..], &hubledger::sha256(b"fixture-p2tr")].concat(),
+    ];
+    let address_miners: Vec<Value> = address_scripts
+        .iter()
+        .map(|s| {
+            json!({
+                "script": hex::encode(s),
+                "address": hubledger::btc::script_to_address(s, "signet").expect("segwit"),
+                "miner_id": hubledger::keys::address_miner_id(s),
+            })
+        })
+        .collect();
     let keys = json!({
         "hub": { "secret": hex::encode(hub.secret_bytes()), "pubkey": hub.pubkey(), "npub": hub.npub() },
         "miners": miners.iter().map(|m| json!({ "secret": hex::encode(m.secret_bytes()), "pubkey": m.pubkey(), "npub": m.npub() })).collect::<Vec<_>>(),
         "seed_rule": "secret = SHA256(seed), seeds 'fixture-hub' and 'fixture-miner-<i>'",
+        "address_miners": address_miners,
+        "address_miner_rule": "miner_id = TaggedHash(\"hashbridge/address-miner\", script); address on signet",
     });
     write(&dir, "keys.json", &keys)?;
     write(&dir, "receipts.json", &json!({ "receipts": receipts_out }))?;

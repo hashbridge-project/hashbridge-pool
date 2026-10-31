@@ -417,5 +417,8 @@ fixes are arrangement 2 or 3, and mode B for the tail.
 5. Address-as-username onboarding, the per-worker split and `split=auto` in
    the hub, and audit checks U1 to U3, F1 and F2 (§7). Upstream arrangements 1
    and 2 (§5.3) come with the SV2 JD client (phase plan 3.3).
+   Status: address usernames are built (implementation status, amendment 12),
+   and F1 and F2 are audit rules 6 and 7; the split, `split=auto` and U1 to U3
+   wait for the upstream path.
 6. Remove the proxy path and the node's stratum server; the lab runs entirely
    on the fork.

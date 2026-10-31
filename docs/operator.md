@@ -9,7 +9,9 @@ written yet.
 
 The hub keeps its state in one SQLite file (`[storage] db_path`), in WAL mode.
 The schema is the hub DDL from `03 - Reference Schemas.md` ("Database schema"),
-created on first start; `hub_meta.schema_version` is `1`.
+created on first start; `hub_meta.schema_version` is `2`. Version 2 lets a
+binding have no event (a miner that mines as its address, ADR-006 §6); a
+version-1 database is upgraded in place when the hub opens it.
 
 - **Hot path in memory, every share durable.** The score ledger, bindings,
   payouts and the snapshots of the live job sets are held in memory and loaded

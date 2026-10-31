@@ -15,7 +15,10 @@
 //! `shares.local_target` is the compact nBits form; and `hub_meta`,
 //! `binding_state`, `aliases`, `pay_scripts` and `standalone_blocks` hold
 //! engine state the reference schema has no table for. u128 values are decimal
-//! strings throughout.
+//! strings throughout. A miner that mines as its payout address (ADR-006 §6)
+//! has a `bindings` row with no event: `event_id` is its address id and
+//! `raw_event` is `null` (schema version 2; version 1 had none, and a version-1
+//! database is upgraded in place).
 
 use crate::state::*;
 use anyhow::{bail, Context, Result};
@@ -29,7 +32,7 @@ use hubledger::Hash32;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const PATH: &str = "federation";
 
 const SCHEMA: &str = r#"
@@ -370,6 +373,15 @@ impl Store {
                 )?;
             }
             Some(v) if v == SCHEMA_VERSION.to_string() => {}
+            // Version 2 adds address bindings (`raw_event` may be `null`); the
+            // tables are unchanged, so a version-1 database only needs the
+            // version raised, which stops an older build from misreading it.
+            Some(v) if v == "1" => {
+                conn.execute(
+                    "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
+                    [SCHEMA_VERSION.to_string()],
+                )?;
+            }
             Some(v) => bail!("database schema version {v}, this build reads {SCHEMA_VERSION}"),
         }
         let hub_hex: Option<String> = conn
@@ -1267,7 +1279,8 @@ impl Store {
             })?;
             for row in rows {
                 let (id, script, bps, alias, created_ms, eff, raw) = row?;
-                let ev: Event = serde_json::from_str(&raw).context("bindings.raw_event")?;
+                // `null` for an address miner's implicit binding, which is public.
+                let ev: Option<Event> = serde_json::from_str(&raw).context("bindings.raw_event")?;
                 by_id.insert(
                     id.clone(),
                     Binding {
@@ -1275,7 +1288,7 @@ impl Store {
                         payout_script: script,
                         donation_bps: bps,
                         alias,
-                        public: ev.tag("public") == Some("true"),
+                        public: ev.as_ref().is_none_or(|e| e.tag("public") == Some("true")),
                         created_at: created_ms as u64 / 1000,
                         effective_block: eff,
                         raw_event: ev,
@@ -1647,6 +1660,81 @@ mod tests {
         let left = s.receipts_after(&Key32([1; 32]), 0, 1).unwrap();
         assert_eq!(left[0].receipt.snapshot_seq, 5);
         assert_eq!(s.count("window_payouts").unwrap(), 1);
+    }
+
+    /// An address miner's binding has no event and reloads as public; a
+    /// version-1 database opens as version 2 and a newer one is refused.
+    #[test]
+    fn address_binding_round_trips_and_v1_upgrades() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v1-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.conn
+                .execute(
+                    "UPDATE hub_meta SET value = '1' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("2"));
+        let script = [&[0x51, 0x20][..], &[9; 32]].concat();
+        let miner = hubledger::keys::address_miner_id(&script);
+        let b = Binding {
+            event_id: miner.hex(),
+            payout_script: script.clone(),
+            donation_bps: None,
+            alias: None,
+            public: true,
+            created_at: 1_761_600_000,
+            effective_block: 5,
+            raw_event: None,
+        };
+        let st = BindingState {
+            active: Some(b),
+            pending: None,
+        };
+        let row = MinerRow {
+            alias: None,
+            first_seen_ms: 1,
+            last_seen_ms: 1,
+        };
+        s.put_binding(
+            &miner,
+            st.active.as_ref().unwrap(),
+            &st,
+            &BTreeMap::new(),
+            &row,
+        )
+        .unwrap();
+        drop(s);
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        let (state, _) = s.load(fresh()).unwrap();
+        let got = state.bindings[&miner].active.clone().unwrap();
+        assert!(got.raw_event.is_none() && got.public);
+        assert_eq!(got.payout_script, script);
+        assert_eq!(got.event_id, miner.hex());
+        assert!(state.miners.contains_key(&miner));
+        s.conn
+            .execute(
+                "UPDATE hub_meta SET value = '3' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        drop(s);
+        let err = Store::open(Some(&path), "full", hub).err().unwrap();
+        assert!(err.to_string().contains("schema version 3"), "{err}");
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
     }
 
     #[test]

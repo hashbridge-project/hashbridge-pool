@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use auditor::{audit, AuditConfig, HttpSources, NodeSources, Report, Sources};
 use clap::{Parser, Subcommand};
-use hubledger::keys::parse_pubkey;
+use hubledger::keys::{address_miner_id, parse_pubkey};
 use hubledger::SigningKey;
 use serde::Deserialize;
 
@@ -56,7 +56,10 @@ struct FileCfg {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinerCfg {
-    npub: String,
+    /// The miner's npub. Without it, the miner is the one that mines as
+    /// `payout_address` (or `payout_script`), identified by its address id
+    /// (ADR-006 §6), and `nsec_file`, if set, only signs evidence.
+    npub: Option<String>,
     nsec_file: Option<String>,
     payout_script: Option<String>,
     payout_address: Option<String>,
@@ -148,16 +151,23 @@ fn load(path: &str) -> Result<(AuditConfig, Box<dyn Sources>, AlertsCfg)> {
         Some(p) => Some(SigningKey::parse(&std::fs::read_to_string(expand(p))?)?),
         None => None,
     };
-    let miner_npub = parse_pubkey(&f.miner.npub)?;
-    if let Some(k) = &key {
-        if k.pubkey() != miner_npub {
-            bail!("nsec_file does not match miner.npub");
-        }
-    }
     let expected_script = match (&f.miner.payout_script, &f.miner.payout_address) {
         (Some(s), _) => Some(hex::decode(s)?),
         (None, Some(a)) => Some(hubledger::btc::address_to_script(a, Some(&f.miner.chain))?),
         _ => None,
+    };
+    let miner_npub = match (&f.miner.npub, &expected_script) {
+        (Some(n), _) => {
+            let pk = parse_pubkey(n)?;
+            if key.as_ref().is_some_and(|k| k.pubkey() != pk) {
+                bail!("nsec_file does not match miner.npub");
+            }
+            pk
+        }
+        // Mining as the address binds it by construction, so rule 5's bound
+        // script is the address's.
+        (None, Some(script)) => address_miner_id(script),
+        (None, None) => bail!("set miner.npub, or miner.payout_address for an address miner"),
     };
     let sources: Box<dyn Sources> = match (f.sources.network, f.sources.bitcoind) {
         (Some(network), None) => Box::new(HttpSources {

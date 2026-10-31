@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hubledger::canon::Envelope;
-use hubledger::keys::parse_pubkey;
+use hubledger::keys::{address_miner_id, parse_miner_id};
 use hubledger::nostr::Event;
 use hubledger::util::now_ms;
 use hubledger::Key32;
@@ -67,8 +67,19 @@ fn signed(engine: &SharedEngine, body: Value) -> ApiResult {
     Ok(Json(Envelope::sign(&key, body, now_ms())).into_response())
 }
 
-fn npub_arg(s: &str) -> Result<Key32, ApiError> {
-    parse_pubkey(s).map_err(|e| ApiError::BadRequest(format!("bad npub: {e}")))
+/// A miner in a path: `npub1...` or 64 hex characters (its ledger id, which
+/// need not be a curve point), or a payout address on the hub's chain, which
+/// names the miner that mines as that address (ADR-006 §6).
+fn miner_arg(engine: &SharedEngine, s: &str) -> Result<Key32, ApiError> {
+    if let Ok(k) = parse_miner_id(s) {
+        return Ok(k);
+    }
+    let chain = engine.lock().unwrap().cfg.network.chain.clone();
+    hubledger::btc::address_to_script(s, Some(&chain))
+        .map(|script| address_miner_id(&script))
+        .map_err(|e| {
+            ApiError::BadRequest(format!("bad miner (an npub, 64 hex or an address): {e}"))
+        })
 }
 
 fn check_path(p: &Option<String>) -> Result<(), ApiError> {
@@ -112,7 +123,7 @@ async fn proof(
     Query(q): Query<PathQ>,
 ) -> ApiResult {
     check_path(&q.path)?;
-    let npub = npub_arg(&npub)?;
+    let npub = miner_arg(&s.engine, &npub)?;
     let body = s.engine.lock().unwrap().proof_body(seq, &npub)?;
     signed(&s.engine, body)
 }
@@ -123,7 +134,7 @@ async fn receipts(
     Query(q): Query<ReceiptsQ>,
 ) -> ApiResult {
     check_path(&q.path)?;
-    let npub = npub_arg(&npub)?;
+    let npub = miner_arg(&s.engine, &npub)?;
     let body = s.engine.lock().unwrap().receipts_body(
         &npub,
         q.since.unwrap_or(0),
@@ -160,7 +171,7 @@ async fn miner(
     headers: HeaderMap,
     req_uri: axum::http::Uri,
 ) -> ApiResult {
-    let npub = npub_arg(&npub_s)?;
+    let npub = miner_arg(&s.engine, &npub_s)?;
     let (need_auth, public) = {
         let e = s.engine.lock().unwrap();
         (e.cfg.api.nip98_for_miner_pages, e.is_public_miner(&npub))

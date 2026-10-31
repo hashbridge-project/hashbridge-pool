@@ -13,6 +13,10 @@
 //! IPC each hub-share also commits the snapshot's payee list (TDR 05): the
 //! coinbase pays the miner directly, the hub credits only what it did not pay,
 //! and the auditor checks the miner's place in each list (rule 6).
+//!
+//! The miner binds an npub, except in one IPC run where it mines as its
+//! address (ADR-006 §6) with no key and no binding step, and its auditor runs
+//! from the address alone.
 
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
@@ -29,26 +33,59 @@ enum Link {
     NodeIpc,
 }
 
+/// How the hub's miner names itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Ident {
+    /// `npub.cpu0`, after a kind-38380 binding.
+    Npub,
+    /// `<address>.cpu0`, nothing else (ADR-006 §6).
+    Address,
+}
+
+/// The hub's cheat, if any, and the one audit rule that must catch it.
+#[derive(Clone, Copy, PartialEq)]
+enum Cheat {
+    None,
+    ShortList,
+    PhantomMiner,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_proxies_miners_into_an_upstream_session() {
-    run(Link::Stratum, false).await;
+    run(Link::Stratum, Cheat::None, Ident::Npub).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_serves_work_from_a_hashbridge_node() {
-    run(Link::NodeIpc, false).await;
+    run(Link::NodeIpc, Cheat::None, Ident::Npub).await;
+}
+
+/// ADR-006 §6: a miner that mines as `<address>.cpu0` is receipted under its
+/// address id, its leaves carry the address's script, the hub's payee lists
+/// pay it in the coinbase, and its auditor passes from the address alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn address_miner_needs_no_binding() {
+    run(Link::NodeIpc, Cheat::None, Ident::Address).await;
 }
 
 /// A hub that lists its miners at half their part is caught by rule 6 (F1),
 /// and only by it: rule 5 leaves what the coinbase paid to rule 6.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catches_short_payee_lists() {
-    run(Link::NodeIpc, true).await;
+    run(Link::NodeIpc, Cheat::ShortList, Ident::Npub).await;
+}
+
+/// A hub that credits a miner who does not exist dilutes every real one, and
+/// its hub-shares are too few for the work it credited: rule 7 (F2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catches_phantom_miners() {
+    run(Link::NodeIpc, Cheat::PhantomMiner, Ident::Npub).await;
 }
 
 const TOKEN: &str = "test-token";
 
-async fn run(link: Link, short_list: bool) {
+async fn run(link: Link, cheat: Cheat, ident: Ident) {
+    let short_list = cheat == Cheat::ShortList;
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 256.0), 2));
     let pool_script = harness::devnet::p2wpkh_for(b"upstream pool");
     let stats = Arc::new(Mutex::new(PoolStats::default()));
@@ -91,6 +128,7 @@ async fn run(link: Link, short_list: bool) {
         }
     }
     cfg.cheats.short_list = short_list;
+    cfg.cheats.phantom_miner = cheat == Cheat::PhantomMiner;
     cfg.validate().unwrap();
     // The sim chain's own maturity, so federated blocks mature within the test.
     cfg.wallet.coinbase_maturity = 2;
@@ -144,28 +182,49 @@ async fn run(link: Link, short_list: bool) {
     tokio::spawn(api::serve(engine.clone(), al));
 
     let miner = hubledger::SigningKey::from_seed("upstream-test-miner");
-    let miner_script = harness::devnet::p2wpkh_for(b"upstream-test-miner");
-    let binding = hb_miner::binding_event(
-        &miner,
-        &hb_miner::BindingSpec {
-            hub: Some(hub_npub),
-            payout_script: &miner_script,
-            address: None,
-            donation_bps: None,
-            alias: None,
-            chain: "regtest",
-            public: false,
-        },
-        hubledger::util::now_ms() / 1000,
-    );
-    engine.lock().unwrap().apply_binding(&binding).unwrap();
+    let (miner_script, miner_id, miner_user) = match ident {
+        Ident::Npub => {
+            let script = harness::devnet::p2wpkh_for(b"upstream-test-miner");
+            let binding = hb_miner::binding_event(
+                &miner,
+                &hb_miner::BindingSpec {
+                    hub: Some(hub_npub),
+                    payout_script: &script,
+                    address: None,
+                    donation_bps: None,
+                    alias: None,
+                    chain: "regtest",
+                    public: false,
+                },
+                hubledger::util::now_ms() / 1000,
+            );
+            engine.lock().unwrap().apply_binding(&binding).unwrap();
+            (script, miner.pubkey(), miner.npub())
+        }
+        Ident::Address => {
+            // P2TR: the longest script a payee list carries. Its id is not a
+            // curve point, so the hub's API must not ask for one.
+            let script = [
+                &[0x51, 0x20][..],
+                &hubledger::sha256(b"upstream-address-miner"),
+            ]
+            .concat();
+            let id = hubledger::keys::address_miner_id(&script);
+            assert!(hubledger::keys::parse_pubkey(&id.hex()).is_err());
+            let addr = pool_sim::address_for(&script);
+            (script, id, addr)
+        }
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let mstats = Arc::new(hb_miner::client::MinerStats::default());
     {
         let mcfg = hb_miner::client::MinerConfig {
             url: hub_stratum,
-            user: format!("{}.cpu0", miner.npub()),
-            password: "x".into(),
+            user: format!("{miner_user}.cpu0"),
+            password: match ident {
+                Ident::Npub => "x".into(),
+                Ident::Address => "path=federation,split=0,d=1024".into(),
+            },
             threads: 2,
         };
         let (stop, mstats) = (stop.clone(), mstats.clone());
@@ -173,7 +232,8 @@ async fn run(link: Link, short_list: bool) {
     }
 
     // Upstream accepted forwarded hub-shares and found blocks paying the pool.
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    // Four of these runs share the machine, each with its own CPU miner.
+    let deadline = std::time::Instant::now() + Duration::from_secs(240);
     loop {
         let (acc, blocks) = {
             let s = stats.lock().unwrap();
@@ -303,7 +363,7 @@ async fn run(link: Link, short_list: bool) {
                         .ledger_entries
                         .iter()
                         .any(|l| l.block_hash == Some(w.block_hash)
-                            && l.npub == miner.pubkey()
+                            && l.npub == miner_id
                             && l.kind == EntryKind::Credit),
                     "block {}: the miner was paid in the coinbase and credited",
                     w.block_hash.short()
@@ -365,6 +425,12 @@ async fn run(link: Link, short_list: bool) {
             .iter()
             .find(|l| l.payout_script == miner_script)
             .expect("the bound miner has a leaf");
+        assert_eq!(leaf.miner_npub, miner_id);
+        if ident == Ident::Address {
+            // Bound at authorize, by the username alone.
+            let b = e.state.bindings[&miner_id].active.clone().unwrap();
+            assert!(b.raw_event.is_none() && b.payout_script == miner_script);
+        }
         let net = (1u128 << 32) * leaf.stored_score / snap.header.total_stored
             * u128::from(10_000 - cfg.identity.donation_bps)
             * u128::from(10_000 - cfg.identity.fee_bps)
@@ -397,7 +463,26 @@ async fn run(link: Link, short_list: bool) {
             miner_script.clone(),
         );
         let accepted = mstats.accepted.load(Ordering::Relaxed);
+        let miner_user = miner_user.clone();
         tokio::task::spawn_blocking(move || {
+            if ident == Ident::Address {
+                // The address names the miner in the API too, and its page
+                // needs no NIP-98: the address is public on the chain.
+                let get = |path: String| -> hubledger::canon::Envelope {
+                    ureq::get(&format!("{hub_api_url}{path}"))
+                        .call()
+                        .unwrap()
+                        .into_json()
+                        .unwrap()
+                };
+                let page = get(format!("/miner/{miner_user}"));
+                assert!(page.verify());
+                assert_eq!(page.body["binding"]["addr"], miner_user.as_str());
+                let by_addr = get(format!("/receipts/{miner_user}?limit=5"));
+                let by_id = get(format!("/receipts/{}?limit=5", miner_id.hex()));
+                assert!(!by_addr.body["receipts"].as_array().unwrap().is_empty());
+                assert_eq!(by_addr.body["receipts"], by_id.body["receipts"]);
+            }
             let src = auditor::NodeSources::new(hub_api_url, chain, Some(miner_script.clone()), 0)
                 .with_p2pool(
                     hub_api::p2pool_api::NodeApi::new(&node_api, None, None, "regtest"),
@@ -405,8 +490,9 @@ async fn run(link: Link, short_list: bool) {
                 );
             auditor::audit(
                 &auditor::AuditConfig {
-                    miner_npub: miner.pubkey(),
-                    miner_key: Some(miner),
+                    miner_npub: miner_id,
+                    // An address miner has no key, so its evidence is unsigned.
+                    miner_key: (ident == Ident::Npub).then_some(miner),
                     hub_npub,
                     expected_script: Some(miner_script),
                     donation_bps: None,
@@ -422,9 +508,16 @@ async fn run(link: Link, short_list: bool) {
         .unwrap()
         .unwrap()
     };
-    if short_list {
-        assert_eq!(report.failed_rules(), vec![6], "{:?}", report.failures);
-        return;
+    match cheat {
+        Cheat::ShortList => {
+            assert_eq!(report.failed_rules(), vec![6], "{:?}", report.failures);
+            return;
+        }
+        Cheat::PhantomMiner => {
+            assert_eq!(report.failed_rules(), vec![7], "{:?}", report.failures);
+            return;
+        }
+        Cheat::None => {}
     }
     assert!(report.ok(), "audit failed: {:?}", report.failures);
     for rule in [3u8, 5] {

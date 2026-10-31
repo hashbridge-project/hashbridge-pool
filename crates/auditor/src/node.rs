@@ -551,6 +551,11 @@ impl Sources for NodeSources {
         fed.index.by_btc_hash(share).map(|s| s.payees.clone())
     }
 
+    fn share_bits(&self, share: &Key32) -> Option<u32> {
+        let fed = self.fed.as_ref()?.lock().unwrap();
+        fed.index.by_btc_hash(share).map(|s| s.bits)
+    }
+
     fn publish_evidence(&self, _ev: &Event) -> Result<(), SourceError> {
         // No Nostr relay client yet; `auditor evidence` prints the events instead.
         Ok(())

@@ -104,6 +104,35 @@ engineering (3.5).
    which the hub does not credit again. Rule 5 leaves those dues out, and
    coinbase outputs are not chain receipts. Rule 6 (ADR-006 F1) checks that
    each hub-share with a list lists the miner at no less than its due part.
+11. **Work conservation** (ADR-006 F2), audit rule 7. Between the first and
+   last snapshot a hub's visible hub-shares commit (one scale generation),
+   the weight it credited is at least `(total_b - total_a) * d_b / 2^64`;
+   divided by the hub-shares' mean `share_weight`, that is the expected
+   hub-share count `lambda`, and the rule fails below `0.9 lambda - 5
+   sqrt(lambda)` hub-shares. The `phantom_miner` cheat (credits a miner who
+   does not exist) is caught by it alone, `short_list` by rule 6 alone
+   (`tests/upstream.rs`).
+12. **Address miners** (ADR-006 section 6, build order step 5). A Stratum
+   username `<address>[.worker]`, where the address is a segwit address on
+   the hub's chain paying a standard script a payee list can carry (P2WPKH,
+   P2WSH or P2TR; base58 addresses do not parse), names a miner whose ledger
+   id is `TaggedHash("hashbridge/address-miner", script)`. The id stands
+   wherever an npub does (receipts, snapshot leaves, `/receipts/:npub`,
+   `/proof/:seq/:npub`, `/miner/:npub`) but is not a key, so those paths
+   take any 32 bytes, as `npub1...` or 64 hex, or the address itself. At
+   authorize the hub binds the address to its own script with no event, at
+   the hub's donation rate and public, so leaves, payee lists and
+   distributions pay the address. The binding is a `bindings` row whose
+   `event_id` is the id and whose `raw_event` is `null`: database schema
+   version 2, and a version-1 database is upgraded in place. An alias that
+   parses as an address is refused. The password takes `x`,
+   `path=federation`, `split=0` or `split=auto` (all the federation path on
+   this hub) and ignores `d=`; `path=upstream`, `split=<n>` above 0 and
+   `upstream=` are refused until the upstream path exists. The auditor's
+   `[miner]` may give `payout_address` (or `payout_script`) without `npub`:
+   the miner id is derived from it, and rule 5's bound script is the
+   address's by construction. `fixtures/v1/keys.json` pins three ids
+   (P2WPKH, P2WSH, P2TR) for Rust and pyledger.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

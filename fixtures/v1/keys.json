@@ -1,4 +1,22 @@
 {
+  "address_miner_rule": "miner_id = TaggedHash(\"hashbridge/address-miner\", script); address on signet",
+  "address_miners": [
+    {
+      "address": "tb1qdc6qh88lkdaf3899gnntk7q293ufq8flher3uf",
+      "miner_id": "e5ff94378fc3386c282374c30807758b0ebb2904bba3c6f3662c22bfc7a497e5",
+      "script": "00146e340b9cffb37a989ca544e6bb780a2c78901d3f"
+    },
+    {
+      "address": "tb1qhx6meydy8mu88h7k2j83jdmanqnec5ffjzcnk3n2ktukr35x5m2sjqlwpf",
+      "miner_id": "4e500ce885341b850cd8d0143507af7a1a26326bc8b3388db8e08f616847a8ef",
+      "script": "0020b9b5bc91a43ef873dfd6548f19377d98279c512990b13b466ab2f961c686a6d5"
+    },
+    {
+      "address": "tb1p0c80vq8ty0kqm38ku5993ptuhhs0ehq7w02aq9nmr3wzk0ahz0rqavrq0f",
+      "miner_id": "4ccc2a157ae628f488fd5d3a4e2e7f1c823e0bbd45515a0948aea2b312810df4",
+      "script": "51207e0ef600eb23ec0dc4f6e50a58857cbde0fcdc1e73d5d0167b1c5c2b3fb713c6"
+    }
+  ],
   "hub": {
     "npub": "npub1vdnp0342v99gzfzqq8ehxn0tglxdjnzl75vhpy0ygwhx8mdmfcgqljntw0",
     "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",

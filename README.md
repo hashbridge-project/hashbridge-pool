@@ -16,8 +16,8 @@ sharechain node, Cashu mint, BDK wallet) are not wired in yet. See
   receipts, ledger snapshots with Merkle proofs, integer Q64.64 score-based
   PPLNS with rescales, and the per-miner payout split. A pure-stdlib Python
   implementation (`tools/pyledger`) reproduces every fixture bit for bit.
-- **Hub (`hb-hub`)**: Stratum V1 server (vardiff, version rolling, `npub.worker`
-  and alias usernames), share engine with signed receipts, a snapshot on every
+- **Hub (`hb-hub`)**: Stratum V1 server (vardiff, version rolling, and
+  `address.worker`, `npub.worker` and alias usernames), share engine with signed receipts, a snapshot on every
   job refresh committed in the coinbase, a signed HTTP API (NIP-98 for miner
   pages), payout bindings, mode A distribution, Prometheus metrics, and
   standalone fallback when the sidecar is down. Talks to Bitcoin Core over RPC.

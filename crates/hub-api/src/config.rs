@@ -326,6 +326,9 @@ pub struct CheatFlags {
     pub stale_proof: bool,
     /// List every miner at half its part in the payee lists (TDR 05 §4).
     pub short_list: bool,
+    /// Credit a miner who does not exist three times each accepted share's
+    /// weight, diluting every real miner (ADR-006 F2).
+    pub phantom_miner: bool,
 }
 
 impl CheatFlags {
@@ -337,6 +340,7 @@ impl CheatFlags {
             || self.withhold_receipt
             || self.stale_proof
             || self.short_list
+            || self.phantom_miner
     }
 }
 

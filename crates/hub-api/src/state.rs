@@ -17,6 +17,10 @@ pub struct MinerRow {
     pub last_seen_ms: u64,
 }
 
+/// A miner's payout binding: a kind-38380 event, or the implicit binding of a
+/// miner that mines as its payout address (ADR-006 §6). That one has no event:
+/// its `event_id` is the miner's address id, `raw_event` is `None`, it is
+/// public and it never changes, since the id is the script's hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
     pub event_id: String,
@@ -27,7 +31,7 @@ pub struct Binding {
     pub public: bool,
     pub created_at: u64,
     pub effective_block: u32,
-    pub raw_event: Event,
+    pub raw_event: Option<Event>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
