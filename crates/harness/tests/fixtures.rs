@@ -23,6 +23,7 @@ fn fixtures_are_current() {
         "rescale.json",
         "scoring.json",
         "payout.json",
+        "payout-lists.json",
     ] {
         let want = std::fs::read(repo.join(name)).unwrap_or_default();
         let got = std::fs::read(dir.join(name)).unwrap();

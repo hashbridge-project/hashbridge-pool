@@ -287,25 +287,107 @@ def weighted_bps(pairs):
     return 0 if den == 0 else sum(s * min(b, BPS) for s, b in pairs) // den
 
 
-def window_weights(window):
-    """ADR-004 step 1: payee 10*d (+1*d_u per uncle), each uncle's payee 9*d_u."""
-    w = {}
+PART_ONE = 1 << 32
+
+
+def window_weights_by_list(window):
+    """ADR-004 step 1 with TDR 05 payee lists: payee 10*d (+1*d_u per uncle), each
+    uncle's payee 9*d_u, each split by its share's list (floor(w*part/2^32) per
+    entry, the fallback script the rest). Returns weights by script, the weight
+    of each script by the fallback it came through, and the fallback scripts."""
+    total, via, fallbacks = {}, {}, set()
+
+    def add(script, fallback, x):
+        total[script] = min(total.get(script, 0) + x, U128)
+        v = via.setdefault(script, {})
+        v[fallback] = min(v.get(fallback, 0) + x, U128)
+
+    def split(w, fallback, payees):
+        rest = w
+        for script, part in payees:
+            x = w * part >> 32
+            rest -= x
+            add(script, fallback, x)
+        add(fallback, fallback, rest)
+        fallbacks.add(fallback)
+
     for sh in window:
         bonus = 0
         for u in sh["uncles"]:
-            w[u["script"]] = min(w.get(u["script"], 0) + min(u["d"] * 9, U128), U128)
+            split(min(u["d"] * 9, U128), u["script"], u.get("payees", []))
             bonus = min(bonus + u["d"], U128)
-        w[sh["script"]] = min(w.get(sh["script"], 0) + min(min(sh["d"] * 10, U128) + bonus, U128), U128)
-    return w
+        split(min(min(sh["d"] * 10, U128) + bonus, U128), sh["script"], sh.get("payees", []))
+    return total, via, fallbacks
+
+
+def window_weights(window):
+    return window_weights_by_list(window)[0]
 
 
 def payout(window, total, donation, fee, chain):
     """ADR-004 (P2Poolv2's rule): cuts off the top, then a split in address order."""
+    r = pay(window_weights(window), total, donation, fee, chain)
+    return r if isinstance(r, str) else r[:3]
+
+
+def payout_lists(window, total, chain, limits):
+    """TDR 05 §3: pay, fold payee-only scripts below dust_sats and then the
+    smallest beyond max_outputs into the fallbacks they came through, pay again."""
+    weights, via, fallbacks = window_weights_by_list(window)
+    r = pay(weights, total, None, None, chain)
+    if isinstance(r, str):
+        return r
+    outs, _, _, cuts = r
+    amounts = {sc: v for v, sc in outs[cuts:]}
+    remaining = len(amounts)
+    fold = []
+    for v, sc in sorted((v, sc) for sc, v in amounts.items() if sc not in fallbacks):
+        if v < limits["dust_sats"] or remaining > limits["max_outputs"]:
+            fold.append(sc)
+            remaining -= 1
+    if not fold:
+        return r[:3]
+    for sc in fold:
+        weights.pop(sc, None)
+        for f, x in via.pop(sc, {}).items():
+            weights[f] = min(weights.get(f, 0) + x, U128)
+    r = pay(weights, total, None, None, chain)
+    return r if isinstance(r, str) else r[:3]
+
+
+def derive_list(leaves, total, fee_bps, project, max_payees):
+    """TDR 05 §4 (audit check F1): a hub's list from a snapshot."""
+    if total == 0:
+        return []
+    fee = BPS - min(fee_bps, BPS)
+    parts, donated = {}, 0
+    for script, score, b in leaves:
+        b = min(b, BPS)
+        net = PART_ONE * score * (BPS - b) * fee // (total * BPS * BPS)
+        parts[script] = parts.get(script, 0) + (net & U64)
+        donated += score * b
+    parts[project] = parts.get(project, 0) + ((PART_ONE * donated // (total * BPS)) & U64)
+    ranked = sorted(((pt, sc) for sc, pt in parts.items() if pt > 0), key=lambda t: (-t[0], t[1]))
+    ranked = ranked[:max_payees]
+    if any(pt > 0xFFFFFFFF for pt, _ in ranked) or sum(pt for pt, _ in ranked) > PART_ONE:
+        return "parts sum to more than the share"
+    return sorted((sc, pt) for pt, sc in ranked)
+
+
+def payee_root(lst):
+    b = compact_size(len(lst))
+    for sc, pt in lst:
+        b += compact_size(len(sc)) + sc + pt.to_bytes(4, "little")
+    return sha256d(b)
+
+
+def pay(weights, total, donation, fee, chain):
+    """ADR-004 steps 2-4 over weights by script: (outputs, donation, fee, cut outputs)."""
     for c in (donation, fee):
         if c is not None and c["bps"] > BPS:
             return "cut of %d bps exceeds 10000" % c["bps"]
     payees = []
-    for script, wt in window_weights(window).items():
+    for script, wt in weights.items():
         if wt == 0:
             continue
         try:
@@ -323,13 +405,14 @@ def payout(window, total, donation, fee, chain):
             outs.append((a, c["script"]))
             remaining -= a
         taken.append(a)
+    cuts = len(outs)
     W = min(sum(p[2] for p in payees), U128)
     paid = 0
     for k, (_, script, wt) in enumerate(payees):
         v = max(remaining - paid, 0) if k == len(payees) - 1 else remaining * wt // W
         paid += v
         outs.append((v, script))
-    return outs, taken[0], taken[1]
+    return outs, taken[0], taken[1], cuts
 
 # ---------------------------------------------------------------- checks
 
@@ -439,6 +522,31 @@ def main(d):
         got = None if isinstance(r, str) else [{"script": s.hex(), "value": v} for v, s in r[0]]
         check(got == c["coinbase_outputs"], f"lab block {c['height']} coinbase")
 
+    pl = load("payout-lists.json")
+    payees = lambda ps: [(H(x["script"]), x["part"]) for x in ps]
+    for i, case in enumerate(pl["windows"]):
+        inp, out = case["input"], case["output"]
+        window = [{"script": H(sh["script"]), "d": int(sh["difficulty"]), "payees": payees(sh.get("payees", [])),
+                   "uncles": [{"script": H(u["script"]), "d": int(u["difficulty"]),
+                               "payees": payees(u.get("payees", []))} for u in sh["uncles"]]}
+                  for sh in inp["window"]]
+        r = payout_lists(window, inp["total_sats"], inp["chain"], inp["limits"])
+        if isinstance(r, str):
+            check(out.get("error") == r, f"list window {i} refusal")
+            continue
+        got = [{"script": s.hex(), "value": v} for v, s in r[0]]
+        check(got == out.get("outputs"), f"list window {i} outputs")
+        check(sum(v for v, _ in r[0]) == inp["total_sats"], f"list window {i} sums to total")
+    for i, case in enumerate(pl["derive"]):
+        inp, out = case["input"], case["output"]
+        leaves = [(H(l["script"]), int(l["score"]), l["donation_bps"]) for l in inp["leaves"]]
+        r = derive_list(leaves, int(inp["total"]), inp["fee_bps"], H(inp["project_script"]), inp["max_payees"])
+        if isinstance(r, str):
+            check(out.get("error") == r, f"derive case {i} refusal")
+            continue
+        check([{"script": sc.hex(), "part": pt} for sc, pt in r] == out.get("list"), f"derive case {i} list")
+        check(payee_root(r).hex() == out.get("payee_root"), f"derive case {i} payee_root")
+
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")
         for f in FAILS[:30]:
@@ -446,7 +554,8 @@ def main(d):
         return 1
     n_receipts = len(load("receipts.json")["receipts"])
     print(f"OK: keys, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots, "
-          f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows and {len(lab['cases'])} P2Poolv2 lab coinbases reproduced bit-for-bit")
+          f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows, {len(pl['windows'])} payee-list windows, "
+          f"{len(pl['derive'])} hub lists and {len(lab['cases'])} P2Poolv2 lab coinbases reproduced bit-for-bit")
     return 0
 
 

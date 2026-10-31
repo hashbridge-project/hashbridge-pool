@@ -148,6 +148,7 @@ pub fn window(
             for u in &s.uncles {
                 let us = index.get(u).ok_or(AttributionError::Missing(*u))?;
                 uncles.push(Uncle {
+                    payees: vec![],
                     script: us.payee.clone(),
                     difficulty: p2pool_difficulty(us.bits, chain),
                 });
@@ -155,6 +156,7 @@ pub fn window(
             }
             out.push((
                 WindowShare {
+                    payees: vec![],
                     script: s.payee.clone(),
                     difficulty: p2pool_difficulty(s.bits, chain),
                     uncles,

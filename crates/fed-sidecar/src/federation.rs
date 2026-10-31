@@ -203,6 +203,7 @@ impl Federation {
         window
             .iter()
             .map(|s| WindowShare {
+                payees: vec![],
                 script: s.payout_script.clone(),
                 difficulty: s.weight,
                 uncles: vec![],

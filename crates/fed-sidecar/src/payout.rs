@@ -24,6 +24,7 @@
 //!
 //! [`p2pool_difficulty`]: hubledger::target::p2pool_difficulty
 
+use crate::payee::{Payee, Weights};
 use hubledger::btc::{script_to_address, TxOut};
 use primitive_types::U256;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,10 @@ pub struct WindowShare {
     pub difficulty: u128,
     #[serde(default)]
     pub uncles: Vec<Uncle>,
+    /// The share's payee list (TDR 05); `script` is its fallback. Empty, the
+    /// whole share pays `script`, as ADR-004 does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payees: Vec<Payee>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +56,8 @@ pub struct Uncle {
     pub script: Vec<u8>,
     #[serde(with = "hubledger::util::u128_str")]
     pub difficulty: u128,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payees: Vec<Payee>,
 }
 
 /// A donation or fee cut from the paying share's header.
@@ -66,6 +73,9 @@ pub struct PayoutResult {
     pub outputs: Vec<TxOut>,
     pub donation_sats: u64,
     pub fee_sats: u64,
+    /// How many of `outputs` are cuts, before the payees.
+    #[serde(skip)]
+    pub cut_outputs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -80,20 +90,28 @@ pub enum PayoutError {
 
 /// Per-payee weights of a window (step 1), keyed by payout script.
 pub fn window_weights(window: &[WindowShare]) -> BTreeMap<Vec<u8>, u128> {
-    let mut w: BTreeMap<Vec<u8>, u128> = BTreeMap::new();
+    window_weights_by_list(window).total
+}
+
+/// Step 1 with payee lists (TDR 05 §2): each share's and each uncle's weight is
+/// split by its own list, its fallback `script` taking the rest.
+pub fn window_weights_by_list(window: &[WindowShare]) -> Weights {
+    let mut w = Weights::default();
     for s in window {
         let mut bonus: u128 = 0;
         for u in &s.uncles {
-            let e = w.entry(u.script.clone()).or_default();
-            *e = e.saturating_add(u.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT));
+            w.split(
+                u.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT),
+                &u.script,
+                &u.payees,
+            );
             bonus = bonus.saturating_add(u.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
         }
-        let e = w.entry(s.script.clone()).or_default();
-        *e = e.saturating_add(
-            s.difficulty
-                .saturating_mul(DIFFICULTY_SCALE)
-                .saturating_add(bonus),
-        );
+        let own = s
+            .difficulty
+            .saturating_mul(DIFFICULTY_SCALE)
+            .saturating_add(bonus);
+        w.split(own, &s.script, &s.payees);
     }
     w
 }
@@ -112,19 +130,30 @@ pub fn compute(
     fee: Option<&Cut>,
     chain: &str,
 ) -> Result<PayoutResult, PayoutError> {
+    pay(&window_weights(window), total_sats, donation, fee, chain)
+}
+
+/// Steps 2-4 over weights by script.
+pub fn pay(
+    weights: &BTreeMap<Vec<u8>, u128>,
+    total_sats: u64,
+    donation: Option<&Cut>,
+    fee: Option<&Cut>,
+    chain: &str,
+) -> Result<PayoutResult, PayoutError> {
     for c in [donation, fee].into_iter().flatten() {
         if c.bps as u64 > BPS {
             return Err(PayoutError::CutTooLarge(c.bps));
         }
     }
     let mut payees: Vec<(String, Vec<u8>, u128)> = Vec::new();
-    for (script, w) in window_weights(window) {
+    for (script, &w) in weights {
         if w == 0 {
             continue;
         }
-        let addr = script_to_address(&script, chain)
-            .map_err(|_| PayoutError::NoAddress(hex::encode(&script)))?;
-        payees.push((addr, script, w));
+        let addr = script_to_address(script, chain)
+            .map_err(|_| PayoutError::NoAddress(hex::encode(script)))?;
+        payees.push((addr, script.clone(), w));
     }
     if payees.is_empty() {
         return Err(PayoutError::EmptyWindow);
@@ -148,6 +177,7 @@ pub fn compute(
     };
     let donation_sats = take(donation, &mut remaining);
     let fee_sats = take(fee, &mut remaining);
+    let cut_outputs = outputs.len();
 
     let total_w = payees.iter().fold(0u128, |a, p| a.saturating_add(p.2));
     let last = payees.len() - 1;
@@ -165,6 +195,7 @@ pub fn compute(
         outputs,
         donation_sats,
         fee_sats,
+        cut_outputs,
     })
 }
 
@@ -202,10 +233,10 @@ pub enum CaseOutcome {
     Err { error: String },
 }
 
-const CHAINS: [&str; 4] = ["mainnet", "testnet4", "signet", "regtest"];
+pub(crate) const CHAINS: [&str; 4] = ["mainnet", "testnet4", "signet", "regtest"];
 
 /// A segwit script from the case and payee number: P2WPKH, P2WSH or P2TR.
-fn case_script(rng: &mut XorShift, case: usize, payee: u64) -> Vec<u8> {
+pub(crate) fn case_script(rng: &mut XorShift, case: usize, payee: u64) -> Vec<u8> {
     let h =
         hubledger::sha256(&[(case as u32).to_le_bytes(), (payee as u32).to_le_bytes()].concat());
     match rng.below(3) {
@@ -241,10 +272,12 @@ pub fn fixture_cases(seed: u64, n: usize) -> Vec<PayoutCase> {
                         _ => 0,
                     };
                     WindowShare {
+                        payees: vec![],
                         script: pick(&mut rng),
                         difficulty: difficulty(&mut rng),
                         uncles: (0..n_uncles)
                             .map(|_| Uncle {
+                                payees: vec![],
                                 script: pick(&mut rng),
                                 difficulty: difficulty(&mut rng),
                             })
@@ -311,6 +344,7 @@ mod tests {
 
     fn share(script: Vec<u8>, difficulty: u128) -> WindowShare {
         WindowShare {
+            payees: vec![],
             script,
             difficulty,
             uncles: vec![],
@@ -340,9 +374,11 @@ mod tests {
     fn uncle_and_nephew_weights() {
         let (nephew, uncle) = (wpkh(1), wpkh(2));
         let window = vec![WindowShare {
+            payees: vec![],
             script: nephew.clone(),
             difficulty: 100,
             uncles: vec![Uncle {
+                payees: vec![],
                 script: uncle.clone(),
                 difficulty: 50,
             }],

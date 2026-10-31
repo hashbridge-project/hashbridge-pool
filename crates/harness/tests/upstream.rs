@@ -308,6 +308,31 @@ async fn run(link: Link) {
             committed += 1;
         }
         assert!(committed > 0, "no block carried the hub's root");
+        // TDR 05 §4: the payee list for the newest snapshot pays the bound
+        // miner its score's share net of its donation and the hub fee.
+        let seq = *e.state.snapshots.keys().next_back().unwrap();
+        let snap = &e.state.snapshots[&seq];
+        let list = e.payee_list(seq).unwrap();
+        let leaf = snap
+            .leaves
+            .iter()
+            .find(|l| l.payout_script == miner_script)
+            .expect("the bound miner has a leaf");
+        let net = (1u128 << 32) * leaf.stored_score / snap.header.total_stored
+            * u128::from(10_000 - cfg.identity.donation_bps)
+            * u128::from(10_000 - cfg.identity.fee_bps)
+            / 100_000_000;
+        let part = list
+            .iter()
+            .find(|p| p.script == miner_script)
+            .map(|p| p.part)
+            .expect("the bound miner is listed");
+        // The formula's single floor and this test's three differ by at most a
+        // few parts in 2^32.
+        assert!(
+            (part as i128 - net as i128).abs() <= 4,
+            "part {part}, expected about {net}"
+        );
         // The hub's own miner was receipted for its work.
         assert!(e.metrics.receipts_issued >= e.state.hub_shares.len() as u64);
         assert_eq!(e.metrics.receipts_issued, e.metrics.shares_accepted);

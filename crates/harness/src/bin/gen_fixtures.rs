@@ -212,5 +212,44 @@ fn main() -> Result<()> {
         "payout.json",
         &json!({ "seed": 0x4842_5030u64, "cases": cases }),
     )?;
+
+    // TDR 05: payee lists, the dust fold and the output cap, and how a hub
+    // derives its list from a snapshot.
+    let windows: Vec<Value> = fed_sidecar::payee::list_cases(0x4842_5031, 40)
+        .into_iter()
+        .map(|c| {
+            let r = c.run();
+            json!({ "input": c, "output": r })
+        })
+        .collect();
+    let derive: Vec<Value> = fed_sidecar::payee::derive_cases(0x4842_5032, 60)
+        .into_iter()
+        .map(|c| {
+            let list = fed_sidecar::payee::derive_list(
+                &c.leaves,
+                c.total,
+                c.fee_bps,
+                Some(&c.project_script),
+                c.max_payees,
+            );
+            let output = match list {
+                Ok(list) => json!({
+                    "list": list,
+                    "payee_root": hex::encode(fed_sidecar::payee::payee_root(&list)),
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+            json!({ "input": c, "output": output })
+        })
+        .collect();
+    write(
+        &dir,
+        "payout-lists.json",
+        &json!({
+            "seeds": [0x4842_5031u64, 0x4842_5032u64],
+            "windows": windows,
+            "derive": derive,
+        }),
+    )?;
     Ok(())
 }

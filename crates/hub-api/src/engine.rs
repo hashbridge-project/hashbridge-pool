@@ -18,6 +18,7 @@ use crate::sidecar::SidecarLink;
 use crate::state::*;
 use crate::store::{Meta, ShareWrite, Store};
 use fed_sidecar::ipc::{Msg, PaidShare};
+use fed_sidecar::payee;
 use hubledger::btc::{self, Header, TxOut};
 use hubledger::due::{miner_due, weighted_donation_bps};
 use hubledger::keys::{npub_encode, parse_pubkey};
@@ -456,6 +457,44 @@ impl Engine {
             ntime: u32_hex(job.template.curtime),
             clean: job.clean,
         }
+    }
+
+    /// The payee list a share committing snapshot `seq` carries (TDR 05 §4,
+    /// audit check F1): each bound miner's part net of its donation and the hub
+    /// fee, the project's donations as one payee, the largest `max_payees`
+    /// kept. A leaf without a standard payout script stays with the hub's
+    /// fallback output, and the hub pays it from its ledger.
+    pub fn payee_list(&self, seq: u32) -> anyhow::Result<Vec<payee::Payee>> {
+        let snap = self
+            .state
+            .snapshots
+            .get(&seq)
+            .ok_or_else(|| anyhow::anyhow!("snapshot {seq} is not held"))?;
+        let chain = &self.cfg.network.chain;
+        let leaves: Vec<payee::Leaf> = snap
+            .leaves
+            .iter()
+            .filter(|l| {
+                !l.payout_script.is_empty()
+                    && l.payout_script.len() <= payee::MAX_SCRIPT_LEN
+                    && btc::script_to_address(&l.payout_script, chain).is_ok()
+            })
+            .map(|l| payee::Leaf {
+                script: l.payout_script.clone(),
+                score: l.stored_score,
+                donation_bps: self.miner_bps(&l.miner_npub),
+            })
+            .collect();
+        let limits = payee::Limits::for_chain(chain);
+        let list = payee::derive_list(
+            &leaves,
+            snap.header.total_stored,
+            self.cfg.identity.fee_bps,
+            self.project_script.as_deref(),
+            limits.max_payees,
+        )?;
+        payee::check_list(&list, &limits)?;
+        Ok(list)
     }
 
     fn miner_bps(&self, npub: &Key32) -> u16 {

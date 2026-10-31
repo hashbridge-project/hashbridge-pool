@@ -1,0 +1,152 @@
+# TDR 05: Per-share payee lists, dust fold and output cap
+
+Date: 2026-10-30. Status: **draft**, input to ADR-006 step 4 (consensus
+changes 4.2 and 4.3). Defines the rules the node (`hashbridge-node`), the hub's
+Rust (`fed_sidecar`) and `tools/pyledger` must implement identically, pinned by
+shared vectors as `fixtures/node-ipc-v2.txt` pins the IPC.
+
+## 1. What a share carries
+
+A share keeps one **fallback script**, its header's `miner_bitcoin_address`
+(the hub's payout address), and adds a **payee list** in its body:
+
+```
+payees: [ (script, part) ]      part: u32, in units of 2^-32 of the share
+```
+
+- At most `max_payees` entries. Scripts are standard output scripts of at
+  most 34 bytes (P2PKH, P2SH, P2WPKH, P2WSH, P2TR), unique, and sorted by
+  byte value. Every `part` is positive and `Σ part ≤ 2^32`.
+- The fallback script owns the rest of the share, `2^32 − Σ part`, so an empty
+  list is today's share: all of it pays the miner address.
+- The list is committed through the commitment slot the share transaction
+  layer used (`share_witness_root`, renamed `payee_root`):
+  `payee_root = SHA256d(CompactSize(n) || for each: CompactSize(len) || script || part_le32)`.
+  The empty list commits `SHA256d(0x00)`. Peers recompute it from the body,
+  as they recompute the witness root today.
+
+A fixed denominator keeps the arithmetic exact: no division by a per-share
+total, and the fallback absorbs every rounding remainder.
+
+**Where the list lives in the node.** The header carries only `payee_root`
+(inside the coinbase proof, so header sync checks it with the proof of work).
+The list itself is in the share body. P2Poolv2's window reads headers only, and
+headers are never pruned, so a list in the header would grow the header store
+by up to ~30 GB a year. Instead the node writes each body's list to a
+`PayeeLists` column family when it stores the body, prunes it with the body,
+and the window reads it from there. The node already requires bodies for every
+share it confirms, so every share in a paid window has its list.
+
+## 2. The window
+
+Unchanged from ADR-004 up to the per-share weight `W` (`10·d`, uncle terms
+unchanged: an uncle's own `9·d_u` is split by the uncle's payees, the nephew's
+`d_u` bonus by the nephew's). Each share then splits `W`:
+
+```
+payee i:  floor(W · part_i / 2^32)
+fallback: W − Σ floor(W · part_i / 2^32)
+```
+
+and the window sums by script. Each script's weight is also kept per fallback
+script it came through (`contrib[script][fallback]`), for the fold below.
+
+## 3. Outputs, dust fold and output cap
+
+1. Amounts as ADR-004: `amount_s = floor(reward · w_s / Σw)`, outputs sorted by
+   address, the remainder to the last.
+2. **Fold.** A script that appears only as a payee (never as any share's
+   fallback) is folded when its amount is below `dust_sats`. Then, while more
+   than `max_outputs` scripts remain, the smallest remaining payee-only script
+   is folded (ties by script bytes). Fallback scripts never fold.
+3. Folding script `s` moves `contrib[s][f]` to each fallback `f`, for every
+   `f`. The total weight is unchanged.
+4. Amounts are computed once more, as in 1, over the remaining scripts. Which
+   scripts fold is decided on the first-pass amounts only; there is no second
+   fold. `Σw` is unchanged, so an unfolded script's amount can differ only by
+   the remainder the last output takes.
+
+All products are computed in 256 bits: `W · part` and the hub's
+`2^32 · score · …` overflow 128.
+
+Fallback scripts are as many as distinct hub (and solo) addresses in the
+window, as today; the cap bounds payees only.
+
+## 4. How a hub derives its list (audit check F1)
+
+From the snapshot the share commits, with leaves `(script_i, score_i, b_i)`,
+total `T`, hub fee `fee_bps` and project script `P`:
+
+```
+part_i   = floor(2^32 · score_i · (10000 − b_i) · (10000 − fee_bps) / (T · 10^8))
+part_P   = floor(2^32 · Σ_i score_i · b_i / (T · 10^4))
+```
+
+- Leaves with the same script are merged by summing parts; `P` is merged the
+  same way.
+- Entries are ordered by part (largest first, ties by script) and the first
+  `max_payees` kept; the rest are dropped, so their share stays with the
+  fallback and the hub owes it from its ledger.
+- The hub fee and every rounding remainder stay with the fallback.
+
+This is ADR-004's per-miner due (amendment 5) moved from distribution time
+into the coinbase. The donation goes to the project address directly, so the
+hub no longer holds it.
+
+**What the hub still owes from its fallback income:** for each block, the
+dropped leaves and every payee the fold moved to its fallback, each at what
+the snapshot's split gives them. The hub credits those to its ledger as today;
+everything else was paid on-chain.
+
+## 5. Parameters
+
+| Name | Value now | Where it goes |
+| --- | --- | --- |
+| `max_payees` | 256 | `params.toml` (ADR-006 §1) |
+| `max_outputs` | 500 | same |
+| `dust_sats` | 10,000 mainnet; 546 test networks | same |
+
+With 256 entries of up to 39 bytes, a list is under 10 KB, well inside the
+200 KiB body limit (TDR 04 §2).
+
+## 6. Vectors
+
+`fixtures/v1/payout-lists.json`, generated by the hub's Rust and checked by
+`tools/pyledger` and the node:
+- hub derivation: snapshots → lists (F1), with fee, donation, duplicate
+  scripts and truncation at `max_payees`;
+- windows with lists → outputs before and after the fold, with uncles,
+  dust, the cap and ties;
+- `payee_root` of each list.
+
+## 7. The node change (code map, 2026-10-30)
+
+One format break, in this order of work:
+
+1. **Cut the share transaction layer.** `ShareBlock.transactions`, the share
+   coinbase, script and prevout validation, the transaction store and its
+   column families, the transaction P2P messages (their discriminants stay
+   reserved), the API endpoint and the CLI command. `bitcoinconsensus` goes.
+   Two traps: `BlockTxids` is the node's "body stored" marker throughout
+   `store/` and `node/`, and becomes `BitcoinCoinbase`, which only a stored
+   body writes; and `BIP141_COMMITMENT_HEADER` moves out of the share coinbase
+   module, because the bitcoin coinbase parser uses it. Share hashes and the
+   genesis are unchanged, and an existing store opens and drops the old
+   column families. **Done** (`hashbridge-node` 66af46c).
+2. **Drop `miner_address`** (the share-chain P2TR address) from the header and
+   commitment. Nothing pays it once the share coinbase is gone; the payout
+   identity stays bound by `miner_bitcoin_address`. Authorize, config, hub IPC,
+   the sim and display code stop requiring it, and the `p2poolv2_wallet`
+   crate shrinks to the codec the CLI uses, or goes.
+3. **Payee lists.** The body carries the list, `payee_root` replaces
+   `share_witness_root`, peers check the list (§1) and recompute the root.
+   `PayeeLists` feeds the window: `ConfirmedEntry` and `UncleEntry` carry a
+   fallback key and a list, `add_entry_difficulty` splits by it, and the
+   interner keys by script. The producer and validator already share
+   `append_proportional_distribution`; the fold (§3) goes there, after it.
+4. **Hub IPC.** `SetRoot` also carries the list, which the node commits in
+   the job; the hub derives it (§4).
+
+## Open
+- Sorting outputs by script bytes instead of address strings, which would make
+  non-address scripts possible. Kept as ADR-004 for now.
