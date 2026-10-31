@@ -9,7 +9,10 @@
 //! every rule. When the upstream goes away, the hub falls back to standalone jobs.
 //!
 //! The same run covers both links to the node: Stratum into a P2Poolv2 node
-//! (ADR-005) and the HashBridge node's IPC (ADR-006 step 3).
+//! (ADR-005) and the HashBridge node's IPC (ADR-006 steps 3 and 4). Over the
+//! IPC each hub-share also commits the snapshot's payee list (TDR 05): the
+//! coinbase pays the miner directly, the hub credits only what it did not pay,
+//! and the auditor checks the miner's place in each list (rule 6).
 
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
@@ -28,17 +31,24 @@ enum Link {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_proxies_miners_into_an_upstream_session() {
-    run(Link::Stratum).await;
+    run(Link::Stratum, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hub_serves_work_from_a_hashbridge_node() {
-    run(Link::NodeIpc).await;
+    run(Link::NodeIpc, false).await;
+}
+
+/// A hub that lists its miners at half their part is caught by rule 6 (F1),
+/// and only by it: rule 5 leaves what the coinbase paid to rule 6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catches_short_payee_lists() {
+    run(Link::NodeIpc, true).await;
 }
 
 const TOKEN: &str = "test-token";
 
-async fn run(link: Link) {
+async fn run(link: Link, short_list: bool) {
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 256.0), 2));
     let pool_script = harness::devnet::p2wpkh_for(b"upstream pool");
     let stats = Arc::new(Mutex::new(PoolStats::default()));
@@ -80,6 +90,7 @@ async fn run(link: Link) {
             cfg.sidecar.node_token = Some(TOKEN.into());
         }
     }
+    cfg.cheats.short_list = short_list;
     cfg.validate().unwrap();
     // The sim chain's own maturity, so federated blocks mature within the test.
     cfg.wallet.coinbase_maturity = 2;
@@ -226,21 +237,25 @@ async fn run(link: Link) {
             );
         }
         // Blocks were built from the upstream's coinbase, not the hub's: the
-        // window pays the hub and the sim's other payee, with no hub tag.
+        // window pays the hub, the sim's other payee and, through the hub's
+        // payee lists, the hub's miner, with no hub tag.
         let blocks = chain.blocks();
         let other = hubledger::btc::address_to_script(&pool_sim::other_address(), None).unwrap();
         for b in &s.blocks {
             let blk = blocks.iter().find(|x| &x.hash == b).unwrap();
-            assert!(blk
-                .coinbase_outputs
-                .iter()
-                .all(|o| o.script == hub_script || o.script == other || o.script == pool_script));
+            assert!(blk.coinbase_outputs.iter().all(|o| o.script == hub_script
+                || o.script == other
+                || o.script == pool_script
+                || (link == Link::NodeIpc && o.script == miner_script)));
         }
         // ADR-005 step 3: every matured block that paid the hub was split across
-        // hub-shares it knows, the parts summing to the hub's coinbase output, and
-        // each part credited the miners of the snapshot its hub-share committed.
+        // hub-shares it knows, the parts summing to what the coinbase paid
+        // through the hub (its output, plus the miner's output its lists paid),
+        // and each part credited the miners of the snapshot its hub-share
+        // committed that the coinbase did not pay (TDR 05 §4).
         assert_eq!(e.metrics.upstream_unattributed_sats, 0);
         let mut credited_blocks = 0;
+        let mut listed_blocks = 0;
         assert!(e.state.window_payouts.len() >= 3);
         for w in &e.state.window_payouts {
             let blk = blocks.iter().find(|x| x.hash == w.block_hash).unwrap();
@@ -250,8 +265,20 @@ async fn run(link: Link) {
                 .filter(|o| o.script == hub_script)
                 .map(|o| o.value)
                 .sum();
+            let miner_out: u64 = blk
+                .coinbase_outputs
+                .iter()
+                .filter(|o| o.script == miner_script)
+                .map(|o| o.value)
+                .sum();
             assert_eq!(w.total_sats, hub_out);
-            assert_eq!(w.shares.iter().map(|p| p.sats).sum::<u64>(), hub_out);
+            // The miner is only ever listed by this hub, so all of its output
+            // came through the hub's shares.
+            assert_eq!(
+                w.shares.iter().map(|p| p.sats).sum::<u64>(),
+                hub_out + miner_out
+            );
+            listed_blocks += (miner_out > 0) as usize;
             for p in &w.shares {
                 let r = e
                     .state
@@ -269,6 +296,19 @@ async fn run(link: Link) {
                 .filter(|l| l.block_hash == Some(w.block_hash) && l.kind == EntryKind::Credit)
                 .map(|l| l.sats)
                 .sum();
+            if miner_out > 0 {
+                // Paid in the coinbase, so not credited again.
+                assert!(
+                    !e.state
+                        .ledger_entries
+                        .iter()
+                        .any(|l| l.block_hash == Some(w.block_hash)
+                            && l.npub == miner.pubkey()
+                            && l.kind == EntryKind::Credit),
+                    "block {}: the miner was paid in the coinbase and credited",
+                    w.block_hash.short()
+                );
+            }
             // A share whose snapshot predates every miner's score (the hub's
             // first) credits no one, so some payouts may credit nothing.
             assert!(
@@ -279,10 +319,17 @@ async fn run(link: Link) {
             );
             credited_blocks += (credited > 0) as usize;
         }
-        assert!(
-            credited_blocks >= 2,
-            "only {credited_blocks} payouts credited miners"
-        );
+        match link {
+            Link::Stratum => assert!(
+                credited_blocks >= 2,
+                "only {credited_blocks} payouts credited miners"
+            ),
+            // TDR 05: the hub's lists pay its miner in the coinbase.
+            Link::NodeIpc => assert!(
+                listed_blocks >= 2,
+                "only {listed_blocks} coinbases paid the miner from a payee list"
+            ),
+        }
         // ADR-005 step 2: the hub set its root as the session's pool signature,
         // and blocks mined after that carry "HBR1" || the hub_ledger_root of a
         // snapshot the hub serves.
@@ -329,6 +376,7 @@ async fn run(link: Link) {
             .expect("the bound miner is listed");
         // The formula's single floor and this test's three differ by at most a
         // few parts in 2^32.
+        let net = if short_list { net / 2 } else { net };
         assert!(
             (part as i128 - net as i128).abs() <= 4,
             "part {part}, expected about {net}"
@@ -374,10 +422,19 @@ async fn run(link: Link) {
         .unwrap()
         .unwrap()
     };
+    if short_list {
+        assert_eq!(report.failed_rules(), vec![6], "{:?}", report.failures);
+        return;
+    }
     assert!(report.ok(), "audit failed: {:?}", report.failures);
     for rule in [3u8, 5] {
         assert_eq!(report.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
+    let listed = match link {
+        Link::Stratum => auditor::Status::NotApplicable,
+        Link::NodeIpc => auditor::Status::Pass,
+    };
+    assert_eq!(report.rules[&6], listed, "rule 6");
     assert!(report.blocks_checked > 0 && report.snapshots_checked > 0);
 
     // Upstream gone: the hub falls back to standalone jobs and keeps serving.

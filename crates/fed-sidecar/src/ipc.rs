@@ -95,6 +95,10 @@ pub struct PaidShare {
     pub share_hash: Key32,
     pub snapshot_seq: u32,
     pub sats: u64,
+    /// Scripts of the share's payee list that the block's coinbase paid
+    /// directly (TDR 05 §4); the hub's ledger does not credit them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paid_on_chain: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +194,7 @@ mod tests {
                     share_hash: Key32([1; 32]),
                     snapshot_seq: 2,
                     sats: 3,
+                    paid_on_chain: vec![],
                 }],
                 donation_sats: 1,
                 total_sats: 4,

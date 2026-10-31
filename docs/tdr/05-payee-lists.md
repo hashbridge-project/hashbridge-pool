@@ -3,7 +3,7 @@
 Date: 2026-10-30. Status: **draft**, input to ADR-006 step 4 (consensus
 changes 4.2 and 4.3). Defines the rules the node (`hashbridge-node`), the hub's
 Rust (`fed_sidecar`) and `tools/pyledger` must implement identically, pinned by
-shared vectors as `fixtures/node-ipc-v2.txt` pins the IPC.
+shared vectors as `fixtures/node-ipc-v3.txt` pins the IPC.
 
 ## 1. What a share carries
 
@@ -153,15 +153,23 @@ One format break, in this order of work:
    commitment. Nothing pays it once the share coinbase is gone; the payout
    identity stays bound by `miner_bitcoin_address`. Authorize, config, hub IPC,
    the sim and display code stop requiring it, and the `p2poolv2_wallet`
-   crate shrinks to the codec the CLI uses, or goes.
+   crate shrinks to the codec the CLI uses, or goes. **Done** (1cc915d: the
+   wallet crate went).
 3. **Payee lists.** The body carries the list, `payee_root` replaces
    `share_witness_root`, peers check the list (§1) and recompute the root.
    `PayeeLists` feeds the window: `ConfirmedEntry` and `UncleEntry` carry a
    fallback key and a list, `add_entry_difficulty` splits by it, and the
    interner keys by script. The producer and validator already share
    `append_proportional_distribution`; the fold (§3) goes there, after it.
+   **Built**: the list ends the body; the node reproduces every case of
+   §6's vectors; `/shares` and `/share` serve each share's list.
 4. **Hub IPC.** `SetRoot` also carries the list, which the node commits in
-   the job; the hub derives it (§4).
+   the job; the hub derives it (§4). IPC version 3
+   (`fixtures/node-ipc-v3.txt`): the node checks the list before committing
+   it, and answers `SubmitResult` once the share chain has decided, so a
+   share it then rejects (say, by median time past) is not reported as
+   taken. The hub's side, the ledger rule (§4) and audit rule 6 (F1) are in
+   `implementation-status.md` amendment 10.
 
 ## Open
 - Sorting outputs by script bytes instead of address strings, which would make

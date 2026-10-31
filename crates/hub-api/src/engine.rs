@@ -486,13 +486,21 @@ impl Engine {
             })
             .collect();
         let limits = payee::Limits::for_chain(chain);
-        let list = payee::derive_list(
+        let mut list = payee::derive_list(
             &leaves,
             snap.header.total_stored,
             self.cfg.identity.fee_bps,
             self.project_script.as_deref(),
             limits.max_payees,
         )?;
+        if self.cfg.cheats.short_list {
+            for p in list
+                .iter_mut()
+                .filter(|p| Some(&p.script) != self.project_script.as_ref())
+            {
+                p.part = (p.part / 2).max(1);
+            }
+        }
         payee::check_list(&list, &limits)?;
         Ok(list)
     }
@@ -1418,6 +1426,7 @@ impl Engine {
                 share_hash: b.block_hash,
                 snapshot_seq: b.snapshot_seq,
                 sats: b.value,
+                paid_on_chain: vec![],
             }];
             self.apply_window_payout(b.block_hash, b.height, &paid, 0, b.value);
             let mut paid_rows = Vec::new();
@@ -1552,18 +1561,29 @@ impl Engine {
             .collect();
         // One split per snapshot: a P2Poolv2 window pays many hub-shares of the
         // same snapshot, and splitting their sum floors once instead of per share.
-        let mut by_snapshot: BTreeMap<u32, u64> = BTreeMap::new();
+        // Shares of one snapshot carry one payee list, so they agree on which
+        // scripts the coinbase paid; the key keeps them apart if they do not.
+        let mut by_snapshot: BTreeMap<(u32, Vec<Vec<u8>>), u64> = BTreeMap::new();
         for p in paid {
-            *by_snapshot.entry(p.snapshot_seq).or_default() += p.sats;
+            *by_snapshot
+                .entry((p.snapshot_seq, p.paid_on_chain.clone()))
+                .or_default() += p.sats;
         }
         let mut entries = Vec::new();
         let mut scripts = Vec::new();
-        for (snapshot_seq, sats) in by_snapshot {
+        for ((snapshot_seq, on_chain), sats) in by_snapshot {
             let p = PaidShare {
                 share_hash: Key32::default(),
                 snapshot_seq,
                 sats,
+                paid_on_chain: vec![],
             };
+            // TDR 05 §4: what the coinbase paid from the share's list is not
+            // credited again; folded and unlisted leaves are.
+            let project_paid = self
+                .project_script
+                .as_ref()
+                .is_some_and(|s| on_chain.contains(s));
             let Some(snap) = self.load_snapshot(p.snapshot_seq) else {
                 if self.missing_snapshots.insert(p.snapshot_seq) {
                     self.alert(format!(
@@ -1600,6 +1620,13 @@ impl Engine {
                     txid: None,
                     created_ms: now,
                 };
+                if donation > 0 && !project_paid {
+                    entries.push(entry(PROJECT_ACCOUNT, EntryKind::Donation, donation as i64));
+                }
+                if on_chain.contains(&leaf.payout_script) {
+                    scripts.push((leaf.miner_npub, leaf.payout_script.clone()));
+                    continue;
+                }
                 entries.push(entry(leaf.miner_npub, EntryKind::Credit, base as i64));
                 if donation > 0 {
                     entries.push(entry(
@@ -1607,7 +1634,6 @@ impl Engine {
                         EntryKind::Donation,
                         -(donation as i64),
                     ));
-                    entries.push(entry(PROJECT_ACCOUNT, EntryKind::Donation, donation as i64));
                 }
                 if due.fee > 0 {
                     entries.push(LedgerEntry {
@@ -1669,6 +1695,7 @@ impl Engine {
                     share_hash: *share_hash,
                     snapshot_seq: *seq,
                     sats: *sats,
+                    paid_on_chain: att.listed_paid.get(share_hash).cloned().unwrap_or_default(),
                 }),
                 None => unattributed += sats,
             }

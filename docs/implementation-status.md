@@ -89,8 +89,21 @@ engineering (3.5).
    side is `fed_sidecar::node_ipc` and `hub_api::node_link`
    (`[sidecar] node_url`, `node_token`); the node side is `p2poolv2_lib::hub_ipc`
    in the node repository (`[hub_ipc] listen`, `token`). Both codecs are
-   pinned by `fixtures/node-ipc-v2.txt`. Version 1 (amendment 4) remains for
-   the simulated sidecar until ADR-006 step 6.
+   pinned by `fixtures/node-ipc-v3.txt` since version 3 (amendment 10).
+   Version 1 (amendment 4) remains for the simulated sidecar until ADR-006
+   step 6.
+10. **Payee lists** (ADR-006 step 4, TDR 05). A hub-share commits the payee
+   list the hub derives from its snapshot (TDR 05 §4), and the node's coinbase
+   pays each window by the lists, with the dust fold and output cap (§2, §3).
+   `fixtures/v1/payout-lists.json` pins those rules for the Rust, pyledger
+   and the node. Hub <-> node IPC version 3: `SetRoot` carries the list, and
+   `SubmitResult.share` says the share chain accepted the share, not that it
+   was queued. A hub-share's value `V_s` is what the coinbase paid through the
+   hub (its output, plus its part of each listed script's output), and
+   `PaidShare` gains `paid_on_chain`, the listed scripts the coinbase paid,
+   which the hub does not credit again. Rule 5 leaves those dues out, and
+   coinbase outputs are not chain receipts. Rule 6 (ADR-006 F1) checks that
+   each hub-share with a list lists the miner at no less than its due part.
 
 ## Phase 0 code reading (TDRs 00â€“02, 2026-10-28)
 

@@ -324,6 +324,8 @@ pub struct CheatFlags {
     pub withhold_receipt: bool,
     /// Serve snapshot headers that do not match the committed root.
     pub stale_proof: bool,
+    /// List every miner at half its part in the payee lists (TDR 05 §4).
+    pub short_list: bool,
 }
 
 impl CheatFlags {
@@ -334,6 +336,7 @@ impl CheatFlags {
             || self.substitute_script
             || self.withhold_receipt
             || self.stale_proof
+            || self.short_list
     }
 }
 

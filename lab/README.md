@@ -83,7 +83,7 @@ The auditor checks the hub using only the chain and the hub's signed responses.
 It finds the hub's blocks by their coinbases, checks each committed root against
 the snapshot header the hub serves, verifies the miner's receipts and Merkle
 proofs, and compares what the chain paid the miner with what the committed
-snapshots say was due (rules 1–5).
+snapshots say was due (rules 1–6).
 
 ```bash
 lab/audit.sh <npub or hex pubkey> <tb1 address or script hex> [donation_bps] [miner.nsec]
@@ -109,8 +109,10 @@ This builds the HashBridge node, the P2Poolv2 v0.16.2 fork (ADR-006), from
 and starts two nodes (profile `fed`) on the same signet node. Node B dials
 node A by name, and each keeps its peer ID across restarts
 (`fed/node-*.toml`, `node_key_file`). The fork runs its own sharechain in the
-`node-a` and `node-b` volumes. Stock P2Poolv2's chain from lab 0.2 stays in the
-`p2pool-a` and `p2pool-b` volumes, unused.
+`node-a-3` and `node-b-3` volumes: each share format change (4.1, then the
+payee lists of TDR 05) starts a new genesis, and the older chains stay in
+`node-a`/`node-b` and `node-a-2`/`node-b-2`. Stock P2Poolv2's chain from lab
+0.2 stays in the `p2pool-a` and `p2pool-b` volumes, unused.
 
 | Node | Stratum | Dashboard and JSON API |
 | --- | --- | --- |
@@ -124,8 +126,10 @@ aliases don't apply) and the password can be anything. Shares need difficulty
 coinbases and payout splits against TDR 01. Findings are in
 `docs/tdr/lab-0.2-p2poolv2-signet.md`.
 
-To run the hub on the node's IPC link (ADR-006 step 3), add to `config/hub.toml`
-and restart the hub:
+To run the hub on the node's IPC link (ADR-006 steps 3 and 4), add to
+`config/hub.toml` and restart the hub. Each hub-share then commits the
+snapshot's payee list, so the federation's coinbases pay bound miners directly
+(TDR 05), and `api_url` lets the hub credit what they did not pay:
 
 ```toml
 [sidecar]
@@ -147,7 +151,9 @@ api_url = "p2pool-a:46884"
 The hub proxies its miners into node A, commits its ledger roots in node A's
 coinbases, and pays matured federated blocks from node A's window.
 `lab/fed-window-check.sh <from-height>` rebuilds each paid block's window
-independently and compares the hub's split with its `/window` answer. A miner
+independently and compares the hub's split with its `/window` answer. It
+predates payee lists, so it only holds for blocks whose shares carry none; with
+lists, the auditor below checks the windows (rules 3, 5 and 6). A miner
 audits the federated path with
 `P2POOL_API=http://p2pool-a:46884 lab/audit.sh <npub> <address>` (add
 `FROM_HEIGHT=<h>` to skip old blocks).

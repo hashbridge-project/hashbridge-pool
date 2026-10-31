@@ -450,6 +450,7 @@ impl Federation {
                     } else {
                         (o.value as u128 * s.weight / w_sum) as u64
                     },
+                    paid_on_chain: vec![],
                 })
                 .collect();
             let assigned: u64 = shares.iter().map(|p| p.sats).sum();

@@ -9,7 +9,12 @@
 //! 3. Snapshot is public: `TaggedHash(root, header)` equals the sharechain commitment.
 //! 4. Inclusion: the Merkle path from the leaf reaches the header's tree root.
 //! 5. Paid as committed: the leaf carries the miner's bound script and the chain
-//!    shows at least the due amount, net of fee and donation, paid to it.
+//!    shows at least the due amount, net of fee and donation, paid to it. A due
+//!    a share's payee list paid in the block's coinbase (TDR 05) is left out,
+//!    and so are coinbase outputs.
+//! 6. Listed as committed (ADR-006 F1): each hub-share with a payee list lists
+//!    the miner at no less than `floor(2^32 · score · (1 − b)(1 − fee) / total)`
+//!    of the snapshot it commits, unless a full list's every part is larger.
 
 pub mod node;
 pub mod sources;
@@ -22,6 +27,7 @@ use hubledger::merkle::{self, ProofStep};
 use hubledger::nostr::{kinds, tag, Event};
 use hubledger::scoring::{apply_rescale, credit_for};
 use hubledger::target::share_weight;
+use hubledger::target::U256;
 use hubledger::types::{LedgerLeaf, Receipt, Rescale, SnapshotHeader};
 use hubledger::util::now_ms;
 use hubledger::{Key32, SigningKey};
@@ -520,6 +526,72 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         snaps.insert(seq, view.0);
     }
 
+    // ---- rule 6: listed as committed (F1) ----
+    let listable = cfg.expected_script.as_ref().filter(|s| {
+        s.len() <= fed_sidecar::payee::MAX_SCRIPT_LEN
+            && hubledger::btc::script_to_address(s, &cfg.chain).is_ok()
+    });
+    if let Some(script) = listable {
+        let max_payees = fed_sidecar::payee::Limits::for_chain(&cfg.chain).max_payees;
+        for s in hub_shares.iter().filter(|s| !s.is_block) {
+            let Some(list) = src.share_payees(&s.share_hash) else {
+                continue;
+            };
+            // An empty list leaves every leaf to the ledger, which rule 5 checks.
+            let Some(leaf) = snaps.get(&s.snapshot_seq).and_then(|v| v.leaf.as_ref()) else {
+                continue;
+            };
+            if list.is_empty() {
+                continue;
+            }
+            let total = snaps[&s.snapshot_seq].header.total_stored;
+            let due = if total == 0 {
+                0
+            } else {
+                let n = (U256::from(leaf.stored_score)
+                    * U256::from(10_000 - my_bps.min(10_000))
+                    * U256::from(10_000 - fee_bps.min(10_000)))
+                    << 32;
+                (n / (U256::from(total) * U256::from(100_000_000u64))).low_u128()
+            };
+            let listed = list.iter().find(|p| &p.script == script).map(|p| p.part);
+            let cut_off =
+                list.len() >= max_payees && list.iter().all(|p| u128::from(p.part) >= due);
+            let ok = match listed {
+                Some(part) => u128::from(part) >= due,
+                None => due == 0 || cut_off,
+            };
+            if ok {
+                cx.pass(6);
+                continue;
+            }
+            cx.fail(
+                6,
+                Some(s.snapshot_seq),
+                format!(
+                    "share {} lists this miner at {} of 2^32, the snapshot gives {due}",
+                    s.share_hash.short(),
+                    listed.map_or("nothing".to_string(), |p| p.to_string())
+                ),
+            );
+            emit_evidence(
+                cfg,
+                &mut cx,
+                6,
+                s.snapshot_seq,
+                Some(s.share_hash),
+                json!({
+                    "listed_part": listed,
+                    "due_part": due.to_string(),
+                    "payees": list.len(),
+                    "header": snaps[&s.snapshot_seq].header_hex,
+                    "leaf": hex::encode(leaf.to_bytes()),
+                }),
+                src,
+            );
+        }
+    }
+
     // ---- rule 5: paid as committed ----
     if let Some(script) = &cfg.expected_script {
         let tip = src.chain_tip()?;
@@ -551,6 +623,11 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                     continue;
                 };
                 if let Some(leaf) = &view.leaf {
+                    // TDR 05 §4: the share's payee list paid this in the coinbase,
+                    // which rule 6 checks; the hub owes the miner nothing more.
+                    if ps.paid_on_chain.contains(script) {
+                        continue;
+                    }
                     // ADR-004: the coinbase took no donation; the miner's own rate
                     // and the hub fee come off its proportional share.
                     expected += miner_due(
@@ -586,7 +663,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         }
     }
 
-    for rule in 1..=5u8 {
+    for rule in 1..=6u8 {
         let st = match cx.touched.get(&rule) {
             Some(true) => Status::Pass,
             Some(false) => Status::Fail,

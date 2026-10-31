@@ -33,6 +33,11 @@ pub trait Sources {
     fn chain_tip(&self) -> Result<u32, SourceError>;
     fn chain_payments(&self, script: &[u8]) -> Result<Vec<Payment>, SourceError>;
     fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError>;
+    /// The payee list (TDR 05) of the sharechain share whose Bitcoin header
+    /// hashes to `share`, from the sharechain; `None` where shares carry none.
+    fn share_payees(&self, _share: &Key32) -> Option<Vec<fed_sidecar::payee::Payee>> {
+        None
+    }
 }
 
 pub struct HttpSources {

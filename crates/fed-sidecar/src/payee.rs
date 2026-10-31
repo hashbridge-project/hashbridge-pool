@@ -176,6 +176,18 @@ pub fn compute(
     chain: &str,
     limits: &Limits,
 ) -> Result<PayoutResult, PayoutError> {
+    compute_with_weights(window, total_sats, donation, fee, chain, limits).map(|r| r.0)
+}
+
+/// [`compute`], with the window's weights after the fold.
+pub fn compute_with_weights(
+    window: &[WindowShare],
+    total_sats: u64,
+    donation: Option<&Cut>,
+    fee: Option<&Cut>,
+    chain: &str,
+    limits: &Limits,
+) -> Result<(PayoutResult, Weights), PayoutError> {
     let mut w = payout::window_weights_by_list(window);
     let first = payout::pay(&w.total, total_sats, donation, fee, chain)?;
     let cuts = first.cut_outputs;
@@ -198,12 +210,12 @@ pub fn compute(
         }
     }
     if fold.is_empty() {
-        return Ok(first);
+        return Ok((first, w));
     }
     for s in &fold {
         w.fold(s);
     }
-    payout::pay(&w.total, total_sats, donation, fee, chain)
+    Ok((payout::pay(&w.total, total_sats, donation, fee, chain)?, w))
 }
 
 /// One snapshot leaf as the hub's derivation sees it.

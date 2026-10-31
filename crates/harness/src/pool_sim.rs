@@ -17,7 +17,9 @@
 //! follows, so windows have more than one payee. No uncles.
 //!
 //! **The hub IPC** ([`serve_ipc`]): the same pool behind the HashBridge node's
-//! version 2 link (ADR-006 step 3) instead of Stratum.
+//! version 3 link (ADR-006 steps 3 and 4) instead of Stratum. Its shares carry
+//! the payee list of the hub's latest `SetRoot`, and coinbases pay windows by
+//! the lists, with the dust fold and output cap (TDR 05).
 //!
 //! **The read API** ([`serve_api`]): `/chain_info`, `/shares`, `/share_headers`
 //! and `/share?hash=` in P2Poolv2 v0.16.2's JSON shapes, as far as
@@ -29,7 +31,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use fed_sidecar::node_ipc;
 use fed_sidecar::p2pool::{self, NodeShare, ShareIndex, WindowParams};
-use fed_sidecar::payout;
+use fed_sidecar::payee::{self, Limits, Payee};
 use hub_api::chain::ChainBackend;
 use hubledger::btc::{self, display_hex, script_to_address, Header, TxOut};
 use hubledger::target::U256;
@@ -131,6 +133,7 @@ impl Sharechain {
             height: parent.height + 1,
             bits: 0,
             payee: vec![],
+            payees: vec![],
             uncles: vec![],
             btc_hash: Key32::default(),
         };
@@ -139,12 +142,12 @@ impl Sharechain {
             .into_iter()
             .map(|w| w.0)
             .collect();
-        payout::compute(&win, SUBSIDY, None, None, CHAIN)
+        payee::compute(&win, SUBSIDY, None, None, CHAIN, &Limits::for_chain(CHAIN))
             .expect("sim payout")
             .outputs
     }
 
-    fn push(&mut self, address: String, header: Header, bits: u32) {
+    fn push(&mut self, address: String, header: Header, bits: u32, payees: Vec<Payee>) {
         let height = self.shares.len() as u32;
         let prev = self.tip().map(|t| t.share.hash).unwrap_or_default();
         let btc_hash = Key32(header.hash());
@@ -154,6 +157,7 @@ impl Sharechain {
             height,
             bits,
             payee: btc::address_to_script(&address, Some(CHAIN)).expect("payee address"),
+            payees,
             uncles: vec![],
             btc_hash,
         };
@@ -168,11 +172,18 @@ impl Sharechain {
 
     /// Add a share that extends `parent`; one that does not is an orphan and
     /// is dropped, as P2Poolv2 would not confirm it.
-    fn add(&mut self, parent: Option<Key32>, address: String, header: Header, bits: u32) -> bool {
+    fn add(
+        &mut self,
+        parent: Option<Key32>,
+        address: String,
+        header: Header,
+        bits: u32,
+        payees: Vec<Payee>,
+    ) -> bool {
         if parent != self.tip().map(|t| t.share.hash) {
             return false;
         }
-        self.push(address, header, bits);
+        self.push(address, header, bits, payees);
         if self.other_every > 0 && self.shares.len() as u32 % self.other_every == 0 {
             // Not a real header: only its hash has to be unique.
             let other = Header {
@@ -180,7 +191,7 @@ impl Sharechain {
                 time: header.time ^ 1,
                 ..header
             };
-            self.push(other_address(), other, bits);
+            self.push(other_address(), other, bits, vec![]);
         }
         true
     }
@@ -189,6 +200,8 @@ impl Sharechain {
 struct PoolJob {
     id: String,
     parent: Option<Key32>,
+    /// The list its shares commit.
+    payees: Vec<Payee>,
     prev: [u8; 32],
     coinb1: Vec<u8>,
     coinb2: Vec<u8>,
@@ -220,7 +233,7 @@ pub async fn serve(
     }
 }
 
-fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8]) -> PoolJob {
+fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8], payees: &[Payee]) -> PoolJob {
     let t = chain.template().expect("sim template");
     let parent = sc.tip().map(|s| s.share.hash);
     let outs = sc.outputs(parent);
@@ -228,6 +241,7 @@ fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8]) -> PoolJob {
     PoolJob {
         id: format!("{n:x}"),
         parent,
+        payees: payees.to_vec(),
         prev: t.prev_hash,
         coinb1,
         coinb2,
@@ -321,7 +335,7 @@ async fn session(
                 }
                 if authorized && resend {
                     resend = false;
-                    let j = job(&chain, &sharechain.lock().unwrap(), n, &signature);
+                    let j = job(&chain, &sharechain.lock().unwrap(), n, &signature, &[]);
                     jobs.push(j);
                     n += 1;
                     if jobs.len() > 8 {
@@ -333,7 +347,7 @@ async fn session(
             _ = poll.tick() => {
                 let Some(last) = jobs.last() else { continue };
                 if chain.tip()?.1 != last.prev {
-                    let j = job(&chain, &sharechain.lock().unwrap(), n, &signature);
+                    let j = job(&chain, &sharechain.lock().unwrap(), n, &signature, &[]);
                     jobs.push(j);
                     n += 1;
                     if jobs.len() > 8 {
@@ -385,10 +399,11 @@ fn take_share(
         return Err("below the share chain target");
     }
     s.accepted.push((user.clone(), Key32(hash)));
-    let added = sharechain
-        .lock()
-        .unwrap()
-        .add(j.parent, user, header, share_bits);
+    let added =
+        sharechain
+            .lock()
+            .unwrap()
+            .add(j.parent, user, header, share_bits, j.payees.clone());
     if added && meets(&hash, hubledger::target::from_compact(j.bits)) {
         let block = btc::block_bytes(&header, &cb, false, &[]);
         if let Ok(None) = chain.submit_block(&block) {
@@ -502,7 +517,7 @@ async fn ipc_session(
     ipc_send(&mut w, hello.id, welcome).await?;
     let mut jobs: Vec<PoolJob> = Vec::new();
     let mut n = 0u64;
-    let mut root: Option<(u32, Vec<u8>)> = None;
+    let mut root: Option<(u32, Vec<u8>, Vec<Payee>)> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     loop {
         // Some(envelope id) when the hub gets new work.
@@ -511,12 +526,20 @@ async fn ipc_session(
             env = ipc_recv(&mut r) => {
                 let Some(env) = env? else { return Ok(()) };
                 match env.msg {
-                    Msg::SetRoot { snapshot_seq, root: hex_root } => {
+                    Msg::SetRoot { snapshot_seq, root: hex_root, payees } => {
                         let mut sig = b"HBR1".to_vec();
                         sig.extend(hex::decode(&hex_root)?);
                         anyhow::ensure!(sig.len() == DEFAULT_SIGNATURE.len(), "root is not 32 bytes");
+                        let list = payees
+                            .iter()
+                            .map(|p| Ok(Payee { script: hex::decode(&p.script)?, part: p.part }))
+                            .collect::<anyhow::Result<Vec<Payee>>>()?;
+                        if let Err(e) = payee::check_list(&list, &Limits::for_chain(CHAIN)) {
+                            let refusal = Msg::Error { message: format!("payee list: {e}") };
+                            return ipc_send(&mut w, env.id, refusal).await;
+                        }
                         stats.lock().unwrap().signatures.push(sig.clone());
-                        root = Some((snapshot_seq, sig));
+                        root = Some((snapshot_seq, sig, list));
                         resend = Some(env.id);
                     }
                     Msg::Submit { job_id, extranonce2, ntime, nonce, version } => {
@@ -533,12 +556,14 @@ async fn ipc_session(
                                 Err("job not found")
                             }
                         };
+                        // Version 3: `share` says whether the share chain took it.
                         let reply = match result {
                             Ok((hash, added)) => {
                                 if added {
                                     resend = Some(0);
                                 }
-                                Msg::SubmitResult { job_id, hash: display_hex(&hash.0), share: true, block: false, reason: None }
+                                let reason = (!added).then(|| "does not extend the share chain tip".to_string());
+                                Msg::SubmitResult { job_id, hash: display_hex(&hash.0), share: added, block: false, reason }
                             }
                             Err(why) => Msg::SubmitResult { job_id, hash: String::new(), share: false, block: false, reason: Some(why.into()) },
                         };
@@ -555,8 +580,8 @@ async fn ipc_session(
                 }
             }
         }
-        if let (Some(id), Some((seq, sig))) = (resend, &root) {
-            let j = job(&chain, &sharechain.lock().unwrap(), n, sig);
+        if let (Some(id), Some((seq, sig, list))) = (resend, &root) {
+            let j = job(&chain, &sharechain.lock().unwrap(), n, sig, list);
             n += 1;
             ipc_send(&mut w, id, work_msg(&j, share_bits, *seq)).await?;
             jobs.push(j);
@@ -622,6 +647,8 @@ async fn shares(State(sc): State<Shared>, Query(q): Query<RangeQ>) -> Json<Value
                 "miner_bitcoin_address": s.address,
                 "bits": s.share.bits,
                 "uncles": [],
+                "payee_root": hex::encode(payee::payee_root(&s.share.payees)),
+                "payees": payees_json(&s.share.payees),
             })
         })
         .collect();
@@ -667,10 +694,19 @@ async fn share(State(sc): State<Shared>, Query(q): Query<HashQ>) -> Json<Value> 
                 "miner_bitcoin_address": s.address,
                 "uncles": [],
                 "bitcoin_header": b,
+                "payee_root": hex::encode(payee::payee_root(&s.share.payees)),
+                "payees": payees_json(&s.share.payees),
             }])
         }
         None => json!([]),
     })
+}
+
+/// A payee list in the node API's shape.
+fn payees_json(list: &[Payee]) -> Value {
+    list.iter()
+        .map(|p| json!({"script": hex::encode(&p.script), "part": p.part}))
+        .collect()
 }
 
 /// Serve the read API on `listener` until the process ends.

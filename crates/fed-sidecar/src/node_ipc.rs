@@ -1,17 +1,21 @@
-//! Hub <-> HashBridge node IPC, version 2 (ADR-006 step 3, amending spec §9).
+//! Hub <-> HashBridge node IPC, version 3 (ADR-006 steps 3 and 4, amending
+//! spec §9).
 //!
 //! The node owns the template. The hub names its payout address once and its
-//! snapshot root before each job refresh; the node pushes work that commits
-//! that root and takes the hub-shares that meet the share chain target.
+//! snapshot root, with the snapshot's payee list (TDR 05), before each job
+//! refresh; the node pushes work that commits both and takes the hub-shares
+//! that meet the share chain target. Version 3 adds the list to `SetRoot`, and
+//! a `SubmitResult` says `share: true` only once the share chain accepted the
+//! share.
 //! Framing is the same as [`crate::ipc`]: a 4-byte big-endian length and a CBOR
 //! envelope `{v, id, msg}`. Bytes travel as lowercase hex, and the work and
 //! submit fields use their `mining.notify` / `mining.submit` encodings.
-//! `fixtures/node-ipc-v2.txt` pins the bytes; the node's codec is checked
+//! `fixtures/node-ipc-v3.txt` pins the bytes; the node's codec is checked
 //! against the same file.
 
 use serde::{Deserialize, Serialize};
 
-pub const NODE_IPC_VERSION: u16 = 2;
+pub const NODE_IPC_VERSION: u16 = 3;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +30,8 @@ pub enum Msg {
     SetRoot {
         snapshot_seq: u32,
         root: String,
+        /// The snapshot's payee list (TDR 05 §4), sorted by script.
+        payees: Vec<IpcPayee>,
     },
     Submit {
         job_id: String,
@@ -66,6 +72,22 @@ pub enum Msg {
     Error {
         message: String,
     },
+}
+
+/// A payee list entry: the script in hex and its part in units of 2^-32.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcPayee {
+    pub script: String,
+    pub part: u32,
+}
+
+impl From<&crate::payee::Payee> for IpcPayee {
+    fn from(p: &crate::payee::Payee) -> Self {
+        IpcPayee {
+            script: hex::encode(&p.script),
+            part: p.part,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +144,7 @@ pub fn decode_body(body: &[u8]) -> Result<Envelope, NodeIpcError> {
 mod tests {
     use super::*;
 
-    /// The messages behind `fixtures/node-ipc-v2.txt`, in its order.
+    /// The messages behind `fixtures/node-ipc-v3.txt`, in its order.
     fn samples() -> Vec<Msg> {
         vec![
             Msg::Hello {
@@ -140,6 +162,16 @@ mod tests {
             Msg::SetRoot {
                 snapshot_seq: 42,
                 root: "11".repeat(32),
+                payees: vec![
+                    IpcPayee {
+                        script: format!("0014{}", "44".repeat(20)),
+                        part: 0x4000_0000,
+                    },
+                    IpcPayee {
+                        script: format!("5120{}", "55".repeat(32)),
+                        part: 7,
+                    },
+                ],
             },
             Msg::Work {
                 job_id: "1a2b".into(),
@@ -174,9 +206,19 @@ mod tests {
         ]
     }
 
+    /// Prints the vector lines; run with `-- --ignored --nocapture` after a
+    /// deliberate change to the message set.
+    #[test]
+    #[ignore]
+    fn print_vectors() {
+        for (id, msg) in samples().into_iter().enumerate() {
+            println!("{}", hex::encode(encode(id as u64, msg)));
+        }
+    }
+
     #[test]
     fn frames_match_the_shared_vectors() {
-        let vectors: Vec<&str> = include_str!("../../../fixtures/node-ipc-v2.txt")
+        let vectors: Vec<&str> = include_str!("../../../fixtures/node-ipc-v3.txt")
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
             .collect();
@@ -201,7 +243,7 @@ mod tests {
         let mut v1 = Vec::new();
         ciborium::ser::into_writer(
             &Envelope {
-                v: 1,
+                v: 2,
                 id: 0,
                 msg: Msg::Error {
                     message: "old".into(),
@@ -210,6 +252,6 @@ mod tests {
             &mut v1,
         )
         .unwrap();
-        assert!(matches!(decode_body(&v1), Err(NodeIpcError::Version(1))));
+        assert!(matches!(decode_body(&v1), Err(NodeIpcError::Version(2))));
     }
 }

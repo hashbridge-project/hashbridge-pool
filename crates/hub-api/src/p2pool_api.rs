@@ -2,10 +2,13 @@
 //! a [`ShareIndex`] with the confirmed chain from `/shares` (share hashes) and
 //! `/share_headers` (headers with the Bitcoin header), and fetches uncles from
 //! `/share?hash=`. Hashes come in display order and are stored internally.
+//! A HashBridge node also gives each share's payee list (TDR 05) in `/shares`
+//! and `/share`; a P2Poolv2 node gives none, and its shares have empty lists.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use fed_sidecar::p2pool::{NodeShare, ShareIndex};
+use fed_sidecar::payee::Payee;
 use hubledger::btc::{address_to_script, from_display_hex, Header};
 use hubledger::Key32;
 use serde_json::Value;
@@ -39,6 +42,29 @@ fn num(v: &Value, what: &str) -> Result<u64> {
         _ => None,
     }
     .ok_or_else(|| anyhow!("{what} missing"))
+}
+
+/// A share's `payees`: absent on a node without lists (empty), `null` when the
+/// node has not stored the share's body (an error: the window needs the list).
+fn payees(v: &Value, what: &str) -> Result<Vec<Payee>> {
+    match v.get("payees") {
+        None => Ok(vec![]),
+        Some(Value::Null) => bail!("{what}: the node has no payee list for it"),
+        Some(list) => list
+            .as_array()
+            .ok_or_else(|| anyhow!("{what}: payees is not a list"))?
+            .iter()
+            .map(|p| {
+                let script = hex::decode(p["script"].as_str().unwrap_or(""))
+                    .map_err(|e| anyhow!("{what}: payee script: {e}"))?;
+                let part = p["part"]
+                    .as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| anyhow!("{what}: payee part"))?;
+                Ok(Payee { script, part })
+            })
+            .collect(),
+    }
 }
 
 impl NodeApi {
@@ -129,6 +155,7 @@ impl NodeApi {
             height: s["height"].as_u64().unwrap_or(0) as u32,
             bits: num(&s["bits"], "bits")? as u32,
             payee: self.script(s["miner_bitcoin_address"].as_str().unwrap_or(""))?,
+            payees: payees(s, &path)?,
             uncles: s["uncles"]
                 .as_array()
                 .map(|a| a.iter().map(|u| key(u, "uncle")).collect())
@@ -148,10 +175,11 @@ impl NodeApi {
         if shares["from_height"].as_u64() != Some(from as u64) {
             bail!("/shares and /share_headers disagree on the range for {q}");
         }
-        let mut hash_at: HashMap<u32, Key32> = HashMap::new();
+        let mut hash_at: HashMap<u32, (Key32, Vec<Payee>)> = HashMap::new();
         for s in shares["shares"].as_array().into_iter().flatten() {
             let h = s["height"].as_u64().unwrap_or(u64::MAX) as u32;
-            hash_at.insert(h, key(&s["blockhash"], "blockhash")?);
+            let what = format!("/shares{q} at {h}");
+            hash_at.insert(h, (key(&s["blockhash"], "blockhash")?, payees(s, &what)?));
         }
         let mut out = Vec::new();
         for (i, h) in headers["headers"]
@@ -161,8 +189,8 @@ impl NodeApi {
             .enumerate()
         {
             let height = from + i as u32;
-            let hash = *hash_at
-                .get(&height)
+            let (hash, list) = hash_at
+                .remove(&height)
                 .ok_or_else(|| anyhow!("/shares{q} has no share at {height}"))?;
             out.push(NodeShare {
                 hash,
@@ -170,6 +198,7 @@ impl NodeApi {
                 height,
                 bits: num(&h["bits"], "bits")? as u32,
                 payee: self.script(h["miner_bitcoin_address"].as_str().unwrap_or(""))?,
+                payees: list,
                 uncles: h["uncles"]
                     .as_array()
                     .map(|a| a.iter().map(|u| key(u, "uncle")).collect())

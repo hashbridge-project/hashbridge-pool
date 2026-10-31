@@ -1,5 +1,6 @@
-//! The hub's link to its HashBridge node (ADR-006 step 3), over the version 2
-//! IPC in [`fed_sidecar::node_ipc`]. It replaces the Stratum proxy of ADR-005
+//! The hub's link to its HashBridge node (ADR-006 steps 3 and 4), over the
+//! version 3 IPC in [`fed_sidecar::node_ipc`]. Each root goes with its
+//! snapshot's payee list (TDR 05), which the node's shares commit. It replaces the Stratum proxy of ADR-005
 //! and drives the same engine hooks: the node's work becomes the hub's jobs,
 //! with the node's 8-byte extranonce2 split into the hub's extranonce1 and its
 //! miners' extranonce2, and hub-shares go back as `Submit`.
@@ -158,11 +159,25 @@ async fn session(
             }
             _ = tick.tick() => {
                 let e = engine.clone();
-                let root = tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_root_due()).await?;
+                let root = tokio::task::spawn_blocking(move || {
+                    let mut e = e.lock().unwrap();
+                    let due = e.upstream_root_due()?;
+                    Ok::<_, anyhow::Error>(due.map(|(seq, sig)| {
+                        // TDR 05 §4. Without a list the fallback takes the whole
+                        // share and the hub owes every leaf from its ledger.
+                        let list = e.payee_list(seq).unwrap_or_else(|err| {
+                            tracing::warn!(seq, "no payee list for the node: {err:#}");
+                            Vec::new()
+                        });
+                        (seq, sig, list)
+                    }))
+                })
+                .await?;
                 match root {
-                    Ok(Some((snapshot_seq, sig))) => {
-                        tracing::debug!(snapshot_seq, root = %hex::encode(&sig[4..8]), "sending the node a root");
-                        let msg = Msg::SetRoot { snapshot_seq, root: hex::encode(&sig[4..]) };
+                    Ok(Some((snapshot_seq, sig, list))) => {
+                        tracing::debug!(snapshot_seq, root = %hex::encode(&sig[4..8]), payees = list.len(), "sending the node a root");
+                        let payees = list.iter().map(node_ipc::IpcPayee::from).collect();
+                        let msg = Msg::SetRoot { snapshot_seq, root: hex::encode(&sig[4..]), payees };
                         send(&mut w, next_id, msg).await?;
                         next_id += 1;
                     }

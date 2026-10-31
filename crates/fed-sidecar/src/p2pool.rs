@@ -19,8 +19,16 @@
 //! payees. A main-chain share weighs `10·d` plus `1·d_u` per uncle it includes;
 //! an uncle weighs `9·d_u`.
 //!
+//! **Payee lists** (TDR 05): each share's weight is split by its list, the
+//! coinbase is checked with the dust fold and output cap, and `V` is what the
+//! coinbase paid through the hub: its own output plus, of each listed script's
+//! output, the part of that script's weight that came through the hub's shares.
+//! For each hub share the attribution also names the scripts of its list that
+//! the coinbase paid, which the hub's ledger does not credit again (§4).
+//!
 //! No I/O: the caller fills a [`ShareIndex`] from the node's API.
 
+use crate::payee::{self, Limits, Payee};
 use crate::payout::{self, PayoutError, Uncle, WindowShare};
 use hubledger::btc::TxOut;
 use hubledger::target::p2pool_difficulty;
@@ -58,8 +66,10 @@ pub struct NodeShare {
     pub height: u32,
     /// Share target, compact.
     pub bits: u32,
-    /// Script of `miner_bitcoin_address`, the payee.
+    /// Script of `miner_bitcoin_address`, the payee (the list's fallback).
     pub payee: Vec<u8>,
+    /// The share's payee list (TDR 05), empty for a share without one.
+    pub payees: Vec<Payee>,
     pub uncles: Vec<Key32>,
     /// Hash of the share's Bitcoin header: the block hash when it met the
     /// network target, and the hub-share hash when a hub mined it.
@@ -118,8 +128,11 @@ pub enum AttributionError {
 pub struct Attribution {
     /// The coinbase output to the hub's script.
     pub hub_sats: u64,
-    /// `(Bitcoin header hash of a hub share, sats)`, in hash order; sums to `hub_sats`.
+    /// `(Bitcoin header hash of a hub share, sats)`, in hash order; sums to what
+    /// the coinbase paid through the hub, `hub_sats` when no list paid anyone.
     pub parts: Vec<(Key32, u64)>,
+    /// For each hub share whose list the coinbase paid, those scripts, sorted.
+    pub listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
 }
 
 /// The shares the coinbase of `paying` pays, newest first, as the payout rule
@@ -148,7 +161,7 @@ pub fn window(
             for u in &s.uncles {
                 let us = index.get(u).ok_or(AttributionError::Missing(*u))?;
                 uncles.push(Uncle {
-                    payees: vec![],
+                    payees: us.payees.clone(),
                     script: us.payee.clone(),
                     difficulty: p2pool_difficulty(us.bits, chain),
                 });
@@ -156,7 +169,7 @@ pub fn window(
             }
             out.push((
                 WindowShare {
-                    payees: vec![],
+                    payees: s.payees.clone(),
                     script: s.payee.clone(),
                     difficulty: p2pool_difficulty(s.bits, chain),
                     uncles,
@@ -218,6 +231,7 @@ pub fn attribute(
         // Two outputs to one payee: not a P2Poolv2 split.
         v.next().map_or(Some(first), |_| None)
     };
+    // Folded scripts have no output, so this is still the whole amount paid.
     let mut remaining = 0u64;
     for (script, w) in &weights {
         if *w > 0 {
@@ -229,17 +243,42 @@ pub fn attribute(
         .filter(|o| o.script == hub_script)
         .map(|o| o.value)
         .sum();
-    if weights.get(hub_script).copied().unwrap_or(0) == 0 {
+
+    // The hub's shares and uncles: whole weight and list.
+    let mut items: BTreeMap<Key32, (u128, Vec<Payee>)> = BTreeMap::new();
+    for (s, btc_hash, uncle_hashes) in &win {
+        if s.script == hub_script {
+            let bonus = s
+                .uncles
+                .iter()
+                .fold(0u128, |a, u| a.saturating_add(u.difficulty));
+            let e = items.entry(*btc_hash).or_default();
+            e.0 =
+                e.0.saturating_add(s.difficulty.saturating_mul(10).saturating_add(bonus));
+            e.1 = s.payees.clone();
+        }
+        for (u, h) in s.uncles.iter().zip(uncle_hashes) {
+            if u.script == hub_script {
+                let e = items.entry(*h).or_default();
+                e.0 = e.0.saturating_add(u.difficulty.saturating_mul(9));
+                e.1 = u.payees.clone();
+            }
+        }
+    }
+    if items.is_empty() {
         return if hub_sats == 0 {
             Ok(Attribution {
                 hub_sats,
                 parts: vec![],
+                listed_paid: BTreeMap::new(),
             })
         } else {
             Err(AttributionError::NotInWindow)
         };
     }
-    let expected = payout::compute(&shares, remaining, None, None, chain)?;
+    let limits = Limits::for_chain(chain);
+    let (expected, folded) =
+        payee::compute_with_weights(&shares, remaining, None, None, chain, &limits)?;
     for o in &expected.outputs {
         let found = paid_to(&o.script);
         if found != Some(o.value) {
@@ -251,30 +290,47 @@ pub fn attribute(
         }
     }
 
-    let mut items: BTreeMap<Key32, u128> = BTreeMap::new();
-    for (s, btc_hash, uncle_hashes) in &win {
-        if s.script == hub_script {
-            let bonus = s
-                .uncles
-                .iter()
-                .fold(0u128, |a, u| a.saturating_add(u.difficulty));
-            let e = items.entry(*btc_hash).or_default();
-            *e = e.saturating_add(s.difficulty.saturating_mul(10).saturating_add(bonus));
+    // What the coinbase paid through the hub.
+    let mut through_hub = hub_sats;
+    for o in &expected.outputs {
+        if o.script == hub_script {
+            continue;
         }
-        for (u, h) in s.uncles.iter().zip(uncle_hashes) {
-            if u.script == hub_script {
-                let e = items.entry(*h).or_default();
-                *e = e.saturating_add(u.difficulty.saturating_mul(9));
-            }
+        let via = folded
+            .via
+            .get(&o.script)
+            .and_then(|v| v.get(hub_script))
+            .copied()
+            .unwrap_or(0);
+        let total = folded.total.get(&o.script).copied().unwrap_or(0);
+        if via > 0 && total > 0 {
+            let x = U256::from(o.value) * U256::from(via) / U256::from(total);
+            through_hub = through_hub.saturating_add(x.low_u64());
         }
     }
-    let ws: Vec<u128> = items.values().copied().collect();
+    let ws: Vec<u128> = items.values().map(|i| i.0).collect();
     let parts = items
         .keys()
         .copied()
-        .zip(split_by_weight(hub_sats, &ws))
+        .zip(split_by_weight(through_hub, &ws))
         .collect();
-    Ok(Attribution { hub_sats, parts })
+    let mut listed_paid = BTreeMap::new();
+    for (hash, (_, list)) in &items {
+        let mut paid: Vec<Vec<u8>> = list
+            .iter()
+            .filter(|p| paid_to(&p.script).is_some())
+            .map(|p| p.script.clone())
+            .collect();
+        paid.sort();
+        if !paid.is_empty() {
+            listed_paid.insert(*hash, paid);
+        }
+    }
+    Ok(Attribution {
+        hub_sats,
+        parts,
+        listed_paid,
+    })
 }
 
 #[cfg(test)]
@@ -307,6 +363,7 @@ mod tests {
                 height: h as u32,
                 bits: BITS,
                 payee: script(*p),
+                payees: vec![],
                 uncles: vec![],
                 btc_hash: key(&format!("btc {h}")),
             };
@@ -367,6 +424,7 @@ mod tests {
             height: 3,
             bits: BITS,
             payee: script(hub),
+            payees: vec![],
             uncles: vec![],
             btc_hash: key("btc uncle"),
         };
@@ -379,6 +437,7 @@ mod tests {
             height: 5,
             bits: BITS,
             payee: script(9),
+            payees: vec![],
             uncles: vec![],
             btc_hash: key("block"),
         };
@@ -409,6 +468,105 @@ mod tests {
         let split = split_by_weight(hub_out, &want.iter().map(|x| x.1).collect::<Vec<_>>());
         let want: Vec<(Key32, u64)> = want.iter().map(|x| x.0).zip(split).collect();
         assert_eq!(a.parts, want);
+    }
+
+    /// The hub's shares list a miner for a quarter of each: the coinbase pays
+    /// the miner directly, the hub's value is its output plus the miner's, and
+    /// the attribution names the miner as paid for each hub share.
+    #[test]
+    fn a_listed_payee_paid_by_the_coinbase_counts_through_the_hub() {
+        let (hub, miner) = (7u8, 8u8);
+        let (mut idx, mut v) = chain(&[1, hub, 2, hub]);
+        let list = vec![Payee {
+            script: script(miner),
+            part: 1 << 30,
+        }];
+        for h in [1, 3] {
+            v[h].payees = list.clone();
+            idx.insert(v[h].clone());
+        }
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[3].hash,
+            height: 4,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block"),
+        };
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        let total = 312_500_000;
+        let cb = payee::compute(&win, total, None, None, CHAIN, &Limits::for_chain(CHAIN))
+            .unwrap()
+            .outputs;
+        let a = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap();
+        let out = |s: u8| cb.iter().find(|o| o.script == script(s)).unwrap().value;
+        assert_eq!(a.hub_sats, out(hub));
+        // The miner is only ever paid through the hub's shares.
+        assert_eq!(
+            a.parts.iter().map(|x| x.1).sum::<u64>(),
+            out(hub) + out(miner)
+        );
+        assert_eq!(a.listed_paid.len(), 2);
+        for h in [1, 3] {
+            assert_eq!(a.listed_paid[&v[h].btc_hash], vec![script(miner)]);
+        }
+    }
+
+    /// A listed payee below dust folds back into the hub's output, so the hub
+    /// owes it from its ledger: nothing is listed as paid.
+    #[test]
+    fn a_folded_payee_is_not_listed_as_paid() {
+        let (hub, miner) = (7u8, 8u8);
+        let (mut idx, mut v) = chain(&[1, hub]);
+        v[1].payees = vec![Payee {
+            script: script(miner),
+            part: 1,
+        }];
+        idx.insert(v[1].clone());
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[1].hash,
+            height: 2,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block"),
+        };
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        let cb = payee::compute(
+            &win,
+            312_500_000,
+            None,
+            None,
+            CHAIN,
+            &Limits::for_chain(CHAIN),
+        )
+        .unwrap()
+        .outputs;
+        assert!(cb.iter().all(|o| o.script != script(miner)));
+        let a = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap();
+        let hub_out = cb.iter().find(|o| o.script == script(hub)).unwrap().value;
+        assert_eq!(a.parts.iter().map(|x| x.1).sum::<u64>(), hub_out);
+        assert!(a.listed_paid.is_empty());
     }
 
     #[test]

@@ -29,7 +29,7 @@ use hubledger::canon::Envelope;
 use hubledger::nostr::Event;
 use hubledger::{Key32, SigningKey};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Read access to the chain: the miner's own node, or a simulated chain in tests.
@@ -89,6 +89,8 @@ struct Scanned {
     seq: Option<u32>,
     /// P2Poolv2 blocks: `(share, sats)` for the hub's shares, once attributed.
     parts: Option<Vec<(Key32, u64)>>,
+    /// For each of those shares, the listed scripts the coinbase paid.
+    listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
 }
 
 /// The sharechain side of a federated audit.
@@ -246,7 +248,10 @@ impl NodeSources {
                 continue;
             };
             match attribute(&fed.index, paying, &b.coinbase, &script, &chain, fed.params) {
-                Ok(a) => b.parts = Some(a.parts),
+                Ok(a) => {
+                    b.parts = Some(a.parts);
+                    b.listed_paid = a.listed_paid;
+                }
                 Err(e) => {
                     tracing::warn!(block = %b.hash.short(), "window not attributed: {e}");
                     b.parts = Some(vec![(b.hash, 0)]);
@@ -299,7 +304,9 @@ impl NodeSources {
             let txs = self.rpc.block_txs(&hash).map_err(other)?;
             let mut payments = Vec::new();
             if let Some(script) = &self.miner_script {
-                for tx in &txs {
+                // Coinbase outputs are not chain receipts: a payee list paid
+                // them, and rule 5 leaves those dues out (TDR 05 §4).
+                for tx in txs.iter().skip(1) {
                     for (vout, o) in tx.outputs.iter().enumerate() {
                         if &o.script == script {
                             payments.push(Payment {
@@ -324,6 +331,7 @@ impl NodeSources {
                 payments,
                 seq: None,
                 parts: None,
+                listed_paid: BTreeMap::new(),
             });
         }
         Ok(scan)
@@ -481,6 +489,11 @@ impl Sources for NodeSources {
                                 share_hash: *share,
                                 snapshot_seq: fed.proven.get(share).map_or(UNLISTED_SEQ, |p| p.0),
                                 sats: *sats,
+                                paid_on_chain: b
+                                    .listed_paid
+                                    .get(share)
+                                    .cloned()
+                                    .unwrap_or_default(),
                             })
                             .collect(),
                     }],
@@ -506,6 +519,7 @@ impl Sources for NodeSources {
                         share_hash: b.hash,
                         snapshot_seq: b.seq,
                         sats: b.value,
+                        paid_on_chain: vec![],
                     }],
                 }],
                 matured: b.height + maturity <= tip,
@@ -530,6 +544,11 @@ impl Sources for NodeSources {
             .iter()
             .flat_map(|b| b.payments.iter().cloned())
             .collect())
+    }
+
+    fn share_payees(&self, share: &Key32) -> Option<Vec<fed_sidecar::payee::Payee>> {
+        let fed = self.fed.as_ref()?.lock().unwrap();
+        fed.index.by_btc_hash(share).map(|s| s.payees.clone())
     }
 
     fn publish_evidence(&self, _ev: &Event) -> Result<(), SourceError> {
