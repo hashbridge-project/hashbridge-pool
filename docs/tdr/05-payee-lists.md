@@ -96,7 +96,23 @@ hub no longer holds it.
 **What the hub still owes from its fallback income:** for each block, the
 dropped leaves and every payee the fold moved to its fallback, each at what
 the snapshot's split gives them. The hub credits those to its ledger as today;
-everything else was paid on-chain.
+everything else was paid on-chain. Precisely:
+
+- The hub rebuilds the window as today (ADR-005 step 3, `p2pool::attribute`),
+  now with each share's list, and checks the coinbase against §2–§3.
+- A hub-share's value `V_s` is its whole weight's, not a part of the hub's
+  output: `V = floor(R · W_hub / ΣW)` over the window's payee total `R`, split
+  across the hub's shares by weight as today.
+- For each leaf of the snapshot `s` committed, the hub credits the leaf's net
+  due (amendment 5's split of `V_s`) unless the leaf's script is in `s`'s list
+  and the block's coinbase pays that script. It credits the leaf's donation
+  to the project account unless the project script is in `s`'s list and the
+  coinbase pays it. A list script with no output in the coinbase was folded.
+- The fee stays with the hub, and so does every rounding difference, either
+  way: an on-chain amount is a floor of a floor of the same split, so it can
+  differ from the ledger's due by a few sats.
+
+The auditor's rule for upstream credits changes the same way (ADR-006 §7).
 
 ## 5. Parameters
 
@@ -150,3 +166,13 @@ One format break, in this order of work:
 ## Open
 - Sorting outputs by script bytes instead of address strings, which would make
   non-address scripts possible. Kept as ADR-004 for now.
+- **Donation rates are not in the snapshot.** A leaf is `(npub, script,
+  score)`; `b_i` comes from the miner's binding when the hub derives the list.
+  A miner checks their own part (F1) with their own rate, as rule 5 already
+  does, and sees from the list whether a cutoff left them out. But nobody else
+  can check the project's part, and a rate change between a snapshot and its
+  block makes the committed list and the hub's ledger split use different
+  rates. Committing `donation_bps` in each leaf fixes both, at the cost of a
+  leaf format change (Rust, fixtures, pyledger). For the ledger side, the hub
+  reads which leaves were listed from the share body on the chain, never by
+  re-deriving the list.
