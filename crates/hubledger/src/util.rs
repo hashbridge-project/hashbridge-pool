@@ -103,3 +103,34 @@ pub fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+/// The system clock plus an offset that tests and the harness can move, so a
+/// run crosses UTC days without waiting for them (TDR 06 step 5). Clones
+/// share the offset: a hub's engine and the simulated chain it mines on
+/// follow one clock. The default has no offset, which is what a hub runs.
+#[derive(Debug, Clone, Default)]
+pub struct Clock(std::sync::Arc<std::sync::atomic::AtomicI64>);
+
+impl Clock {
+    /// Milliseconds since the epoch, offset.
+    pub fn now_ms(&self) -> u64 {
+        let off = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (now_ms() as i64).saturating_add(off).max(0) as u64
+    }
+
+    /// Move the clock by `ms` (forward when positive).
+    pub fn advance_ms(&self, ms: i64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A clock that reads `at_ms` now, then runs at the system clock's pace.
+    pub fn starting_at(at_ms: u64) -> Self {
+        let c = Clock::default();
+        c.advance_ms(at_ms as i64 - now_ms() as i64);
+        c
+    }
+
+    pub fn offset_ms(&self) -> i64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 hubledger.workspace = true
 fed-sidecar.workspace = true
+sv2-link.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,3 +29,7 @@ tracing-subscriber.workspace = true
 primitive-types.workspace = true
 bech32.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+# The coinbase round trip against SRI's pool-side code (`sv2_upstream` tests).
+sv2-link = { workspace = true, features = ["sim"] }

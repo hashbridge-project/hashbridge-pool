@@ -26,6 +26,9 @@ What is built, what is simulated, and what is not started, against the spec
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
 | bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
 | Auditor against a standalone hub on a real node: hub blocks found by their coinbase, commitments checked against signed headers, payouts read from raw blocks (rules 1–5) | `auditor::node`, `hubledger::btc::parse_block` | `scripts/regtest-smoke.sh` (honest run passes; `CHEAT=underpay`/`substitute_script` caught by rule 5, `stale_proof` by rule 3); `lab/audit.sh` on the signet lab |
+| SV2 upstream link: Job Declaration client (full-template), custom jobs, pool share verdicts, outage fallback (TDR 06 steps 3-4) | `sv2-link`, `hub_api::sv2_upstream` | `tests/sv2.rs` against the mock pool and JDS (`harness::sv2_sim`, SRI's channel code); `sv2-link` against `pool_sv2:v0.8.0` in the lab |
+| Upstream FPPS accounting, arrangement 1: terms chain (kind 1383), daily obligations by work, pool payments and statements; audit rules 8 and 9, rule 5 with upstream dues (TDR 06 step 5) | `hubledger::fpps`, `hub_api::engine::fpps`, `auditor::upstream` | `fixtures/v1/upstream-fpps.json` reproduced by pyledger; unit tests; `tests/fpps.rs` over simulated UTC days (honest hub clean, `fpps_short` and `late_terms` caught) |
+| `split=auto` from the share chain, `GET /split/auto`; audit rule 10 (the split) and rule 7 two-sided (TDR 06 step 6) | `hubledger::split_auto`, `hub_api::engine::split_auto`, `auditor::split` | `fixtures/v1/split-auto.json` reproduced by pyledger; unit tests; `tests/split_auto.rs` across a simulated UTC midnight (honest hub passes rules 1 to 10 for `split=50` and `split=auto` miners, `skew_split` caught by rule 10 alone) |
 
 ## Simulated (stand-ins until the integrate work lands)
 
@@ -39,7 +42,8 @@ What is built, what is simulated, and what is not started, against the spec
 ## Not started
 
 Hydrapool integration (Phase 0.5 / 1.3), P2Poolv2 share-format extension and
-upstream RFC (0.6 / 2.1), SV2 translator and Job Declaration upstream path (3.3),
+upstream RFC (0.6 / 2.1), the SV2 translator (3.3; the Job Declaration
+upstream path is built, amendment 18),
 Cashu mode B (3.4), BDK wallet (1.7; `sendmany` on a bitcoind wallet stands in),
 miner web UI (1.13), Grafana dashboards (1.9), SQL storage and the load test
 (1.10; state is one JSON file today), key rotation (kind 1382), release
@@ -85,7 +89,7 @@ engineering (3.5).
    `[sources] network`.
 9. **Hub <-> node IPC, version 2** (ADR-006 step 3). The node owns the
    template; the hub sends `Hello`, `SetRoot` and `Submit`, and the node sends
-   `Welcome`, `Work`, `SubmitResult` and `Error`, over �9's framing. The hub
+   `Welcome`, `Work`, `SubmitResult` and `Error`, over §9's framing. The hub
    side is `fed_sidecar::node_ipc` and `hub_api::node_link`
    (`[sidecar] node_url`, `node_token`); the node side is `p2poolv2_lib::hub_ipc`
    in the node repository (`[hub_ipc] listen`, `token`). Both codecs are
@@ -93,8 +97,8 @@ engineering (3.5).
    Version 1 (amendment 4) remains for the simulated sidecar until ADR-006
    step 6.
 10. **Payee lists** (ADR-006 step 4, TDR 05). A hub-share commits the payee
-   list the hub derives from its snapshot (TDR 05 �4), and the node's coinbase
-   pays each window by the lists, with the dust fold and output cap (�2, �3).
+   list the hub derives from its snapshot (TDR 05 §4), and the node's coinbase
+   pays each window by the lists, with the dust fold and output cap (§2, §3).
    `fixtures/v1/payout-lists.json` pins those rules for the Rust, pyledger
    and the node. Hub <-> node IPC version 3: `SetRoot` carries the list, and
    `SubmitResult.share` says the share chain accepted the share, not that it
@@ -117,7 +121,7 @@ engineering (3.5).
    and meets the span's easiest share target; the mean weight comes from
    the on-chain shares only. The `phantom_miner` cheat (credits a miner who
    does not exist) is caught by it alone, `short_list` by rule 6 alone
-   (`tests/upstream.rs`).
+   (`tests/node.rs`).
 12. **Address miners** (ADR-006 section 6, build order step 5). A Stratum
    username `<address>[.worker]`, where the address is a segwit address on
    the hub's chain paying a standard script a payee list can carry (P2WPKH,
@@ -163,6 +167,537 @@ engineering (3.5).
    hub-share the node first refused still marks its snapshot referenced and
    is still attributed if a window pays it: one can enter the chain later as
    an uncle, and the lab had two whose snapshots retention then pruned.
+15. **Snapshots commit each miner's donation rate** (TDR 05's open item).
+   Snapshots are versioned, and version 1 (every snapshot before this) keeps
+   its exact bytes, so roots already committed on chain keep verifying.
+   Version 2 adds `donation_bps: u16` to each `LedgerLeaf`, after
+   `stored_score` (`npub || CompactSize(len) || script || score_le128 ||
+   donation_bps_le16`), and appends a version byte (`0x02`) to the
+   `SnapshotHeader`, after `taken_at_ms`. A version-1 header has no version
+   byte: 117 bytes against version 2's 118, so the length tells them apart
+   (a trailing `0x01`, an unknown version or any further byte is refused).
+   The header's version fixes its leaves' layout. The JSON forms gain
+   `header.version` (absent reads as 1) and `leaf.donation_bps` (absent in
+   version 1). The hub now takes version-2 snapshots, each leaf at the
+   miner's rate when the snapshot is taken (its binding's, else the hub's
+   default), and `donation_bps_committed` is the score-weighted average of
+   those leaf rates. The payee list (TDR 05 section 4) and the ledger split
+   of a block (amendment 5) use the rate the leaf commits, so a rate change
+   between a snapshot and its block no longer makes them disagree, and
+   anyone holding a snapshot's leaves can check the project's part; a
+   version-1 leaf still uses the miner's rate now. Audit rules 5 and 6
+   compute with the committed rate, and rule 5 fails a leaf whose committed
+   rate differs from the miner's (`[miner] donation_bps`, else the hub's
+   published rate), with evidence; version-1 leaves are audited as before.
+   Database schema version 3: `snapshots.version` (`INTEGER NOT NULL
+   DEFAULT 1`), added in place to a version-1 or version-2 database, whose
+   stored snapshots are all version 1. `fixtures/v1/snapshots.json` keeps
+   its first snapshot at version 1, byte for byte as before, and its others
+   are version 2; pyledger and `web/hb.js` read both. The `wrong_rate` cheat
+   (commits each rate 500 bps high, and lists and pays by it) is caught by
+   rule 5 alone (`tests/cheats.rs`). A miner who changes its rate audits
+   older snapshots with the old rate, as rules 5 and 6 already required.
+16. **One ledger per path; the node link's names** (TDR 06 build-plan steps
+   0 and 1). The engine's `upstream_*` names, which meant the HashBridge
+   node, are `node_*` (`NodeJob`, `NodeNotify`, `NodeSubmit`, `node_live`,
+   `apply_node_payout`, ...), with metrics `hb_node_jobs_total`,
+   `hb_node_live`, `hb_node_window_payouts_total` and
+   `hb_node_unattributed_sats_total` (were `hb_upstream_*`), and
+   `tests/upstream.rs` is `tests/node.rs`. The hub keeps a ledger per path
+   (spec §8): scores, snapshot sequence and rescales for the federation and
+   for the upstream path, each path numbering its own snapshots. Every job has
+   a path, and a share is credited to its job's path: its receipt, rescale
+   and `snapshot_seq` carry that path. The federation pipeline is unchanged.
+   An upstream pipeline freezes an upstream snapshot per job set and builds a
+   solo job on the hub's own GBT template, paying the whole coinbase to the
+   hub and committing the upstream root, until the SV2 link (TDR 06 step 3)
+   replaces it. A `[[stratum]] path = "upstream"` listener, refused before,
+   serves that path's jobs (one job feed per path) until the per-worker split
+   (step 2) retires the key; on it the password takes `x`, `path=upstream` or
+   `split=100`, and a federation port refuses the upstream path's options as
+   before (amendment 12). A block found on an upstream job is the hub's: it is
+   kept as a standalone block with `path = upstream`, nothing is split from
+   it, its snapshot is kept, and `/window` names its path. The API answers
+   `?path=upstream` on `/ledger`, `/proof`, `/receipts`, `/rescales` and
+   `/miner` (whose `receipts_recent` follow the path; it shows both ledgers
+   and `balance.by_path`), and `GET /snapshots?path=&after=&limit=` lists the
+   snapshots kept on a path, each with its kind-38381 event (`d =
+   <path>:<seq>`, the header bytes as content), signed by the hub and built
+   from the stored header. `/hub` gains `paths`, `upstream` and
+   `stratum.upstream`. A hub that never served the upstream path answers it
+   with 404, as before. Retention runs per path: an upstream snapshot is kept
+   while live, referenced or newest, or when it was the last of its UTC day
+   (TDR 06 §5.1); upstream receipts are not pruned until step 5 sets their
+   retention; the share cutoff keeps two decay windows of each path's shares.
+   A miner has one balance across paths, which mode A pays in one output;
+   ledger entries carry the path that earned them, and a payout is written
+   as one entry per path, clearing each part. Database schema version 4:
+   `standalone_blocks.path` (`TEXT NOT NULL DEFAULT 'federation'`) and the
+   receipts index `(npub, path, seq)`; a version-1, -2 or -3 database is
+   upgraded in place, everything in it federation, and gains an empty
+   upstream ledger. The version is raised because an older build reads one
+   ledger and would prune upstream snapshots and receipts. The auditor audits
+   one path (`[miner] path` or `--path`, default federation): rules 1 to 7 on
+   the federation path, where a block the hub names upstream is left out, and
+   rules 1 to 4 on the upstream path, where rule 3 is hub-signed: each kept
+   snapshot's 38381 event must verify under the hub's key and name it, and the
+   header the hub serves must hash to the root it signed, as must the root an
+   upstream block commits. Rules 5 to 7 stay federation-only until upstream
+   payouts (step 5). Per-path metrics: `hb_path_jobs_total`,
+   `hb_path_receipts_total`, `hb_path_snapshots_total`, `hb_path_blocks_total`
+   and `hb_path_snapshot_age_seconds`, labelled by path. No audit format
+   changes: receipts, snapshot headers and rescales carried the path byte
+   already, so `fixtures/v1` and pyledger are unchanged. Not yet: publishing
+   38381 events to relays (the hub has no relay client). Tests:
+   `tests/upstream.rs` (a federation and an upstream port with a CPU miner on
+   each: separate ledgers and sequences, receipts by path, proofs, both
+   audits pass, before and after retention), store and state unit tests.
+17. **The per-worker split** (TDR 06 build-plan step 2, ADR-006 section
+   5.1). Spec section 11's two listeners per path become one port with
+   per-worker routing: `[[stratum]] path = "split"` serves the federation's
+   and the upstream path's job feeds on one port, while `federation` and
+   `upstream` ports serve one path as before (amendment 16), so the
+   reference `[[stratum]] path` key keeps these three values until
+   `[upstream]` lands (TDR 06 section 5.10). A hub with a `split` or
+   `upstream` port runs the upstream pipeline. New `[split]`: `default`
+   (`"auto"` or an upstream percent, 0 to 100; default `auto`), the split of
+   a worker whose password names none, and `auto_upstream_bps` (default 0),
+   what `split=auto` sends upstream until step 6 computes it from the share
+   chain; the reference keys `auto_target_blocks_per_month` and
+   `auto_floor_bps` stay refused. Password options (separated by commas,
+   semicolons or spaces, case-insensitive): `split=<0..100>` (the upstream
+   percent), `split=auto`, `path=federation` (0), `path=upstream` (100), and
+   `x` or nothing for the default; options naming different splits conflict
+   and are refused, as is `upstream=<pool username>` (arrangement 2, not
+   built); `d=` and other words are ignored. SV1 sends one job stream per
+   connection, so the first worker fixes the connection's split and a second
+   worker with a different one is refused at authorize. Routing: each worker
+   row (miner, name, path) accumulates the `share_weight` of its credited
+   shares since 00:00 UTC (integers, in memory like the hashrate windows: a
+   restart starts the day from zero). When either feed has a new job, a
+   session sends the job of the path furthest below its target, the upstream
+   path when `W_up * 10^4 < s_bps * (W_up + W_fed)` over the connection's
+   workers, the current path on a tie. A switch goes out with `clean_jobs =
+   false`, and shares in flight are credited to their own job's path; the
+   first job on a new Bitcoin tip goes out clean whichever path it is, and
+   the session moves to the chosen path only once that path's newest job is
+   on its tip. One session difficulty, capped by the ceiling of the job's
+   path, with `mining.set_difficulty` before the notify when a switch lowers
+   it; a share is credited at no more than its own job's ceiling (for node
+   work the share chain difficulty, amendment 14). Extranonce1 values are
+   unique across all of a process's listeners, since two ports can now serve
+   the same jobs. Workers stay a row per path in the store (no schema
+   change); `/miner` shows each worker once, its counters summed, with
+   `path` (its session's path now, else its newest share's), `split`,
+   `split_upstream_bps` and `switches` while it is connected, `work_today`
+   per path (decimal strings, share-weight units) and `by_path`, and the
+   dashboard shows its split, path and today's upstream share. `/hub` gains
+   `stratum.split` and `split` (`default`, `auto_upstream_bps`,
+   `auto_from`). Metrics: `hb_path_accepted_work_today{path=...}` and
+   `hb_split_switches_total`. Audit rule 2's receipt parity counts the
+   miner's receipts on both paths against its accepted shares. No audit
+   format changes: `fixtures/v1` and pyledger are unchanged. Tests: a
+   property test of the routing (random hashrates and steps in them, job and
+   tip timings per feed, path difficulties and share latency: a day's
+   realised split within one job's worth of shares of the target), router,
+   password and per-path ceiling unit tests, and `tests/upstream.rs` (a
+   split port and an upstream port: `split=50` within 0.5 pp of 50% of its
+   receipted work, `x` at a configured 25%, single-path workers on their
+   path only, each share on its job's path, federation audits passing rules
+   1 to 7 and upstream audits rules 1 to 4).
+18. **The SV2 upstream link** (TDR 06 build-plan steps 3 and 4, in
+   full-template mode; TDR 06a). New `[upstream]` (unknown keys refused):
+   `pool` and `jds` (`host:port`), `authority_pubkey` (base58check, version
+   1; both connections' Noise certificates must verify under it),
+   `user_identity` (the hub's account at the pool; SRI's `sri/...` syntax
+   refused), `mode` (`full_template`; `coinbase_only` is refused, since
+   SRI's JDS refuses it), `nominal_hashrate` (h/s, default 0),
+   `outage_solo_secs` (600), `token_pool` (2), `commit_root` (true),
+   `connect_timeout_secs`, `reply_timeout_secs`, `declare_timeout_secs` and
+   `custom_job_timeout_secs` (10 each), `share_ack_timeout_secs` (600) and
+   `retry_secs` (5). It needs an `upstream` or `split` port. The rest of TDR
+   06 section 5.10 (`scheme`, `pool_fee_bps`, `payout_address`,
+   `settle_days`, `allow_miner_accounts`, backup pools) is refused until
+   step 5. Without `[upstream]` the upstream path mines solo jobs, as in
+   amendment 16. This replaces the reference `[upstream] jd_client_endpoint`
+   and phase plan 3.3's SRI `jd_client`: the hub is its own Job Declaration
+   client (`hub_api::sv2_upstream`, on the new crate `sv2-link`, which pins
+   SRI's stratum v1.12.0 / sv2-apps v0.8.0 crate set). A session is one
+   Noise connection to the pool's mining port (`SetupConnection` with
+   REQUIRES_WORK_SELECTION and version rolling, then one extended channel
+   whose `max_target` is the target of the lowest `min_difficulty` among the
+   hub's upstream ports, and `min_extranonce_size` 8) and one to its JDS
+   (DECLARE_TX_DATA), reconnected with backoff (1 s doubling to 60 s). On
+   each new tip and each `template_refresh_secs` the engine freezes an
+   upstream snapshot, takes its node's template and declares a job set:
+   `DeclareMiningJob` with every wtxid, `ProvideMissingTransactions`
+   answered from the template, then `SetCustomMiningJob` at once. The
+   coinbase is version 1 with scriptSig `BIP34(height) ||
+   PUSH("/hashbridge/") || PUSH(N) || extranonce` (the extranonce ends it,
+   since the pool rebuilds the scriptSig as prefix || extranonce) and
+   outputs the pool's first output carrying the whole coinbase value, the
+   pool's other outputs, `OP_RETURN "HBR1" || upstream root` (with
+   `commit_root`) and the witness commitment; the declared coinbase is
+   SegWit-serialized. The full extranonce is the pool's prefix, the rest of
+   its rollable bytes less 8 (zeros the hub fixes), the session's
+   extranonce1 (4) and the miner's extranonce2 (4). The Stratum V1 job is
+   issued only when the pool takes the custom job, with the difficulty of
+   the target the pool bound to it as its ceiling (`max_difficulty`, as for
+   node work, amendment 14; `SetTarget` binds later job sets only), and a
+   share is credited at no more than that difficulty.
+   `SetCustomMiningJob.min_ntime` is constant per tip (SRI stales every
+   earlier job of the channel when it changes) and moves to the template's
+   time only when it is 6,600 s old (a share's ntime must be at most
+   `min_ntime + 7200` at the pool); the job takes no share with an earlier
+   ntime. A share meeting its job's pool target is queued for the pool
+   before local accounting and recorded in the new `pool_shares` table with
+   each verdict: `pending`, `submitted` (with its sequence number),
+   `accepted` (by a batch `SubmitShares.Success`, with the batch's
+   `last_sequence_number`; the pool acknowledges only in batches),
+   `rejected` (with the pool's code), `unconfirmed` (no verdict within
+   `share_ack_timeout_secs` or before the session ended) or `dropped` (never
+   sent: the session ended, the hub's node left the job's tip, or the
+   session's own check refused it). Queued shares and solutions go out
+   before a job set on a new tip, since the pool stales every earlier job of
+   the channel when it takes one (the devnet test caught the share that
+   found a block rejected as `stale-share` without this). A block on a
+   custom job goes to the hub's bitcoind first, then `PushSolution` to the
+   JDS, then the share to the pool (nobody else propagates it: the pool does
+   not submit blocks found on custom jobs, and `PushSolution` is a no-op at
+   SRI v0.8.0). It pays the pool, so it is not kept as one of the hub's
+   standalone blocks, but its snapshot is kept. Failures: a changed channel
+   (extranonce prefix or its length, pool outputs) makes the hub declare
+   again at once; `stale-chain-tip` is retried on the hub's newer tip when
+   its node has one, at most twice in a row; anything else (a repeat, a
+   refusal, a timeout, the link going down) opens an outage. In an outage
+   the upstream path's jobs are solo jobs paying the hub (credited to the
+   upstream ledger, as before) for `outage_solo_secs`; then split ports
+   route all work to the federation (a split session's split counts as 0,
+   `path=upstream` included, and it moves at once; upstream ports keep
+   mining solo jobs) until the pool takes a custom job again, which ends the
+   outage. Each outage is recorded in the new `upstream_outages` table
+   (start, end, when routing moved to the federation, reason), and one still
+   open when the hub stopped is closed at its next start. `GET
+   /upstream/outages?from=&to=` lists them; `GET
+   /upstream/statements?from=&to=` gives per UTC day the pool shares by
+   verdict, rejections by code, drops by reason, the accepted work (count
+   times `share_weight` of each job's pool target, a decimal string; not the
+   pool's truncated `new_shares_sum`) and the day's outages: TDR 06 section
+   5.11 as far as step 4 (pool statements, payments and obligations come
+   with step 5). Both are signed and answer 404 without `[upstream]`.
+   `/hub`'s `upstream` shows the pool, JDS, authority key, account, mode,
+   `commit_root`, `outage_solo_secs` and `nominal_hashrate` (there is no
+   secret in `[upstream]`), the link's state, `jobs` (`sv2`, `solo` in an
+   outage, `none` before the first custom job), the channel (id, prefix,
+   extranonce size, difficulty) and the open outage; `upstream_pool` names
+   the pool, and `/health` gains `upstream`. Metrics: `hb_upstream_link_up`,
+   `hb_upstream_outage` (0 none, 1 solo, 2 federation routing),
+   `hb_upstream_outages_total`, `hb_upstream_sessions_total`,
+   `hb_upstream_declares_total{result=declared|active|failed|redeclared}`,
+   `hb_upstream_missing_tx_rounds_total`,
+   `hb_upstream_pool_shares_total{verdict=...}`,
+   `hb_upstream_rejections_total{code=...}`, `hb_upstream_shares_sum_total`,
+   `hb_upstream_solutions_total{result=pushed|not_pushed}` and
+   `hb_upstream_pool_difficulty`; an alert fires when 10% or more of the
+   last 100 verdicts are rejections. Templates: the bitcoind backend reads
+   each transaction's wtxid (GBT `hash`) and always carries a witness
+   commitment (GBT's, or computed from the wtxids), and the devnet's
+   `SimChain` gains a mempool, carries the commitment and takes SegWit
+   blocks with transactions; so federation and solo coinbases on the hub's
+   own template now always end with the witness commitment, which the
+   in-process federation accepts as the coinbase's last output. Database
+   schema version 5: `pool_shares` and `upstream_outages`; a version 1 to 4
+   database gains both, empty, on open. No audit format changes:
+   `fixtures/v1` and pyledger are unchanged. Not yet: coinbase-only mode,
+   `UpdateChannel` following the upstream hashrate, backup pools,
+   arrangement 2, pruning `pool_shares`, and step 5's terms and FPPS. Tests:
+   the coinbase the engine builds, rebuilt by SRI's pool-side
+   `ExtendedChannel` (the same bytes and txid as the miners' Stratum V1
+   coinbase; a share ground on it validates there; the JDS's rebuild parses
+   with our outputs; the block deserializes with its Merkle root and witness
+   commitment); the `min_ntime` rule, the failure classification, the
+   router's move when a path closes or reopens, and the store's new tables;
+   and `tests/sv2.rs` against `harness::sv2_sim` (the mock pool and JDS on
+   SRI's channel code, its tip following the chain): custom jobs declared
+   and taken with `ProvideMissingTransactions` rounds, shares accepted in
+   batches and recorded verdict for verdict, blocks to the hub's node and
+   the JDS, rejections with the pool's code, a new target binding later jobs
+   only, extranonce prefix changes (one arriving between a declaration and
+   its custom job), federation audits (rules 1 to 7) and upstream audits
+   (rules 1 to 4) passing and the split holding; and an outage's solo jobs,
+   federation routing and recovery for refused declarations, a refused
+   custom job, a `stale-chain-tip` repeated after its retry, and a dropped
+   connection with its reconnect.
+19. **Upstream terms and the FPPS obligation, arrangement 1** (TDR 06
+   build-plan step 5; ADR-006 U1 and U2; audit rules 8 and 9). A hub with
+   `[upstream]` mines into its own account at an FPPS pool and owes each
+   miner, per UTC day, the FPPS value of the miner's receipted upstream work,
+   whatever the pool paid; the hub carries the difference. **Terms (U1).**
+   New `[upstream]` keys (refused until now): `scheme` (`fpps`; `pplns` is
+   step 8), `pool_fee_bps` (0), `payout_address` (where the pool pays the
+   hub; default the hub's payout script), `settle_days` (1, at most 7) and
+   `allow_miner_accounts` (only `false`; arrangement 2 is step 7); backup
+   pools stay refused. The hub publishes its terms as a hash chain of Nostr
+   events of the new kind 1383, signed by the hub: the content is the
+   canonical JSON of `{seq, prev, effective_from, pools: [{name, mining_url,
+   jds_url, authority_pubkey, user_identity, scheme, pool_fee_bps}],
+   arrangements: [1], hub_fee_bps, donation_bps, settle_days, fpps_method:
+   "hb-fpps-1", payout_address}` (`prev` the event id of version `seq - 1`,
+   null for version 1), with tags `seq`, `effective_from`, `method`, `chain`
+   and `prev`. At start (`Engine::sync_terms`, also callable after a config
+   change) the hub publishes a version when `[upstream]` or its fee and
+   donation differ from the newest one. Version 1 takes effect when it is
+   published; every later version no sooner than 24 h after it, and until
+   then the version before applies. (TDR 06 section 5.6 asked 24 h of every
+   version; the first has no earlier terms a miner relied on, as a first
+   payout binding takes effect at once, spec section 10.) An upstream receipt
+   is valued under the version whose `effective_from` is the latest at or
+   before its signed `unix_ms`: terms by time, no receipt field (TDR 06
+   section 8 item 5, decided). `GET /upstream/terms` serves the chain, each
+   version with its event and status (`in_force`, `pending`, `superseded`).
+   **Rate (U2, method `hb-fpps-1`, `hubledger::fpps`).** For UTC day `t`
+   (`[t * 86400, (t + 1) * 86400)`): its blocks are the main-chain blocks
+   whose header time is in the day, looked for from the first height whose
+   median time past is at least `start - 7200` to the first whose median
+   time past is at least `end` (the lab FPPS simulator's range; one rule for
+   the hub, the auditor and pyledger, so they agree on the set even for
+   blocks dated far from their neighbours, such as the first blocks after a
+   day without any). `R_t = floor(sum(subsidy + totalfee) / n)` from
+   `getblockstats`, `T_t` the hardest block's target (the harder one on a
+   retarget day). A day is final once that upper height exists: no later
+   block can be dated in it. A day without blocks takes the previous day's
+   `R` and `T` (source `previous`); the first day, the UTC day terms
+   version 1 took effect, has no previous day and takes the newest block
+   whose header time is before its end (source `tip`, the simulator's word),
+   so every later day has a previous one and the rule does not depend on
+   where an auditor starts. `V = floor(W * T_t * R_t * (10^4 -
+   pool_fee_bps) / (2^16 * T_1 * 10^4))` in 512-bit integers, `W` the sum of
+   `share_weight(local_target)` over the miner's upstream receipts in the
+   day under one terms version; `due = miner_due(V, 1, 1, b_m, 0,
+   hub_fee_bps)` (amendment 5's split: donation `V - gross`, fee, net), `b_m`
+   the rate the miner's leaf commits in the upstream snapshot current at the
+   day's close (the newest taken before its end; retention keeps it), else
+   the terms' `donation_bps`. TDR 06 section 8 item 4 (the chain-mean fee
+   term, the harder target on retarget days) is built as proposed.
+   **Settlement.** `settle_days` after a day closes and once it is final,
+   the hub settles it, in order from the first day: in one transaction the
+   day's rate (`upstream_rates`), each miner's obligation per terms version
+   (`upstream_days`: `W`, receipts, the snapshot and rate used, `V`, gross,
+   donation, fee, net) and the ledger entries, `path = upstream`,
+   `period_day = t`: `credit` `V`, `donation` and `hub_fee` negative, the
+   project account's donation; the miner's payout script comes from its
+   leaf (else its binding). Mode A pays the miner's one balance (TDR 06
+   section 5.1). The chain reads run outside the engine lock: an accounting
+   loop (`hub_api::engine::fpps::run`, spawned on a hub with terms) plans a
+   round under the lock (the scan position, the next day due, the previous
+   day's rate), reads the chain without it (the day's headers and
+   `getblockstats`, kept across retries with the rates computed; up to 20
+   blocks of the payment scan) and applies the result under it, dropping
+   it if the scan or the next day moved meanwhile; `tick` reads nothing for
+   it. Under the lock stay the day's work summed in SQL (on a partial index
+   of upstream receipts by time) and the settlement transaction: 0.95 s and
+   0.14 s for a day of 1,000,000 receipts from 1,000 miners among 4,000,000
+   (`store::tests::upstream_day_timing`, by hand), growing with the day's
+   receipts. Receipts before version 1 are not valued, and alerted.
+   `GET /upstream/days/:miner?from=&to=` serves, per settled day, the rate,
+   the obligations and the entries written.
+   **Stale upstream shares.** A share on an upstream job whose tip the path
+   has left is refused as stale (Stratum error 21, counted stale), with no
+   receipt and no credit: the tip of the newest upstream job issued, and
+   for a custom job also of the newest job set declared to the pool (the
+   test `queue_pool_share` makes, whose `stale-tip` drop now only counts
+   races). A block the hub's node took is not stale; a switch between paths
+   on one tip stays valid. So the obligation covers only work a pool could
+   pay; FPPS pools do not pay stale shares either (the lab found 631 of
+   1,209 pool shares dropped `stale-tip` yet credited, on a chain with a
+   block every 0.8 s). The CPU miner counts error 21 as stale, not rejected.
+   **Pool payments and statements.** The hub reads each new block for
+   outputs paying its upstream payout script outside coinbases and records
+   them (`upstream_payments`, by the UTC day of the block's header time; a
+   block the chain no longer has rewinds the scan 10 blocks). It does not
+   read the pool's files: the chain is enough. `GET /upstream/statements`
+   gains, per day from the first terms day: `settled`, the `rate`, the
+   `obligation` (miners, value, gross, donation, hub fee, net),
+   `pool_value_sats` (the FPPS value of the work the pool accepted that
+   day, at the same rate and the pool fee in force at its close),
+   `payments` and `payments_sats`, and `cumulative` running totals since the
+   first day (`obligation_sats`, `pool_value_sats`, `payments_sats`,
+   `carried_sats` = obligations less payments): reconciled cumulatively,
+   since a pool may carry small amounts. Importing a pool's own statement
+   is not built. `/hub`'s `upstream` gains `scheme`, `arrangements`,
+   `fpps_method`, `terms_seq`, `terms_pending`, `pool_fee_bps`,
+   `settle_days`, `payout_address` and `settled_through`; metrics
+   `hb_upstream_terms_seq`, `hb_upstream_stale_shares_total`,
+   `hb_upstream_days_settled_total`, `hb_upstream_obligation_sats_total`
+   and `hb_upstream_payments_sats_total`. Upstream receipts are pruned
+   `receipts_days_after_maturity` days after their day was settled. A hub
+   without `[upstream]` (solo upstream jobs, amendment 16) publishes no terms
+   and owes nothing by U2. Database schema version 6: `upstream_terms`,
+   `upstream_rates`, `upstream_days`, `upstream_payments`,
+   `ledger_entries.period_day` and the partial index
+   `receipts_upstream_time`; a version 1 to 5 database gains them on open. **Audit.** Rule 8 (upstream audit): the served chain verifies,
+   numbers from 1, each version names its predecessor, `effective_from`
+   rises, version 1 is in force no sooner than published and each later
+   version no sooner than 24 h after; it extends the chain the auditor kept
+   (`[rules] terms_file`); no upstream receipt predates version 1; and every
+   credit `/upstream/days` reports is under a version published in time and
+   in force for the receipts it values. Rule 9 (upstream audit): for every
+   settled day, the due recomputed from the miner's receipts and the chain
+   alone (`getblockheader` and `getblockstats` from the miner's node, or the
+   devnet's `/chain/header/:height`) per terms version is no more than the
+   hub's figure, and the day's ledger entries credit what the hub's figures
+   say. Rule 5 now also counts the upstream dues of each day once the
+   chain's median time past is `1 + settle_days` days past the day's start
+   plus the distribution interval, and `grace_blocks` more blocks are on
+   top: the federation audit counts both paths' dues against the miner's
+   chain receipts (the whole balance), the upstream audit the upstream dues
+   alone; and on the upstream path too the leaves must commit the miner's
+   script and rate (amendment 15). Cheats: `fpps_short` (credits 90% of each
+   obligation) is caught by rule 9 as soon as the day is settled, and by
+   rule 5 as well once its dues are past due; `late_terms` (applies a terms
+   change an hour after publishing it) is caught by rule 8 alone
+   (`tests/fpps.rs`). `fixtures/v1/upstream-fpps.json` pins the method
+   (median time past, the day's block set, rates from a first day without
+   blocks, a day after a gap, a retarget day, a day without blocks and a day
+   not final; `V` with intermediates past 256 bits; the obligations of three
+   miners' receipts across days and terms versions) and the terms chain
+   (events, ids, signatures, the 24 h rule) for Rust, pyledger and
+   `tests/fixtures.rs`. The engine and the devnet chain take a clock
+   (`Engine::with_clock`, `SimChain::with_clock`) so tests cross UTC days
+   without waiting. Not yet: importing pool statements, backup pools, PPLNS
+   pass-through, arrangement 2, and revisiting a settled day after a reorg
+   deeper than its finality.
+20. **`split=auto` from the share chain; audit rule 10; rule 7 two-sided**
+   (TDR 06 build-plan step 6; ADR-006 sections 5.2 and 7, U3). **The
+   fraction (method `hb-auto-1`, `hubledger::split_auto`).** For UTC day
+   `t`, `f_t` comes from the share chain's main-chain shares of day `t - 1`,
+   each dated by its own `time`, which P2Poolv2's consensus checks (above
+   the median of its 11 ancestors; nobody checks the Bitcoin header's time).
+   Day `d`'s shares are those dated in `[d * 86400, (d + 1) * 86400)` among
+   the heights from the first whose share chain median time past (the
+   median, sorted index `len / 2`, of the share times at heights `h - 10 ..=
+   h`; it never falls) is at least `start - 7200` to the first (`hi`) whose
+   median time past is at least `end`, as Bitcoin's bounds `hb-fpps-1`'s
+   blocks (amendment 19); every share above `hi` has a time above `end`, so
+   the top of the range is exact. A day is final once the share chain's tip
+   is at least `hi + 10`. Of those shares, one whose Bitcoin target `T` is
+   more than 4 times above or below `M`, the median Bitcoin target of the
+   day's dated shares (256-bit targets, sorted, index `len / 2`), is left
+   out (kept when `T <= 4M` and `4T >= M`): nothing checks a share's Bitcoin
+   bits, and one cheap share with a regtest's bits would otherwise drive `f`
+   to 1 for a day for every hub; Bitcoin's retarget moves the target by at
+   most 4 times, so an honest day loses nothing, and a regtest devnet, whose
+   shares all carry the same bits, keeps them all, while a chain that
+   retargets several times in one day (the lab signet) can lose its
+   extremes, the same for the hub and the auditor. Over the kept shares:
+   `r_i = floor(T_btc,i * 2^64 / max(T_share,i, 1))`, `m = floor(sum(r_i) /
+   n)`, `f_bps = clamp(floor(2,592,000 * m * 10^4 / (share_interval_s *
+   target_blocks_per_month * 2^64)), floor_bps, 10^4)` in 512-bit integers,
+   one floor at the end; a day without shares takes `floor_bps`; auto's
+   upstream fraction is `10^4 - f_bps`. A HashBridge node's `/share_headers`
+   serves everything this needs (each confirmed share's `time`, `bits` and
+   `bitcoin_header` with its `bits`); the node is unchanged, and
+   `harness::pool_sim` now serves each share's `time` (its header time raised
+   above its ancestors' median, as the consensus requires). **Parameters and
+   terms.** New `[split]` keys `auto_target_blocks_per_month` (10),
+   `auto_floor_bps` (1000) and `auto_share_interval_secs` (10) replace
+   `auto_upstream_bps` (a config that still sets it is refused with a
+   pointer to them). They are terms: the kind-1383 content gains `split:
+   {default, share_interval_s, target_blocks_per_month, floor_bps}`, last,
+   omitted from versions before this one (whose events and ids are
+   unchanged), so a hub that published those publishes a new version, in
+   force 24 h later. Rule 8's chain check also fails split terms that cannot
+   be used (a default that is neither `auto` nor a percent 0 to 100, a zero
+   interval or target, a floor above 10,000). Day `t` uses the split terms in
+   force at its start, or version 1's on the day version 1 takes effect; a
+   version without them gives none. **Which hubs.** A split port offers
+   `split=auto` only with `[upstream]` (the terms) and `[sidecar] api_url`
+   (the node's read API): without them `[split] default = "auto"` on a split
+   port is refused at start and `split=auto` at authorize; a federation port
+   still takes `split=auto` as the federation. **The hub.** A loop
+   (`hub_api::engine::split_auto::run`, spawned on a hub that offers auto)
+   plans under the engine lock, reads the node's `/share_headers` outside it
+   (a binary search on the median time past, then the day's range in pages
+   of 100) and applies under it, dropping a result whose day ended
+   meanwhile: once day `t - 1` is final it stores day `t`'s value (`split_auto`)
+   and routes auto workers at `10^4 - f_bps`; until then (minutes after
+   midnight at 10-second shares, or the whole day if the share chain stalls)
+   at `10^4 - floor_bps`, and the routing, which balances the day's work,
+   brings the day to its target once the value comes. A session reads the
+   day's value at each routing decision. Work credited while an upstream
+   outage is open no longer counts in the routing's day work (rule 10 leaves
+   the outages out). `GET /split/auto?from=&to=` (signed; 404 on a hub
+   without auto) gives each stored day: `day`, `from_day`, `terms_seq`,
+   `params`, the range searched (`lo`, `hi`), `shares` (kept) and
+   `left_out`, the `first` and `last` dated in the day (height, share time),
+   `mean_q64` (decimal), `expected_milli`
+   (`E` in thousandths of a block per 30 days, saturated), `f_bps`,
+   `upstream_bps` and `computed_ms`, and today's status. `/hub`'s `split`
+   is now `{default, auto: {available, method, share_interval_s,
+   target_blocks_per_month, floor_bps, terms_seq, today: {day, status
+   (computed, pending or no_terms), f_bps, upstream_bps}}}` (was `{default,
+   auto_upstream_bps, auto_from}`); the dashboard shows today's value;
+   metrics `hb_split_auto_upstream_bps` and `hb_split_auto_pending`.
+   Database schema version 7: `split_auto` (day, from_day, terms_seq, the
+   three parameters, lo_height, hi_height, shares, left_out, first_height,
+   first_time, last_height, last_time, mean_q64, expected_milli, f_bps,
+   computed_ms); a
+   version 1 to 6 database gains it, empty, on open. **Rule 10 (U3).** The
+   federation audit runs it when the miner declares its split (auditor
+   `[miner] split = <0..100>` or `"auto"`, or `--split`): it already reads
+   both paths' receipts. Per UTC day of the receipts' signed time, `p =
+   W_up / (W_up + W_fed)` with each receipt weighing
+   `share_weight(local_target)`, against `s`: the declared percent, or for
+   auto `10^4 - f_bps` recomputed from the node's share chain (the auditor's
+   `p2pool_api`) and the hub's terms. A day of at least 500 receipts fails
+   when `|p - s| > 2%`; the newest 30 days with a target fail when the work's
+   upstream share is more than 0.5% from the work-weighted target, once they
+   hold 15,000 receipts. Both paths count up to the earlier of the two
+   receipt reads, by the `signed_at_ms` of each read's last page: the hub
+   signs its responses at its engine's clock, the one receipts carry, and
+   reads `/receipts` and its time under one lock, so every receipt issued
+   before that time is in the read. Receipts inside the outages the hub lists
+   (`/upstream/outages`, the intervals `/upstream/statements` shows) are left
+   out and the outages reported; days older than the hub's receipt retention,
+   days whose day before is not final on the auditor's share chain, and days
+   without split terms are not judged (and noted). The report gains `split`
+   (each day's receipts, work per path, upstream share, target, `f` and
+   verdict; the outages; the 30-day check; notes). **Rule 7, two-sided.**
+   Besides fewer than `0.9 L - 5 sqrt(L)` hub-shares, the rule fails more than
+   `1.1 L' + 5 sqrt(L') + 2`, `L'` the hub-shares the credited federation
+   work implies from above: the weight credited between consecutive
+   committed snapshots read at the earlier one's `D`, summed (`L`, the lower
+   bound, reads the whole span at the last snapshot's `D`, which across decay
+   windows undercounts: three windows read a third), and 2 for hub-shares
+   found on a span's last jobs and credited after it. A hub that receipts
+   federation work as upstream fails it. **Cheat.** `skew_split` routes every
+   split strictly between 0 and 100%, `auto` included, 300 bps more to the
+   federation than its split: caught by rule 10 alone
+   (`tests/split_auto.rs`). **Fixtures and tests.**
+   `fixtures/v1/split-auto.json` (a share chain over eight UTC days: no
+   shares, a mid-range day at ADR-006's 1 EH/s on a 1 ZH/s network, a
+   Bitcoin retarget with a drifting share target, one share with a
+   regtest's Bitcoin bits left out, a day below the floor with a share dated
+   ahead into the next day but below its range, a gap, a day whose shares
+   all carry a regtest's bits (all kept, `f` clamped at 1), a day not final;
+   two parameter sets; the Bitcoin-target filter at exactly 4 times either
+   way (kept), just past it (left out) and with an even count; share ratios;
+   the rounding at and below each boundary for three parameter sets; terms
+   with split parameters by day, an unusable one and one without) for Rust,
+   pyledger and `tests/fixtures.rs`; the other fixtures are unchanged.
+   `lab/audit.sh` takes `SPLIT=` for the auditor's `--split`. **Known
+   limitations** (TDR 06 section 8 item 13). Pending routes at the floor:
+   until a day's value is computed (minutes after midnight, or all day if
+   the share chain does not finalise the day before), auto routes at the
+   floor rather than at yesterday's `f`, and a day spent wholly pending may
+   fail rule 10 against the value computed later. Parameters change the day
+   after: a change of the split terms applies from the first UTC day that
+   starts after its 24 h delay, and a hub whose terms predate this amendment
+   has no auto parameters until its new version is in force. A value is
+   stored once: a share chain reorganisation deeper than 10 shares after a
+   day was computed makes the hub's value and the auditor's recomputation
+   differ. Not yet: an hourly cadence (TDR 06 section 8 item 7: daily,
+   decided).
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

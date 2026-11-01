@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use hubledger::canon::Envelope;
 use hubledger::keys::{address_miner_id, parse_miner_id};
 use hubledger::nostr::Event;
+use hubledger::types::Path;
 use hubledger::util::now_ms;
 use hubledger::Key32;
 use serde::Deserialize;
@@ -62,9 +63,13 @@ pub struct ApiState {
 
 type ApiResult = Result<Response, ApiError>;
 
+/// Signed at the engine's clock, the one its receipts and snapshots carry.
 fn signed(engine: &SharedEngine, body: Value) -> ApiResult {
-    let key = engine.lock().unwrap().key().clone();
-    Ok(Json(Envelope::sign(&key, body, now_ms())).into_response())
+    let (key, at) = {
+        let e = engine.lock().unwrap();
+        (e.key().clone(), e.now())
+    };
+    Ok(Json(Envelope::sign(&key, body, at)).into_response())
 }
 
 /// A miner in a path: `npub1...` or 64 hex characters (its ledger id, which
@@ -82,9 +87,12 @@ fn miner_arg(engine: &SharedEngine, s: &str) -> Result<Key32, ApiError> {
         })
 }
 
-fn check_path(p: &Option<String>) -> Result<(), ApiError> {
+/// The `?path=` of a request: `federation` (the default) or `upstream`, which
+/// a hub without an upstream path answers with 404.
+fn check_path(engine: &SharedEngine, p: &Option<String>) -> Result<Path, ApiError> {
     match p.as_deref() {
-        None | Some("federation") => Ok(()),
+        None | Some("federation") => Ok(Path::Federation),
+        Some("upstream") if engine.lock().unwrap().upstream_served() => Ok(Path::Upstream),
         Some("upstream") => Err(ApiError::NotFound("this hub has no upstream path".into())),
         Some(o) => Err(ApiError::BadRequest(format!("unknown path {o}"))),
     }
@@ -93,6 +101,32 @@ fn check_path(p: &Option<String>) -> Result<(), ApiError> {
 #[derive(Deserialize)]
 struct PathQ {
     path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotsQ {
+    path: Option<String>,
+    after: Option<u32>,
+    limit: Option<usize>,
+}
+
+/// A window in milliseconds since the epoch: `from` (default 0) to `to`
+/// (default now, exclusive).
+#[derive(Deserialize)]
+struct WindowQ {
+    from: Option<u64>,
+    to: Option<u64>,
+}
+
+impl WindowQ {
+    /// `now` is the hub's clock: the window ends after it by default.
+    fn range(&self, now: u64) -> Result<(u64, u64), ApiError> {
+        let (from, to) = (self.from.unwrap_or(0), self.to.unwrap_or(now + 1));
+        if from >= to {
+            return Err(ApiError::BadRequest("from must be before to".into()));
+        }
+        Ok((from, to))
+    }
 }
 
 #[derive(Deserialize)]
@@ -118,8 +152,19 @@ async fn ledger(
     AxPath(seq): AxPath<u32>,
     Query(q): Query<PathQ>,
 ) -> ApiResult {
-    check_path(&q.path)?;
-    let body = s.engine.lock().unwrap().ledger_body(seq)?;
+    let path = check_path(&s.engine, &q.path)?;
+    let body = s.engine.lock().unwrap().ledger_body(path, seq)?;
+    signed(&s.engine, body)
+}
+
+/// The snapshots the hub keeps on a path, with their kind-38381 events.
+async fn snapshots(State(s): State<ApiState>, Query(q): Query<SnapshotsQ>) -> ApiResult {
+    let path = check_path(&s.engine, &q.path)?;
+    let body = s.engine.lock().unwrap().snapshots_body(
+        path,
+        q.after.unwrap_or(0),
+        q.limit.unwrap_or(1000),
+    );
     signed(&s.engine, body)
 }
 
@@ -128,9 +173,9 @@ async fn proof(
     AxPath((seq, npub)): AxPath<(u32, String)>,
     Query(q): Query<PathQ>,
 ) -> ApiResult {
-    check_path(&q.path)?;
+    let path = check_path(&s.engine, &q.path)?;
     let npub = miner_arg(&s.engine, &npub)?;
-    let body = s.engine.lock().unwrap().proof_body(seq, &npub)?;
+    let body = s.engine.lock().unwrap().proof_body(path, seq, &npub)?;
     signed(&s.engine, body)
 }
 
@@ -139,19 +184,21 @@ async fn receipts(
     AxPath(npub): AxPath<String>,
     Query(q): Query<ReceiptsQ>,
 ) -> ApiResult {
-    check_path(&q.path)?;
+    let path = check_path(&s.engine, &q.path)?;
     let npub = miner_arg(&s.engine, &npub)?;
-    let body = s.engine.lock().unwrap().receipts_body(
-        &npub,
-        q.since.unwrap_or(0),
-        q.limit.unwrap_or(1000),
-    );
-    signed(&s.engine, body)
+    // Read and timed under one lock: every receipt issued before the signed
+    // time is in the page or an earlier one (rule 10 cuts both paths there).
+    let (body, key, at) = {
+        let e = s.engine.lock().unwrap();
+        let body = e.receipts_body(path, &npub, q.since.unwrap_or(0), q.limit.unwrap_or(1000));
+        (body, e.key().clone(), e.now())
+    };
+    Ok(Json(Envelope::sign(&key, body, at)).into_response())
 }
 
 async fn rescales(State(s): State<ApiState>, Query(q): Query<PathQ>) -> ApiResult {
-    check_path(&q.path)?;
-    let body = s.engine.lock().unwrap().rescales_body();
+    let path = check_path(&s.engine, &q.path)?;
+    let body = s.engine.lock().unwrap().rescales_body(path);
     signed(&s.engine, body)
 }
 
@@ -176,6 +223,59 @@ async fn hubshares(State(s): State<ApiState>, Query(q): Query<HubSharesQ>) -> Ap
 /// Most hub-shares one `/hubshares` answer lists.
 const HUB_SHARES_PAGE: usize = 20_000;
 
+/// The upstream link's outages (TDR 06 §5.2).
+async fn upstream_outages(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
+    let body = {
+        let e = s.engine.lock().unwrap();
+        let (from, to) = q.range(e.now())?;
+        e.upstream_outages_body(from, to)?
+    };
+    signed(&s.engine, body)
+}
+
+/// The upstream path's daily statements (TDR 06 §5.11).
+async fn upstream_statements(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
+    let body = {
+        let e = s.engine.lock().unwrap();
+        let (from, to) = q.range(e.now())?;
+        e.upstream_statements_body(from, to)?
+    };
+    signed(&s.engine, body)
+}
+
+/// The hub's upstream terms chain (TDR 06 §5.6, U1).
+async fn upstream_terms(State(s): State<ApiState>) -> ApiResult {
+    let body = s.engine.lock().unwrap().upstream_terms_body()?;
+    signed(&s.engine, body)
+}
+
+/// What the hub owes a miner for its upstream work, by UTC day (TDR 06
+/// §5.7, U2).
+async fn upstream_days(
+    State(s): State<ApiState>,
+    AxPath(npub): AxPath<String>,
+    Query(q): Query<WindowQ>,
+) -> ApiResult {
+    let npub = miner_arg(&s.engine, &npub)?;
+    let body = {
+        let e = s.engine.lock().unwrap();
+        let (from, to) = q.range(e.now())?;
+        e.upstream_days_body(&npub, from, to)?
+    };
+    signed(&s.engine, body)
+}
+
+/// `split=auto`'s daily federation fraction with its inputs (TDR 06 §5.4,
+/// §5.11).
+async fn split_auto(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
+    let body = {
+        let e = s.engine.lock().unwrap();
+        let (from, to) = q.range(e.now())?;
+        e.split_auto_body(from, to)?
+    };
+    signed(&s.engine, body)
+}
+
 async fn hubshare(State(s): State<ApiState>, AxPath(share): AxPath<String>) -> ApiResult {
     let share = Key32::from_hex(&share).map_err(|_| {
         ApiError::BadRequest("share hash must be 64 hex chars (internal byte order)".into())
@@ -187,9 +287,11 @@ async fn hubshare(State(s): State<ApiState>, AxPath(share): AxPath<String>) -> A
 async fn miner(
     State(s): State<ApiState>,
     AxPath(npub_s): AxPath<String>,
+    Query(q): Query<PathQ>,
     headers: HeaderMap,
     req_uri: axum::http::Uri,
 ) -> ApiResult {
+    let path = check_path(&s.engine, &q.path)?;
     let npub = miner_arg(&s.engine, &npub_s)?;
     let (need_auth, public) = {
         let e = s.engine.lock().unwrap();
@@ -203,7 +305,7 @@ async fn miner(
         let pq = req_uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         nip98::verify(auth, &npub, "GET", pq, now_ms() / 1000).map_err(ApiError::Unauthorized)?;
     }
-    let body = s.engine.lock().unwrap().miner_body(&npub);
+    let body = s.engine.lock().unwrap().miner_body(path, &npub);
     signed(&s.engine, body)
 }
 
@@ -296,12 +398,18 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/hub", get(hub))
         .route("/miner/:npub", get(miner))
         .route("/ledger/:seq", get(ledger))
+        .route("/snapshots", get(snapshots))
         .route("/proof/:seq/:npub", get(proof))
         .route("/receipts/:npub", get(receipts))
         .route("/rescales", get(rescales))
         .route("/window/:block", get(window))
         .route("/hubshare/:share", get(hubshare))
         .route("/hubshares", get(hubshares))
+        .route("/upstream/outages", get(upstream_outages))
+        .route("/upstream/statements", get(upstream_statements))
+        .route("/upstream/terms", get(upstream_terms))
+        .route("/upstream/days/:npub", get(upstream_days))
+        .route("/split/auto", get(split_auto))
         .route("/binding", post(binding))
         .route("/ehash/blind", post(ehash))
         .route("/ehash/:npub", get(ehash))

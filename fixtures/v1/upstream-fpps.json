@@ -1,0 +1,6183 @@
+{
+  "chain": [
+    {
+      "bits": 386114316,
+      "height": 0,
+      "mediantime": 1762473900,
+      "subsidy": 312500000,
+      "time": 1762473900,
+      "totalfee": 1031000
+    },
+    {
+      "bits": 386114316,
+      "height": 1,
+      "mediantime": 1762474500,
+      "subsidy": 312500000,
+      "time": 1762474500,
+      "totalfee": 1038919
+    },
+    {
+      "bits": 386114316,
+      "height": 2,
+      "mediantime": 1762474500,
+      "subsidy": 312500000,
+      "time": 1762475100,
+      "totalfee": 1046838
+    },
+    {
+      "bits": 386114316,
+      "height": 3,
+      "mediantime": 1762475100,
+      "subsidy": 312500000,
+      "time": 1762475700,
+      "totalfee": 1004757
+    },
+    {
+      "bits": 386114316,
+      "height": 4,
+      "mediantime": 1762475100,
+      "subsidy": 312500000,
+      "time": 1762476300,
+      "totalfee": 1012676
+    },
+    {
+      "bits": 386114316,
+      "height": 5,
+      "mediantime": 1762475700,
+      "subsidy": 312500000,
+      "time": 1762476900,
+      "totalfee": 1020595
+    },
+    {
+      "bits": 386114316,
+      "height": 6,
+      "mediantime": 1762475700,
+      "subsidy": 312500000,
+      "time": 1762477500,
+      "totalfee": 1028514
+    },
+    {
+      "bits": 386114316,
+      "height": 7,
+      "mediantime": 1762476300,
+      "subsidy": 312500000,
+      "time": 1762478100,
+      "totalfee": 1036433
+    },
+    {
+      "bits": 386114316,
+      "height": 8,
+      "mediantime": 1762476300,
+      "subsidy": 312500000,
+      "time": 1762478700,
+      "totalfee": 1044352
+    },
+    {
+      "bits": 386114316,
+      "height": 9,
+      "mediantime": 1762476900,
+      "subsidy": 312500000,
+      "time": 1762479300,
+      "totalfee": 1002271
+    },
+    {
+      "bits": 386114316,
+      "height": 10,
+      "mediantime": 1762476900,
+      "subsidy": 312500000,
+      "time": 1762479900,
+      "totalfee": 1010190
+    },
+    {
+      "bits": 386114316,
+      "height": 11,
+      "mediantime": 1762477500,
+      "subsidy": 312500000,
+      "time": 1762480500,
+      "totalfee": 1018109
+    },
+    {
+      "bits": 386114316,
+      "height": 12,
+      "mediantime": 1762478100,
+      "subsidy": 312500000,
+      "time": 1762481100,
+      "totalfee": 1026028
+    },
+    {
+      "bits": 386114316,
+      "height": 13,
+      "mediantime": 1762478700,
+      "subsidy": 312500000,
+      "time": 1762481700,
+      "totalfee": 1033947
+    },
+    {
+      "bits": 386114316,
+      "height": 14,
+      "mediantime": 1762479300,
+      "subsidy": 312500000,
+      "time": 1762482300,
+      "totalfee": 1041866
+    },
+    {
+      "bits": 386114316,
+      "height": 15,
+      "mediantime": 1762479900,
+      "subsidy": 312500000,
+      "time": 1762482900,
+      "totalfee": 1049785
+    },
+    {
+      "bits": 386114316,
+      "height": 16,
+      "mediantime": 1762480500,
+      "subsidy": 312500000,
+      "time": 1762483500,
+      "totalfee": 1007704
+    },
+    {
+      "bits": 386114316,
+      "height": 17,
+      "mediantime": 1762481100,
+      "subsidy": 312500000,
+      "time": 1762484100,
+      "totalfee": 1015623
+    },
+    {
+      "bits": 386114316,
+      "height": 18,
+      "mediantime": 1762481700,
+      "subsidy": 312500000,
+      "time": 1762484700,
+      "totalfee": 1023542
+    },
+    {
+      "bits": 386114316,
+      "height": 19,
+      "mediantime": 1762482300,
+      "subsidy": 312500000,
+      "time": 1762485300,
+      "totalfee": 1031461
+    },
+    {
+      "bits": 386114316,
+      "height": 20,
+      "mediantime": 1762482900,
+      "subsidy": 312500000,
+      "time": 1762485900,
+      "totalfee": 1039380
+    },
+    {
+      "bits": 386114316,
+      "height": 21,
+      "mediantime": 1762483500,
+      "subsidy": 312500000,
+      "time": 1762486500,
+      "totalfee": 1047299
+    },
+    {
+      "bits": 386114316,
+      "height": 22,
+      "mediantime": 1762484100,
+      "subsidy": 312500000,
+      "time": 1762487100,
+      "totalfee": 1005218
+    },
+    {
+      "bits": 386114316,
+      "height": 23,
+      "mediantime": 1762484700,
+      "subsidy": 312500000,
+      "time": 1762487700,
+      "totalfee": 1013137
+    },
+    {
+      "bits": 386114316,
+      "height": 24,
+      "mediantime": 1762485300,
+      "subsidy": 312500000,
+      "time": 1762488300,
+      "totalfee": 1021056
+    },
+    {
+      "bits": 386114316,
+      "height": 25,
+      "mediantime": 1762485900,
+      "subsidy": 312500000,
+      "time": 1762488900,
+      "totalfee": 1028975
+    },
+    {
+      "bits": 386114316,
+      "height": 26,
+      "mediantime": 1762486500,
+      "subsidy": 312500000,
+      "time": 1762489500,
+      "totalfee": 1036894
+    },
+    {
+      "bits": 386114316,
+      "height": 27,
+      "mediantime": 1762487100,
+      "subsidy": 312500000,
+      "time": 1762490100,
+      "totalfee": 1044813
+    },
+    {
+      "bits": 386114316,
+      "height": 28,
+      "mediantime": 1762487700,
+      "subsidy": 312500000,
+      "time": 1762490700,
+      "totalfee": 1002732
+    },
+    {
+      "bits": 386114316,
+      "height": 29,
+      "mediantime": 1762488300,
+      "subsidy": 312500000,
+      "time": 1762491300,
+      "totalfee": 1010651
+    },
+    {
+      "bits": 386114316,
+      "height": 30,
+      "mediantime": 1762488900,
+      "subsidy": 312500000,
+      "time": 1762491900,
+      "totalfee": 1018570
+    },
+    {
+      "bits": 386114316,
+      "height": 31,
+      "mediantime": 1762489500,
+      "subsidy": 312500000,
+      "time": 1762492500,
+      "totalfee": 1026489
+    },
+    {
+      "bits": 386114316,
+      "height": 32,
+      "mediantime": 1762490100,
+      "subsidy": 312500000,
+      "time": 1762493100,
+      "totalfee": 1034408
+    },
+    {
+      "bits": 386114316,
+      "height": 33,
+      "mediantime": 1762490700,
+      "subsidy": 312500000,
+      "time": 1762493700,
+      "totalfee": 1042327
+    },
+    {
+      "bits": 386114316,
+      "height": 34,
+      "mediantime": 1762491300,
+      "subsidy": 312500000,
+      "time": 1762494300,
+      "totalfee": 1000246
+    },
+    {
+      "bits": 386114316,
+      "height": 35,
+      "mediantime": 1762491900,
+      "subsidy": 312500000,
+      "time": 1762494900,
+      "totalfee": 1008165
+    },
+    {
+      "bits": 386114316,
+      "height": 36,
+      "mediantime": 1762492500,
+      "subsidy": 312500000,
+      "time": 1762495500,
+      "totalfee": 1016084
+    },
+    {
+      "bits": 386114316,
+      "height": 37,
+      "mediantime": 1762493100,
+      "subsidy": 312500000,
+      "time": 1762496100,
+      "totalfee": 1024003
+    },
+    {
+      "bits": 386114316,
+      "height": 38,
+      "mediantime": 1762493700,
+      "subsidy": 312500000,
+      "time": 1762496700,
+      "totalfee": 1031922
+    },
+    {
+      "bits": 386114316,
+      "height": 39,
+      "mediantime": 1762494300,
+      "subsidy": 312500000,
+      "time": 1762497300,
+      "totalfee": 1039841
+    },
+    {
+      "bits": 386114316,
+      "height": 40,
+      "mediantime": 1762494900,
+      "subsidy": 312500000,
+      "time": 1762497900,
+      "totalfee": 1047760
+    },
+    {
+      "bits": 386114316,
+      "height": 41,
+      "mediantime": 1762495500,
+      "subsidy": 312500000,
+      "time": 1762498500,
+      "totalfee": 1005679
+    },
+    {
+      "bits": 386114316,
+      "height": 42,
+      "mediantime": 1762496100,
+      "subsidy": 312500000,
+      "time": 1762499100,
+      "totalfee": 1013598
+    },
+    {
+      "bits": 386114316,
+      "height": 43,
+      "mediantime": 1762496700,
+      "subsidy": 312500000,
+      "time": 1762499700,
+      "totalfee": 1021517
+    },
+    {
+      "bits": 386114316,
+      "height": 44,
+      "mediantime": 1762497300,
+      "subsidy": 312500000,
+      "time": 1762500300,
+      "totalfee": 1029436
+    },
+    {
+      "bits": 386114316,
+      "height": 45,
+      "mediantime": 1762497900,
+      "subsidy": 312500000,
+      "time": 1762500900,
+      "totalfee": 1037355
+    },
+    {
+      "bits": 386114316,
+      "height": 46,
+      "mediantime": 1762498500,
+      "subsidy": 312500000,
+      "time": 1762501500,
+      "totalfee": 1045274
+    },
+    {
+      "bits": 386114316,
+      "height": 47,
+      "mediantime": 1762499100,
+      "subsidy": 312500000,
+      "time": 1762502100,
+      "totalfee": 1003193
+    },
+    {
+      "bits": 386114316,
+      "height": 48,
+      "mediantime": 1762499700,
+      "subsidy": 312500000,
+      "time": 1762502700,
+      "totalfee": 1011112
+    },
+    {
+      "bits": 386114316,
+      "height": 49,
+      "mediantime": 1762500300,
+      "subsidy": 312500000,
+      "time": 1762503300,
+      "totalfee": 1019031
+    },
+    {
+      "bits": 386114316,
+      "height": 50,
+      "mediantime": 1762500900,
+      "subsidy": 312500000,
+      "time": 1762503900,
+      "totalfee": 1026950
+    },
+    {
+      "bits": 386114316,
+      "height": 51,
+      "mediantime": 1762501500,
+      "subsidy": 312500000,
+      "time": 1762504500,
+      "totalfee": 1034869
+    },
+    {
+      "bits": 386114316,
+      "height": 52,
+      "mediantime": 1762502100,
+      "subsidy": 312500000,
+      "time": 1762505100,
+      "totalfee": 1042788
+    },
+    {
+      "bits": 386114316,
+      "height": 53,
+      "mediantime": 1762502700,
+      "subsidy": 312500000,
+      "time": 1762505700,
+      "totalfee": 1000707
+    },
+    {
+      "bits": 386114316,
+      "height": 54,
+      "mediantime": 1762503300,
+      "subsidy": 312500000,
+      "time": 1762506300,
+      "totalfee": 1008626
+    },
+    {
+      "bits": 386114316,
+      "height": 55,
+      "mediantime": 1762503900,
+      "subsidy": 312500000,
+      "time": 1762506900,
+      "totalfee": 1016545
+    },
+    {
+      "bits": 386114316,
+      "height": 56,
+      "mediantime": 1762504500,
+      "subsidy": 312500000,
+      "time": 1762507500,
+      "totalfee": 1024464
+    },
+    {
+      "bits": 386114316,
+      "height": 57,
+      "mediantime": 1762505100,
+      "subsidy": 312500000,
+      "time": 1762508100,
+      "totalfee": 1032383
+    },
+    {
+      "bits": 386114316,
+      "height": 58,
+      "mediantime": 1762505700,
+      "subsidy": 312500000,
+      "time": 1762508700,
+      "totalfee": 1040302
+    },
+    {
+      "bits": 386114316,
+      "height": 59,
+      "mediantime": 1762506300,
+      "subsidy": 312500000,
+      "time": 1762509300,
+      "totalfee": 1048221
+    },
+    {
+      "bits": 386114316,
+      "height": 60,
+      "mediantime": 1762506900,
+      "subsidy": 312500000,
+      "time": 1762509900,
+      "totalfee": 1006140
+    },
+    {
+      "bits": 386114316,
+      "height": 61,
+      "mediantime": 1762507500,
+      "subsidy": 312500000,
+      "time": 1762510500,
+      "totalfee": 1014059
+    },
+    {
+      "bits": 386114316,
+      "height": 62,
+      "mediantime": 1762508100,
+      "subsidy": 312500000,
+      "time": 1762511100,
+      "totalfee": 1021978
+    },
+    {
+      "bits": 386114316,
+      "height": 63,
+      "mediantime": 1762508700,
+      "subsidy": 312500000,
+      "time": 1762511700,
+      "totalfee": 1029897
+    },
+    {
+      "bits": 386114316,
+      "height": 64,
+      "mediantime": 1762509300,
+      "subsidy": 312500000,
+      "time": 1762512300,
+      "totalfee": 1037816
+    },
+    {
+      "bits": 386114316,
+      "height": 65,
+      "mediantime": 1762509900,
+      "subsidy": 312500000,
+      "time": 1762512900,
+      "totalfee": 1045735
+    },
+    {
+      "bits": 386114316,
+      "height": 66,
+      "mediantime": 1762510500,
+      "subsidy": 312500000,
+      "time": 1762513500,
+      "totalfee": 1003654
+    },
+    {
+      "bits": 386114316,
+      "height": 67,
+      "mediantime": 1762511100,
+      "subsidy": 312500000,
+      "time": 1762514100,
+      "totalfee": 1011573
+    },
+    {
+      "bits": 386114316,
+      "height": 68,
+      "mediantime": 1762511700,
+      "subsidy": 312500000,
+      "time": 1762514700,
+      "totalfee": 1019492
+    },
+    {
+      "bits": 386114316,
+      "height": 69,
+      "mediantime": 1762512300,
+      "subsidy": 312500000,
+      "time": 1762515300,
+      "totalfee": 1027411
+    },
+    {
+      "bits": 386114316,
+      "height": 70,
+      "mediantime": 1762512900,
+      "subsidy": 312500000,
+      "time": 1762515900,
+      "totalfee": 1035330
+    },
+    {
+      "bits": 386114316,
+      "height": 71,
+      "mediantime": 1762513500,
+      "subsidy": 312500000,
+      "time": 1762516500,
+      "totalfee": 1043249
+    },
+    {
+      "bits": 386114316,
+      "height": 72,
+      "mediantime": 1762514100,
+      "subsidy": 312500000,
+      "time": 1762517100,
+      "totalfee": 1001168
+    },
+    {
+      "bits": 386114316,
+      "height": 73,
+      "mediantime": 1762514700,
+      "subsidy": 312500000,
+      "time": 1762517700,
+      "totalfee": 1009087
+    },
+    {
+      "bits": 386114316,
+      "height": 74,
+      "mediantime": 1762515300,
+      "subsidy": 312500000,
+      "time": 1762518300,
+      "totalfee": 1017006
+    },
+    {
+      "bits": 386114316,
+      "height": 75,
+      "mediantime": 1762515900,
+      "subsidy": 312500000,
+      "time": 1762518900,
+      "totalfee": 1024925
+    },
+    {
+      "bits": 386114316,
+      "height": 76,
+      "mediantime": 1762516500,
+      "subsidy": 312500000,
+      "time": 1762519500,
+      "totalfee": 1032844
+    },
+    {
+      "bits": 386114316,
+      "height": 77,
+      "mediantime": 1762517100,
+      "subsidy": 312500000,
+      "time": 1762520100,
+      "totalfee": 1040763
+    },
+    {
+      "bits": 386114316,
+      "height": 78,
+      "mediantime": 1762517700,
+      "subsidy": 312500000,
+      "time": 1762520700,
+      "totalfee": 1048682
+    },
+    {
+      "bits": 386114316,
+      "height": 79,
+      "mediantime": 1762518300,
+      "subsidy": 312500000,
+      "time": 1762521300,
+      "totalfee": 1006601
+    },
+    {
+      "bits": 386114316,
+      "height": 80,
+      "mediantime": 1762518900,
+      "subsidy": 312500000,
+      "time": 1762521900,
+      "totalfee": 1014520
+    },
+    {
+      "bits": 386114316,
+      "height": 81,
+      "mediantime": 1762519500,
+      "subsidy": 312500000,
+      "time": 1762522500,
+      "totalfee": 1022439
+    },
+    {
+      "bits": 386114316,
+      "height": 82,
+      "mediantime": 1762520100,
+      "subsidy": 312500000,
+      "time": 1762523100,
+      "totalfee": 1030358
+    },
+    {
+      "bits": 386114316,
+      "height": 83,
+      "mediantime": 1762520700,
+      "subsidy": 312500000,
+      "time": 1762523700,
+      "totalfee": 1038277
+    },
+    {
+      "bits": 386114316,
+      "height": 84,
+      "mediantime": 1762521300,
+      "subsidy": 312500000,
+      "time": 1762524300,
+      "totalfee": 1046196
+    },
+    {
+      "bits": 386114316,
+      "height": 85,
+      "mediantime": 1762521900,
+      "subsidy": 312500000,
+      "time": 1762524900,
+      "totalfee": 1004115
+    },
+    {
+      "bits": 386114316,
+      "height": 86,
+      "mediantime": 1762522500,
+      "subsidy": 312500000,
+      "time": 1762525500,
+      "totalfee": 1012034
+    },
+    {
+      "bits": 386114316,
+      "height": 87,
+      "mediantime": 1762523100,
+      "subsidy": 312500000,
+      "time": 1762526100,
+      "totalfee": 1019953
+    },
+    {
+      "bits": 386114316,
+      "height": 88,
+      "mediantime": 1762523700,
+      "subsidy": 312500000,
+      "time": 1762526700,
+      "totalfee": 1027872
+    },
+    {
+      "bits": 386114316,
+      "height": 89,
+      "mediantime": 1762524300,
+      "subsidy": 312500000,
+      "time": 1762527300,
+      "totalfee": 1035791
+    },
+    {
+      "bits": 386114316,
+      "height": 90,
+      "mediantime": 1762524900,
+      "subsidy": 312500000,
+      "time": 1762527900,
+      "totalfee": 1043710
+    },
+    {
+      "bits": 386114316,
+      "height": 91,
+      "mediantime": 1762525500,
+      "subsidy": 312500000,
+      "time": 1762528500,
+      "totalfee": 1001629
+    },
+    {
+      "bits": 386114316,
+      "height": 92,
+      "mediantime": 1762526100,
+      "subsidy": 312500000,
+      "time": 1762529100,
+      "totalfee": 1009548
+    },
+    {
+      "bits": 386114316,
+      "height": 93,
+      "mediantime": 1762526700,
+      "subsidy": 312500000,
+      "time": 1762529700,
+      "totalfee": 1017467
+    },
+    {
+      "bits": 386114316,
+      "height": 94,
+      "mediantime": 1762527300,
+      "subsidy": 312500000,
+      "time": 1762530300,
+      "totalfee": 1025386
+    },
+    {
+      "bits": 386114316,
+      "height": 95,
+      "mediantime": 1762527900,
+      "subsidy": 312500000,
+      "time": 1762530900,
+      "totalfee": 1033305
+    },
+    {
+      "bits": 386114316,
+      "height": 96,
+      "mediantime": 1762528500,
+      "subsidy": 312500000,
+      "time": 1762531500,
+      "totalfee": 1041224
+    },
+    {
+      "bits": 386114316,
+      "height": 97,
+      "mediantime": 1762529100,
+      "subsidy": 312500000,
+      "time": 1762532100,
+      "totalfee": 1049143
+    },
+    {
+      "bits": 386114316,
+      "height": 98,
+      "mediantime": 1762529700,
+      "subsidy": 312500000,
+      "time": 1762532700,
+      "totalfee": 1007062
+    },
+    {
+      "bits": 386114316,
+      "height": 99,
+      "mediantime": 1762530300,
+      "subsidy": 312500000,
+      "time": 1762533300,
+      "totalfee": 1014981
+    },
+    {
+      "bits": 386114316,
+      "height": 100,
+      "mediantime": 1762530900,
+      "subsidy": 312500000,
+      "time": 1762533900,
+      "totalfee": 1022900
+    },
+    {
+      "bits": 386114316,
+      "height": 101,
+      "mediantime": 1762531500,
+      "subsidy": 312500000,
+      "time": 1762534500,
+      "totalfee": 1030819
+    },
+    {
+      "bits": 386114316,
+      "height": 102,
+      "mediantime": 1762532100,
+      "subsidy": 312500000,
+      "time": 1762535100,
+      "totalfee": 1038738
+    },
+    {
+      "bits": 386114316,
+      "height": 103,
+      "mediantime": 1762532700,
+      "subsidy": 312500000,
+      "time": 1762535700,
+      "totalfee": 1046657
+    },
+    {
+      "bits": 386114316,
+      "height": 104,
+      "mediantime": 1762533300,
+      "subsidy": 312500000,
+      "time": 1762536300,
+      "totalfee": 1004576
+    },
+    {
+      "bits": 386114316,
+      "height": 105,
+      "mediantime": 1762533900,
+      "subsidy": 312500000,
+      "time": 1762536900,
+      "totalfee": 1012495
+    },
+    {
+      "bits": 386114316,
+      "height": 106,
+      "mediantime": 1762534500,
+      "subsidy": 312500000,
+      "time": 1762537500,
+      "totalfee": 1020414
+    },
+    {
+      "bits": 386114316,
+      "height": 107,
+      "mediantime": 1762535100,
+      "subsidy": 312500000,
+      "time": 1762538100,
+      "totalfee": 1028333
+    },
+    {
+      "bits": 386114316,
+      "height": 108,
+      "mediantime": 1762535700,
+      "subsidy": 312500000,
+      "time": 1762538700,
+      "totalfee": 1036252
+    },
+    {
+      "bits": 386114316,
+      "height": 109,
+      "mediantime": 1762536300,
+      "subsidy": 312500000,
+      "time": 1762539300,
+      "totalfee": 1044171
+    },
+    {
+      "bits": 386114316,
+      "height": 110,
+      "mediantime": 1762536900,
+      "subsidy": 312500000,
+      "time": 1762539900,
+      "totalfee": 1002090
+    },
+    {
+      "bits": 386114316,
+      "height": 111,
+      "mediantime": 1762537500,
+      "subsidy": 312500000,
+      "time": 1762540500,
+      "totalfee": 1010009
+    },
+    {
+      "bits": 386114316,
+      "height": 112,
+      "mediantime": 1762538100,
+      "subsidy": 312500000,
+      "time": 1762541100,
+      "totalfee": 1017928
+    },
+    {
+      "bits": 386114316,
+      "height": 113,
+      "mediantime": 1762538700,
+      "subsidy": 312500000,
+      "time": 1762541700,
+      "totalfee": 1025847
+    },
+    {
+      "bits": 386114316,
+      "height": 114,
+      "mediantime": 1762539300,
+      "subsidy": 312500000,
+      "time": 1762542300,
+      "totalfee": 1033766
+    },
+    {
+      "bits": 386114316,
+      "height": 115,
+      "mediantime": 1762539900,
+      "subsidy": 312500000,
+      "time": 1762542900,
+      "totalfee": 1041685
+    },
+    {
+      "bits": 386114316,
+      "height": 116,
+      "mediantime": 1762540500,
+      "subsidy": 312500000,
+      "time": 1762543500,
+      "totalfee": 1049604
+    },
+    {
+      "bits": 386114316,
+      "height": 117,
+      "mediantime": 1762541100,
+      "subsidy": 312500000,
+      "time": 1762544100,
+      "totalfee": 1007523
+    },
+    {
+      "bits": 386114316,
+      "height": 118,
+      "mediantime": 1762541700,
+      "subsidy": 312500000,
+      "time": 1762544700,
+      "totalfee": 1015442
+    },
+    {
+      "bits": 386114316,
+      "height": 119,
+      "mediantime": 1762542300,
+      "subsidy": 312500000,
+      "time": 1762545300,
+      "totalfee": 1023361
+    },
+    {
+      "bits": 386114316,
+      "height": 120,
+      "mediantime": 1762542900,
+      "subsidy": 312500000,
+      "time": 1762545900,
+      "totalfee": 1031280
+    },
+    {
+      "bits": 386114316,
+      "height": 121,
+      "mediantime": 1762543500,
+      "subsidy": 312500000,
+      "time": 1762546500,
+      "totalfee": 1039199
+    },
+    {
+      "bits": 386114316,
+      "height": 122,
+      "mediantime": 1762544100,
+      "subsidy": 312500000,
+      "time": 1762547100,
+      "totalfee": 1047118
+    },
+    {
+      "bits": 386114316,
+      "height": 123,
+      "mediantime": 1762544700,
+      "subsidy": 312500000,
+      "time": 1762547700,
+      "totalfee": 1005037
+    },
+    {
+      "bits": 386114316,
+      "height": 124,
+      "mediantime": 1762545300,
+      "subsidy": 312500000,
+      "time": 1762548300,
+      "totalfee": 1012956
+    },
+    {
+      "bits": 386114316,
+      "height": 125,
+      "mediantime": 1762545900,
+      "subsidy": 312500000,
+      "time": 1762548900,
+      "totalfee": 1020875
+    },
+    {
+      "bits": 386114316,
+      "height": 126,
+      "mediantime": 1762546500,
+      "subsidy": 312500000,
+      "time": 1762549500,
+      "totalfee": 1028794
+    },
+    {
+      "bits": 386114316,
+      "height": 127,
+      "mediantime": 1762547100,
+      "subsidy": 312500000,
+      "time": 1762550100,
+      "totalfee": 1036713
+    },
+    {
+      "bits": 386114316,
+      "height": 128,
+      "mediantime": 1762547700,
+      "subsidy": 312500000,
+      "time": 1762550700,
+      "totalfee": 1044632
+    },
+    {
+      "bits": 386114316,
+      "height": 129,
+      "mediantime": 1762548300,
+      "subsidy": 312500000,
+      "time": 1762551300,
+      "totalfee": 1002551
+    },
+    {
+      "bits": 386114316,
+      "height": 130,
+      "mediantime": 1762548900,
+      "subsidy": 312500000,
+      "time": 1762551900,
+      "totalfee": 1010470
+    },
+    {
+      "bits": 386114316,
+      "height": 131,
+      "mediantime": 1762549500,
+      "subsidy": 312500000,
+      "time": 1762552500,
+      "totalfee": 1018389
+    },
+    {
+      "bits": 386114316,
+      "height": 132,
+      "mediantime": 1762550100,
+      "subsidy": 312500000,
+      "time": 1762553100,
+      "totalfee": 1026308
+    },
+    {
+      "bits": 386114316,
+      "height": 133,
+      "mediantime": 1762550700,
+      "subsidy": 312500000,
+      "time": 1762553700,
+      "totalfee": 1034227
+    },
+    {
+      "bits": 386114316,
+      "height": 134,
+      "mediantime": 1762551300,
+      "subsidy": 312500000,
+      "time": 1762554300,
+      "totalfee": 1042146
+    },
+    {
+      "bits": 386114316,
+      "height": 135,
+      "mediantime": 1762551900,
+      "subsidy": 312500000,
+      "time": 1762554900,
+      "totalfee": 1000065
+    },
+    {
+      "bits": 386114316,
+      "height": 136,
+      "mediantime": 1762552500,
+      "subsidy": 312500000,
+      "time": 1762555500,
+      "totalfee": 1007984
+    },
+    {
+      "bits": 386114316,
+      "height": 137,
+      "mediantime": 1762553100,
+      "subsidy": 312500000,
+      "time": 1762556100,
+      "totalfee": 1015903
+    },
+    {
+      "bits": 386114316,
+      "height": 138,
+      "mediantime": 1762553700,
+      "subsidy": 312500000,
+      "time": 1762556700,
+      "totalfee": 1023822
+    },
+    {
+      "bits": 386114316,
+      "height": 139,
+      "mediantime": 1762554300,
+      "subsidy": 312500000,
+      "time": 1762557300,
+      "totalfee": 1031741
+    },
+    {
+      "bits": 386114316,
+      "height": 140,
+      "mediantime": 1762554900,
+      "subsidy": 312500000,
+      "time": 1762557900,
+      "totalfee": 1039660
+    },
+    {
+      "bits": 386114316,
+      "height": 141,
+      "mediantime": 1762555500,
+      "subsidy": 312500000,
+      "time": 1762558500,
+      "totalfee": 1047579
+    },
+    {
+      "bits": 386114316,
+      "height": 142,
+      "mediantime": 1762556100,
+      "subsidy": 312500000,
+      "time": 1762559100,
+      "totalfee": 1005498
+    },
+    {
+      "bits": 386114316,
+      "height": 143,
+      "mediantime": 1762556700,
+      "subsidy": 312500000,
+      "time": 1762559700,
+      "totalfee": 1013417
+    },
+    {
+      "bits": 386114316,
+      "height": 144,
+      "mediantime": 1762557300,
+      "subsidy": 312500000,
+      "time": 1762646700,
+      "totalfee": 1019000
+    },
+    {
+      "bits": 386114316,
+      "height": 145,
+      "mediantime": 1762557900,
+      "subsidy": 312500000,
+      "time": 1762647300,
+      "totalfee": 1026919
+    },
+    {
+      "bits": 386114316,
+      "height": 146,
+      "mediantime": 1762558500,
+      "subsidy": 312500000,
+      "time": 1762647900,
+      "totalfee": 1034838
+    },
+    {
+      "bits": 386114316,
+      "height": 147,
+      "mediantime": 1762559100,
+      "subsidy": 312500000,
+      "time": 1762648500,
+      "totalfee": 1042757
+    },
+    {
+      "bits": 386114316,
+      "height": 148,
+      "mediantime": 1762559700,
+      "subsidy": 312500000,
+      "time": 1762649100,
+      "totalfee": 1000676
+    },
+    {
+      "bits": 386114316,
+      "height": 149,
+      "mediantime": 1762646700,
+      "subsidy": 312500000,
+      "time": 1762649700,
+      "totalfee": 1008595
+    },
+    {
+      "bits": 386114316,
+      "height": 150,
+      "mediantime": 1762647300,
+      "subsidy": 312500000,
+      "time": 1762650300,
+      "totalfee": 1016514
+    },
+    {
+      "bits": 386114316,
+      "height": 151,
+      "mediantime": 1762647900,
+      "subsidy": 312500000,
+      "time": 1762650900,
+      "totalfee": 1024433
+    },
+    {
+      "bits": 386114316,
+      "height": 152,
+      "mediantime": 1762648500,
+      "subsidy": 312500000,
+      "time": 1762651500,
+      "totalfee": 1032352
+    },
+    {
+      "bits": 386114316,
+      "height": 153,
+      "mediantime": 1762649100,
+      "subsidy": 312500000,
+      "time": 1762652100,
+      "totalfee": 1040271
+    },
+    {
+      "bits": 386114316,
+      "height": 154,
+      "mediantime": 1762649700,
+      "subsidy": 312500000,
+      "time": 1762652700,
+      "totalfee": 1048190
+    },
+    {
+      "bits": 386114316,
+      "height": 155,
+      "mediantime": 1762650300,
+      "subsidy": 312500000,
+      "time": 1762653300,
+      "totalfee": 1006109
+    },
+    {
+      "bits": 386114316,
+      "height": 156,
+      "mediantime": 1762650900,
+      "subsidy": 312500000,
+      "time": 1762653900,
+      "totalfee": 1014028
+    },
+    {
+      "bits": 386114316,
+      "height": 157,
+      "mediantime": 1762651500,
+      "subsidy": 312500000,
+      "time": 1762654500,
+      "totalfee": 1021947
+    },
+    {
+      "bits": 386114316,
+      "height": 158,
+      "mediantime": 1762652100,
+      "subsidy": 312500000,
+      "time": 1762655100,
+      "totalfee": 1029866
+    },
+    {
+      "bits": 386114316,
+      "height": 159,
+      "mediantime": 1762652700,
+      "subsidy": 312500000,
+      "time": 1762655700,
+      "totalfee": 1037785
+    },
+    {
+      "bits": 386114316,
+      "height": 160,
+      "mediantime": 1762653300,
+      "subsidy": 312500000,
+      "time": 1762656300,
+      "totalfee": 1045704
+    },
+    {
+      "bits": 386114316,
+      "height": 161,
+      "mediantime": 1762653900,
+      "subsidy": 312500000,
+      "time": 1762656900,
+      "totalfee": 1003623
+    },
+    {
+      "bits": 386114316,
+      "height": 162,
+      "mediantime": 1762654500,
+      "subsidy": 312500000,
+      "time": 1762657500,
+      "totalfee": 1011542
+    },
+    {
+      "bits": 386114316,
+      "height": 163,
+      "mediantime": 1762655100,
+      "subsidy": 312500000,
+      "time": 1762658100,
+      "totalfee": 1019461
+    },
+    {
+      "bits": 386114316,
+      "height": 164,
+      "mediantime": 1762655700,
+      "subsidy": 312500000,
+      "time": 1762658700,
+      "totalfee": 1027380
+    },
+    {
+      "bits": 386114316,
+      "height": 165,
+      "mediantime": 1762656300,
+      "subsidy": 312500000,
+      "time": 1762659300,
+      "totalfee": 1035299
+    },
+    {
+      "bits": 386114316,
+      "height": 166,
+      "mediantime": 1762656900,
+      "subsidy": 312500000,
+      "time": 1762659900,
+      "totalfee": 1043218
+    },
+    {
+      "bits": 386114316,
+      "height": 167,
+      "mediantime": 1762657500,
+      "subsidy": 312500000,
+      "time": 1762660500,
+      "totalfee": 1001137
+    },
+    {
+      "bits": 386114316,
+      "height": 168,
+      "mediantime": 1762658100,
+      "subsidy": 312500000,
+      "time": 1762661100,
+      "totalfee": 1009056
+    },
+    {
+      "bits": 386114316,
+      "height": 169,
+      "mediantime": 1762658700,
+      "subsidy": 312500000,
+      "time": 1762661700,
+      "totalfee": 1016975
+    },
+    {
+      "bits": 386114316,
+      "height": 170,
+      "mediantime": 1762659300,
+      "subsidy": 312500000,
+      "time": 1762662300,
+      "totalfee": 1024894
+    },
+    {
+      "bits": 386114316,
+      "height": 171,
+      "mediantime": 1762659900,
+      "subsidy": 312500000,
+      "time": 1762662900,
+      "totalfee": 1032813
+    },
+    {
+      "bits": 386114316,
+      "height": 172,
+      "mediantime": 1762660500,
+      "subsidy": 312500000,
+      "time": 1762663500,
+      "totalfee": 1040732
+    },
+    {
+      "bits": 386114316,
+      "height": 173,
+      "mediantime": 1762661100,
+      "subsidy": 312500000,
+      "time": 1762664100,
+      "totalfee": 1048651
+    },
+    {
+      "bits": 386114316,
+      "height": 174,
+      "mediantime": 1762661700,
+      "subsidy": 312500000,
+      "time": 1762664700,
+      "totalfee": 1006570
+    },
+    {
+      "bits": 386114316,
+      "height": 175,
+      "mediantime": 1762662300,
+      "subsidy": 312500000,
+      "time": 1762665300,
+      "totalfee": 1014489
+    },
+    {
+      "bits": 386114316,
+      "height": 176,
+      "mediantime": 1762662900,
+      "subsidy": 312500000,
+      "time": 1762665900,
+      "totalfee": 1022408
+    },
+    {
+      "bits": 386114316,
+      "height": 177,
+      "mediantime": 1762663500,
+      "subsidy": 312500000,
+      "time": 1762666500,
+      "totalfee": 1030327
+    },
+    {
+      "bits": 386114316,
+      "height": 178,
+      "mediantime": 1762664100,
+      "subsidy": 312500000,
+      "time": 1762667100,
+      "totalfee": 1038246
+    },
+    {
+      "bits": 386114316,
+      "height": 179,
+      "mediantime": 1762664700,
+      "subsidy": 312500000,
+      "time": 1762667700,
+      "totalfee": 1046165
+    },
+    {
+      "bits": 386114316,
+      "height": 180,
+      "mediantime": 1762665300,
+      "subsidy": 312500000,
+      "time": 1762668300,
+      "totalfee": 1004084
+    },
+    {
+      "bits": 386114316,
+      "height": 181,
+      "mediantime": 1762665900,
+      "subsidy": 312500000,
+      "time": 1762668900,
+      "totalfee": 1012003
+    },
+    {
+      "bits": 386114316,
+      "height": 182,
+      "mediantime": 1762666500,
+      "subsidy": 312500000,
+      "time": 1762669500,
+      "totalfee": 1019922
+    },
+    {
+      "bits": 386114316,
+      "height": 183,
+      "mediantime": 1762667100,
+      "subsidy": 312500000,
+      "time": 1762670100,
+      "totalfee": 1027841
+    },
+    {
+      "bits": 386114316,
+      "height": 184,
+      "mediantime": 1762667700,
+      "subsidy": 312500000,
+      "time": 1762670700,
+      "totalfee": 1035760
+    },
+    {
+      "bits": 386114316,
+      "height": 185,
+      "mediantime": 1762668300,
+      "subsidy": 312500000,
+      "time": 1762671300,
+      "totalfee": 1043679
+    },
+    {
+      "bits": 386114316,
+      "height": 186,
+      "mediantime": 1762668900,
+      "subsidy": 312500000,
+      "time": 1762671900,
+      "totalfee": 1001598
+    },
+    {
+      "bits": 386114316,
+      "height": 187,
+      "mediantime": 1762669500,
+      "subsidy": 312500000,
+      "time": 1762672500,
+      "totalfee": 1009517
+    },
+    {
+      "bits": 386114316,
+      "height": 188,
+      "mediantime": 1762670100,
+      "subsidy": 312500000,
+      "time": 1762673100,
+      "totalfee": 1017436
+    },
+    {
+      "bits": 386114316,
+      "height": 189,
+      "mediantime": 1762670700,
+      "subsidy": 312500000,
+      "time": 1762673700,
+      "totalfee": 1025355
+    },
+    {
+      "bits": 386114316,
+      "height": 190,
+      "mediantime": 1762671300,
+      "subsidy": 312500000,
+      "time": 1762674300,
+      "totalfee": 1033274
+    },
+    {
+      "bits": 386114316,
+      "height": 191,
+      "mediantime": 1762671900,
+      "subsidy": 312500000,
+      "time": 1762674900,
+      "totalfee": 1041193
+    },
+    {
+      "bits": 386114316,
+      "height": 192,
+      "mediantime": 1762672500,
+      "subsidy": 312500000,
+      "time": 1762675500,
+      "totalfee": 1049112
+    },
+    {
+      "bits": 386114316,
+      "height": 193,
+      "mediantime": 1762673100,
+      "subsidy": 312500000,
+      "time": 1762676100,
+      "totalfee": 1007031
+    },
+    {
+      "bits": 386114316,
+      "height": 194,
+      "mediantime": 1762673700,
+      "subsidy": 312500000,
+      "time": 1762676700,
+      "totalfee": 1014950
+    },
+    {
+      "bits": 386114316,
+      "height": 195,
+      "mediantime": 1762674300,
+      "subsidy": 312500000,
+      "time": 1762677300,
+      "totalfee": 1022869
+    },
+    {
+      "bits": 386114316,
+      "height": 196,
+      "mediantime": 1762674900,
+      "subsidy": 312500000,
+      "time": 1762677900,
+      "totalfee": 1030788
+    },
+    {
+      "bits": 386114316,
+      "height": 197,
+      "mediantime": 1762675500,
+      "subsidy": 312500000,
+      "time": 1762678500,
+      "totalfee": 1038707
+    },
+    {
+      "bits": 386114316,
+      "height": 198,
+      "mediantime": 1762676100,
+      "subsidy": 312500000,
+      "time": 1762679100,
+      "totalfee": 1046626
+    },
+    {
+      "bits": 386114316,
+      "height": 199,
+      "mediantime": 1762676700,
+      "subsidy": 312500000,
+      "time": 1762679700,
+      "totalfee": 1004545
+    },
+    {
+      "bits": 386114316,
+      "height": 200,
+      "mediantime": 1762677300,
+      "subsidy": 312500000,
+      "time": 1762680300,
+      "totalfee": 1012464
+    },
+    {
+      "bits": 386114316,
+      "height": 201,
+      "mediantime": 1762677900,
+      "subsidy": 312500000,
+      "time": 1762680900,
+      "totalfee": 1020383
+    },
+    {
+      "bits": 386114316,
+      "height": 202,
+      "mediantime": 1762678500,
+      "subsidy": 312500000,
+      "time": 1762681500,
+      "totalfee": 1028302
+    },
+    {
+      "bits": 386114316,
+      "height": 203,
+      "mediantime": 1762679100,
+      "subsidy": 312500000,
+      "time": 1762682100,
+      "totalfee": 1036221
+    },
+    {
+      "bits": 386114316,
+      "height": 204,
+      "mediantime": 1762679700,
+      "subsidy": 312500000,
+      "time": 1762682700,
+      "totalfee": 1044140
+    },
+    {
+      "bits": 386114316,
+      "height": 205,
+      "mediantime": 1762680300,
+      "subsidy": 312500000,
+      "time": 1762683300,
+      "totalfee": 1002059
+    },
+    {
+      "bits": 386114316,
+      "height": 206,
+      "mediantime": 1762680900,
+      "subsidy": 312500000,
+      "time": 1762683900,
+      "totalfee": 1009978
+    },
+    {
+      "bits": 386114316,
+      "height": 207,
+      "mediantime": 1762681500,
+      "subsidy": 312500000,
+      "time": 1762684500,
+      "totalfee": 1017897
+    },
+    {
+      "bits": 386114316,
+      "height": 208,
+      "mediantime": 1762682100,
+      "subsidy": 312500000,
+      "time": 1762685100,
+      "totalfee": 1025816
+    },
+    {
+      "bits": 386114316,
+      "height": 209,
+      "mediantime": 1762682700,
+      "subsidy": 312500000,
+      "time": 1762685700,
+      "totalfee": 1033735
+    },
+    {
+      "bits": 386114316,
+      "height": 210,
+      "mediantime": 1762683300,
+      "subsidy": 312500000,
+      "time": 1762686300,
+      "totalfee": 1041654
+    },
+    {
+      "bits": 386114316,
+      "height": 211,
+      "mediantime": 1762683900,
+      "subsidy": 312500000,
+      "time": 1762686900,
+      "totalfee": 1049573
+    },
+    {
+      "bits": 386114316,
+      "height": 212,
+      "mediantime": 1762684500,
+      "subsidy": 312500000,
+      "time": 1762687500,
+      "totalfee": 1007492
+    },
+    {
+      "bits": 386114316,
+      "height": 213,
+      "mediantime": 1762685100,
+      "subsidy": 312500000,
+      "time": 1762688100,
+      "totalfee": 1015411
+    },
+    {
+      "bits": 386114316,
+      "height": 214,
+      "mediantime": 1762685700,
+      "subsidy": 312500000,
+      "time": 1762688700,
+      "totalfee": 1023330
+    },
+    {
+      "bits": 386114316,
+      "height": 215,
+      "mediantime": 1762686300,
+      "subsidy": 312500000,
+      "time": 1762689300,
+      "totalfee": 1031249
+    },
+    {
+      "bits": 386114316,
+      "height": 216,
+      "mediantime": 1762686900,
+      "subsidy": 312500000,
+      "time": 1762689900,
+      "totalfee": 1039168
+    },
+    {
+      "bits": 386114316,
+      "height": 217,
+      "mediantime": 1762687500,
+      "subsidy": 312500000,
+      "time": 1762690500,
+      "totalfee": 1047087
+    },
+    {
+      "bits": 386114316,
+      "height": 218,
+      "mediantime": 1762688100,
+      "subsidy": 312500000,
+      "time": 1762691100,
+      "totalfee": 1005006
+    },
+    {
+      "bits": 386114316,
+      "height": 219,
+      "mediantime": 1762688700,
+      "subsidy": 312500000,
+      "time": 1762691700,
+      "totalfee": 1012925
+    },
+    {
+      "bits": 386114316,
+      "height": 220,
+      "mediantime": 1762689300,
+      "subsidy": 312500000,
+      "time": 1762692300,
+      "totalfee": 1020844
+    },
+    {
+      "bits": 386114316,
+      "height": 221,
+      "mediantime": 1762689900,
+      "subsidy": 312500000,
+      "time": 1762692900,
+      "totalfee": 1028763
+    },
+    {
+      "bits": 386114316,
+      "height": 222,
+      "mediantime": 1762690500,
+      "subsidy": 312500000,
+      "time": 1762693500,
+      "totalfee": 1036682
+    },
+    {
+      "bits": 386114316,
+      "height": 223,
+      "mediantime": 1762691100,
+      "subsidy": 312500000,
+      "time": 1762694100,
+      "totalfee": 1044601
+    },
+    {
+      "bits": 386114316,
+      "height": 224,
+      "mediantime": 1762691700,
+      "subsidy": 312500000,
+      "time": 1762694700,
+      "totalfee": 1002520
+    },
+    {
+      "bits": 386114316,
+      "height": 225,
+      "mediantime": 1762692300,
+      "subsidy": 312500000,
+      "time": 1762695300,
+      "totalfee": 1010439
+    },
+    {
+      "bits": 386114316,
+      "height": 226,
+      "mediantime": 1762692900,
+      "subsidy": 312500000,
+      "time": 1762695900,
+      "totalfee": 1018358
+    },
+    {
+      "bits": 386114316,
+      "height": 227,
+      "mediantime": 1762693500,
+      "subsidy": 312500000,
+      "time": 1762696500,
+      "totalfee": 1026277
+    },
+    {
+      "bits": 386114316,
+      "height": 228,
+      "mediantime": 1762694100,
+      "subsidy": 312500000,
+      "time": 1762697100,
+      "totalfee": 1034196
+    },
+    {
+      "bits": 386114316,
+      "height": 229,
+      "mediantime": 1762694700,
+      "subsidy": 312500000,
+      "time": 1762697700,
+      "totalfee": 1042115
+    },
+    {
+      "bits": 386114316,
+      "height": 230,
+      "mediantime": 1762695300,
+      "subsidy": 312500000,
+      "time": 1762698300,
+      "totalfee": 1000034
+    },
+    {
+      "bits": 386114316,
+      "height": 231,
+      "mediantime": 1762695900,
+      "subsidy": 312500000,
+      "time": 1762698900,
+      "totalfee": 1007953
+    },
+    {
+      "bits": 386114316,
+      "height": 232,
+      "mediantime": 1762696500,
+      "subsidy": 312500000,
+      "time": 1762699500,
+      "totalfee": 1015872
+    },
+    {
+      "bits": 386114316,
+      "height": 233,
+      "mediantime": 1762697100,
+      "subsidy": 312500000,
+      "time": 1762700100,
+      "totalfee": 1023791
+    },
+    {
+      "bits": 386114316,
+      "height": 234,
+      "mediantime": 1762697700,
+      "subsidy": 312500000,
+      "time": 1762700700,
+      "totalfee": 1031710
+    },
+    {
+      "bits": 386114316,
+      "height": 235,
+      "mediantime": 1762698300,
+      "subsidy": 312500000,
+      "time": 1762701300,
+      "totalfee": 1039629
+    },
+    {
+      "bits": 386114316,
+      "height": 236,
+      "mediantime": 1762698900,
+      "subsidy": 312500000,
+      "time": 1762701900,
+      "totalfee": 1047548
+    },
+    {
+      "bits": 386114316,
+      "height": 237,
+      "mediantime": 1762699500,
+      "subsidy": 312500000,
+      "time": 1762702500,
+      "totalfee": 1005467
+    },
+    {
+      "bits": 386114316,
+      "height": 238,
+      "mediantime": 1762700100,
+      "subsidy": 312500000,
+      "time": 1762703100,
+      "totalfee": 1013386
+    },
+    {
+      "bits": 386114316,
+      "height": 239,
+      "mediantime": 1762700700,
+      "subsidy": 312500000,
+      "time": 1762703700,
+      "totalfee": 1021305
+    },
+    {
+      "bits": 386114316,
+      "height": 240,
+      "mediantime": 1762701300,
+      "subsidy": 312500000,
+      "time": 1762704300,
+      "totalfee": 1029224
+    },
+    {
+      "bits": 386114316,
+      "height": 241,
+      "mediantime": 1762701900,
+      "subsidy": 312500000,
+      "time": 1762704900,
+      "totalfee": 1037143
+    },
+    {
+      "bits": 386114316,
+      "height": 242,
+      "mediantime": 1762702500,
+      "subsidy": 312500000,
+      "time": 1762705500,
+      "totalfee": 1045062
+    },
+    {
+      "bits": 386114316,
+      "height": 243,
+      "mediantime": 1762703100,
+      "subsidy": 312500000,
+      "time": 1762706100,
+      "totalfee": 1002981
+    },
+    {
+      "bits": 386114316,
+      "height": 244,
+      "mediantime": 1762703700,
+      "subsidy": 312500000,
+      "time": 1762706700,
+      "totalfee": 1010900
+    },
+    {
+      "bits": 386114316,
+      "height": 245,
+      "mediantime": 1762704300,
+      "subsidy": 312500000,
+      "time": 1762707300,
+      "totalfee": 1018819
+    },
+    {
+      "bits": 386114316,
+      "height": 246,
+      "mediantime": 1762704900,
+      "subsidy": 312500000,
+      "time": 1762707900,
+      "totalfee": 1026738
+    },
+    {
+      "bits": 386114316,
+      "height": 247,
+      "mediantime": 1762705500,
+      "subsidy": 312500000,
+      "time": 1762708500,
+      "totalfee": 1034657
+    },
+    {
+      "bits": 386114316,
+      "height": 248,
+      "mediantime": 1762706100,
+      "subsidy": 312500000,
+      "time": 1762709100,
+      "totalfee": 1042576
+    },
+    {
+      "bits": 386114316,
+      "height": 249,
+      "mediantime": 1762706700,
+      "subsidy": 312500000,
+      "time": 1762709700,
+      "totalfee": 1000495
+    },
+    {
+      "bits": 386114316,
+      "height": 250,
+      "mediantime": 1762707300,
+      "subsidy": 312500000,
+      "time": 1762710300,
+      "totalfee": 1008414
+    },
+    {
+      "bits": 386114316,
+      "height": 251,
+      "mediantime": 1762707900,
+      "subsidy": 312500000,
+      "time": 1762710900,
+      "totalfee": 1016333
+    },
+    {
+      "bits": 386114316,
+      "height": 252,
+      "mediantime": 1762708500,
+      "subsidy": 312500000,
+      "time": 1762711500,
+      "totalfee": 1024252
+    },
+    {
+      "bits": 386114316,
+      "height": 253,
+      "mediantime": 1762709100,
+      "subsidy": 312500000,
+      "time": 1762712100,
+      "totalfee": 1032171
+    },
+    {
+      "bits": 386114316,
+      "height": 254,
+      "mediantime": 1762709700,
+      "subsidy": 312500000,
+      "time": 1762712700,
+      "totalfee": 1040090
+    },
+    {
+      "bits": 386114316,
+      "height": 255,
+      "mediantime": 1762710300,
+      "subsidy": 312500000,
+      "time": 1762713300,
+      "totalfee": 1048009
+    },
+    {
+      "bits": 386114316,
+      "height": 256,
+      "mediantime": 1762710900,
+      "subsidy": 312500000,
+      "time": 1762713900,
+      "totalfee": 1005928
+    },
+    {
+      "bits": 386114316,
+      "height": 257,
+      "mediantime": 1762711500,
+      "subsidy": 312500000,
+      "time": 1762714500,
+      "totalfee": 1013847
+    },
+    {
+      "bits": 386114316,
+      "height": 258,
+      "mediantime": 1762712100,
+      "subsidy": 312500000,
+      "time": 1762715100,
+      "totalfee": 1021766
+    },
+    {
+      "bits": 386114316,
+      "height": 259,
+      "mediantime": 1762712700,
+      "subsidy": 312500000,
+      "time": 1762715700,
+      "totalfee": 1029685
+    },
+    {
+      "bits": 386114316,
+      "height": 260,
+      "mediantime": 1762713300,
+      "subsidy": 312500000,
+      "time": 1762716300,
+      "totalfee": 1037604
+    },
+    {
+      "bits": 386114316,
+      "height": 261,
+      "mediantime": 1762713900,
+      "subsidy": 312500000,
+      "time": 1762716900,
+      "totalfee": 1045523
+    },
+    {
+      "bits": 386114316,
+      "height": 262,
+      "mediantime": 1762714500,
+      "subsidy": 312500000,
+      "time": 1762717500,
+      "totalfee": 1003442
+    },
+    {
+      "bits": 386114316,
+      "height": 263,
+      "mediantime": 1762715100,
+      "subsidy": 312500000,
+      "time": 1762718100,
+      "totalfee": 1011361
+    },
+    {
+      "bits": 386114316,
+      "height": 264,
+      "mediantime": 1762715700,
+      "subsidy": 312500000,
+      "time": 1762718700,
+      "totalfee": 1019280
+    },
+    {
+      "bits": 386114316,
+      "height": 265,
+      "mediantime": 1762716300,
+      "subsidy": 312500000,
+      "time": 1762719300,
+      "totalfee": 1027199
+    },
+    {
+      "bits": 386114316,
+      "height": 266,
+      "mediantime": 1762716900,
+      "subsidy": 312500000,
+      "time": 1762719900,
+      "totalfee": 1035118
+    },
+    {
+      "bits": 386114316,
+      "height": 267,
+      "mediantime": 1762717500,
+      "subsidy": 312500000,
+      "time": 1762720500,
+      "totalfee": 1043037
+    },
+    {
+      "bits": 386114316,
+      "height": 268,
+      "mediantime": 1762718100,
+      "subsidy": 312500000,
+      "time": 1762721100,
+      "totalfee": 1000956
+    },
+    {
+      "bits": 386114316,
+      "height": 269,
+      "mediantime": 1762718700,
+      "subsidy": 312500000,
+      "time": 1762721700,
+      "totalfee": 1008875
+    },
+    {
+      "bits": 386114316,
+      "height": 270,
+      "mediantime": 1762719300,
+      "subsidy": 312500000,
+      "time": 1762722300,
+      "totalfee": 1016794
+    },
+    {
+      "bits": 386114316,
+      "height": 271,
+      "mediantime": 1762719900,
+      "subsidy": 312500000,
+      "time": 1762722900,
+      "totalfee": 1024713
+    },
+    {
+      "bits": 386114316,
+      "height": 272,
+      "mediantime": 1762720500,
+      "subsidy": 312500000,
+      "time": 1762723500,
+      "totalfee": 1032632
+    },
+    {
+      "bits": 386114316,
+      "height": 273,
+      "mediantime": 1762721100,
+      "subsidy": 312500000,
+      "time": 1762724100,
+      "totalfee": 1040551
+    },
+    {
+      "bits": 386114316,
+      "height": 274,
+      "mediantime": 1762721700,
+      "subsidy": 312500000,
+      "time": 1762724700,
+      "totalfee": 1048470
+    },
+    {
+      "bits": 386114316,
+      "height": 275,
+      "mediantime": 1762722300,
+      "subsidy": 312500000,
+      "time": 1762725300,
+      "totalfee": 1006389
+    },
+    {
+      "bits": 386114316,
+      "height": 276,
+      "mediantime": 1762722900,
+      "subsidy": 312500000,
+      "time": 1762725900,
+      "totalfee": 1014308
+    },
+    {
+      "bits": 386114316,
+      "height": 277,
+      "mediantime": 1762723500,
+      "subsidy": 312500000,
+      "time": 1762726500,
+      "totalfee": 1022227
+    },
+    {
+      "bits": 386114316,
+      "height": 278,
+      "mediantime": 1762724100,
+      "subsidy": 312500000,
+      "time": 1762727100,
+      "totalfee": 1030146
+    },
+    {
+      "bits": 386114316,
+      "height": 279,
+      "mediantime": 1762724700,
+      "subsidy": 312500000,
+      "time": 1762727700,
+      "totalfee": 1038065
+    },
+    {
+      "bits": 386114316,
+      "height": 280,
+      "mediantime": 1762725300,
+      "subsidy": 312500000,
+      "time": 1762728300,
+      "totalfee": 1045984
+    },
+    {
+      "bits": 386114316,
+      "height": 281,
+      "mediantime": 1762725900,
+      "subsidy": 312500000,
+      "time": 1762728900,
+      "totalfee": 1003903
+    },
+    {
+      "bits": 386114316,
+      "height": 282,
+      "mediantime": 1762726500,
+      "subsidy": 312500000,
+      "time": 1762729500,
+      "totalfee": 1011822
+    },
+    {
+      "bits": 386114316,
+      "height": 283,
+      "mediantime": 1762727100,
+      "subsidy": 312500000,
+      "time": 1762730100,
+      "totalfee": 1019741
+    },
+    {
+      "bits": 386114316,
+      "height": 284,
+      "mediantime": 1762727700,
+      "subsidy": 312500000,
+      "time": 1762730700,
+      "totalfee": 1027660
+    },
+    {
+      "bits": 386114316,
+      "height": 285,
+      "mediantime": 1762728300,
+      "subsidy": 312500000,
+      "time": 1762731300,
+      "totalfee": 1035579
+    },
+    {
+      "bits": 386114316,
+      "height": 286,
+      "mediantime": 1762728900,
+      "subsidy": 312500000,
+      "time": 1762731900,
+      "totalfee": 1043498
+    },
+    {
+      "bits": 386114316,
+      "height": 287,
+      "mediantime": 1762729500,
+      "subsidy": 312500000,
+      "time": 1762732500,
+      "totalfee": 1001417
+    },
+    {
+      "bits": 386114316,
+      "height": 288,
+      "mediantime": 1762730100,
+      "subsidy": 312500000,
+      "time": 1762733100,
+      "totalfee": 1038000
+    },
+    {
+      "bits": 386114316,
+      "height": 289,
+      "mediantime": 1762730700,
+      "subsidy": 312500000,
+      "time": 1762733700,
+      "totalfee": 1045919
+    },
+    {
+      "bits": 386114316,
+      "height": 290,
+      "mediantime": 1762731300,
+      "subsidy": 312500000,
+      "time": 1762734300,
+      "totalfee": 1003838
+    },
+    {
+      "bits": 386114316,
+      "height": 291,
+      "mediantime": 1762731900,
+      "subsidy": 312500000,
+      "time": 1762734900,
+      "totalfee": 1011757
+    },
+    {
+      "bits": 386114316,
+      "height": 292,
+      "mediantime": 1762732500,
+      "subsidy": 312500000,
+      "time": 1762735500,
+      "totalfee": 1019676
+    },
+    {
+      "bits": 386114316,
+      "height": 293,
+      "mediantime": 1762733100,
+      "subsidy": 312500000,
+      "time": 1762736100,
+      "totalfee": 1027595
+    },
+    {
+      "bits": 386114316,
+      "height": 294,
+      "mediantime": 1762733700,
+      "subsidy": 312500000,
+      "time": 1762736700,
+      "totalfee": 1035514
+    },
+    {
+      "bits": 386114316,
+      "height": 295,
+      "mediantime": 1762734300,
+      "subsidy": 312500000,
+      "time": 1762737300,
+      "totalfee": 1043433
+    },
+    {
+      "bits": 386114316,
+      "height": 296,
+      "mediantime": 1762734900,
+      "subsidy": 312500000,
+      "time": 1762737900,
+      "totalfee": 1001352
+    },
+    {
+      "bits": 386114316,
+      "height": 297,
+      "mediantime": 1762735500,
+      "subsidy": 312500000,
+      "time": 1762738500,
+      "totalfee": 1009271
+    },
+    {
+      "bits": 386114316,
+      "height": 298,
+      "mediantime": 1762736100,
+      "subsidy": 312500000,
+      "time": 1762739100,
+      "totalfee": 1017190
+    },
+    {
+      "bits": 386114316,
+      "height": 299,
+      "mediantime": 1762736700,
+      "subsidy": 312500000,
+      "time": 1762739700,
+      "totalfee": 1025109
+    },
+    {
+      "bits": 386114316,
+      "height": 300,
+      "mediantime": 1762737300,
+      "subsidy": 312500000,
+      "time": 1762740300,
+      "totalfee": 1033028
+    },
+    {
+      "bits": 386114316,
+      "height": 301,
+      "mediantime": 1762737900,
+      "subsidy": 312500000,
+      "time": 1762740900,
+      "totalfee": 1040947
+    },
+    {
+      "bits": 386114316,
+      "height": 302,
+      "mediantime": 1762738500,
+      "subsidy": 312500000,
+      "time": 1762741500,
+      "totalfee": 1048866
+    },
+    {
+      "bits": 386114316,
+      "height": 303,
+      "mediantime": 1762739100,
+      "subsidy": 312500000,
+      "time": 1762742100,
+      "totalfee": 1006785
+    },
+    {
+      "bits": 386114316,
+      "height": 304,
+      "mediantime": 1762739700,
+      "subsidy": 312500000,
+      "time": 1762742700,
+      "totalfee": 1014704
+    },
+    {
+      "bits": 386114316,
+      "height": 305,
+      "mediantime": 1762740300,
+      "subsidy": 312500000,
+      "time": 1762743300,
+      "totalfee": 1022623
+    },
+    {
+      "bits": 386114316,
+      "height": 306,
+      "mediantime": 1762740900,
+      "subsidy": 312500000,
+      "time": 1762743900,
+      "totalfee": 1030542
+    },
+    {
+      "bits": 386114316,
+      "height": 307,
+      "mediantime": 1762741500,
+      "subsidy": 312500000,
+      "time": 1762744500,
+      "totalfee": 1038461
+    },
+    {
+      "bits": 386114316,
+      "height": 308,
+      "mediantime": 1762742100,
+      "subsidy": 312500000,
+      "time": 1762745100,
+      "totalfee": 1046380
+    },
+    {
+      "bits": 386114316,
+      "height": 309,
+      "mediantime": 1762742700,
+      "subsidy": 312500000,
+      "time": 1762745700,
+      "totalfee": 1004299
+    },
+    {
+      "bits": 386114316,
+      "height": 310,
+      "mediantime": 1762743300,
+      "subsidy": 312500000,
+      "time": 1762746300,
+      "totalfee": 1012218
+    },
+    {
+      "bits": 386114316,
+      "height": 311,
+      "mediantime": 1762743900,
+      "subsidy": 312500000,
+      "time": 1762746900,
+      "totalfee": 1020137
+    },
+    {
+      "bits": 386114316,
+      "height": 312,
+      "mediantime": 1762744500,
+      "subsidy": 312500000,
+      "time": 1762747500,
+      "totalfee": 1028056
+    },
+    {
+      "bits": 386114316,
+      "height": 313,
+      "mediantime": 1762745100,
+      "subsidy": 312500000,
+      "time": 1762748100,
+      "totalfee": 1035975
+    },
+    {
+      "bits": 386114316,
+      "height": 314,
+      "mediantime": 1762745700,
+      "subsidy": 312500000,
+      "time": 1762748700,
+      "totalfee": 1043894
+    },
+    {
+      "bits": 386114316,
+      "height": 315,
+      "mediantime": 1762746300,
+      "subsidy": 312500000,
+      "time": 1762749300,
+      "totalfee": 1001813
+    },
+    {
+      "bits": 386114316,
+      "height": 316,
+      "mediantime": 1762746900,
+      "subsidy": 312500000,
+      "time": 1762749900,
+      "totalfee": 1009732
+    },
+    {
+      "bits": 386114316,
+      "height": 317,
+      "mediantime": 1762747500,
+      "subsidy": 312500000,
+      "time": 1762750500,
+      "totalfee": 1017651
+    },
+    {
+      "bits": 386114316,
+      "height": 318,
+      "mediantime": 1762748100,
+      "subsidy": 312500000,
+      "time": 1762751100,
+      "totalfee": 1025570
+    },
+    {
+      "bits": 386114316,
+      "height": 319,
+      "mediantime": 1762748700,
+      "subsidy": 312500000,
+      "time": 1762751700,
+      "totalfee": 1033489
+    },
+    {
+      "bits": 386114316,
+      "height": 320,
+      "mediantime": 1762749300,
+      "subsidy": 312500000,
+      "time": 1762752300,
+      "totalfee": 1041408
+    },
+    {
+      "bits": 386114316,
+      "height": 321,
+      "mediantime": 1762749900,
+      "subsidy": 312500000,
+      "time": 1762752900,
+      "totalfee": 1049327
+    },
+    {
+      "bits": 386114316,
+      "height": 322,
+      "mediantime": 1762750500,
+      "subsidy": 312500000,
+      "time": 1762753500,
+      "totalfee": 1007246
+    },
+    {
+      "bits": 386114316,
+      "height": 323,
+      "mediantime": 1762751100,
+      "subsidy": 312500000,
+      "time": 1762754100,
+      "totalfee": 1015165
+    },
+    {
+      "bits": 386114316,
+      "height": 324,
+      "mediantime": 1762751700,
+      "subsidy": 312500000,
+      "time": 1762754700,
+      "totalfee": 1023084
+    },
+    {
+      "bits": 386114316,
+      "height": 325,
+      "mediantime": 1762752300,
+      "subsidy": 312500000,
+      "time": 1762755300,
+      "totalfee": 1031003
+    },
+    {
+      "bits": 386114316,
+      "height": 326,
+      "mediantime": 1762752900,
+      "subsidy": 312500000,
+      "time": 1762755900,
+      "totalfee": 1038922
+    },
+    {
+      "bits": 386114316,
+      "height": 327,
+      "mediantime": 1762753500,
+      "subsidy": 312500000,
+      "time": 1762756500,
+      "totalfee": 1046841
+    },
+    {
+      "bits": 386114316,
+      "height": 328,
+      "mediantime": 1762754100,
+      "subsidy": 312500000,
+      "time": 1762757100,
+      "totalfee": 1004760
+    },
+    {
+      "bits": 386114316,
+      "height": 329,
+      "mediantime": 1762754700,
+      "subsidy": 312500000,
+      "time": 1762757700,
+      "totalfee": 1012679
+    },
+    {
+      "bits": 386114316,
+      "height": 330,
+      "mediantime": 1762755300,
+      "subsidy": 312500000,
+      "time": 1762758300,
+      "totalfee": 1020598
+    },
+    {
+      "bits": 386114316,
+      "height": 331,
+      "mediantime": 1762755900,
+      "subsidy": 312500000,
+      "time": 1762758900,
+      "totalfee": 1028517
+    },
+    {
+      "bits": 386114316,
+      "height": 332,
+      "mediantime": 1762756500,
+      "subsidy": 312500000,
+      "time": 1762759500,
+      "totalfee": 1036436
+    },
+    {
+      "bits": 386114316,
+      "height": 333,
+      "mediantime": 1762757100,
+      "subsidy": 312500000,
+      "time": 1762760100,
+      "totalfee": 1044355
+    },
+    {
+      "bits": 386114316,
+      "height": 334,
+      "mediantime": 1762757700,
+      "subsidy": 312500000,
+      "time": 1762760700,
+      "totalfee": 1002274
+    },
+    {
+      "bits": 386114316,
+      "height": 335,
+      "mediantime": 1762758300,
+      "subsidy": 312500000,
+      "time": 1762761300,
+      "totalfee": 1010193
+    },
+    {
+      "bits": 386114316,
+      "height": 336,
+      "mediantime": 1762758900,
+      "subsidy": 312500000,
+      "time": 1762761900,
+      "totalfee": 1018112
+    },
+    {
+      "bits": 386114316,
+      "height": 337,
+      "mediantime": 1762759500,
+      "subsidy": 312500000,
+      "time": 1762762500,
+      "totalfee": 1026031
+    },
+    {
+      "bits": 386114316,
+      "height": 338,
+      "mediantime": 1762760100,
+      "subsidy": 312500000,
+      "time": 1762763100,
+      "totalfee": 1033950
+    },
+    {
+      "bits": 386114316,
+      "height": 339,
+      "mediantime": 1762760700,
+      "subsidy": 312500000,
+      "time": 1762763700,
+      "totalfee": 1041869
+    },
+    {
+      "bits": 386114316,
+      "height": 340,
+      "mediantime": 1762761300,
+      "subsidy": 312500000,
+      "time": 1762764300,
+      "totalfee": 1049788
+    },
+    {
+      "bits": 386114316,
+      "height": 341,
+      "mediantime": 1762761900,
+      "subsidy": 312500000,
+      "time": 1762764900,
+      "totalfee": 1007707
+    },
+    {
+      "bits": 386114316,
+      "height": 342,
+      "mediantime": 1762762500,
+      "subsidy": 312500000,
+      "time": 1762765500,
+      "totalfee": 1015626
+    },
+    {
+      "bits": 386114316,
+      "height": 343,
+      "mediantime": 1762763100,
+      "subsidy": 312500000,
+      "time": 1762766100,
+      "totalfee": 1023545
+    },
+    {
+      "bits": 386114316,
+      "height": 344,
+      "mediantime": 1762763700,
+      "subsidy": 312500000,
+      "time": 1762766700,
+      "totalfee": 1031464
+    },
+    {
+      "bits": 386114316,
+      "height": 345,
+      "mediantime": 1762764300,
+      "subsidy": 312500000,
+      "time": 1762767300,
+      "totalfee": 1039383
+    },
+    {
+      "bits": 386114316,
+      "height": 346,
+      "mediantime": 1762764900,
+      "subsidy": 312500000,
+      "time": 1762767900,
+      "totalfee": 1047302
+    },
+    {
+      "bits": 386114316,
+      "height": 347,
+      "mediantime": 1762765500,
+      "subsidy": 312500000,
+      "time": 1762768500,
+      "totalfee": 1005221
+    },
+    {
+      "bits": 386114316,
+      "height": 348,
+      "mediantime": 1762766100,
+      "subsidy": 312500000,
+      "time": 1762769100,
+      "totalfee": 1013140
+    },
+    {
+      "bits": 386114316,
+      "height": 349,
+      "mediantime": 1762766700,
+      "subsidy": 312500000,
+      "time": 1762769700,
+      "totalfee": 1021059
+    },
+    {
+      "bits": 386114316,
+      "height": 350,
+      "mediantime": 1762767300,
+      "subsidy": 312500000,
+      "time": 1762770300,
+      "totalfee": 1028978
+    },
+    {
+      "bits": 386114316,
+      "height": 351,
+      "mediantime": 1762767900,
+      "subsidy": 312500000,
+      "time": 1762770900,
+      "totalfee": 1036897
+    },
+    {
+      "bits": 386114316,
+      "height": 352,
+      "mediantime": 1762768500,
+      "subsidy": 312500000,
+      "time": 1762771500,
+      "totalfee": 1044816
+    },
+    {
+      "bits": 386114316,
+      "height": 353,
+      "mediantime": 1762769100,
+      "subsidy": 312500000,
+      "time": 1762772100,
+      "totalfee": 1002735
+    },
+    {
+      "bits": 386114316,
+      "height": 354,
+      "mediantime": 1762769700,
+      "subsidy": 312500000,
+      "time": 1762772700,
+      "totalfee": 1010654
+    },
+    {
+      "bits": 386114316,
+      "height": 355,
+      "mediantime": 1762770300,
+      "subsidy": 312500000,
+      "time": 1762773300,
+      "totalfee": 1018573
+    },
+    {
+      "bits": 386114316,
+      "height": 356,
+      "mediantime": 1762770900,
+      "subsidy": 312500000,
+      "time": 1762773900,
+      "totalfee": 1026492
+    },
+    {
+      "bits": 386114316,
+      "height": 357,
+      "mediantime": 1762771500,
+      "subsidy": 312500000,
+      "time": 1762774500,
+      "totalfee": 1034411
+    },
+    {
+      "bits": 386114316,
+      "height": 358,
+      "mediantime": 1762772100,
+      "subsidy": 312500000,
+      "time": 1762775100,
+      "totalfee": 1042330
+    },
+    {
+      "bits": 386114316,
+      "height": 359,
+      "mediantime": 1762772700,
+      "subsidy": 312500000,
+      "time": 1762775700,
+      "totalfee": 1000249
+    },
+    {
+      "bits": 386089497,
+      "height": 360,
+      "mediantime": 1762773300,
+      "subsidy": 312500000,
+      "time": 1762776300,
+      "totalfee": 1008168
+    },
+    {
+      "bits": 386089497,
+      "height": 361,
+      "mediantime": 1762773900,
+      "subsidy": 312500000,
+      "time": 1762776900,
+      "totalfee": 1016087
+    },
+    {
+      "bits": 386089497,
+      "height": 362,
+      "mediantime": 1762774500,
+      "subsidy": 312500000,
+      "time": 1762777500,
+      "totalfee": 1024006
+    },
+    {
+      "bits": 386089497,
+      "height": 363,
+      "mediantime": 1762775100,
+      "subsidy": 312500000,
+      "time": 1762778100,
+      "totalfee": 1031925
+    },
+    {
+      "bits": 386089497,
+      "height": 364,
+      "mediantime": 1762775700,
+      "subsidy": 312500000,
+      "time": 1762778700,
+      "totalfee": 1039844
+    },
+    {
+      "bits": 386089497,
+      "height": 365,
+      "mediantime": 1762776300,
+      "subsidy": 312500000,
+      "time": 1762779300,
+      "totalfee": 1047763
+    },
+    {
+      "bits": 386089497,
+      "height": 366,
+      "mediantime": 1762776900,
+      "subsidy": 312500000,
+      "time": 1762779900,
+      "totalfee": 1005682
+    },
+    {
+      "bits": 386089497,
+      "height": 367,
+      "mediantime": 1762777500,
+      "subsidy": 312500000,
+      "time": 1762780500,
+      "totalfee": 1013601
+    },
+    {
+      "bits": 386089497,
+      "height": 368,
+      "mediantime": 1762778100,
+      "subsidy": 312500000,
+      "time": 1762781100,
+      "totalfee": 1021520
+    },
+    {
+      "bits": 386089497,
+      "height": 369,
+      "mediantime": 1762778700,
+      "subsidy": 312500000,
+      "time": 1762781700,
+      "totalfee": 1029439
+    },
+    {
+      "bits": 386089497,
+      "height": 370,
+      "mediantime": 1762779300,
+      "subsidy": 312500000,
+      "time": 1762782300,
+      "totalfee": 1037358
+    },
+    {
+      "bits": 386089497,
+      "height": 371,
+      "mediantime": 1762779900,
+      "subsidy": 312500000,
+      "time": 1762782900,
+      "totalfee": 1045277
+    },
+    {
+      "bits": 386089497,
+      "height": 372,
+      "mediantime": 1762780500,
+      "subsidy": 312500000,
+      "time": 1762783500,
+      "totalfee": 1003196
+    },
+    {
+      "bits": 386089497,
+      "height": 373,
+      "mediantime": 1762781100,
+      "subsidy": 312500000,
+      "time": 1762784100,
+      "totalfee": 1011115
+    },
+    {
+      "bits": 386089497,
+      "height": 374,
+      "mediantime": 1762781700,
+      "subsidy": 312500000,
+      "time": 1762784700,
+      "totalfee": 1019034
+    },
+    {
+      "bits": 386089497,
+      "height": 375,
+      "mediantime": 1762782300,
+      "subsidy": 312500000,
+      "time": 1762785300,
+      "totalfee": 1026953
+    },
+    {
+      "bits": 386089497,
+      "height": 376,
+      "mediantime": 1762782900,
+      "subsidy": 312500000,
+      "time": 1762785900,
+      "totalfee": 1034872
+    },
+    {
+      "bits": 386089497,
+      "height": 377,
+      "mediantime": 1762783500,
+      "subsidy": 312500000,
+      "time": 1762786500,
+      "totalfee": 1042791
+    },
+    {
+      "bits": 386089497,
+      "height": 378,
+      "mediantime": 1762784100,
+      "subsidy": 312500000,
+      "time": 1762787100,
+      "totalfee": 1000710
+    },
+    {
+      "bits": 386089497,
+      "height": 379,
+      "mediantime": 1762784700,
+      "subsidy": 312500000,
+      "time": 1762787700,
+      "totalfee": 1008629
+    },
+    {
+      "bits": 386089497,
+      "height": 380,
+      "mediantime": 1762785300,
+      "subsidy": 312500000,
+      "time": 1762788300,
+      "totalfee": 1016548
+    },
+    {
+      "bits": 386089497,
+      "height": 381,
+      "mediantime": 1762785900,
+      "subsidy": 312500000,
+      "time": 1762788900,
+      "totalfee": 1024467
+    },
+    {
+      "bits": 386089497,
+      "height": 382,
+      "mediantime": 1762786500,
+      "subsidy": 312500000,
+      "time": 1762789500,
+      "totalfee": 1032386
+    },
+    {
+      "bits": 386089497,
+      "height": 383,
+      "mediantime": 1762787100,
+      "subsidy": 312500000,
+      "time": 1762790100,
+      "totalfee": 1040305
+    },
+    {
+      "bits": 386089497,
+      "height": 384,
+      "mediantime": 1762787700,
+      "subsidy": 312500000,
+      "time": 1762790700,
+      "totalfee": 1048224
+    },
+    {
+      "bits": 386089497,
+      "height": 385,
+      "mediantime": 1762788300,
+      "subsidy": 312500000,
+      "time": 1762791300,
+      "totalfee": 1006143
+    },
+    {
+      "bits": 386089497,
+      "height": 386,
+      "mediantime": 1762788900,
+      "subsidy": 312500000,
+      "time": 1762791900,
+      "totalfee": 1014062
+    },
+    {
+      "bits": 386089497,
+      "height": 387,
+      "mediantime": 1762789500,
+      "subsidy": 312500000,
+      "time": 1762792500,
+      "totalfee": 1021981
+    },
+    {
+      "bits": 386089497,
+      "height": 388,
+      "mediantime": 1762790100,
+      "subsidy": 312500000,
+      "time": 1762793100,
+      "totalfee": 1029900
+    },
+    {
+      "bits": 386089497,
+      "height": 389,
+      "mediantime": 1762790700,
+      "subsidy": 312500000,
+      "time": 1762793700,
+      "totalfee": 1037819
+    },
+    {
+      "bits": 386089497,
+      "height": 390,
+      "mediantime": 1762791300,
+      "subsidy": 312500000,
+      "time": 1762794300,
+      "totalfee": 1045738
+    },
+    {
+      "bits": 386089497,
+      "height": 391,
+      "mediantime": 1762791900,
+      "subsidy": 312500000,
+      "time": 1762794900,
+      "totalfee": 1003657
+    },
+    {
+      "bits": 386089497,
+      "height": 392,
+      "mediantime": 1762792500,
+      "subsidy": 312500000,
+      "time": 1762795500,
+      "totalfee": 1011576
+    },
+    {
+      "bits": 386089497,
+      "height": 393,
+      "mediantime": 1762793100,
+      "subsidy": 312500000,
+      "time": 1762796100,
+      "totalfee": 1019495
+    },
+    {
+      "bits": 386089497,
+      "height": 394,
+      "mediantime": 1762793700,
+      "subsidy": 312500000,
+      "time": 1762796700,
+      "totalfee": 1027414
+    },
+    {
+      "bits": 386089497,
+      "height": 395,
+      "mediantime": 1762794300,
+      "subsidy": 312500000,
+      "time": 1762797300,
+      "totalfee": 1035333
+    },
+    {
+      "bits": 386089497,
+      "height": 396,
+      "mediantime": 1762794900,
+      "subsidy": 312500000,
+      "time": 1762797900,
+      "totalfee": 1043252
+    },
+    {
+      "bits": 386089497,
+      "height": 397,
+      "mediantime": 1762795500,
+      "subsidy": 312500000,
+      "time": 1762798500,
+      "totalfee": 1001171
+    },
+    {
+      "bits": 386089497,
+      "height": 398,
+      "mediantime": 1762796100,
+      "subsidy": 312500000,
+      "time": 1762799100,
+      "totalfee": 1009090
+    },
+    {
+      "bits": 386089497,
+      "height": 399,
+      "mediantime": 1762796700,
+      "subsidy": 312500000,
+      "time": 1762799700,
+      "totalfee": 1017009
+    },
+    {
+      "bits": 386089497,
+      "height": 400,
+      "mediantime": 1762797300,
+      "subsidy": 312500000,
+      "time": 1762800300,
+      "totalfee": 1024928
+    },
+    {
+      "bits": 386089497,
+      "height": 401,
+      "mediantime": 1762797900,
+      "subsidy": 312500000,
+      "time": 1762800900,
+      "totalfee": 1032847
+    },
+    {
+      "bits": 386089497,
+      "height": 402,
+      "mediantime": 1762798500,
+      "subsidy": 312500000,
+      "time": 1762801500,
+      "totalfee": 1040766
+    },
+    {
+      "bits": 386089497,
+      "height": 403,
+      "mediantime": 1762799100,
+      "subsidy": 312500000,
+      "time": 1762802100,
+      "totalfee": 1048685
+    },
+    {
+      "bits": 386089497,
+      "height": 404,
+      "mediantime": 1762799700,
+      "subsidy": 312500000,
+      "time": 1762802700,
+      "totalfee": 1006604
+    },
+    {
+      "bits": 386089497,
+      "height": 405,
+      "mediantime": 1762800300,
+      "subsidy": 312500000,
+      "time": 1762803300,
+      "totalfee": 1014523
+    },
+    {
+      "bits": 386089497,
+      "height": 406,
+      "mediantime": 1762800900,
+      "subsidy": 312500000,
+      "time": 1762803900,
+      "totalfee": 1022442
+    },
+    {
+      "bits": 386089497,
+      "height": 407,
+      "mediantime": 1762801500,
+      "subsidy": 312500000,
+      "time": 1762804500,
+      "totalfee": 1030361
+    },
+    {
+      "bits": 386089497,
+      "height": 408,
+      "mediantime": 1762802100,
+      "subsidy": 312500000,
+      "time": 1762805100,
+      "totalfee": 1038280
+    },
+    {
+      "bits": 386089497,
+      "height": 409,
+      "mediantime": 1762802700,
+      "subsidy": 312500000,
+      "time": 1762805700,
+      "totalfee": 1046199
+    },
+    {
+      "bits": 386089497,
+      "height": 410,
+      "mediantime": 1762803300,
+      "subsidy": 312500000,
+      "time": 1762806300,
+      "totalfee": 1004118
+    },
+    {
+      "bits": 386089497,
+      "height": 411,
+      "mediantime": 1762803900,
+      "subsidy": 312500000,
+      "time": 1762806900,
+      "totalfee": 1012037
+    },
+    {
+      "bits": 386089497,
+      "height": 412,
+      "mediantime": 1762804500,
+      "subsidy": 312500000,
+      "time": 1762807500,
+      "totalfee": 1019956
+    },
+    {
+      "bits": 386089497,
+      "height": 413,
+      "mediantime": 1762805100,
+      "subsidy": 312500000,
+      "time": 1762808100,
+      "totalfee": 1027875
+    },
+    {
+      "bits": 386089497,
+      "height": 414,
+      "mediantime": 1762805700,
+      "subsidy": 312500000,
+      "time": 1762808700,
+      "totalfee": 1035794
+    },
+    {
+      "bits": 386089497,
+      "height": 415,
+      "mediantime": 1762806300,
+      "subsidy": 312500000,
+      "time": 1762809300,
+      "totalfee": 1043713
+    },
+    {
+      "bits": 386089497,
+      "height": 416,
+      "mediantime": 1762806900,
+      "subsidy": 312500000,
+      "time": 1762809900,
+      "totalfee": 1001632
+    },
+    {
+      "bits": 386089497,
+      "height": 417,
+      "mediantime": 1762807500,
+      "subsidy": 312500000,
+      "time": 1762810500,
+      "totalfee": 1009551
+    },
+    {
+      "bits": 386089497,
+      "height": 418,
+      "mediantime": 1762808100,
+      "subsidy": 312500000,
+      "time": 1762811100,
+      "totalfee": 1017470
+    },
+    {
+      "bits": 386089497,
+      "height": 419,
+      "mediantime": 1762808700,
+      "subsidy": 312500000,
+      "time": 1762811700,
+      "totalfee": 1025389
+    },
+    {
+      "bits": 386089497,
+      "height": 420,
+      "mediantime": 1762809300,
+      "subsidy": 312500000,
+      "time": 1762812300,
+      "totalfee": 1033308
+    },
+    {
+      "bits": 386089497,
+      "height": 421,
+      "mediantime": 1762809900,
+      "subsidy": 312500000,
+      "time": 1762812900,
+      "totalfee": 1041227
+    },
+    {
+      "bits": 386089497,
+      "height": 422,
+      "mediantime": 1762810500,
+      "subsidy": 312500000,
+      "time": 1762813500,
+      "totalfee": 1049146
+    },
+    {
+      "bits": 386089497,
+      "height": 423,
+      "mediantime": 1762811100,
+      "subsidy": 312500000,
+      "time": 1762814100,
+      "totalfee": 1007065
+    },
+    {
+      "bits": 386089497,
+      "height": 424,
+      "mediantime": 1762811700,
+      "subsidy": 312500000,
+      "time": 1762814700,
+      "totalfee": 1014984
+    },
+    {
+      "bits": 386089497,
+      "height": 425,
+      "mediantime": 1762812300,
+      "subsidy": 312500000,
+      "time": 1762815300,
+      "totalfee": 1022903
+    },
+    {
+      "bits": 386089497,
+      "height": 426,
+      "mediantime": 1762812900,
+      "subsidy": 312500000,
+      "time": 1762815900,
+      "totalfee": 1030822
+    },
+    {
+      "bits": 386089497,
+      "height": 427,
+      "mediantime": 1762813500,
+      "subsidy": 312500000,
+      "time": 1762816500,
+      "totalfee": 1038741
+    },
+    {
+      "bits": 386089497,
+      "height": 428,
+      "mediantime": 1762814100,
+      "subsidy": 312500000,
+      "time": 1762817100,
+      "totalfee": 1046660
+    },
+    {
+      "bits": 386089497,
+      "height": 429,
+      "mediantime": 1762814700,
+      "subsidy": 312500000,
+      "time": 1762817700,
+      "totalfee": 1004579
+    },
+    {
+      "bits": 386089497,
+      "height": 430,
+      "mediantime": 1762815300,
+      "subsidy": 312500000,
+      "time": 1762818300,
+      "totalfee": 1012498
+    },
+    {
+      "bits": 386089497,
+      "height": 431,
+      "mediantime": 1762815900,
+      "subsidy": 312500000,
+      "time": 1762818900,
+      "totalfee": 1020417
+    },
+    {
+      "bits": 386089497,
+      "height": 432,
+      "mediantime": 1762816500,
+      "subsidy": 312500000,
+      "time": 1762905900,
+      "totalfee": 1026000
+    },
+    {
+      "bits": 386089497,
+      "height": 433,
+      "mediantime": 1762817100,
+      "subsidy": 312500000,
+      "time": 1762906500,
+      "totalfee": 1033919
+    },
+    {
+      "bits": 386089497,
+      "height": 434,
+      "mediantime": 1762817700,
+      "subsidy": 312500000,
+      "time": 1762907100,
+      "totalfee": 1041838
+    },
+    {
+      "bits": 386089497,
+      "height": 435,
+      "mediantime": 1762818300,
+      "subsidy": 312500000,
+      "time": 1762907700,
+      "totalfee": 1049757
+    },
+    {
+      "bits": 386089497,
+      "height": 436,
+      "mediantime": 1762818900,
+      "subsidy": 312500000,
+      "time": 1762908300,
+      "totalfee": 1007676
+    },
+    {
+      "bits": 386089497,
+      "height": 437,
+      "mediantime": 1762905900,
+      "subsidy": 312500000,
+      "time": 1762908900,
+      "totalfee": 1015595
+    },
+    {
+      "bits": 386089497,
+      "height": 438,
+      "mediantime": 1762906500,
+      "subsidy": 312500000,
+      "time": 1762909500,
+      "totalfee": 1023514
+    },
+    {
+      "bits": 386089497,
+      "height": 439,
+      "mediantime": 1762907100,
+      "subsidy": 312500000,
+      "time": 1762910100,
+      "totalfee": 1031433
+    },
+    {
+      "bits": 386089497,
+      "height": 440,
+      "mediantime": 1762907700,
+      "subsidy": 312500000,
+      "time": 1762910700,
+      "totalfee": 1039352
+    },
+    {
+      "bits": 386089497,
+      "height": 441,
+      "mediantime": 1762908300,
+      "subsidy": 312500000,
+      "time": 1762911300,
+      "totalfee": 1047271
+    },
+    {
+      "bits": 386089497,
+      "height": 442,
+      "mediantime": 1762908900,
+      "subsidy": 312500000,
+      "time": 1762911900,
+      "totalfee": 1005190
+    },
+    {
+      "bits": 386089497,
+      "height": 443,
+      "mediantime": 1762909500,
+      "subsidy": 312500000,
+      "time": 1762912500,
+      "totalfee": 1013109
+    },
+    {
+      "bits": 386089497,
+      "height": 444,
+      "mediantime": 1762910100,
+      "subsidy": 312500000,
+      "time": 1762913100,
+      "totalfee": 1021028
+    },
+    {
+      "bits": 386089497,
+      "height": 445,
+      "mediantime": 1762910700,
+      "subsidy": 312500000,
+      "time": 1762913700,
+      "totalfee": 1028947
+    },
+    {
+      "bits": 386089497,
+      "height": 446,
+      "mediantime": 1762911300,
+      "subsidy": 312500000,
+      "time": 1762914300,
+      "totalfee": 1036866
+    },
+    {
+      "bits": 386089497,
+      "height": 447,
+      "mediantime": 1762911900,
+      "subsidy": 312500000,
+      "time": 1762914900,
+      "totalfee": 1044785
+    },
+    {
+      "bits": 386089497,
+      "height": 448,
+      "mediantime": 1762912500,
+      "subsidy": 312500000,
+      "time": 1762915500,
+      "totalfee": 1002704
+    },
+    {
+      "bits": 386089497,
+      "height": 449,
+      "mediantime": 1762913100,
+      "subsidy": 312500000,
+      "time": 1762916100,
+      "totalfee": 1010623
+    },
+    {
+      "bits": 386089497,
+      "height": 450,
+      "mediantime": 1762913700,
+      "subsidy": 312500000,
+      "time": 1762916700,
+      "totalfee": 1018542
+    },
+    {
+      "bits": 386089497,
+      "height": 451,
+      "mediantime": 1762914300,
+      "subsidy": 312500000,
+      "time": 1762917300,
+      "totalfee": 1026461
+    },
+    {
+      "bits": 386089497,
+      "height": 452,
+      "mediantime": 1762914900,
+      "subsidy": 312500000,
+      "time": 1762917900,
+      "totalfee": 1034380
+    },
+    {
+      "bits": 386089497,
+      "height": 453,
+      "mediantime": 1762915500,
+      "subsidy": 312500000,
+      "time": 1762918500,
+      "totalfee": 1042299
+    },
+    {
+      "bits": 386089497,
+      "height": 454,
+      "mediantime": 1762916100,
+      "subsidy": 312500000,
+      "time": 1762919100,
+      "totalfee": 1000218
+    },
+    {
+      "bits": 386089497,
+      "height": 455,
+      "mediantime": 1762916700,
+      "subsidy": 312500000,
+      "time": 1762919700,
+      "totalfee": 1008137
+    },
+    {
+      "bits": 386089497,
+      "height": 456,
+      "mediantime": 1762917300,
+      "subsidy": 312500000,
+      "time": 1762920300,
+      "totalfee": 1016056
+    },
+    {
+      "bits": 386089497,
+      "height": 457,
+      "mediantime": 1762917900,
+      "subsidy": 312500000,
+      "time": 1762920900,
+      "totalfee": 1023975
+    },
+    {
+      "bits": 386089497,
+      "height": 458,
+      "mediantime": 1762918500,
+      "subsidy": 312500000,
+      "time": 1762921500,
+      "totalfee": 1031894
+    },
+    {
+      "bits": 386089497,
+      "height": 459,
+      "mediantime": 1762919100,
+      "subsidy": 312500000,
+      "time": 1762922100,
+      "totalfee": 1039813
+    },
+    {
+      "bits": 386089497,
+      "height": 460,
+      "mediantime": 1762919700,
+      "subsidy": 312500000,
+      "time": 1762922700,
+      "totalfee": 1047732
+    },
+    {
+      "bits": 386089497,
+      "height": 461,
+      "mediantime": 1762920300,
+      "subsidy": 312500000,
+      "time": 1762923300,
+      "totalfee": 1005651
+    },
+    {
+      "bits": 386089497,
+      "height": 462,
+      "mediantime": 1762920900,
+      "subsidy": 312500000,
+      "time": 1762923900,
+      "totalfee": 1013570
+    },
+    {
+      "bits": 386089497,
+      "height": 463,
+      "mediantime": 1762921500,
+      "subsidy": 312500000,
+      "time": 1762924500,
+      "totalfee": 1021489
+    },
+    {
+      "bits": 386089497,
+      "height": 464,
+      "mediantime": 1762922100,
+      "subsidy": 312500000,
+      "time": 1762925100,
+      "totalfee": 1029408
+    },
+    {
+      "bits": 386089497,
+      "height": 465,
+      "mediantime": 1762922700,
+      "subsidy": 312500000,
+      "time": 1762925700,
+      "totalfee": 1037327
+    },
+    {
+      "bits": 386089497,
+      "height": 466,
+      "mediantime": 1762923300,
+      "subsidy": 312500000,
+      "time": 1762926300,
+      "totalfee": 1045246
+    },
+    {
+      "bits": 386089497,
+      "height": 467,
+      "mediantime": 1762923900,
+      "subsidy": 312500000,
+      "time": 1762926900,
+      "totalfee": 1003165
+    },
+    {
+      "bits": 386089497,
+      "height": 468,
+      "mediantime": 1762924500,
+      "subsidy": 312500000,
+      "time": 1762927500,
+      "totalfee": 1011084
+    },
+    {
+      "bits": 386089497,
+      "height": 469,
+      "mediantime": 1762925100,
+      "subsidy": 312500000,
+      "time": 1762928100,
+      "totalfee": 1019003
+    },
+    {
+      "bits": 386089497,
+      "height": 470,
+      "mediantime": 1762925700,
+      "subsidy": 312500000,
+      "time": 1762928700,
+      "totalfee": 1026922
+    },
+    {
+      "bits": 386089497,
+      "height": 471,
+      "mediantime": 1762926300,
+      "subsidy": 312500000,
+      "time": 1762929300,
+      "totalfee": 1034841
+    },
+    {
+      "bits": 386089497,
+      "height": 472,
+      "mediantime": 1762926900,
+      "subsidy": 312500000,
+      "time": 1762929900,
+      "totalfee": 1042760
+    },
+    {
+      "bits": 386089497,
+      "height": 473,
+      "mediantime": 1762927500,
+      "subsidy": 312500000,
+      "time": 1762930500,
+      "totalfee": 1000679
+    },
+    {
+      "bits": 386089497,
+      "height": 474,
+      "mediantime": 1762928100,
+      "subsidy": 312500000,
+      "time": 1762931100,
+      "totalfee": 1008598
+    },
+    {
+      "bits": 386089497,
+      "height": 475,
+      "mediantime": 1762928700,
+      "subsidy": 312500000,
+      "time": 1762931700,
+      "totalfee": 1016517
+    },
+    {
+      "bits": 386089497,
+      "height": 476,
+      "mediantime": 1762929300,
+      "subsidy": 312500000,
+      "time": 1762932300,
+      "totalfee": 1024436
+    },
+    {
+      "bits": 386089497,
+      "height": 477,
+      "mediantime": 1762929900,
+      "subsidy": 312500000,
+      "time": 1762932900,
+      "totalfee": 1032355
+    },
+    {
+      "bits": 386089497,
+      "height": 478,
+      "mediantime": 1762930500,
+      "subsidy": 312500000,
+      "time": 1762933500,
+      "totalfee": 1040274
+    },
+    {
+      "bits": 386089497,
+      "height": 479,
+      "mediantime": 1762931100,
+      "subsidy": 312500000,
+      "time": 1762934100,
+      "totalfee": 1048193
+    },
+    {
+      "bits": 386089497,
+      "height": 480,
+      "mediantime": 1762931700,
+      "subsidy": 312500000,
+      "time": 1762934700,
+      "totalfee": 1006112
+    },
+    {
+      "bits": 386089497,
+      "height": 481,
+      "mediantime": 1762932300,
+      "subsidy": 312500000,
+      "time": 1762935300,
+      "totalfee": 1014031
+    },
+    {
+      "bits": 386089497,
+      "height": 482,
+      "mediantime": 1762932900,
+      "subsidy": 312500000,
+      "time": 1762935900,
+      "totalfee": 1021950
+    },
+    {
+      "bits": 386089497,
+      "height": 483,
+      "mediantime": 1762933500,
+      "subsidy": 312500000,
+      "time": 1762936500,
+      "totalfee": 1029869
+    },
+    {
+      "bits": 386089497,
+      "height": 484,
+      "mediantime": 1762934100,
+      "subsidy": 312500000,
+      "time": 1762937100,
+      "totalfee": 1037788
+    },
+    {
+      "bits": 386089497,
+      "height": 485,
+      "mediantime": 1762934700,
+      "subsidy": 312500000,
+      "time": 1762937700,
+      "totalfee": 1045707
+    },
+    {
+      "bits": 386089497,
+      "height": 486,
+      "mediantime": 1762935300,
+      "subsidy": 312500000,
+      "time": 1762938300,
+      "totalfee": 1003626
+    },
+    {
+      "bits": 386089497,
+      "height": 487,
+      "mediantime": 1762935900,
+      "subsidy": 312500000,
+      "time": 1762938900,
+      "totalfee": 1011545
+    },
+    {
+      "bits": 386089497,
+      "height": 488,
+      "mediantime": 1762936500,
+      "subsidy": 312500000,
+      "time": 1762939500,
+      "totalfee": 1019464
+    },
+    {
+      "bits": 386089497,
+      "height": 489,
+      "mediantime": 1762937100,
+      "subsidy": 312500000,
+      "time": 1762940100,
+      "totalfee": 1027383
+    },
+    {
+      "bits": 386089497,
+      "height": 490,
+      "mediantime": 1762937700,
+      "subsidy": 312500000,
+      "time": 1762940700,
+      "totalfee": 1035302
+    },
+    {
+      "bits": 386089497,
+      "height": 491,
+      "mediantime": 1762938300,
+      "subsidy": 312500000,
+      "time": 1762941300,
+      "totalfee": 1043221
+    },
+    {
+      "bits": 386089497,
+      "height": 492,
+      "mediantime": 1762938900,
+      "subsidy": 312500000,
+      "time": 1762941900,
+      "totalfee": 1001140
+    },
+    {
+      "bits": 386089497,
+      "height": 493,
+      "mediantime": 1762939500,
+      "subsidy": 312500000,
+      "time": 1762942500,
+      "totalfee": 1009059
+    },
+    {
+      "bits": 386089497,
+      "height": 494,
+      "mediantime": 1762940100,
+      "subsidy": 312500000,
+      "time": 1762943100,
+      "totalfee": 1016978
+    },
+    {
+      "bits": 386089497,
+      "height": 495,
+      "mediantime": 1762940700,
+      "subsidy": 312500000,
+      "time": 1762943700,
+      "totalfee": 1024897
+    },
+    {
+      "bits": 386089497,
+      "height": 496,
+      "mediantime": 1762941300,
+      "subsidy": 312500000,
+      "time": 1762944300,
+      "totalfee": 1032816
+    },
+    {
+      "bits": 386089497,
+      "height": 497,
+      "mediantime": 1762941900,
+      "subsidy": 312500000,
+      "time": 1762944900,
+      "totalfee": 1040735
+    },
+    {
+      "bits": 386089497,
+      "height": 498,
+      "mediantime": 1762942500,
+      "subsidy": 312500000,
+      "time": 1762945500,
+      "totalfee": 1048654
+    },
+    {
+      "bits": 386089497,
+      "height": 499,
+      "mediantime": 1762943100,
+      "subsidy": 312500000,
+      "time": 1762946100,
+      "totalfee": 1006573
+    },
+    {
+      "bits": 386089497,
+      "height": 500,
+      "mediantime": 1762943700,
+      "subsidy": 312500000,
+      "time": 1762946700,
+      "totalfee": 1014492
+    },
+    {
+      "bits": 386089497,
+      "height": 501,
+      "mediantime": 1762944300,
+      "subsidy": 312500000,
+      "time": 1762947300,
+      "totalfee": 1022411
+    },
+    {
+      "bits": 386089497,
+      "height": 502,
+      "mediantime": 1762944900,
+      "subsidy": 312500000,
+      "time": 1762947900,
+      "totalfee": 1030330
+    },
+    {
+      "bits": 386089497,
+      "height": 503,
+      "mediantime": 1762945500,
+      "subsidy": 312500000,
+      "time": 1762948500,
+      "totalfee": 1038249
+    },
+    {
+      "bits": 386089497,
+      "height": 504,
+      "mediantime": 1762946100,
+      "subsidy": 312500000,
+      "time": 1762949100,
+      "totalfee": 1046168
+    },
+    {
+      "bits": 386089497,
+      "height": 505,
+      "mediantime": 1762946700,
+      "subsidy": 312500000,
+      "time": 1762949700,
+      "totalfee": 1004087
+    },
+    {
+      "bits": 386089497,
+      "height": 506,
+      "mediantime": 1762947300,
+      "subsidy": 312500000,
+      "time": 1762950300,
+      "totalfee": 1012006
+    },
+    {
+      "bits": 386089497,
+      "height": 507,
+      "mediantime": 1762947900,
+      "subsidy": 312500000,
+      "time": 1762950900,
+      "totalfee": 1019925
+    },
+    {
+      "bits": 386089497,
+      "height": 508,
+      "mediantime": 1762948500,
+      "subsidy": 312500000,
+      "time": 1762951500,
+      "totalfee": 1027844
+    },
+    {
+      "bits": 386089497,
+      "height": 509,
+      "mediantime": 1762949100,
+      "subsidy": 312500000,
+      "time": 1762952100,
+      "totalfee": 1035763
+    },
+    {
+      "bits": 386089497,
+      "height": 510,
+      "mediantime": 1762949700,
+      "subsidy": 312500000,
+      "time": 1762952700,
+      "totalfee": 1043682
+    },
+    {
+      "bits": 386089497,
+      "height": 511,
+      "mediantime": 1762950300,
+      "subsidy": 312500000,
+      "time": 1762953300,
+      "totalfee": 1001601
+    },
+    {
+      "bits": 386089497,
+      "height": 512,
+      "mediantime": 1762950900,
+      "subsidy": 312500000,
+      "time": 1762953900,
+      "totalfee": 1009520
+    },
+    {
+      "bits": 386089497,
+      "height": 513,
+      "mediantime": 1762951500,
+      "subsidy": 312500000,
+      "time": 1762954500,
+      "totalfee": 1017439
+    },
+    {
+      "bits": 386089497,
+      "height": 514,
+      "mediantime": 1762952100,
+      "subsidy": 312500000,
+      "time": 1762955100,
+      "totalfee": 1025358
+    },
+    {
+      "bits": 386089497,
+      "height": 515,
+      "mediantime": 1762952700,
+      "subsidy": 312500000,
+      "time": 1762955700,
+      "totalfee": 1033277
+    },
+    {
+      "bits": 386089497,
+      "height": 516,
+      "mediantime": 1762953300,
+      "subsidy": 312500000,
+      "time": 1762956300,
+      "totalfee": 1041196
+    },
+    {
+      "bits": 386089497,
+      "height": 517,
+      "mediantime": 1762953900,
+      "subsidy": 312500000,
+      "time": 1762956900,
+      "totalfee": 1049115
+    },
+    {
+      "bits": 386089497,
+      "height": 518,
+      "mediantime": 1762954500,
+      "subsidy": 312500000,
+      "time": 1762957500,
+      "totalfee": 1007034
+    },
+    {
+      "bits": 386089497,
+      "height": 519,
+      "mediantime": 1762955100,
+      "subsidy": 312500000,
+      "time": 1762958100,
+      "totalfee": 1014953
+    },
+    {
+      "bits": 386089497,
+      "height": 520,
+      "mediantime": 1762955700,
+      "subsidy": 312500000,
+      "time": 1762958700,
+      "totalfee": 1022872
+    },
+    {
+      "bits": 386089497,
+      "height": 521,
+      "mediantime": 1762956300,
+      "subsidy": 312500000,
+      "time": 1762959300,
+      "totalfee": 1030791
+    },
+    {
+      "bits": 386089497,
+      "height": 522,
+      "mediantime": 1762956900,
+      "subsidy": 312500000,
+      "time": 1762959900,
+      "totalfee": 1038710
+    },
+    {
+      "bits": 386089497,
+      "height": 523,
+      "mediantime": 1762957500,
+      "subsidy": 312500000,
+      "time": 1762960500,
+      "totalfee": 1046629
+    },
+    {
+      "bits": 386089497,
+      "height": 524,
+      "mediantime": 1762958100,
+      "subsidy": 312500000,
+      "time": 1762961100,
+      "totalfee": 1004548
+    },
+    {
+      "bits": 386089497,
+      "height": 525,
+      "mediantime": 1762958700,
+      "subsidy": 312500000,
+      "time": 1762961700,
+      "totalfee": 1012467
+    },
+    {
+      "bits": 386089497,
+      "height": 526,
+      "mediantime": 1762959300,
+      "subsidy": 312500000,
+      "time": 1762962300,
+      "totalfee": 1020386
+    },
+    {
+      "bits": 386089497,
+      "height": 527,
+      "mediantime": 1762959900,
+      "subsidy": 312500000,
+      "time": 1762962900,
+      "totalfee": 1028305
+    },
+    {
+      "bits": 386089497,
+      "height": 528,
+      "mediantime": 1762960500,
+      "subsidy": 312500000,
+      "time": 1762963500,
+      "totalfee": 1036224
+    },
+    {
+      "bits": 386089497,
+      "height": 529,
+      "mediantime": 1762961100,
+      "subsidy": 312500000,
+      "time": 1762964100,
+      "totalfee": 1044143
+    },
+    {
+      "bits": 386089497,
+      "height": 530,
+      "mediantime": 1762961700,
+      "subsidy": 312500000,
+      "time": 1762964700,
+      "totalfee": 1002062
+    },
+    {
+      "bits": 386089497,
+      "height": 531,
+      "mediantime": 1762962300,
+      "subsidy": 312500000,
+      "time": 1762965300,
+      "totalfee": 1009981
+    },
+    {
+      "bits": 386089497,
+      "height": 532,
+      "mediantime": 1762962900,
+      "subsidy": 312500000,
+      "time": 1762965900,
+      "totalfee": 1017900
+    },
+    {
+      "bits": 386089497,
+      "height": 533,
+      "mediantime": 1762963500,
+      "subsidy": 312500000,
+      "time": 1762966500,
+      "totalfee": 1025819
+    },
+    {
+      "bits": 386089497,
+      "height": 534,
+      "mediantime": 1762964100,
+      "subsidy": 312500000,
+      "time": 1762967100,
+      "totalfee": 1033738
+    },
+    {
+      "bits": 386089497,
+      "height": 535,
+      "mediantime": 1762964700,
+      "subsidy": 312500000,
+      "time": 1762967700,
+      "totalfee": 1041657
+    },
+    {
+      "bits": 386089497,
+      "height": 536,
+      "mediantime": 1762965300,
+      "subsidy": 312500000,
+      "time": 1762968300,
+      "totalfee": 1049576
+    },
+    {
+      "bits": 386089497,
+      "height": 537,
+      "mediantime": 1762965900,
+      "subsidy": 312500000,
+      "time": 1762968900,
+      "totalfee": 1007495
+    },
+    {
+      "bits": 386089497,
+      "height": 538,
+      "mediantime": 1762966500,
+      "subsidy": 312500000,
+      "time": 1762969500,
+      "totalfee": 1015414
+    },
+    {
+      "bits": 386089497,
+      "height": 539,
+      "mediantime": 1762967100,
+      "subsidy": 312500000,
+      "time": 1762970100,
+      "totalfee": 1023333
+    },
+    {
+      "bits": 386089497,
+      "height": 540,
+      "mediantime": 1762967700,
+      "subsidy": 312500000,
+      "time": 1762970700,
+      "totalfee": 1031252
+    },
+    {
+      "bits": 386089497,
+      "height": 541,
+      "mediantime": 1762968300,
+      "subsidy": 312500000,
+      "time": 1762971300,
+      "totalfee": 1039171
+    },
+    {
+      "bits": 386089497,
+      "height": 542,
+      "mediantime": 1762968900,
+      "subsidy": 312500000,
+      "time": 1762971900,
+      "totalfee": 1047090
+    },
+    {
+      "bits": 386089497,
+      "height": 543,
+      "mediantime": 1762969500,
+      "subsidy": 312500000,
+      "time": 1762972500,
+      "totalfee": 1005009
+    },
+    {
+      "bits": 386089497,
+      "height": 544,
+      "mediantime": 1762970100,
+      "subsidy": 312500000,
+      "time": 1762973100,
+      "totalfee": 1012928
+    },
+    {
+      "bits": 386089497,
+      "height": 545,
+      "mediantime": 1762970700,
+      "subsidy": 312500000,
+      "time": 1762973700,
+      "totalfee": 1020847
+    },
+    {
+      "bits": 386089497,
+      "height": 546,
+      "mediantime": 1762971300,
+      "subsidy": 312500000,
+      "time": 1762974300,
+      "totalfee": 1028766
+    },
+    {
+      "bits": 386089497,
+      "height": 547,
+      "mediantime": 1762971900,
+      "subsidy": 312500000,
+      "time": 1762974900,
+      "totalfee": 1036685
+    },
+    {
+      "bits": 386089497,
+      "height": 548,
+      "mediantime": 1762972500,
+      "subsidy": 312500000,
+      "time": 1762975500,
+      "totalfee": 1044604
+    },
+    {
+      "bits": 386089497,
+      "height": 549,
+      "mediantime": 1762973100,
+      "subsidy": 312500000,
+      "time": 1762976100,
+      "totalfee": 1002523
+    },
+    {
+      "bits": 386089497,
+      "height": 550,
+      "mediantime": 1762973700,
+      "subsidy": 312500000,
+      "time": 1762976700,
+      "totalfee": 1010442
+    },
+    {
+      "bits": 386089497,
+      "height": 551,
+      "mediantime": 1762974300,
+      "subsidy": 312500000,
+      "time": 1762977300,
+      "totalfee": 1018361
+    },
+    {
+      "bits": 386089497,
+      "height": 552,
+      "mediantime": 1762974900,
+      "subsidy": 312500000,
+      "time": 1762977900,
+      "totalfee": 1026280
+    },
+    {
+      "bits": 386089497,
+      "height": 553,
+      "mediantime": 1762975500,
+      "subsidy": 312500000,
+      "time": 1762978500,
+      "totalfee": 1034199
+    },
+    {
+      "bits": 386089497,
+      "height": 554,
+      "mediantime": 1762976100,
+      "subsidy": 312500000,
+      "time": 1762979100,
+      "totalfee": 1042118
+    },
+    {
+      "bits": 386089497,
+      "height": 555,
+      "mediantime": 1762976700,
+      "subsidy": 312500000,
+      "time": 1762979700,
+      "totalfee": 1000037
+    },
+    {
+      "bits": 386089497,
+      "height": 556,
+      "mediantime": 1762977300,
+      "subsidy": 312500000,
+      "time": 1762980300,
+      "totalfee": 1007956
+    },
+    {
+      "bits": 386089497,
+      "height": 557,
+      "mediantime": 1762977900,
+      "subsidy": 312500000,
+      "time": 1762980900,
+      "totalfee": 1015875
+    },
+    {
+      "bits": 386089497,
+      "height": 558,
+      "mediantime": 1762978500,
+      "subsidy": 312500000,
+      "time": 1762981500,
+      "totalfee": 1023794
+    },
+    {
+      "bits": 386089497,
+      "height": 559,
+      "mediantime": 1762979100,
+      "subsidy": 312500000,
+      "time": 1762982100,
+      "totalfee": 1031713
+    },
+    {
+      "bits": 386089497,
+      "height": 560,
+      "mediantime": 1762979700,
+      "subsidy": 312500000,
+      "time": 1762982700,
+      "totalfee": 1039632
+    },
+    {
+      "bits": 386089497,
+      "height": 561,
+      "mediantime": 1762980300,
+      "subsidy": 312500000,
+      "time": 1762983300,
+      "totalfee": 1047551
+    },
+    {
+      "bits": 386089497,
+      "height": 562,
+      "mediantime": 1762980900,
+      "subsidy": 312500000,
+      "time": 1762983900,
+      "totalfee": 1005470
+    },
+    {
+      "bits": 386089497,
+      "height": 563,
+      "mediantime": 1762981500,
+      "subsidy": 312500000,
+      "time": 1762984500,
+      "totalfee": 1013389
+    },
+    {
+      "bits": 386089497,
+      "height": 564,
+      "mediantime": 1762982100,
+      "subsidy": 312500000,
+      "time": 1762985100,
+      "totalfee": 1021308
+    },
+    {
+      "bits": 386089497,
+      "height": 565,
+      "mediantime": 1762982700,
+      "subsidy": 312500000,
+      "time": 1762985700,
+      "totalfee": 1029227
+    },
+    {
+      "bits": 386089497,
+      "height": 566,
+      "mediantime": 1762983300,
+      "subsidy": 312500000,
+      "time": 1762986300,
+      "totalfee": 1037146
+    },
+    {
+      "bits": 386089497,
+      "height": 567,
+      "mediantime": 1762983900,
+      "subsidy": 312500000,
+      "time": 1762986900,
+      "totalfee": 1045065
+    },
+    {
+      "bits": 386089497,
+      "height": 568,
+      "mediantime": 1762984500,
+      "subsidy": 312500000,
+      "time": 1762987500,
+      "totalfee": 1002984
+    },
+    {
+      "bits": 386089497,
+      "height": 569,
+      "mediantime": 1762985100,
+      "subsidy": 312500000,
+      "time": 1762988100,
+      "totalfee": 1010903
+    },
+    {
+      "bits": 386089497,
+      "height": 570,
+      "mediantime": 1762985700,
+      "subsidy": 312500000,
+      "time": 1762988700,
+      "totalfee": 1018822
+    },
+    {
+      "bits": 386089497,
+      "height": 571,
+      "mediantime": 1762986300,
+      "subsidy": 312500000,
+      "time": 1762989300,
+      "totalfee": 1026741
+    },
+    {
+      "bits": 386089497,
+      "height": 572,
+      "mediantime": 1762986900,
+      "subsidy": 312500000,
+      "time": 1762989900,
+      "totalfee": 1034660
+    },
+    {
+      "bits": 386089497,
+      "height": 573,
+      "mediantime": 1762987500,
+      "subsidy": 312500000,
+      "time": 1762990500,
+      "totalfee": 1042579
+    },
+    {
+      "bits": 386089497,
+      "height": 574,
+      "mediantime": 1762988100,
+      "subsidy": 312500000,
+      "time": 1762991100,
+      "totalfee": 1000498
+    },
+    {
+      "bits": 386089497,
+      "height": 575,
+      "mediantime": 1762988700,
+      "subsidy": 312500000,
+      "time": 1762991700,
+      "totalfee": 1008417
+    },
+    {
+      "bits": 386089497,
+      "height": 576,
+      "mediantime": 1762989300,
+      "subsidy": 312500000,
+      "time": 1762992300,
+      "totalfee": 1045000
+    },
+    {
+      "bits": 386089497,
+      "height": 577,
+      "mediantime": 1762989900,
+      "subsidy": 312500000,
+      "time": 1762992900,
+      "totalfee": 1002919
+    },
+    {
+      "bits": 386089497,
+      "height": 578,
+      "mediantime": 1762990500,
+      "subsidy": 312500000,
+      "time": 1762993500,
+      "totalfee": 1010838
+    },
+    {
+      "bits": 386089497,
+      "height": 579,
+      "mediantime": 1762991100,
+      "subsidy": 312500000,
+      "time": 1762994100,
+      "totalfee": 1018757
+    },
+    {
+      "bits": 386089497,
+      "height": 580,
+      "mediantime": 1762991700,
+      "subsidy": 312500000,
+      "time": 1762994700,
+      "totalfee": 1026676
+    },
+    {
+      "bits": 386089497,
+      "height": 581,
+      "mediantime": 1762992300,
+      "subsidy": 312500000,
+      "time": 1762995300,
+      "totalfee": 1034595
+    },
+    {
+      "bits": 386089497,
+      "height": 582,
+      "mediantime": 1762992900,
+      "subsidy": 312500000,
+      "time": 1762995900,
+      "totalfee": 1042514
+    },
+    {
+      "bits": 386089497,
+      "height": 583,
+      "mediantime": 1762993500,
+      "subsidy": 312500000,
+      "time": 1762996500,
+      "totalfee": 1000433
+    },
+    {
+      "bits": 386089497,
+      "height": 584,
+      "mediantime": 1762994100,
+      "subsidy": 312500000,
+      "time": 1762997100,
+      "totalfee": 1008352
+    },
+    {
+      "bits": 386089497,
+      "height": 585,
+      "mediantime": 1762994700,
+      "subsidy": 312500000,
+      "time": 1762997700,
+      "totalfee": 1016271
+    },
+    {
+      "bits": 386089497,
+      "height": 586,
+      "mediantime": 1762995300,
+      "subsidy": 312500000,
+      "time": 1762998300,
+      "totalfee": 1024190
+    },
+    {
+      "bits": 386089497,
+      "height": 587,
+      "mediantime": 1762995900,
+      "subsidy": 312500000,
+      "time": 1762998900,
+      "totalfee": 1032109
+    },
+    {
+      "bits": 386089497,
+      "height": 588,
+      "mediantime": 1762996500,
+      "subsidy": 312500000,
+      "time": 1762999500,
+      "totalfee": 1040028
+    },
+    {
+      "bits": 386089497,
+      "height": 589,
+      "mediantime": 1762997100,
+      "subsidy": 312500000,
+      "time": 1763000100,
+      "totalfee": 1047947
+    },
+    {
+      "bits": 386089497,
+      "height": 590,
+      "mediantime": 1762997700,
+      "subsidy": 312500000,
+      "time": 1763000700,
+      "totalfee": 1005866
+    },
+    {
+      "bits": 386089497,
+      "height": 591,
+      "mediantime": 1762998300,
+      "subsidy": 312500000,
+      "time": 1763001300,
+      "totalfee": 1013785
+    },
+    {
+      "bits": 386089497,
+      "height": 592,
+      "mediantime": 1762998900,
+      "subsidy": 312500000,
+      "time": 1763001900,
+      "totalfee": 1021704
+    },
+    {
+      "bits": 386089497,
+      "height": 593,
+      "mediantime": 1762999500,
+      "subsidy": 312500000,
+      "time": 1763002500,
+      "totalfee": 1029623
+    },
+    {
+      "bits": 386089497,
+      "height": 594,
+      "mediantime": 1763000100,
+      "subsidy": 312500000,
+      "time": 1763003100,
+      "totalfee": 1037542
+    },
+    {
+      "bits": 386089497,
+      "height": 595,
+      "mediantime": 1763000700,
+      "subsidy": 312500000,
+      "time": 1763003700,
+      "totalfee": 1045461
+    },
+    {
+      "bits": 386089497,
+      "height": 596,
+      "mediantime": 1763001300,
+      "subsidy": 312500000,
+      "time": 1763004300,
+      "totalfee": 1003380
+    },
+    {
+      "bits": 386089497,
+      "height": 597,
+      "mediantime": 1763001900,
+      "subsidy": 312500000,
+      "time": 1763004900,
+      "totalfee": 1011299
+    },
+    {
+      "bits": 386089497,
+      "height": 598,
+      "mediantime": 1763002500,
+      "subsidy": 312500000,
+      "time": 1763005500,
+      "totalfee": 1019218
+    },
+    {
+      "bits": 386089497,
+      "height": 599,
+      "mediantime": 1763003100,
+      "subsidy": 312500000,
+      "time": 1763006100,
+      "totalfee": 1027137
+    },
+    {
+      "bits": 386089497,
+      "height": 600,
+      "mediantime": 1763003700,
+      "subsidy": 312500000,
+      "time": 1763006700,
+      "totalfee": 1035056
+    },
+    {
+      "bits": 386089497,
+      "height": 601,
+      "mediantime": 1763004300,
+      "subsidy": 312500000,
+      "time": 1763007300,
+      "totalfee": 1042975
+    },
+    {
+      "bits": 386089497,
+      "height": 602,
+      "mediantime": 1763004900,
+      "subsidy": 312500000,
+      "time": 1763007900,
+      "totalfee": 1000894
+    },
+    {
+      "bits": 386089497,
+      "height": 603,
+      "mediantime": 1763005500,
+      "subsidy": 312500000,
+      "time": 1763008500,
+      "totalfee": 1008813
+    },
+    {
+      "bits": 386089497,
+      "height": 604,
+      "mediantime": 1763006100,
+      "subsidy": 312500000,
+      "time": 1763009100,
+      "totalfee": 1016732
+    },
+    {
+      "bits": 386089497,
+      "height": 605,
+      "mediantime": 1763006700,
+      "subsidy": 312500000,
+      "time": 1763009700,
+      "totalfee": 1024651
+    }
+  ],
+  "early_receipts": 1,
+  "first_day": 20400,
+  "method": "hb-fpps-1",
+  "obligations": [
+    {
+      "day": 20400,
+      "donation_bps": 100,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "obligation": {
+        "donation": 27045,
+        "fee": 26774,
+        "gross": 2677405,
+        "net": 2650631,
+        "value": 2704450
+      },
+      "receipts": 9,
+      "terms_seq": 1,
+      "work": "44645568722128529"
+    },
+    {
+      "day": 20401,
+      "donation_bps": 100,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "obligation": {
+        "donation": 48,
+        "fee": 46,
+        "gross": 4660,
+        "net": 4614,
+        "value": 4708
+      },
+      "receipts": 2,
+      "terms_seq": 1,
+      "work": "77730437832730"
+    },
+    {
+      "day": 20401,
+      "donation_bps": 100,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "obligation": {
+        "donation": 26856,
+        "fee": 39880,
+        "gross": 2658687,
+        "net": 2618807,
+        "value": 2685543
+      },
+      "receipts": 8,
+      "terms_seq": 2,
+      "work": "44559180163203358"
+    },
+    {
+      "day": 20402,
+      "donation_bps": 100,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "obligation": {
+        "donation": 36047,
+        "fee": 53529,
+        "gross": 3568626,
+        "net": 3515097,
+        "value": 3604673
+      },
+      "receipts": 11,
+      "terms_seq": 2,
+      "work": "66761377262280608"
+    },
+    {
+      "day": 20403,
+      "donation_bps": 100,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "obligation": {
+        "donation": 35857,
+        "fee": 53247,
+        "gross": 3549830,
+        "net": 3496583,
+        "value": 3585687
+      },
+      "receipts": 10,
+      "terms_seq": 3,
+      "work": "66752044230571565"
+    },
+    {
+      "day": 20404,
+      "donation_bps": 100,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "obligation": {
+        "donation": 23983,
+        "fee": 35613,
+        "gross": 2374235,
+        "net": 2338622,
+        "value": 2398218
+      },
+      "receipts": 10,
+      "terms_seq": 3,
+      "work": "44645906177436830"
+    },
+    {
+      "day": 20400,
+      "donation_bps": 0,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "obligation": {
+        "donation": 0,
+        "fee": 40435,
+        "gross": 4043572,
+        "net": 4003137,
+        "value": 4043572
+      },
+      "receipts": 10,
+      "terms_seq": 1,
+      "work": "66752044230571565"
+    },
+    {
+      "day": 20401,
+      "donation_bps": 0,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "obligation": {
+        "donation": 0,
+        "fee": 52,
+        "gross": 5233,
+        "net": 5181,
+        "value": 5233
+      },
+      "receipts": 1,
+      "terms_seq": 1,
+      "work": "86388558925171"
+    },
+    {
+      "day": 20401,
+      "donation_bps": 0,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "obligation": {
+        "donation": 0,
+        "fee": 40283,
+        "gross": 2685563,
+        "net": 2645280,
+        "value": 2685563
+      },
+      "receipts": 9,
+      "terms_seq": 2,
+      "work": "44559517618511659"
+    },
+    {
+      "day": 20402,
+      "donation_bps": 0,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "obligation": {
+        "donation": 0,
+        "fee": 54062,
+        "gross": 3604169,
+        "net": 3550107,
+        "value": 3604169
+      },
+      "receipts": 10,
+      "terms_seq": 2,
+      "work": "66752044230571565"
+    },
+    {
+      "day": 20403,
+      "donation_bps": 0,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "obligation": {
+        "donation": 0,
+        "fee": 35973,
+        "gross": 2398222,
+        "net": 2362249,
+        "value": 2398222
+      },
+      "receipts": 10,
+      "terms_seq": 3,
+      "work": "44645906177436830"
+    },
+    {
+      "day": 20404,
+      "donation_bps": 0,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "obligation": {
+        "donation": 0,
+        "fee": 53785,
+        "gross": 3585681,
+        "net": 3531896,
+        "value": 3585681
+      },
+      "receipts": 10,
+      "terms_seq": 3,
+      "work": "66752044230571565"
+    },
+    {
+      "day": 20400,
+      "donation_bps": 250,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "obligation": {
+        "donation": 67599,
+        "fee": 26363,
+        "gross": 2636327,
+        "net": 2609964,
+        "value": 2703926
+      },
+      "receipts": 10,
+      "terms_seq": 1,
+      "work": "44636910601036088"
+    },
+    {
+      "day": 20401,
+      "donation_bps": 250,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "obligation": {
+        "donation": 33493,
+        "fee": 13062,
+        "gross": 1306222,
+        "net": 1293160,
+        "value": 1339715
+      },
+      "receipts": 1,
+      "terms_seq": 1,
+      "work": "22115471084843778"
+    },
+    {
+      "day": 20401,
+      "donation_bps": 250,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "obligation": {
+        "donation": 67269,
+        "fee": 39352,
+        "gross": 2623480,
+        "net": 2584128,
+        "value": 2690749
+      },
+      "receipts": 9,
+      "terms_seq": 2,
+      "work": "44645568722128529"
+    },
+    {
+      "day": 20402,
+      "donation_bps": 250,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "obligation": {
+        "donation": 60253,
+        "fee": 35247,
+        "gross": 2349845,
+        "net": 2314598,
+        "value": 2410098
+      },
+      "receipts": 10,
+      "terms_seq": 2,
+      "work": "44636910601036088"
+    },
+    {
+      "day": 20403,
+      "donation_bps": 250,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "obligation": {
+        "donation": 89655,
+        "fee": 52447,
+        "gross": 3496515,
+        "net": 3444068,
+        "value": 3586170
+      },
+      "receipts": 10,
+      "terms_seq": 3,
+      "work": "66761039806972307"
+    },
+    {
+      "day": 20404,
+      "donation_bps": 250,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "obligation": {
+        "donation": 59944,
+        "fee": 35066,
+        "gross": 2337791,
+        "net": 2302725,
+        "value": 2397735
+      },
+      "receipts": 10,
+      "terms_seq": 3,
+      "work": "44636910601036088"
+    }
+  ],
+  "rates": [
+    {
+      "day": 20400,
+      "rate": {
+        "bits": 386114316,
+        "blocks": 1,
+        "day": 20400,
+        "fees_sats": 1013417,
+        "first_height": 143,
+        "from_day": 20400,
+        "last_height": 143,
+        "reward_sats": 313513417,
+        "source": "tip",
+        "subsidy_sats": 312500000
+      }
+    },
+    {
+      "day": 20401,
+      "rate": {
+        "bits": 386114316,
+        "blocks": 139,
+        "day": 20401,
+        "fees_sats": 142445834,
+        "first_height": 149,
+        "from_day": 20401,
+        "last_height": 287,
+        "reward_sats": 313524790,
+        "source": "day",
+        "subsidy_sats": 43437500000
+      }
+    },
+    {
+      "day": 20402,
+      "rate": {
+        "bits": 386089497,
+        "blocks": 144,
+        "day": 20402,
+        "fees_sats": 147606024,
+        "first_height": 288,
+        "from_day": 20402,
+        "last_height": 431,
+        "reward_sats": 313525041,
+        "source": "day",
+        "subsidy_sats": 45000000000
+      }
+    },
+    {
+      "day": 20403,
+      "rate": {
+        "bits": 386089497,
+        "blocks": 0,
+        "day": 20403,
+        "fees_sats": 0,
+        "first_height": null,
+        "from_day": 20402,
+        "last_height": null,
+        "reward_sats": 313525041,
+        "source": "previous",
+        "subsidy_sats": 0
+      }
+    },
+    {
+      "day": 20404,
+      "rate": {
+        "bits": 386089497,
+        "blocks": 139,
+        "day": 20404,
+        "fees_sats": 142418834,
+        "first_height": 437,
+        "from_day": 20404,
+        "last_height": 575,
+        "reward_sats": 313524595,
+        "source": "day",
+        "subsidy_sats": 43437500000
+      }
+    },
+    {
+      "day": 20405,
+      "rate": null
+    }
+  ],
+  "receipts": [
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762563595000
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762566045407
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762568600543
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762571260408
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762574025002
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762576894325
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762579868377
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762582947158
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762586130668
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762589418907
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762591811875
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762594309572
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762596911998
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762599619153
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762602431037
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762605347650
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762608368992
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762611495063
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762614725863
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762618061392
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762620501650
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762623046637
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762625696353
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762628450798
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762631309972
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762634273875
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762637342507
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762640515868
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762643793958
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762646176777
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762648664325
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762651256602
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762653953608
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762656755343
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762659661807
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762662673000
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762665788922
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762669009573
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762672334953
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762674765062
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762677299900
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762679939467
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762682683763
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762685532788
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762688486542
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762691545025
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762694708237
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762697976178
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762700348848
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762702826247
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762705408375
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762708095232
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762710886818
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762713783133
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762716784177
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762719889950
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762723100452
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762726415683
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762728835643
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762731360332
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762733989750
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762736723897
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762739562773
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762742506378
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762745554712
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762748707775
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762751965567
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762754328088
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762756795338
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762759367317
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762762044025
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762764825462
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762767711628
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762770702523
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762773798147
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762776998500
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762780303582
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762782713393
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762785227933
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762787847202
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762790571200
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762793399927
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762796333383
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762799371568
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762802514482
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762805762125
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762808114497
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762810571598
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762813133428
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762815799987
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762818571275
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762821447292
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762824428038
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762827513513
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762830703717
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762833998650
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762836398312
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762838902703
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762841511823
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762844225672
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762847044250
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762849967557
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762852995593
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762856128358
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762859365852
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762862708075
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762865155027
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762867706708
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762870363118
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762873124257
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762875990125
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762878960722
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762882036048
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762885216103
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762888500887
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762890890400
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762893384642
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762895983613
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762898687313
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762901495742
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762904408900
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762907426787
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762910549403
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762913776748
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762917108822
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762919545625
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762922087157
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762924733418
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762927484408
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762930340127
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762933300575
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762936365752
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762939535658
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762942810293
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762945189657
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762947673750
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762950262572
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762952956123
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762955754403
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762958657412
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762961665150
+    },
+    {
+      "local_target": 419668748,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762964777617
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762967994813
+    },
+    {
+      "local_target": 419643929,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762971316738
+    },
+    {
+      "local_target": 402866713,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762973743392
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762976274775
+    },
+    {
+      "local_target": 436421145,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762978910887
+    },
+    {
+      "local_target": 419643929,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762981651728
+    },
+    {
+      "local_target": 402866713,
+      "miner": "8cde5ae2dd0f50e14730f6e4e2a2f0a4febed64503b42f255534cb371e202a33",
+      "unix_ms": 1762984497298
+    },
+    {
+      "local_target": 419668748,
+      "miner": "8030ba053771981b44451db70a3308debafc062c4bd38a8eefff54fc82df81f7",
+      "unix_ms": 1762987447597
+    },
+    {
+      "local_target": 436421145,
+      "miner": "54913bb972a525c7991ebf6fdf4574c94ae4898349d78df172e3c28f5bc165ab",
+      "unix_ms": 1762990502625
+    }
+  ],
+  "rules": {
+    "blocks": "header time in the day, among heights from the first whose median time past >= start - 7200 to the first whose median time past >= end (the day is final once that one exists)",
+    "day": "[day * 86400, (day + 1) * 86400), UTC",
+    "first_day": "the UTC day terms version 1 takes effect",
+    "no_blocks": "the previous day's R and T (source previous); on the first day, the newest block whose header time is before the day's end (source tip)",
+    "obligation": "miner_due(V, 1, 1, donation_bps, 0, hub_fee_bps): donation V - gross, fee, net",
+    "rate": "R = floor(sum(subsidy + totalfee) / n); T = the hardest block's bits",
+    "terms": "version 1 effective no sooner than published, later versions no sooner than 86400 s after; receipts valued under the latest version with effective_from <= unix_ms / 1000",
+    "value": "V = floor(W * T * R * (10^4 - pool_fee_bps) / (2^16 * T_1 * 10^4))"
+  },
+  "terms": {
+    "events": [
+      {
+        "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"pool.example\",\"mining_url\":\"pool.example:33333\",\"jds_url\":\"pool.example:33334\",\"authority_pubkey\":\"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":200}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+        "created_at": 1762563600,
+        "id": "b4b7f6b86db79f5f6d8e368ca0ef2f612123f831c0e333fb593d5d22278c6b4f",
+        "kind": 1383,
+        "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+        "sig": "710466aeb02f1585bd985b3b6325274438907ff44f36522a4d6724f40e72feaa4fb2bf92f8ef501be88d6ccefec7d706ae80c870c1ac5dc7ec8c071135192ef0",
+        "tags": [
+          [
+            "seq",
+            "1"
+          ],
+          [
+            "effective_from",
+            "1762563600"
+          ],
+          [
+            "method",
+            "hb-fpps-1"
+          ],
+          [
+            "chain",
+            "signet"
+          ]
+        ]
+      },
+      {
+        "content": "{\"seq\":2,\"prev\":\"b4b7f6b86db79f5f6d8e368ca0ef2f612123f831c0e333fb593d5d22278c6b4f\",\"effective_from\":1762657200,\"pools\":[{\"name\":\"pool.example\",\"mining_url\":\"pool.example:33333\",\"jds_url\":\"pool.example:33334\",\"authority_pubkey\":\"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":250}],\"arrangements\":[1],\"hub_fee_bps\":150,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+        "created_at": 1762570800,
+        "id": "a2506a8d864503dd56f24ef5e4b37fbb84cea05e30550d09127570c0395f088f",
+        "kind": 1383,
+        "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+        "sig": "c48949b8b894fdb5196192ce7c617023b49065d7d3ad7f57bc62300177f30acad32fc3731dbdf11ef30b7346c06a3767188c444347173317195a88dd13d59520",
+        "tags": [
+          [
+            "seq",
+            "2"
+          ],
+          [
+            "effective_from",
+            "1762657200"
+          ],
+          [
+            "method",
+            "hb-fpps-1"
+          ],
+          [
+            "chain",
+            "signet"
+          ],
+          [
+            "prev",
+            "b4b7f6b86db79f5f6d8e368ca0ef2f612123f831c0e333fb593d5d22278c6b4f"
+          ]
+        ]
+      },
+      {
+        "content": "{\"seq\":3,\"prev\":\"a2506a8d864503dd56f24ef5e4b37fbb84cea05e30550d09127570c0395f088f\",\"effective_from\":1762819900,\"pools\":[{\"name\":\"pool.example\",\"mining_url\":\"pool.example:33333\",\"jds_url\":\"pool.example:33334\",\"authority_pubkey\":\"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":300}],\"arrangements\":[1],\"hub_fee_bps\":150,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+        "created_at": 1762732900,
+        "id": "2e27b3a26363a64e3440f57429ef6e68656db775f6549e724a91bab95c7dafb1",
+        "kind": 1383,
+        "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+        "sig": "8ce63dbbc031720ddf89aa8b69b68ad266f0e36479fd83e6db17e7894f31a799449ac70ffbc91dfd0f1a3080d999dd24f91d79a05a01b881ddef31a301991d7b",
+        "tags": [
+          [
+            "seq",
+            "3"
+          ],
+          [
+            "effective_from",
+            "1762819900"
+          ],
+          [
+            "method",
+            "hb-fpps-1"
+          ],
+          [
+            "chain",
+            "signet"
+          ],
+          [
+            "prev",
+            "a2506a8d864503dd56f24ef5e4b37fbb84cea05e30550d09127570c0395f088f"
+          ]
+        ]
+      }
+    ],
+    "hub": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+    "late": {
+      "events": [
+        {
+          "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"pool.example\",\"mining_url\":\"pool.example:33333\",\"jds_url\":\"pool.example:33334\",\"authority_pubkey\":\"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":200}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+          "created_at": 1762563600,
+          "id": "b4b7f6b86db79f5f6d8e368ca0ef2f612123f831c0e333fb593d5d22278c6b4f",
+          "kind": 1383,
+          "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+          "sig": "710466aeb02f1585bd985b3b6325274438907ff44f36522a4d6724f40e72feaa4fb2bf92f8ef501be88d6ccefec7d706ae80c870c1ac5dc7ec8c071135192ef0",
+          "tags": [
+            [
+              "seq",
+              "1"
+            ],
+            [
+              "effective_from",
+              "1762563600"
+            ],
+            [
+              "method",
+              "hb-fpps-1"
+            ],
+            [
+              "chain",
+              "signet"
+            ]
+          ]
+        },
+        {
+          "content": "{\"seq\":2,\"prev\":\"b4b7f6b86db79f5f6d8e368ca0ef2f612123f831c0e333fb593d5d22278c6b4f\",\"effective_from\":1762574400,\"pools\":[{\"name\":\"pool.example\",\"mining_url\":\"pool.example:33333\",\"jds_url\":\"pool.example:33334\",\"authority_pubkey\":\"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":250}],\"arrangements\":[1],\"hub_fee_bps\":150,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+          "created_at": 1762570800,
+          "id": "f4f082fa5dee84254ab2b4060c5d7018e3b9b4fc13aaf869e2001387a6653eed",
+          "kind": 1383,
+          "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+          "sig": "e9c9fc8155248709cb6cadac9a4e6e5cbfcfbd44adaf1d8c114cdc3eefa4f327bc9758c651eb722e3a585ea24ca0aa3be683c70541fa9e65140361903f25cc81",
+          "tags": [
+            [
+              "seq",
+              "2"
+            ],
+            [
+              "effective_from",
+              "1762574400"
+            ],
+            [
+              "method",
+              "hb-fpps-1"
+            ],
+            [
+              "chain",
+              "signet"
+            ],
+            [
+              "prev",
+              "b4b7f6b86db79f5f6d8e368ca0ef2f612123f831c0e333fb593d5d22278c6b4f"
+            ]
+          ]
+        }
+      ],
+      "problems": [
+        {
+          "seq": 2,
+          "why": "took effect 3600 s after it was published; a change needs 86400 s"
+        }
+      ]
+    }
+  },
+  "values": [
+    {
+      "bits": 486604799,
+      "pool_fee_bps": 0,
+      "reward_sats": 312500000,
+      "value": 0,
+      "work": "0"
+    },
+    {
+      "bits": 486604799,
+      "pool_fee_bps": 0,
+      "reward_sats": 312500000,
+      "value": 312500000,
+      "work": "65536"
+    },
+    {
+      "bits": 486604799,
+      "pool_fee_bps": 200,
+      "reward_sats": 312500000,
+      "value": 306250000,
+      "work": "65536"
+    },
+    {
+      "bits": 386089497,
+      "pool_fee_bps": 250,
+      "reward_sats": 330123456,
+      "value": 68729706882418,
+      "work": "1208925819614629174706176"
+    },
+    {
+      "bits": 386089497,
+      "pool_fee_bps": 9999,
+      "reward_sats": 5000000000,
+      "value": 18446744073709551615,
+      "work": "170141183460469231731687303715884105727"
+    },
+    {
+      "bits": 545259519,
+      "pool_fee_bps": 0,
+      "reward_sats": 18446744073709551615,
+      "value": 18446744073709551615,
+      "work": "340282366920938463463374607431768211455"
+    },
+    {
+      "bits": 486604799,
+      "pool_fee_bps": 10000,
+      "reward_sats": 312500000,
+      "value": 0,
+      "work": "12345678901"
+    }
+  ]
+}

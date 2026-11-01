@@ -7,6 +7,14 @@
 //!   so audit rule 2 is an exact integer check;
 //! - `SnapshotHeader` carries `donation_bps_committed`, so audit rule 5 can
 //!   reproduce the per-miner donation adjustment from committed data.
+//!
+//! Snapshots are versioned (amendment 15). Version 1 is the layout above, and
+//! its bytes never change: roots already committed on chain keep verifying.
+//! Version 2 commits each miner's donation rate in its leaf, as a trailing
+//! `u16` after `stored_score`, and marks the header with a trailing version
+//! byte after `taken_at_ms`. A version-1 header has no such byte, so the two
+//! are told apart by length (117 bytes against 118). The header's version
+//! fixes its leaves' layout.
 
 use crate::hash::{tagged_hash, tags, Hash32};
 use crate::keys::{verify_digest, SigningKey};
@@ -126,6 +134,17 @@ impl Receipt {
     }
 }
 
+/// Snapshot format version 1: leaves `(miner_npub, payout_script, stored_score)`,
+/// headers with no version byte.
+pub const SNAPSHOT_V1: u8 = 1;
+/// Snapshot format version 2 (amendment 15): each leaf also commits the
+/// miner's donation rate, and the header ends with this version byte.
+pub const SNAPSHOT_V2: u8 = 2;
+
+fn snapshot_v1() -> u8 {
+    SNAPSHOT_V1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerLeaf {
     pub miner_npub: Key32,
@@ -133,34 +152,62 @@ pub struct LedgerLeaf {
     pub payout_script: Vec<u8>,
     #[serde(with = "u128_str")]
     pub stored_score: u128,
+    /// The miner's donation rate `b_i` at the snapshot (version 2); `None` in
+    /// a version-1 snapshot, whose leaves do not commit one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_bps: Option<u16>,
 }
 
 impl LedgerLeaf {
+    /// The leaf's canonical bytes: version 1's layout, then the donation rate
+    /// as a `u16` when the leaf commits one (version 2).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.raw(&self.miner_npub.0)
             .var_bytes(&self.payout_script)
             .u128(self.stored_score);
+        if let Some(b) = self.donation_bps {
+            w.u16(b);
+        }
         w.into_inner()
     }
 
-    pub fn from_bytes(b: &[u8]) -> Result<Self, DecodeError> {
+    /// Decode one leaf of a snapshot of format `version`.
+    pub fn from_bytes(b: &[u8], version: u8) -> Result<Self, DecodeError> {
         let mut r = Reader::new(b);
-        let out = Self::read(&mut r)?;
+        let out = Self::read(&mut r, version)?;
         r.finish()?;
         Ok(out)
     }
 
-    pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub fn read(r: &mut Reader<'_>, version: u8) -> Result<Self, DecodeError> {
+        let miner_npub = Key32(r.array()?);
+        let payout_script = r.var_bytes()?;
+        let stored_score = r.u128()?;
+        let donation_bps = match version {
+            SNAPSHOT_V1 => None,
+            SNAPSHOT_V2 => Some(r.u16()?),
+            _ => return Err(DecodeError::Invalid("snapshot version")),
+        };
         Ok(LedgerLeaf {
-            miner_npub: Key32(r.array()?),
-            payout_script: r.var_bytes()?,
-            stored_score: r.u128()?,
+            miner_npub,
+            payout_script,
+            stored_score,
+            donation_bps,
         })
     }
 
     pub fn hash(&self) -> Hash32 {
         tagged_hash(tags::LEAF, &self.to_bytes())
+    }
+
+    /// Whether the leaf has the layout of a snapshot of format `version`.
+    pub fn fits(&self, version: u8) -> bool {
+        match version {
+            SNAPSHOT_V1 => self.donation_bps.is_none(),
+            SNAPSHOT_V2 => self.donation_bps.is_some(),
+            _ => false,
+        }
     }
 }
 
@@ -174,12 +221,14 @@ pub fn leaves_to_bytes(leaves: &[LedgerLeaf]) -> Vec<u8> {
     w.into_inner()
 }
 
-pub fn leaves_from_bytes(b: &[u8]) -> Result<Vec<LedgerLeaf>, DecodeError> {
+/// Decode a leaf list stored by [`leaves_to_bytes`] for a snapshot of format
+/// `version`.
+pub fn leaves_from_bytes(b: &[u8], version: u8) -> Result<Vec<LedgerLeaf>, DecodeError> {
     let mut r = Reader::new(b);
     let n = r.compact_size()?;
     let mut out = Vec::with_capacity(n.min(100_000) as usize);
     for _ in 0..n {
-        out.push(LedgerLeaf::read(&mut r)?);
+        out.push(LedgerLeaf::read(&mut r, version)?);
     }
     r.finish()?;
     Ok(out)
@@ -197,11 +246,18 @@ pub struct SnapshotHeader {
     pub total_stored: u128,
     pub leaf_count: u32,
     pub tree_root: Key32,
+    /// Score-weighted average of the miners' donation rates, rounded down. In
+    /// a version-2 snapshot, the average of the rates its leaves commit.
     pub donation_bps_committed: u16,
     pub taken_at_ms: u64,
+    /// Format version: [`SNAPSHOT_V1`] or [`SNAPSHOT_V2`]. It fixes the
+    /// layout of the snapshot's leaves.
+    #[serde(default = "snapshot_v1")]
+    pub version: u8,
 }
 
 impl SnapshotHeader {
+    /// Version 1's 117 bytes, then the version byte for any other version.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.raw(&self.hub_npub.0)
@@ -214,12 +270,18 @@ impl SnapshotHeader {
             .raw(&self.tree_root.0)
             .u16(self.donation_bps_committed)
             .u64(self.taken_at_ms);
+        if self.version != SNAPSHOT_V1 {
+            w.u8(self.version);
+        }
         w.into_inner()
     }
 
+    /// A header with nothing after `taken_at_ms` is version 1; otherwise the
+    /// next byte is the version, which must be one this build knows other
+    /// than 1 (version 1 has exactly one encoding).
     pub fn from_bytes(b: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(b);
-        let out = SnapshotHeader {
+        let mut out = SnapshotHeader {
             hub_npub: Key32(r.array()?),
             path: Path::from_byte(r.u8()?)?,
             snapshot_seq: r.u32()?,
@@ -230,7 +292,14 @@ impl SnapshotHeader {
             tree_root: Key32(r.array()?),
             donation_bps_committed: r.u16()?,
             taken_at_ms: r.u64()?,
+            version: SNAPSHOT_V1,
         };
+        if r.remaining() > 0 {
+            out.version = r.u8()?;
+            if out.version != SNAPSHOT_V2 {
+                return Err(DecodeError::Invalid("snapshot version"));
+            }
+        }
         r.finish()?;
         Ok(out)
     }
@@ -336,9 +405,8 @@ mod tests {
         assert!(!tampered.verify());
     }
 
-    #[test]
-    fn header_and_leaf_round_trip() {
-        let h = SnapshotHeader {
+    fn header(version: u8) -> SnapshotHeader {
+        SnapshotHeader {
             hub_npub: Key32([1; 32]),
             path: Path::Upstream,
             snapshot_seq: 5,
@@ -349,23 +417,110 @@ mod tests {
             tree_root: Key32([3; 32]),
             donation_bps_committed: 100,
             taken_at_ms: 99,
-        };
-        assert_eq!(SnapshotHeader::from_bytes(&h.to_bytes()).unwrap(), h);
-        let leaves = vec![
-            LedgerLeaf {
-                miner_npub: Key32([1; 32]),
-                payout_script: vec![0, 20, 1, 2],
-                stored_score: 5,
-            },
-            LedgerLeaf {
-                miner_npub: Key32([2; 32]),
-                payout_script: vec![],
-                stored_score: 5,
-            },
-        ];
-        assert_eq!(
-            leaves_from_bytes(&leaves_to_bytes(&leaves)).unwrap(),
-            leaves
-        );
+            version,
+        }
+    }
+
+    fn leaves(rates: [Option<u16>; 3]) -> Vec<LedgerLeaf> {
+        rates
+            .iter()
+            .enumerate()
+            .map(|(i, b)| LedgerLeaf {
+                miner_npub: Key32([i as u8 + 1; 32]),
+                payout_script: if i == 1 { vec![] } else { vec![0, 20, 1, 2] },
+                stored_score: 5 + i as u128,
+                donation_bps: *b,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn header_and_leaf_round_trip() {
+        for v in [SNAPSHOT_V1, SNAPSHOT_V2] {
+            let h = header(v);
+            assert_eq!(SnapshotHeader::from_bytes(&h.to_bytes()).unwrap(), h);
+        }
+        let v1 = leaves([None; 3]);
+        let v2 = leaves([Some(100), Some(0), Some(10_000)]);
+        for (ls, v) in [(&v1, SNAPSHOT_V1), (&v2, SNAPSHOT_V2)] {
+            assert_eq!(&leaves_from_bytes(&leaves_to_bytes(ls), v).unwrap(), ls);
+            for l in ls {
+                assert!(l.fits(v));
+                assert_eq!(&LedgerLeaf::from_bytes(&l.to_bytes(), v).unwrap(), l);
+            }
+        }
+        // A list decodes only under its own version.
+        assert!(leaves_from_bytes(&leaves_to_bytes(&v1), SNAPSHOT_V2).is_err());
+        assert!(leaves_from_bytes(&leaves_to_bytes(&v2), SNAPSHOT_V1).is_err());
+        assert!(LedgerLeaf::from_bytes(&v2[0].to_bytes(), SNAPSHOT_V1).is_err());
+        assert!(LedgerLeaf::from_bytes(&v1[0].to_bytes(), SNAPSHOT_V2).is_err());
+        assert!(LedgerLeaf::from_bytes(&v1[0].to_bytes(), 3).is_err());
+        // An empty list is the same bytes either way.
+        assert!(leaves_from_bytes(&[0], SNAPSHOT_V2).unwrap().is_empty());
+    }
+
+    /// Version 2 appends to version 1's bytes and leaves them alone, so roots
+    /// committed before it keep verifying; the versions are told apart by length.
+    #[test]
+    fn version_1_bytes_unchanged_and_versions_distinct() {
+        let (h1, h2) = (header(SNAPSHOT_V1), header(SNAPSHOT_V2));
+        let (b1, b2) = (h1.to_bytes(), h2.to_bytes());
+        assert_eq!(b1.len(), 32 + 1 + 4 + 2 + 16 + 16 + 4 + 32 + 2 + 8);
+        assert_eq!(b2, [&b1[..], &[SNAPSHOT_V2]].concat());
+        assert_ne!(h1.hub_ledger_root(), h2.hub_ledger_root());
+        // Version 1 has one encoding; unknown versions and extra bytes are refused.
+        for bad in [
+            [&b1[..], &[SNAPSHOT_V1]].concat(),
+            [&b1[..], &[0]].concat(),
+            [&b1[..], &[3]].concat(),
+            [&b2[..], &[0]].concat(),
+        ] {
+            assert!(SnapshotHeader::from_bytes(&bad).is_err());
+        }
+        // A version-1 header serialized before `version` existed still loads.
+        let mut json = serde_json::to_value(&h1).unwrap();
+        json.as_object_mut().unwrap().remove("version");
+        assert_eq!(serde_json::from_value::<SnapshotHeader>(json).unwrap(), h1);
+
+        let l1 = leaves([None; 3]);
+        let mut l2 = l1.clone();
+        for l in &mut l2 {
+            l.donation_bps = Some(250);
+        }
+        for (a, b) in l1.iter().zip(&l2) {
+            assert_eq!(
+                b.to_bytes(),
+                [&a.to_bytes()[..], &250u16.to_le_bytes()].concat()
+            );
+            assert_ne!(a.hash(), b.hash());
+        }
+        // A version-1 leaf's JSON has no rate, and loads back without one.
+        let j = serde_json::to_value(&l1[0]).unwrap();
+        assert!(j.get("donation_bps").is_none());
+        assert_eq!(serde_json::from_value::<LedgerLeaf>(j).unwrap(), l1[0]);
+        assert_eq!(serde_json::to_value(&l2[0]).unwrap()["donation_bps"], 250);
+    }
+
+    /// Both versions' trees prove every leaf, and a leaf proves only in the
+    /// tree of its own version.
+    #[test]
+    fn both_versions_build_and_prove() {
+        let mut v1 = leaves([None; 3]);
+        let mut v2 = leaves([Some(100), Some(0), Some(250)]);
+        let (h1, r1) = crate::merkle::build(&mut v1);
+        let (h2, r2) = crate::merkle::build(&mut v2);
+        assert_ne!(r1, r2);
+        for (hashes, root) in [(&h1, &r1), (&h2, &r2)] {
+            for (i, h) in hashes.iter().enumerate() {
+                let p = crate::merkle::proof(hashes, i);
+                assert!(crate::merkle::verify(h, &p, root));
+            }
+        }
+        let p = crate::merkle::proof(&h2, 0);
+        assert!(!crate::merkle::verify(&v1[0].hash(), &p, &r2));
+        // A different committed rate is a different leaf.
+        let mut other = v2[0].clone();
+        other.donation_bps = Some(101);
+        assert!(!crate::merkle::verify(&other.hash(), &p, &r2));
     }
 }

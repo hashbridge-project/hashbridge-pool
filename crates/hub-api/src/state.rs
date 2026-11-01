@@ -2,13 +2,21 @@
 //! SQLite store (`store.rs`) is the durable copy and rebuilds this at startup.
 //! `shares` and `receipts` grow at the share rate, so they live only in the store;
 //! `snapshots` here is a cache of the live job sets' snapshots.
+//!
+//! The hub keeps one ledger per path (spec §8, TDR 06 §5.1): its scores,
+//! snapshot sequence and rescales are [`PathLedger`]s, one for the federation
+//! and one for the upstream path. Everything else is shared by the paths.
 
 use hubledger::nostr::Event;
 use hubledger::scoring::ScoreLedger;
-use hubledger::types::{LedgerLeaf, Receipt, Rescale, SnapshotHeader};
+use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
 use hubledger::util::{hex_vec, Key32};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+
+fn federation() -> Path {
+    Path::Federation
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinerRow {
@@ -40,6 +48,17 @@ pub struct BindingState {
     pub pending: Option<Binding>,
 }
 
+/// A worker on one path: a miner's named worker, counted apart for the
+/// federation and upstream paths (`workers` is unique by all three). A
+/// worker on a split port has a row per path it mined, each with that
+/// path's shares; `/miner` shows them as one worker (TDR 06 §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WorkerId {
+    pub npub: Key32,
+    pub name: String,
+    pub path: Path,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerStats {
     pub accepted: u64,
@@ -49,6 +68,10 @@ pub struct WorkerStats {
     pub best_share_diff: f64,
     /// `(accepted_ms, weight)` over the last 24 h, for hashrate estimates.
     pub recent: VecDeque<(u64, u64)>,
+    /// Work accepted on this path since 00:00 UTC, which a split port
+    /// routes by (TDR 06 §5.3). Kept in memory, like `recent`.
+    #[serde(skip)]
+    pub today: crate::split::DayWork,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,15 +126,26 @@ pub enum EntryKind {
     DustCarry,
 }
 
+/// One movement of a miner's balance. Credits, fees and donations carry the
+/// path that earned them. A miner has one balance across paths, which mode A
+/// pays in one output (TDR 06 §5.1); its payout is written as one entry per
+/// path, each clearing that path's part, so the parts add up to the output.
+/// An upstream credit, fee or donation names the UTC day whose obligation it
+/// is (`period_day`, days since the epoch; TDR 06 §5.5), and the closing
+/// upstream snapshot that gave the miner's donation rate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerEntry {
     pub npub: Key32,
+    #[serde(default = "federation")]
+    pub path: Path,
     pub kind: EntryKind,
     pub sats: i64,
     pub block_hash: Option<Key32>,
     pub snapshot_seq: Option<u32>,
     pub txid: Option<Key32>,
     pub created_ms: u64,
+    #[serde(default)]
+    pub period_day: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,7 +168,11 @@ pub struct Distribution {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScriptHex(#[serde(with = "hex_vec")] pub Vec<u8>);
 
-/// A block the hub found while running standalone (no sidecar), awaiting maturity.
+/// A block the hub found on its own template, paying its own script. On the
+/// federation path (no sidecar, or the link down) it awaits maturity and then
+/// pays the snapshot it committed. On the upstream path it is solo work the
+/// hub keeps (TDR 06 §5.2): what the hub owes for upstream work does not
+/// depend on blocks (U2, step 5), so nothing is split from it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StandaloneBlock {
     pub block_hash: Key32,
@@ -142,27 +180,193 @@ pub struct StandaloneBlock {
     pub value: u64,
     pub snapshot_seq: u32,
     pub paid: bool,
+    #[serde(default = "federation")]
+    pub path: Path,
+}
+
+/// What became of a share the hub sent, or meant to send, to its upstream
+/// pool (TDR 06 §5.2, TDR 06a §4.3). The pool answers rejections per share
+/// and acceptances in batches, so a submitted share stays `Submitted` until a
+/// batch covers it, and becomes `Unconfirmed` when none does in time or the
+/// session ends first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolVerdict {
+    /// Queued for the pool; not sent yet.
+    Pending,
+    /// Sent as `SubmitSharesExtended`; no verdict yet.
+    Submitted,
+    /// Covered by a `SubmitShares.Success` batch.
+    Accepted,
+    /// `SubmitShares.Error`, with the pool's code.
+    Rejected,
+    /// No verdict before the acknowledgement timeout or the session's end.
+    Unconfirmed,
+    /// Never sent (the job failed, the link was down, the tip moved, or the
+    /// client's own check refused it), with the reason.
+    Dropped,
+}
+
+impl PoolVerdict {
+    pub const ALL: [PoolVerdict; 6] = [
+        PoolVerdict::Pending,
+        PoolVerdict::Submitted,
+        PoolVerdict::Accepted,
+        PoolVerdict::Rejected,
+        PoolVerdict::Unconfirmed,
+        PoolVerdict::Dropped,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PoolVerdict::Pending => "pending",
+            PoolVerdict::Submitted => "submitted",
+            PoolVerdict::Accepted => "accepted",
+            PoolVerdict::Rejected => "rejected",
+            PoolVerdict::Unconfirmed => "unconfirmed",
+            PoolVerdict::Dropped => "dropped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PoolVerdict> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+
+    /// No further verdict follows.
+    pub fn is_final(self) -> bool {
+        !matches!(self, PoolVerdict::Pending | PoolVerdict::Submitted)
+    }
+}
+
+/// A `pool_shares` row: a hub share that met its upstream job's pool target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolShareRow {
+    pub share_hash: Key32,
+    /// The hub's job and the pool's id for it (`SetCustomMiningJob.Success`).
+    pub job_id: u64,
+    pub pool_job_id: u32,
+    pub channel_id: u32,
+    /// The target the pool bound to the job, compact.
+    pub target: u32,
+    /// `SubmitSharesExtended.sequence_number`, once sent (per channel).
+    pub seq: Option<u32>,
+    pub verdict: PoolVerdict,
+    /// The pool's error code, or why the share was dropped or unconfirmed.
+    pub code: Option<String>,
+    /// `last_sequence_number` of the batch that accepted it.
+    pub ack_seq: Option<u32>,
+    /// The share met the Bitcoin target.
+    pub block: bool,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// An `upstream_outages` row (TDR 06 §5.2): the pool or its JDS was
+/// unreachable, or refused custom jobs, from `start_ms` until a custom job
+/// was active again at `end_ms`. Upstream jobs were solo jobs paying the hub
+/// from the start, and from `routed_ms` (after `outage_solo_secs`) split ports
+/// routed all work to the federation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutageRow {
+    pub id: i64,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub routed_ms: Option<u64>,
+    pub reason: String,
+}
+
+/// An `upstream_days` row: what the hub owes one miner for one UTC day's
+/// upstream receipts under one terms version (TDR 06 §5.7, U2), as it
+/// credited it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamDayRow {
+    /// Days since the Unix epoch, UTC.
+    pub day: u64,
+    pub npub: Key32,
+    pub terms_seq: u32,
+    /// `W`: the receipts' `share_weight` sum.
+    #[serde(with = "hubledger::util::u128_str")]
+    pub work: u128,
+    pub receipts: u32,
+    /// The upstream snapshot current at the day's close, whose leaf gave the
+    /// donation rate; `None` when the hub had none.
+    pub snapshot_seq: Option<u32>,
+    pub donation_bps: u16,
+    pub value_sats: u64,
+    pub gross_sats: u64,
+    pub donation_sats: u64,
+    pub fee_sats: u64,
+    pub net_sats: u64,
+    pub settled_ms: u64,
+}
+
+/// An `upstream_payments` row: an output paying the hub's upstream payout
+/// script in a main-chain block, outside a coinbase (TDR 06 §5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamPaymentRow {
+    pub txid: Key32,
+    pub vout: u32,
+    pub sats: u64,
+    pub height: u32,
+    pub block_hash: Key32,
+    /// The block's header time, Unix seconds; `day` is its UTC day.
+    pub block_time: u32,
+    pub day: u64,
+    pub seen_ms: u64,
+}
+
+/// A `split_auto` row: a UTC day's `split=auto` federation fraction with
+/// its inputs (TDR 06 §5.4), the terms version whose split parameters it
+/// used, and when the hub computed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDayRow {
+    pub auto: hubledger::split_auto::AutoDay,
+    pub terms_seq: u32,
+    pub computed_ms: u64,
+}
+
+/// One path's ledger: its scores, snapshot sequence and rescales.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathLedger {
+    pub ledger: ScoreLedger,
+    pub next_snapshot_seq: u32,
+    /// Snapshots of the path's live job sets; older ones are read from the store.
+    pub snapshots: BTreeMap<u32, StoredSnapshot>,
+    pub rescales: Vec<Rescale>,
+}
+
+impl PathLedger {
+    pub fn new(ledger: ScoreLedger) -> Self {
+        Self {
+            ledger,
+            next_snapshot_seq: 1,
+            snapshots: BTreeMap::new(),
+            rescales: Vec::new(),
+        }
+    }
+
+    /// The newest snapshot taken on this path (0 before the first).
+    pub fn newest_seq(&self) -> u32 {
+        self.next_snapshot_seq.saturating_sub(1)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubState {
-    pub ledger: ScoreLedger,
-    pub next_snapshot_seq: u32,
-    /// Snapshots of the live job sets; older ones are read from the store.
-    pub snapshots: BTreeMap<u32, StoredSnapshot>,
+    pub federation: PathLedger,
+    pub upstream: PathLedger,
     pub next_receipt_seq: u64,
     pub miners: BTreeMap<Key32, MinerRow>,
     pub bindings: BTreeMap<Key32, BindingState>,
     pub aliases: BTreeMap<String, Key32>,
-    pub workers: BTreeMap<String, WorkerStats>,
-    pub rescales: Vec<Rescale>,
+    pub workers: BTreeMap<WorkerId, WorkerStats>,
     pub hub_shares: Vec<HubShareRow>,
     pub window_payouts: Vec<WindowPayoutRow>,
     /// Append-only; add through [`HubState::push_entries`] so `balances` follows.
     pub ledger_entries: Vec<LedgerEntry>,
-    /// Sum of `ledger_entries` per account, kept in step with it.
+    /// Sum of `ledger_entries` per account and path, kept in step with it.
     #[serde(skip)]
-    pub balances: std::collections::HashMap<Key32, i64>,
+    pub balances: std::collections::HashMap<(Key32, Path), i64>,
     pub distributions: Vec<Distribution>,
     pub standalone_blocks: Vec<StandaloneBlock>,
     /// Latest committed payout script per miner (from the leaf of the last paid snapshot).
@@ -172,17 +376,16 @@ pub struct HubState {
 }
 
 impl HubState {
+    /// Fresh state: both paths start from `ledger`'s parameters.
     pub fn new(ledger: ScoreLedger) -> Self {
         Self {
-            ledger,
-            next_snapshot_seq: 1,
-            snapshots: BTreeMap::new(),
+            federation: PathLedger::new(ledger.clone()),
+            upstream: PathLedger::new(ledger),
             next_receipt_seq: 1,
             miners: BTreeMap::new(),
             bindings: BTreeMap::new(),
             aliases: BTreeMap::new(),
             workers: BTreeMap::new(),
-            rescales: Vec::new(),
             hub_shares: Vec::new(),
             window_payouts: Vec::new(),
             ledger_entries: Vec::new(),
@@ -195,15 +398,107 @@ impl HubState {
         }
     }
 
+    pub fn path(&self, path: Path) -> &PathLedger {
+        match path {
+            Path::Federation => &self.federation,
+            Path::Upstream => &self.upstream,
+        }
+    }
+
+    pub fn path_mut(&mut self, path: Path) -> &mut PathLedger {
+        match path {
+            Path::Federation => &mut self.federation,
+            Path::Upstream => &mut self.upstream,
+        }
+    }
+
+    /// The account's balance, both paths together: what mode A pays.
     pub fn balance(&self, npub: &Key32) -> i64 {
-        self.balances.get(npub).copied().unwrap_or(0)
+        [Path::Federation, Path::Upstream]
+            .iter()
+            .map(|p| self.path_balance(npub, *p))
+            .sum()
+    }
+
+    /// The part of the account's balance that `path` earned.
+    pub fn path_balance(&self, npub: &Key32, path: Path) -> i64 {
+        self.balances.get(&(*npub, path)).copied().unwrap_or(0)
     }
 
     /// Append ledger entries and update the per-account balances.
     pub fn push_entries(&mut self, entries: impl IntoIterator<Item = LedgerEntry>) {
         for e in entries {
-            *self.balances.entry(e.npub).or_default() += e.sats;
+            *self.balances.entry((e.npub, e.path)).or_default() += e.sats;
             self.ledger_entries.push(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hubledger::scoring::DEFAULT_ALPHA_FP;
+
+    fn entry(npub: Key32, path: Path, kind: EntryKind, sats: i64) -> LedgerEntry {
+        LedgerEntry {
+            npub,
+            path,
+            kind,
+            sats,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms: 0,
+            period_day: None,
+        }
+    }
+
+    /// Each path has its own ledger and snapshot sequence.
+    #[test]
+    fn paths_keep_their_own_ledgers() {
+        let mut st = HubState::new(ScoreLedger::new(DEFAULT_ALPHA_FP, 32));
+        let m = Key32([1; 32]);
+        st.path_mut(Path::Upstream).ledger.credit(m, 5);
+        st.path_mut(Path::Upstream).next_snapshot_seq = 7;
+        assert_eq!(
+            st.upstream.ledger.stored(&m),
+            st.path(Path::Upstream).ledger.stored(&m)
+        );
+        assert!(st.upstream.ledger.stored(&m) > 0);
+        assert_eq!(st.federation.ledger.stored(&m), 0);
+        assert_eq!(st.federation.ledger.total_stored, 0);
+        assert_eq!(
+            (
+                st.path(Path::Federation).newest_seq(),
+                st.upstream.newest_seq()
+            ),
+            (0, 6)
+        );
+        assert_eq!(st.federation.ledger.alpha_fp, st.upstream.ledger.alpha_fp);
+    }
+
+    /// A miner's balance is the sum of its paths' parts (TDR 06 §5.1): a
+    /// payout that clears each part leaves nothing, and nothing is counted
+    /// twice.
+    #[test]
+    fn balances_add_across_paths() {
+        let mut st = HubState::new(ScoreLedger::new(DEFAULT_ALPHA_FP, 32));
+        let m = Key32([1; 32]);
+        st.push_entries([
+            entry(m, Path::Federation, EntryKind::Credit, 1_000),
+            entry(m, Path::Federation, EntryKind::HubFee, -10),
+            entry(m, Path::Upstream, EntryKind::Credit, 500),
+            entry(Key32([2; 32]), Path::Upstream, EntryKind::Credit, 7),
+        ]);
+        assert_eq!(st.path_balance(&m, Path::Federation), 990);
+        assert_eq!(st.path_balance(&m, Path::Upstream), 500);
+        assert_eq!(st.balance(&m), 1_490);
+        st.push_entries([
+            entry(m, Path::Federation, EntryKind::Payout, -990),
+            entry(m, Path::Upstream, EntryKind::Payout, -500),
+        ]);
+        assert_eq!(st.balance(&m), 0);
+        assert_eq!(st.path_balance(&m, Path::Upstream), 0);
+        assert_eq!(st.balance(&Key32([2; 32])), 7);
     }
 }

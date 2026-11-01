@@ -1,6 +1,7 @@
 //! Regenerate `fixtures/v1/*.json` (Phase plan 1.1, 1.2, 2.2). Deterministic:
 //! running it twice gives byte-identical files. `tools/pyledger` must reproduce
-//! every hash, signature, score and payout in them.
+//! every hash, signature, score, payout, terms event, daily rate and upstream
+//! obligation in them.
 //!
 //!   scripts/cargo.sh run -p harness --bin gen-fixtures -- fixtures/v1
 
@@ -10,7 +11,9 @@ use hubledger::due::{miner_due, weighted_donation_bps};
 use hubledger::merkle;
 use hubledger::scoring::ScoreLedger;
 use hubledger::target::share_weight;
-use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
+use hubledger::types::{
+    LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader, SNAPSHOT_V1, SNAPSHOT_V2,
+};
 use hubledger::{Key32, SigningKey};
 use serde_json::{json, Value};
 
@@ -112,9 +115,16 @@ fn main() -> Result<()> {
                 "sig": hex::encode(r.sig),
             }));
         }
-        // Snapshots after shares 6, 13 and 19.
+        // Snapshots after shares 6, 13 and 19. The first is version 1, as
+        // every snapshot was before amendment 15, so both layouts stay pinned;
+        // the others are version 2 and commit each leaf's donation rate.
         if [6u64, 13, 19].contains(&i) {
             snapshot_seq += 1;
+            let version = if snapshot_seq == 1 {
+                SNAPSHOT_V1
+            } else {
+                SNAPSHOT_V2
+            };
             let mut leaves: Vec<LedgerLeaf> = ledger
                 .scores
                 .iter()
@@ -128,14 +138,25 @@ fn main() -> Result<()> {
                             scripts[idx].clone()
                         },
                         stored_score: s.0,
+                        donation_bps: None,
                     }
                 })
                 .collect();
+            // Rates by sorted position.
+            leaves.sort_by(|a, b| a.miner_npub.cmp(&b.miner_npub));
+            let rates: Vec<u16> = (0..leaves.len())
+                .map(|j| [100u16, 0, 250, 100][j % 4])
+                .collect();
+            if version == SNAPSHOT_V2 {
+                for (l, b) in leaves.iter_mut().zip(&rates) {
+                    l.donation_bps = Some(*b);
+                }
+            }
             let (hashes, root) = merkle::build(&mut leaves);
             let bps: Vec<(u128, u16)> = leaves
                 .iter()
-                .enumerate()
-                .map(|(j, l)| (l.stored_score, [100u16, 0, 250, 100][j % 4]))
+                .zip(&rates)
+                .map(|(l, b)| (l.stored_score, *b))
                 .collect();
             let header = SnapshotHeader {
                 hub_npub: hub.pubkey(),
@@ -148,6 +169,7 @@ fn main() -> Result<()> {
                 tree_root: Key32(root),
                 donation_bps_committed: weighted_donation_bps(bps.clone()),
                 taken_at_ms: 1_761_600_000_000 + i * 1000 + 500,
+                version,
             };
             let proofs: Vec<Value> = (0..leaves.len())
                 .map(|j| json!(merkle::proof(&hashes, j)))
@@ -270,5 +292,492 @@ fn main() -> Result<()> {
             "derive": derive,
         }),
     )?;
+
+    write(&dir, "upstream-fpps.json", &upstream_fpps(&hub, &miners))?;
+    write(&dir, "split-auto.json", &split_auto(&hub))?;
     Ok(())
+}
+
+/// TDR 06 §5.6 and §5.7 (method `hb-fpps-1`): a chain over six UTC days,
+/// the rates its days take (the first day without blocks, a day after a gap,
+/// a retarget day, a day without blocks, a day not final yet), a terms chain
+/// of three versions and a late one, and the obligations of three miners'
+/// receipts across the days and versions.
+fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
+    use hubledger::fpps::{self as hf, MemChain, PoolTerms, Terms, DAY_S};
+    const D: u64 = 20_400;
+    const SUB: u64 = 312_500_000;
+    let (easy, hard) = (0x1703_a30cu32, 0x1703_4219u32);
+    let at = |day: u64, s: u64| (day * DAY_S + s) as u32;
+    let fee = |i: u64| 1_000_000 + (i * 7_919) % 50_000;
+    let mut b = Vec::new();
+    let mut push = |day: u64, n: u64, bits: &dyn Fn(u64) -> u32| {
+        for i in 0..n {
+            b.push((at(day, 300 + i * 600), bits(i), SUB, fee(day * 1_000 + i)));
+        }
+    };
+    push(D - 1, 144, &|_| easy);
+    // D: no blocks (the first day). D+1 follows a day-long gap.
+    push(D + 1, 144, &|_| easy);
+    // D+2 retargets at noon.
+    push(D + 2, 144, &|i| if i < 72 { easy } else { hard });
+    // D+3: no blocks.
+    push(D + 4, 144, &|_| hard);
+    // D+5: the morning only, so it is not final.
+    push(D + 5, 30, &|_| hard);
+    let mut chain = MemChain::from_times(&b);
+    let mut memo = std::collections::BTreeMap::new();
+    let rates: Vec<Value> = (D..=D + 5)
+        .map(|d| json!({ "day": d, "rate": hf::rate_for(&mut chain, d, D, &mut memo).expect("chain") }))
+        .collect();
+
+    // Terms: version 1 in force at once, 2 and 3 a day after publication,
+    // and a version 2 that took effect an hour after it.
+    let pools = |fee: u16| {
+        vec![PoolTerms {
+            name: "pool.example".into(),
+            mining_url: "pool.example:33333".into(),
+            jds_url: "pool.example:33334".into(),
+            authority_pubkey: "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72".into(),
+            user_identity: "hub1".into(),
+            scheme: "fpps".into(),
+            pool_fee_bps: fee,
+        }]
+    };
+    let terms = |seq: u32,
+                 prev: Option<&hubledger::nostr::Event>,
+                 eff: u64,
+                 fee: u16,
+                 hub_fee: u16| Terms {
+        seq,
+        prev: prev.map(|e| e.id.clone()),
+        effective_from: eff,
+        pools: pools(fee),
+        arrangements: vec![1],
+        hub_fee_bps: hub_fee,
+        donation_bps: 100,
+        settle_days: 1,
+        fpps_method: hf::METHOD.into(),
+        payout_address: "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".into(),
+        split: None,
+    };
+    let t1 = D * DAY_S + 3_600;
+    let v1 = terms(1, None, t1, 200, 100).to_event(hub, t1, "signet");
+    let c2 = t1 + 7_200;
+    let v2 = terms(2, Some(&v1), c2 + hf::TERMS_DELAY_S, 250, 150).to_event(hub, c2, "signet");
+    let c3 = (D + 2) * DAY_S + 100;
+    let v3 =
+        terms(3, Some(&v2), c3 + hf::TERMS_DELAY_S + 600, 300, 150).to_event(hub, c3, "signet");
+    let late = terms(2, Some(&v1), c2 + 3_600, 250, 150).to_event(hub, c2, "signet");
+    let events = vec![v1.clone(), v2.clone(), v3.clone()];
+    let (versions, problems) = hf::check_terms_chain(&hub.pubkey(), &events);
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, late_problems) = hf::check_terms_chain(&hub.pubkey(), &[v1.clone(), late.clone()]);
+    assert!(!late_problems.is_empty());
+
+    // Receipts: local targets 2^8, 2^16 and 2^24 times the block target's,
+    // through the days and versions; one before version 1.
+    let targets = [0x1803_4219u32, 0x1903_4219, 0x1a03_4219, 0x1903_a30c];
+    let rates_bps = [100u16, 0, 250];
+    let mut receipts = Vec::new();
+    let mut ms = t1 * 1000 - 5_000;
+    let mut k = 0u64;
+    while ms < (D + 5) * DAY_S * 1000 {
+        let m = (k % 3) as usize;
+        receipts.push((m, ms, targets[(k * 7 % 4) as usize]));
+        k += 1;
+        ms += 2_345_678 + (k * 104_729) % 1_000_000;
+    }
+    let mut rows = Vec::new();
+    let mut early = 0;
+    for (m, key) in miners.iter().take(3).enumerate() {
+        let mine: Vec<(u64, u32)> = receipts
+            .iter()
+            .filter(|r| r.0 == m)
+            .map(|r| (r.1, r.2))
+            .collect();
+        let (groups, e) = hf::group_work(mine, &versions);
+        early += e;
+        for ((day, seq), (work, n)) in groups {
+            let v = &versions[seq as usize - 1].terms;
+            let Some(rate) = memo.get(&day) else {
+                continue; // not final
+            };
+            let o = hf::day_obligation(work, rate, v, rates_bps[m]);
+            rows.push(json!({
+                "day": day,
+                "miner": key.pubkey(),
+                "terms_seq": seq,
+                "work": work.to_string(),
+                "receipts": n,
+                "donation_bps": rates_bps[m],
+                "obligation": o,
+            }));
+        }
+    }
+    assert_eq!(early, 1);
+    let values: Vec<Value> = [
+        (0u128, 0x1d00_ffffu32, SUB, 0u16),
+        (65_536, 0x1d00_ffff, SUB, 0),
+        (65_536, 0x1d00_ffff, SUB, 200),
+        (1 << 80, hard, 330_123_456, 250),
+        (u128::MAX >> 1, hard, 5_000_000_000, 9_999),
+        (u128::MAX, 0x207f_ffff, u64::MAX, 0),
+        (12_345_678_901, 0x1d00_ffff, SUB, 10_000),
+    ]
+    .iter()
+    .map(|&(w, bits, r, fee)| {
+        json!({ "work": w.to_string(), "bits": bits, "reward_sats": r, "pool_fee_bps": fee,
+                "value": hf::fpps_value(w, bits, r, fee) })
+    })
+    .collect();
+    json!({
+        "method": hf::METHOD,
+        "rules": {
+            "day": "[day * 86400, (day + 1) * 86400), UTC",
+            "blocks": "header time in the day, among heights from the first whose median time past >= start - 7200 to the first whose median time past >= end (the day is final once that one exists)",
+            "rate": "R = floor(sum(subsidy + totalfee) / n); T = the hardest block's bits",
+            "no_blocks": "the previous day's R and T (source previous); on the first day, the newest block whose header time is before the day's end (source tip)",
+            "first_day": "the UTC day terms version 1 takes effect",
+            "value": "V = floor(W * T * R * (10^4 - pool_fee_bps) / (2^16 * T_1 * 10^4))",
+            "obligation": "miner_due(V, 1, 1, donation_bps, 0, hub_fee_bps): donation V - gross, fee, net",
+            "terms": "version 1 effective no sooner than published, later versions no sooner than 86400 s after; receipts valued under the latest version with effective_from <= unix_ms / 1000",
+        },
+        "chain": chain.blocks,
+        "first_day": D,
+        "rates": rates,
+        "terms": {
+            "hub": hub.pubkey(),
+            "events": events,
+            "late": { "events": [v1, late], "problems": late_problems.iter().map(|p| json!({ "seq": p.0, "why": p.1 })).collect::<Vec<_>>() },
+        },
+        "receipts": receipts.iter().map(|r| json!({ "miner": miners[r.0].pubkey(), "unix_ms": r.1, "local_target": r.2 })).collect::<Vec<_>>(),
+        "early_receipts": early,
+        "obligations": rows,
+        "values": values,
+    })
+}
+
+/// TDR 06 §5.4 (method `hb-auto-1`): a share chain over eight UTC days and
+/// the `split=auto` fraction each day takes from the day before: a day with
+/// no shares (the floor), a mid-range day (ADR-006's 1 EH/s on a 1 ZH/s
+/// network), a day whose Bitcoin target retargets at noon while the share
+/// target drifts, a day with one share carrying a regtest's Bitcoin bits
+/// (left out of the mean), a day far below the floor with a share dated in
+/// the next day but below its range (counted nowhere), a day with a gap, a
+/// day whose every share carries a regtest's bits (all kept: clamped at 1),
+/// and a day not final; the share ratios, the Bitcoin-target filter at its
+/// edges, the integer rounding at the boundaries, and the terms that carry
+/// the parameters.
+fn split_auto(hub: &SigningKey) -> Value {
+    use hubledger::fpps::{self as hf, PoolTerms, Terms};
+    use hubledger::split_auto::{self as sa, AutoParams, MemShares, ShareFacts, SplitTerms, U512};
+    use hubledger::target::{target_from_difficulty, to_compact};
+    const D: u64 = 20_500;
+    const REGTEST: u32 = 0x207f_ffff;
+    let day = |d: u64, s: u64| d * sa::DAY_S + s;
+    let c = |d: f64| to_compact(target_from_difficulty(d));
+    // A 1 ZH/s network and 10-second shares at 1 EH/s.
+    let (btc, btc_hard) = (c(1.397e14), c(1.397e14 * 1.05));
+    let share = |ehs: f64| c(ehs * 1e18 * 10.0 / 4_294_967_296.0);
+    let mut list: Vec<(u32, u32, u32)> = Vec::new();
+    let mut push = |t: u64, bits: u32, btc_bits: u32| list.push((t as u32, bits, btc_bits));
+    // D: from 06:00, a share every 120 s.
+    let mut t = day(D, 21_600);
+    while t < day(D + 1, 0) {
+        push(t, share(1.0), btc);
+        t += 120;
+    }
+    // D + 1: every 60 s; the Bitcoin target 5% harder from noon, the share
+    // target drifting up 0.03% a share.
+    let mut d_share = 1.0;
+    while t < day(D + 2, 0) {
+        let b = if t < day(D + 1, 43_200) {
+            btc
+        } else {
+            btc_hard
+        };
+        push(t, share(d_share), b);
+        d_share *= 1.0003;
+        t += 60;
+    }
+    // D + 2: every 120 s, one share at 15:00 with a regtest's Bitcoin bits.
+    while t < day(D + 3, 0) {
+        let b = if t == day(D + 2, 54_000) {
+            REGTEST
+        } else {
+            btc_hard
+        };
+        push(t, share(d_share), b);
+        t += 120;
+    }
+    // D + 3: a federation of 10 PH/s, far below the floor. At 21:00 a share
+    // three hours ahead, dated D + 4 but below D + 4's range: it counts in
+    // no day.
+    while t < day(D + 4, 0) {
+        if t == day(D + 3, 75_600) {
+            push(day(D + 4, 60), share(0.01), btc_hard);
+        }
+        push(t, share(0.01), btc_hard);
+        t += 120;
+    }
+    // D + 4: to 02:00, then nothing to 20:00.
+    while t < day(D + 5, 0) {
+        if (day(D + 4, 7_200)..day(D + 4, 72_000)).contains(&t) {
+            t = day(D + 4, 72_000);
+        }
+        push(t, share(0.5), btc_hard);
+        t += 120;
+    }
+    // D + 5: every share with a regtest's bits, as on a regtest devnet.
+    while t < day(D + 6, 0) {
+        push(t, share(0.5), REGTEST);
+        t += 120;
+    }
+    // D + 6: to 12:00, so the day is not final.
+    while t < day(D + 6, 43_200) {
+        push(t, share(0.5), btc_hard);
+        t += 120;
+    }
+    let mut chain = MemShares::from_list(&list);
+    let a = AutoParams {
+        share_interval_s: 10,
+        target_blocks_per_month: 10,
+        floor_bps: 1_000,
+    };
+    let b = AutoParams {
+        share_interval_s: 30,
+        target_blocks_per_month: 3,
+        floor_bps: 0,
+    };
+    let mut days = Vec::new();
+    for (p, ts) in [(a, (D - 1)..=(D + 7)), (b, (D + 1)..=(D + 6))] {
+        for t in ts {
+            let v = sa::compute(&mut chain, t, &p).expect("the chain reads");
+            days.push(json!({ "day": t, "params": p, "value": v }));
+        }
+    }
+    let all = chain.shares.clone();
+    let mut value = |t: u64| sa::compute(&mut chain, t, &a).unwrap();
+    let kinds = |f: Option<u16>| f.map(|f| (f == a.floor_bps, f == 10_000));
+    let a_days: Vec<Option<u16>> = ((D - 1)..=(D + 7))
+        .map(|t| value(t).map(|v| v.f_bps))
+        .collect();
+    assert!(
+        a_days.iter().any(|f| kinds(*f) == Some((true, false))),
+        "a floor day"
+    );
+    assert!(
+        a_days.iter().any(|f| kinds(*f) == Some((false, true))),
+        "a clamped day"
+    );
+    assert!(
+        a_days.iter().any(|f| kinds(*f) == Some((false, false))),
+        "a mid-range day"
+    );
+    assert_eq!(a_days.last(), Some(&None), "a day not final");
+    let cheap = value(D + 3).unwrap();
+    assert_eq!(cheap.left_out, 1, "the regtest-bits share is left out");
+    assert!(cheap.f_bps < 10_000);
+    let regtest = value(D + 6).unwrap();
+    assert_eq!(
+        (regtest.left_out, regtest.f_bps),
+        (0, 10_000),
+        "all regtest: all kept"
+    );
+    // The share three hours ahead is in D + 3's range but not dated in it,
+    // and dated in D + 4 but below its range.
+    let ahead = day(D + 4, 60) as u32;
+    let next = value(D + 5).unwrap();
+    assert!(
+        !all[next.lo as usize..=next.hi as usize]
+            .iter()
+            .any(|s| s.time == ahead),
+        "counted nowhere"
+    );
+
+    // The Bitcoin-target filter: a regtest share among honest ones, a day of
+    // regtest shares, targets at exactly 4x above and below the median (kept)
+    // and just past it (left out), and an even count (the upper middle
+    // median).
+    let fs = |btcs: &[u32]| -> Vec<ShareFacts> {
+        btcs.iter()
+            .enumerate()
+            .map(|(i, &b)| ShareFacts {
+                height: i as u32,
+                time: 0,
+                bits: share(1.0),
+                btc_bits: b,
+            })
+            .collect()
+    };
+    let (base, four, quarter) = (0x1803_0000u32, 0x180c_0000u32, 0x1800_c000u32);
+    assert_eq!(
+        hubledger::target::from_compact(four),
+        hubledger::target::from_compact(base) * 4
+    );
+    assert_eq!(
+        hubledger::target::from_compact(quarter) * 4,
+        hubledger::target::from_compact(base)
+    );
+    let filters: Vec<Value> = [
+        [vec![btc; 9], vec![REGTEST]].concat(),
+        vec![REGTEST; 5],
+        [vec![base; 5], vec![four, quarter]].concat(),
+        [vec![base; 5], vec![four, quarter, 0x180c_0001, 0x1800_bfff]].concat(),
+        vec![base, base, 0x1703_0000, 0x1703_0000],
+    ]
+    .iter()
+    .map(|btcs| {
+        let shares = fs(btcs);
+        let (kept, left_out) = sa::kept_shares(&shares);
+        let mean = sa::mean_q64(&kept);
+        json!({
+            "shares": shares.iter().map(|s| json!({ "bits": s.bits, "btc_bits": s.btc_bits })).collect::<Vec<_>>(),
+            "left_out": left_out,
+            "mean_q64": mean.map(|m| m.to_string()),
+            "f_bps": sa::f_bps(&a, mean),
+        })
+    })
+    .collect();
+
+    // The ratios: exact powers of two, a floor, a zero share target, a
+    // Bitcoin target far above the share target.
+    let ratios: Vec<Value> = [
+        (0x2000_ffffu32, 0x2100_ffffu32),
+        (0x1703_4219, 0x1b0f_ffff),
+        (btc, share(1.0)),
+        (0x1d00_ffff, 0x1d00_fffe),
+        (0x0300_0001, 0),
+        (0x207f_ffff, 0x0300_0001),
+    ]
+    .iter()
+    .map(
+        |&(b, s)| json!({ "btc_bits": b, "bits": s, "ratio_q64": sa::ratio_q64(b, s).to_string() }),
+    )
+    .collect();
+
+    // The rounding: means at and one below each boundary `k` (the least
+    // mean giving raw >= k), the floor's and the clamp's, with intervals that
+    // do not divide 30 days evenly; no shares; a mean past 2^256.
+    let mut fractions = Vec::new();
+    let params = [
+        a,
+        b,
+        AutoParams {
+            share_interval_s: 7,
+            target_blocks_per_month: 13,
+            floor_bps: 2_500,
+        },
+    ];
+    for p in params {
+        for k in [1u64, 999, 1_000, 2_500, 4_321, 9_999, 10_000, 10_001] {
+            let den = U512::from(sa::PERIOD_S) * U512::from(10_000u64);
+            let num = (U512::from(k)
+                * U512::from(p.share_interval_s)
+                * U512::from(p.target_blocks_per_month))
+                << 64;
+            let m = (num + den - U512::one()) / den;
+            for mean in [m, m - U512::one()] {
+                assert_eq!(sa::raw_bps(&p, mean) >= k, mean == m);
+                fractions.push(json!({
+                    "params": p,
+                    "mean_q64": mean.to_string(),
+                    "raw_bps": sa::raw_bps(&p, mean),
+                    "f_bps": sa::f_bps(&p, Some(mean)),
+                    "expected_milli": sa::expected_milli(&p, mean),
+                }));
+            }
+        }
+        fractions.push(json!({ "params": p, "mean_q64": null, "f_bps": sa::f_bps(&p, None) }));
+        let huge = U512::one() << 300;
+        fractions.push(json!({
+            "params": p,
+            "mean_q64": huge.to_string(),
+            "raw_bps": sa::raw_bps(&p, huge),
+            "f_bps": sa::f_bps(&p, Some(huge)),
+            "expected_milli": sa::expected_milli(&p, huge),
+        }));
+    }
+
+    // The terms carry the parameters: version 1 in force from 01:00 on D
+    // (its first day uses it), version 2 (target 20) published on D + 1 and
+    // in force a day later, from 00:01:40 on D + 2, so D + 3 is its first
+    // day; a version with unusable split terms, and one with none.
+    let split = |target: u32, floor: u16| SplitTerms {
+        default: "auto".into(),
+        share_interval_s: 10,
+        target_blocks_per_month: target,
+        floor_bps: floor,
+    };
+    let terms =
+        |seq: u32, prev: Option<&hubledger::nostr::Event>, eff: u64, s: Option<SplitTerms>| Terms {
+            seq,
+            prev: prev.map(|e| e.id.clone()),
+            effective_from: eff,
+            pools: vec![PoolTerms {
+                name: "pool.example".into(),
+                mining_url: "pool.example:33333".into(),
+                jds_url: "pool.example:33334".into(),
+                authority_pubkey: "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72".into(),
+                user_identity: "hub1".into(),
+                scheme: "fpps".into(),
+                pool_fee_bps: 200,
+            }],
+            arrangements: vec![1],
+            hub_fee_bps: 100,
+            donation_bps: 100,
+            settle_days: 1,
+            fpps_method: hf::METHOD.into(),
+            payout_address: "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".into(),
+            split: s,
+        };
+    let t1 = day(D, 3_600);
+    let v1 = terms(1, None, t1, Some(split(10, 1_000))).to_event(hub, t1, "signet");
+    let c2 = day(D + 1, 100);
+    let v2 = terms(2, Some(&v1), c2 + hf::TERMS_DELAY_S, Some(split(20, 1_000)))
+        .to_event(hub, c2, "signet");
+    let events = vec![v1.clone(), v2.clone()];
+    let (versions, problems) = hf::check_terms_chain(&hub.pubkey(), &events);
+    assert!(problems.is_empty(), "{problems:?}");
+    let bad = terms(1, None, t1, Some(split(10, 10_001))).to_event(hub, t1, "signet");
+    let (_, bad_problems) = hf::check_terms_chain(&hub.pubkey(), std::slice::from_ref(&bad));
+    assert_eq!(bad_problems.len(), 1);
+    let legacy = terms(1, None, t1, None).to_event(hub, t1, "signet");
+    let (legacy_versions, _) = hf::check_terms_chain(&hub.pubkey(), std::slice::from_ref(&legacy));
+    let by_day: Vec<Value> = ((D - 1)..=(D + 4))
+        .map(|d| {
+            let got = sa::params_for_day(&versions, d);
+            json!({ "day": d, "terms_seq": got.map(|g| g.0), "params": got.map(|g| g.1) })
+        })
+        .collect();
+    assert!(sa::params_for_day(&legacy_versions, D + 1).is_none());
+
+    json!({
+        "method": sa::METHOD,
+        "rules": {
+            "day": "[day * 86400, (day + 1) * 86400), UTC; a share is dated by its own time",
+            "mtp": "the share chain's median time past at height h: the median (sorted, index len / 2) of the share times of heights max(0, h - 10) ..= h",
+            "range": "a day's shares: those dated in it, among heights from the first whose median time past >= start - 7200 to the first (hi) whose median time past >= end",
+            "kept": "the day's shares whose Bitcoin target T satisfies T <= 4 * M and 4 * T >= M, M the median Bitcoin target of the day's shares (sorted, index len / 2); the others are left out of the mean",
+            "final": "a day is final once the share chain's tip is at least hi + 10",
+            "ratio": "r = floor(T_btc * 2^64 / max(T_share, 1)), the targets from compact bits",
+            "mean": "m = floor(sum(r) / n) over the kept shares",
+            "fraction": "raw = floor(2592000 * m * 10^4 / (share_interval_s * target_blocks_per_month * 2^64)); f_bps = clamp(raw, floor_bps, 10^4); no shares: floor_bps; upstream_bps = 10^4 - f_bps",
+            "expected": "expected_milli = floor(2592000 * m * 1000 / (share_interval_s * 2^64)), saturated at 2^64 - 1, as raw is",
+            "day_t": "day t routes by day t - 1's shares, under the split terms in force at day t's start, or version 1's on the day it takes effect",
+        },
+        "chain": chain.shares,
+        "days": days,
+        "ratios": ratios,
+        "filters": { "params": a, "cases": filters },
+        "fractions": fractions,
+        "terms": {
+            "hub": hub.pubkey(),
+            "events": events,
+            "params_for_day": by_day,
+            "bad": { "event": bad, "problems": bad_problems.iter().map(|p| json!({ "seq": p.0, "why": p.1 })).collect::<Vec<_>>() },
+            "legacy": legacy,
+        },
+    })
 }

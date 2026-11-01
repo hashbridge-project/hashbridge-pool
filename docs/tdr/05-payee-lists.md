@@ -82,6 +82,10 @@ part_i   = floor(2^32 · score_i · (10000 − b_i) · (10000 − fee_bps) / (T 
 part_P   = floor(2^32 · Σ_i score_i · b_i / (T · 10^4))
 ```
 
+- `b_i` is the donation rate leaf `i` commits (snapshot version 2,
+  `implementation-status.md` amendment 15), the miner's rate when the
+  snapshot was taken. A version-1 snapshot's leaves commit none, and the hub
+  takes the miner's rate when it derives the list.
 - Leaves with the same script are merged by summing parts; `P` is merged the
   same way.
 - Entries are ordered by part (largest first, ties by script) and the first
@@ -104,7 +108,8 @@ everything else was paid on-chain. Precisely:
   output: `V = floor(R · W_hub / ΣW)` over the window's payee total `R`, split
   across the hub's shares by weight as today.
 - For each leaf of the snapshot `s` committed, the hub credits the leaf's net
-  due (amendment 5's split of `V_s`) unless the leaf's script is in `s`'s list
+  due (amendment 5's split of `V_s`, at the rate the leaf commits, so the
+  same `b_i` as the list) unless the leaf's script is in `s`'s list
   and the block's coinbase pays that script. It credits the leaf's donation
   to the project account unless the project script is in `s`'s list and the
   coinbase pays it. A list script with no output in the coinbase was folded.
@@ -198,13 +203,12 @@ rules 1 to 7 for the S21 by npub and for the CPU miner from its address alone.
 ## Open
 - Sorting outputs by script bytes instead of address strings, which would make
   non-address scripts possible. Kept as ADR-004 for now.
-- **Donation rates are not in the snapshot.** A leaf is `(npub, script,
-  score)`; `b_i` comes from the miner's binding when the hub derives the list.
-  A miner checks their own part (F1) with their own rate, as rule 5 already
-  does, and sees from the list whether a cutoff left them out. But nobody else
-  can check the project's part, and a rate change between a snapshot and its
-  block makes the committed list and the hub's ledger split use different
-  rates. Committing `donation_bps` in each leaf fixes both, at the cost of a
-  leaf format change (Rust, fixtures, pyledger). For the ledger side, the hub
-  reads which leaves were listed from the share body on the chain, never by
-  re-deriving the list.
+- ~~**Donation rates are not in the snapshot.**~~ **Resolved, 2026-10-31**
+  (`implementation-status.md` amendment 15). A version-2 snapshot's leaf is
+  `(npub, script, score, donation_bps)`, so the list and the hub's ledger
+  split use the same committed `b_i`, anyone holding the leaves can check the
+  project's part, and audit rule 5 fails a leaf whose rate is not the
+  miner's. Version-1 snapshots keep their bytes and roots, and use the
+  miner's binding as before. For the ledger side, the hub still reads which
+  leaves were listed from the share body on the chain, never by re-deriving
+  the list.

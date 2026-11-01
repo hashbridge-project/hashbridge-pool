@@ -17,6 +17,11 @@
 //! coinbase to the header's merkle root, and the scriptSig's `"HBR1" || root` is
 //! the committed root rule 3 checks. A share whose proof fails is reported with
 //! an all-zero root, so rule 3 fails on it.
+//!
+//! **Upstream blocks** (TDR 06 step 1): a block found on an upstream job pays
+//! the hub and commits an upstream snapshot's root, and `/window` names its
+//! path. It is no federation hub-share, so the federation audit leaves it out;
+//! the upstream audit checks its root against the snapshot the hub names.
 
 use crate::sources::{hub_get, Payment, SourceError, Sources};
 use fed_sidecar::federation::{BlockRecord, HubPaid, ShareBlock};
@@ -26,7 +31,9 @@ use hub_api::bitcoind::BitcoindRpc;
 use hub_api::p2pool_api::NodeApi;
 use hubledger::btc::{self, TxOut};
 use hubledger::canon::Envelope;
+use hubledger::fpps::BlockFacts;
 use hubledger::nostr::Event;
+use hubledger::split_auto::ShareFacts;
 use hubledger::{Key32, SigningKey};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +45,15 @@ pub trait BlockReader: Send + Sync {
     fn block_hash(&self, height: u32) -> anyhow::Result<Key32>;
     /// The block's transactions, coinbase first.
     fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>>;
+    /// Header time, median time past and bits of the block at `height`
+    /// (`getblockheader`), for the FPPS rate (TDR 06 §5.7).
+    fn header_facts(&self, _height: u32) -> anyhow::Result<BlockFacts> {
+        anyhow::bail!("this chain reader reads no headers")
+    }
+    /// `getblockstats`' `(subsidy, totalfee)` of the block at `height`.
+    fn reward(&self, _height: u32) -> anyhow::Result<(u64, u64)> {
+        anyhow::bail!("this chain reader reads no block stats")
+    }
 }
 
 impl<T: BlockReader + ?Sized> BlockReader for std::sync::Arc<T> {
@@ -49,6 +65,12 @@ impl<T: BlockReader + ?Sized> BlockReader for std::sync::Arc<T> {
     }
     fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
         (**self).block_txs(hash)
+    }
+    fn header_facts(&self, height: u32) -> anyhow::Result<BlockFacts> {
+        (**self).header_facts(height)
+    }
+    fn reward(&self, height: u32) -> anyhow::Result<(u64, u64)> {
+        (**self).reward(height)
     }
 }
 
@@ -74,6 +96,18 @@ impl BlockReader for BitcoindRpc {
         let (_, txs) = btc::parse_block(&bytes).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(txs)
     }
+
+    fn header_facts(&self, height: u32) -> anyhow::Result<BlockFacts> {
+        use hub_api::chain::ChainBackend;
+        self.header_at(height)?
+            .map(|h| h.facts)
+            .ok_or_else(|| anyhow::anyhow!("no block at height {height}"))
+    }
+
+    fn reward(&self, height: u32) -> anyhow::Result<(u64, u64)> {
+        use hub_api::chain::ChainBackend;
+        self.reward_at(height)
+    }
 }
 
 /// `snapshot_seq` reported for a block whose coinbase pays the hub but which the hub
@@ -87,6 +121,8 @@ struct Scanned {
     payments: Vec<Payment>,
     /// The snapshot the hub says this block committed, once it has said so.
     seq: Option<u32>,
+    /// The hub says the block was found on an upstream job.
+    upstream: bool,
     /// P2Poolv2 blocks: `(share, sats)` for the hub's shares, once attributed.
     parts: Option<Vec<(Key32, u64)>>,
     /// For each of those shares, the listed scripts the coinbase paid.
@@ -112,6 +148,8 @@ struct HubBlock {
     seq: u32,
     /// Coinbase value paid to the hub's script.
     value: u64,
+    /// Found on an upstream job, by the hub's `/window`.
+    upstream: bool,
 }
 
 #[derive(Default)]
@@ -330,6 +368,7 @@ impl NodeSources {
                 coinbase,
                 payments,
                 seq: None,
+                upstream: false,
                 parts: None,
                 listed_paid: BTreeMap::new(),
             });
@@ -366,10 +405,12 @@ impl NodeSources {
             }
             if b.seq.is_none() {
                 b.seq = match hub_get(&self.hub_api, &format!("/window/{}", b.hash.hex()), None) {
-                    Ok(env) if &env.hub_npub == hub && env.verify() => env.body["shares"][0]
-                        ["snapshot_seq"]
-                        .as_u64()
-                        .map(|s| s as u32),
+                    Ok(env) if &env.hub_npub == hub && env.verify() => {
+                        b.upstream = env.body["path"] == "upstream";
+                        env.body["shares"][0]["snapshot_seq"]
+                            .as_u64()
+                            .map(|s| s as u32)
+                    }
                     Ok(_) => return Err(other("/window response not signed by the hub")),
                     Err(SourceError::NotFound(_)) => Some(UNLISTED_SEQ),
                     Err(e) => return Err(e),
@@ -381,6 +422,7 @@ impl NodeSources {
                 root: Key32(root),
                 seq: b.seq.unwrap_or(UNLISTED_SEQ),
                 value,
+                upstream: b.upstream,
             });
         }
         Ok(out)
@@ -431,6 +473,7 @@ impl Sources for NodeSources {
             .collect();
         Ok(blocks
             .into_iter()
+            .filter(|b| !b.upstream)
             .enumerate()
             .map(|(i, b)| ShareBlock {
                 index: i as u64,
@@ -504,6 +547,7 @@ impl Sources for NodeSources {
         Ok(self
             .hub_blocks(&hub)?
             .into_iter()
+            .filter(|b| !b.upstream)
             .map(|b| BlockRecord {
                 block_hash: b.hash,
                 height: b.height,
@@ -565,5 +609,62 @@ impl Sources for NodeSources {
     fn publish_evidence(&self, _ev: &Event) -> Result<(), SourceError> {
         // No Nostr relay client yet; `auditor evidence` prints the events instead.
         Ok(())
+    }
+
+    fn chain_header(&self, height: u32) -> Result<BlockFacts, SourceError> {
+        if height > self.tip()? {
+            return Err(SourceError::NotFound(format!("no block at {height}")));
+        }
+        self.rpc.header_facts(height).map_err(other)
+    }
+
+    fn chain_reward(&self, height: u32) -> Result<(u64, u64), SourceError> {
+        self.rpc.reward(height).map_err(other)
+    }
+
+    fn share_tip(&self) -> Result<Option<u32>, SourceError> {
+        let fed = self
+            .fed
+            .as_ref()
+            .ok_or_else(|| other("no p2pool_api: the share chain is not read"))?;
+        let tip = fed.lock().unwrap().api.tip().map_err(other)?;
+        Ok(tip)
+    }
+
+    fn share_facts(&self, from: u32, to: u32) -> Result<Vec<ShareFacts>, SourceError> {
+        let fed = self
+            .fed
+            .as_ref()
+            .ok_or_else(|| other("no p2pool_api: the share chain is not read"))?;
+        let facts = fed
+            .lock()
+            .unwrap()
+            .api
+            .share_facts(from, to)
+            .map_err(other)?;
+        Ok(facts)
+    }
+
+    fn upstream_blocks(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
+        let script = self.refresh(hub)?.hub_script.clone().unwrap_or_default();
+        Ok(self
+            .hub_blocks(hub)?
+            .into_iter()
+            .filter(|b| b.upstream)
+            .map(|b| ShareBlock {
+                index: 0,
+                share_hash: b.hash,
+                prev_share: Key32([0; 32]),
+                hub_npub: *hub,
+                payout_script: script.clone(),
+                snapshot_seq: b.seq,
+                hub_ledger_root: b.root,
+                donation_bps: 0,
+                weight: 0,
+                height: b.height,
+                is_block: true,
+                received_ms: 0,
+            })
+            .collect())
     }
 }

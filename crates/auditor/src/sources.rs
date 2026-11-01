@@ -5,7 +5,9 @@
 
 use fed_sidecar::federation::{BlockRecord, ShareBlock};
 use hubledger::canon::Envelope;
+use hubledger::fpps::BlockFacts;
 use hubledger::nostr::Event;
+use hubledger::split_auto::ShareFacts;
 use hubledger::{Key32, SigningKey};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,51 @@ pub trait Sources {
     fn prove_hub_share(&self, _hub: &Key32, _share: &Key32) -> Option<(u32, Key32)> {
         None
     }
+    /// Blocks the hub found on upstream jobs (TDR 06 step 1), as the chain
+    /// shows them: each with the root its coinbase commits and the upstream
+    /// snapshot the hub names. Empty where the source reads no coinbases.
+    fn upstream_blocks(&self, _hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
+        Ok(Vec::new())
+    }
+    /// The main-chain block at `height`: header time, median time past and
+    /// bits (the FPPS rate, TDR 06 §5.7). `NotFound` above the tip.
+    fn chain_header(&self, _height: u32) -> Result<BlockFacts, SourceError> {
+        Err(SourceError::Other(
+            "this source reads no block headers".into(),
+        ))
+    }
+    /// `getblockstats`' `(subsidy, totalfee)` of the main-chain block at `height`.
+    fn chain_reward(&self, _height: u32) -> Result<(u64, u64), SourceError> {
+        Err(SourceError::Other(
+            "this source reads no block stats".into(),
+        ))
+    }
+    /// The share chain's main-chain tip height, `None` before its first
+    /// share: what `split=auto`'s fraction is computed from (TDR 06 §5.4,
+    /// rule 10).
+    fn share_tip(&self) -> Result<Option<u32>, SourceError> {
+        Err(SourceError::Other(
+            "this source reads no share chain headers (set p2pool_api)".into(),
+        ))
+    }
+    /// The share chain's main-chain shares at heights `from ..= to`: each
+    /// one's time, Bitcoin header time, share bits and Bitcoin bits.
+    fn share_facts(&self, _from: u32, _to: u32) -> Result<Vec<ShareFacts>, SourceError> {
+        Err(SourceError::Other(
+            "this source reads no share chain headers (set p2pool_api)".into(),
+        ))
+    }
+}
+
+/// One block as the devnet's `/chain/header/:height` serves it.
+#[derive(Deserialize)]
+struct HeaderJson {
+    height: u32,
+    time: u32,
+    mediantime: u32,
+    bits: u32,
+    subsidy: u64,
+    totalfee: u64,
 }
 
 pub struct HttpSources {
@@ -148,6 +195,33 @@ impl Sources for HttpSources {
             ),
             None,
         )
+    }
+
+    fn chain_header(&self, height: u32) -> Result<BlockFacts, SourceError> {
+        let h: HeaderJson = get_json(
+            &format!(
+                "{}/chain/header/{height}",
+                self.network_api.trim_end_matches('/')
+            ),
+            None,
+        )?;
+        Ok(BlockFacts {
+            height: h.height,
+            time: h.time,
+            mediantime: h.mediantime,
+            bits: h.bits,
+        })
+    }
+
+    fn chain_reward(&self, height: u32) -> Result<(u64, u64), SourceError> {
+        let h: HeaderJson = get_json(
+            &format!(
+                "{}/chain/header/{height}",
+                self.network_api.trim_end_matches('/')
+            ),
+            None,
+        )?;
+        Ok((h.subsidy, h.totalfee))
     }
 
     fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError> {

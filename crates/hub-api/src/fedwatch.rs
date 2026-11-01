@@ -5,7 +5,7 @@
 //! the paying share by Bitcoin header hash, rebuilds the window and splits the
 //! hub's output across its shares ([`fed_sidecar::p2pool::attribute`]). Once the
 //! block reaches coinbase maturity and is still in the main chain, the parts go
-//! to [`Engine::apply_upstream_payout`]. HTTP and RPC calls run outside the
+//! to [`Engine::apply_node_payout`]. HTTP and RPC calls run outside the
 //! engine lock.
 //!
 //! Nothing is persisted here: a restart rescans from the first accepted
@@ -149,7 +149,14 @@ impl Watch {
         let heights: Vec<u32> = self.pending.keys().copied().collect();
         for height in heights {
             let p = self.pending[&height].clone();
-            if engine.lock().unwrap().window_paid(&p.hash) {
+            // Paid already, or a block the hub found on its own template (a
+            // standalone or upstream-path block it recorded after this pass
+            // read its list).
+            let done = {
+                let e = engine.lock().unwrap();
+                e.window_paid(&p.hash) || e.own_block(&p.hash)
+            };
+            if done {
                 self.pending.remove(&height);
                 continue;
             }
@@ -209,7 +216,7 @@ impl Watch {
                     engine
                         .lock()
                         .unwrap()
-                        .apply_upstream_payout(p.hash, height, &att);
+                        .apply_node_payout(p.hash, height, &att);
                 }
                 _ => {
                     tracing::warn!(block = %p.hash.short(), height, "federated block left the chain")

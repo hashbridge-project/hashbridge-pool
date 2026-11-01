@@ -57,6 +57,70 @@ services:
       - node-b-4:/p2poolv2
     restart: unless-stopped
 
+  # Stratum V2 upstream pool (TDR 06 §6), profile "sv2", brought up by
+  # lab/sv2-up.sh (which writes sv2/). pool-bitcoind is Bitcoin Core 31.2 on
+  # the same private signet with the IPC mining interface; sv2-pool is the SRI
+  # pool with its embedded Job Declaration Server, which takes templates from
+  # and validates declared jobs against pool-bitcoind over IPC. Nothing is
+  # published on the host: hubs reach sv2-pool:33333 (mining) and
+  # sv2-pool:33334 (JDS) on this network.
+  pool-bitcoind:
+    image: hashbridge-bitcoin-node:31.2
+    build: { context: ../docker, dockerfile: bitcoin-node.Dockerfile }
+    profiles: [sv2]
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}", "-ipcbind=unix:/ipc/node.sock"]
+    volumes:
+      - ./bitcoin-pool.conf:/etc/bitcoin/bitcoin.conf:ro
+      - pool-bitcoin:/home/bitcoin/.bitcoin
+      - sv2-ipc:/ipc
+    restart: unless-stopped
+
+  sv2-pool:
+    # The v0.8.0 tag's multi-arch index, built by stratum-mining/sv2-apps CI.
+    image: stratumv2/pool_sv2:v0.8.0@sha256:679e08ae5dd99bac01394b0c592c97f45982d0d9d24e03f460ccd1c2592d3a00
+    profiles: [sv2]
+    depends_on: [pool-bitcoind]
+    # The image runs the app from the environment only; give it the file instead.
+    entrypoint: ["/app/pool_sv2", "--config", "/etc/sv2/pool.toml"]
+    stop_signal: SIGINT
+    expose:
+      - "33333"   # SV2 mining (Noise), hubs and translators
+      - "33334"   # Job Declaration Server
+      - "9090"    # monitoring API and /metrics, compose network only
+    volumes:
+      - ./sv2:/etc/sv2:ro
+      # data_dir "/bitcoin" + network "signet" resolves to /bitcoin/signet/node.sock.
+      # The pool also writes found blocks under /bitcoin/signet/solutions/.
+      - sv2-ipc:/bitcoin/signet
+    restart: unless-stopped
+
+  # The lab's FPPS pool (TDR 06 §6), started by lab/fpps-up.sh: every period
+  # (FPPS_PERIOD_SECS, default a UTC day) it pays each sv2-pool account the FPPS
+  # value of its accepted work from the pool wallet and writes JSON statements
+  # to sv2/statements/. Runs as the lab user (fpps-up.sh passes its uid; 1001
+  # is hashbridge on the project server), so its files stay the user's.
+  fpps-sim:
+    # Stdlib only; the hub image has no Python. Pinned by the tag's index digest.
+    image: python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+    profiles: [sv2]
+    depends_on: [pool-bitcoind, sv2-pool]
+    user: "${FPPS_UID:-1001}:${FPPS_GID:-1001}"
+    entrypoint: ["python3", "-I", "/app/fpps-sim.py"]
+    environment:
+      RPCPASS: ${RPCPASS}
+      FPPS_ACCOUNTS: /etc/fpps/accounts.json
+      FPPS_STATEMENTS: /statements
+      FPPS_STATE: /state/state.json
+      FPPS_PERIOD_SECS: ${FPPS_PERIOD_SECS:-86400}
+      FPPS_POOL_FEE_BPS: ${FPPS_POOL_FEE_BPS:-200}
+      FPPS_INCLUDE_UNSAFE: ${FPPS_INCLUDE_UNSAFE:-0}
+    volumes:
+      - ./fpps-sim.py:/app/fpps-sim.py:ro
+      - { type: bind, source: ./sv2/fpps-accounts.json, target: /etc/fpps/accounts.json, read_only: true, bind: { create_host_path: false } }
+      - { type: bind, source: ./sv2/statements, target: /statements, bind: { create_host_path: false } }
+      - { type: bind, source: ./sv2/fpps-state, target: /state, bind: { create_host_path: false } }
+    restart: unless-stopped
+
 volumes:
   bitcoin:
   hub:
@@ -70,3 +134,5 @@ volumes:
   node-b-3:   # history predates the hub's share chain difficulty cap
   node-a-4:   # the same genesis, restarted after the cap (ADR-006 F2, audit rule 7)
   node-b-4:
+  pool-bitcoin:   # pool-bitcoind's datadir (profile sv2)
+  sv2-ipc:        # pool-bitcoind's node.sock, shared with sv2-pool

@@ -1,0 +1,519 @@
+//! Audit rule 10, the split (ADR-006 U3, TDR 06 §5.8). The federation audit
+//! runs it, for a miner that declares its split (`[miner] split`, `--split`):
+//! it needs both paths' receipts, and the federation audit already reads
+//! the upstream ones for rule 5 and the share chain for rules 3, 6 and 7.
+//!
+//! Per UTC day, from the miner's receipts on both paths (by their signed
+//! time, each weighing `share_weight(local_target)` as in rule 2), the
+//! upstream share of its work `p = W_up / (W_up + W_fed)` is compared with
+//! the target `s`: the declared percent, or for `split=auto` `1 − f_t`
+//! recomputed from the share chain (`hubledger::split_auto`, method
+//! `hb-auto-1`) under the split parameters of the hub's terms in force
+//! (kind 1383). The rule fails when `|p − s| > 2%` on a day with at least
+//! 500 receipts, or when, over the newest 30 days, the work's upstream share
+//! is more than 0.5% from the work-weighted target with at least 15,000
+//! receipts among them. Receipts inside the outages the hub's statements
+//! list (`/upstream/outages`, the intervals `/upstream/statements` shows)
+//! are left out, as the hub's routing leaves them out, and the outages are
+//! reported. Days older than the hub's receipt retention are not judged:
+//! one path's receipts may be pruned before the other's.
+
+use crate::sources::{SourceError, Sources};
+use crate::{str_u64, verified, AuditConfig};
+use anyhow::Result;
+use hub_api::split::Split;
+use hubledger::fpps::{self as hf, TermsVersion};
+use hubledger::nostr::Event;
+use hubledger::split_auto::{self as sa, ShareFacts, ShareSource};
+use hubledger::target::{share_weight, U256};
+use hubledger::types::Receipt;
+use hubledger::util::{now_ms, u128_str};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const DAY_MS: u64 = 86_400_000;
+/// A day fails beyond this many basis points from its target...
+pub const DAY_TOLERANCE_BPS: u64 = 200;
+/// ...when it holds at least this many receipts.
+pub const DAY_MIN_RECEIPTS: u32 = 500;
+/// The newest this many days...
+pub const PERIOD_DAYS: u64 = 30;
+/// ...fail beyond this many basis points from their work-weighted target...
+pub const PERIOD_TOLERANCE_BPS: u64 = 50;
+/// ...when they hold at least this many receipts (500 a day).
+pub const PERIOD_MIN_RECEIPTS: u32 = 15_000;
+const ALL_BPS: u64 = 10_000;
+
+/// One UTC day's work on both paths, outside outages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Share-weight units per path, indexed by `Path::byte`.
+    pub work: [u128; 2],
+    /// Receipts counted.
+    pub receipts: u32,
+    /// Receipts left out, inside an outage.
+    pub left_out: u32,
+}
+
+/// The miner's work per UTC day from its receipts on each path, given as
+/// `(unix_ms, local_target)`, leaving out those in `outages` (`[start,
+/// end)`, `end` `None` while open).
+pub fn tally(
+    federation: &[(u64, u32)],
+    upstream: &[(u64, u32)],
+    outages: &[(u64, Option<u64>)],
+) -> BTreeMap<u64, Tally> {
+    let mut out: BTreeMap<u64, Tally> = BTreeMap::new();
+    for (i, list) in [federation, upstream].into_iter().enumerate() {
+        for &(ms, target) in list {
+            let t = out.entry(ms / DAY_MS).or_default();
+            if outages
+                .iter()
+                .any(|&(s, e)| ms >= s && e.is_none_or(|e| ms < e))
+            {
+                t.left_out += 1;
+                continue;
+            }
+            t.work[i] = t.work[i].saturating_add(share_weight(target) as u128);
+            t.receipts += 1;
+        }
+    }
+    out
+}
+
+/// `|W_up · 10^4 − Σ s · W|` against `tolerance_bps · W`: whether work
+/// `(w_up, w)` is further than the tolerance from a target whose `s · W` is
+/// `target_x_work` (basis points times work).
+fn beyond(w_up: u128, w: u128, target_x_work: U256, tolerance_bps: u64) -> bool {
+    let have = U256::from(w_up) * U256::from(ALL_BPS);
+    let off = if have > target_x_work {
+        have - target_x_work
+    } else {
+        target_x_work - have
+    };
+    off > U256::from(w) * U256::from(tolerance_bps)
+}
+
+/// A day's verdict against `s_bps`: `None` with fewer than 500 receipts,
+/// else whether it fails.
+pub fn day_fails(t: &Tally, s_bps: u16) -> Option<bool> {
+    if t.receipts < DAY_MIN_RECEIPTS {
+        return None;
+    }
+    let w = t.work[0].saturating_add(t.work[1]);
+    Some(beyond(
+        t.work[1],
+        w,
+        U256::from(w) * U256::from(s_bps),
+        DAY_TOLERANCE_BPS,
+    ))
+}
+
+/// The period's verdict over days with their targets: `None` with fewer
+/// than 15,000 receipts, else whether their upstream share is beyond 0.5%
+/// of the work-weighted target.
+pub fn period_fails(days: &[(Tally, u16)]) -> Option<bool> {
+    let n: u32 = days.iter().map(|(t, _)| t.receipts).sum();
+    if n < PERIOD_MIN_RECEIPTS {
+        return None;
+    }
+    let (mut w_up, mut w, mut target) = (0u128, 0u128, U256::zero());
+    for (t, s) in days {
+        let day = t.work[0].saturating_add(t.work[1]);
+        w_up = w_up.saturating_add(t.work[1]);
+        w = w.saturating_add(day);
+        target += U256::from(day) * U256::from(*s);
+    }
+    Some(beyond(w_up, w, target, PERIOD_TOLERANCE_BPS))
+}
+
+/// A share of `work` upstream, in basis points (rounded down): display.
+fn bps_of(w_up: u128, w: u128) -> Option<u16> {
+    (w > 0).then(|| ((U256::from(w_up) * U256::from(ALL_BPS)) / U256::from(w)).low_u64() as u16)
+}
+
+/// An outage interval as the hub listed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outage {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub reason: String,
+}
+
+/// One day as rule 10 saw it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitDay {
+    pub day: u64,
+    pub receipts: u32,
+    /// Receipts inside outages, left out.
+    pub left_out: u32,
+    #[serde(with = "u128_str")]
+    pub work_federation: u128,
+    #[serde(with = "u128_str")]
+    pub work_upstream: u128,
+    /// The upstream share of the work, basis points.
+    pub upstream_bps: Option<u16>,
+    /// The target `s`, basis points; `None` when there is none to judge by.
+    pub target_bps: Option<u16>,
+    /// For `split=auto`, the day's `f_t` recomputed from the share chain.
+    pub f_bps: Option<u16>,
+    /// `None`: not judged (too few receipts, no target, past retention).
+    pub fails: Option<bool>,
+}
+
+/// What rule 10 checked, for the report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SplitReport {
+    /// The declared split: `auto` or the upstream percent.
+    pub declared: String,
+    pub days: Vec<SplitDay>,
+    /// The outages the hub listed, whose receipts were left out.
+    pub outages: Vec<Outage>,
+    /// The 30-day check.
+    pub period: Option<PeriodCheck>,
+    /// Why days were not judged.
+    pub notes: Vec<String>,
+}
+
+/// The newest 30 days with a target, together.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeriodCheck {
+    pub first_day: u64,
+    pub last_day: u64,
+    pub receipts: u32,
+    /// The work's upstream share, basis points.
+    pub upstream_bps: Option<u16>,
+    /// The work-weighted target, basis points.
+    pub target_bps: Option<u16>,
+    /// `None`: too few receipts to judge.
+    pub fails: Option<bool>,
+}
+
+/// The share chain through the auditor's sources, cached per run.
+struct SrcShares<'a> {
+    src: &'a dyn Sources,
+    tip: Option<Option<u32>>,
+    cache: BTreeMap<u32, ShareFacts>,
+}
+
+fn err(e: SourceError) -> String {
+    e.to_string()
+}
+
+impl ShareSource for SrcShares<'_> {
+    fn share_tip(&mut self) -> Result<Option<u32>, String> {
+        if let Some(t) = self.tip {
+            return Ok(t);
+        }
+        let t = self.src.share_tip().map_err(err)?;
+        self.tip = Some(t);
+        Ok(t)
+    }
+
+    fn shares(&mut self, from: u32, to: u32) -> Result<Vec<ShareFacts>, String> {
+        if (from..=to).all(|h| self.cache.contains_key(&h)) {
+            return Ok((from..=to).map(|h| self.cache[&h]).collect());
+        }
+        let got = self.src.share_facts(from, to).map_err(err)?;
+        for s in &got {
+            self.cache.insert(s.height, *s);
+        }
+        Ok(got)
+    }
+}
+
+/// The hub's terms chain, as rule 8 reads it (`None` without terms).
+fn terms(cfg: &AuditConfig, src: &dyn Sources) -> Result<Option<Vec<TermsVersion>>> {
+    let body = match src.hub_get("/upstream/terms", None) {
+        Ok(env) => verified(env, &cfg.hub_npub)?,
+        Err(SourceError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let events: Vec<Event> = body["terms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| serde_json::from_value(t["event"].clone()).ok())
+        .collect();
+    Ok(Some(hf::check_terms_chain(&cfg.hub_npub, &events).0))
+}
+
+/// The outages the hub lists; none for a hub without an SV2 pool.
+fn outages(cfg: &AuditConfig, src: &dyn Sources) -> Result<Vec<Outage>> {
+    let body = match src.hub_get("/upstream/outages?from=0", None) {
+        Ok(env) => verified(env, &cfg.hub_npub)?,
+        Err(SourceError::NotFound(_)) => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(body["outages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| Outage {
+            start_ms: str_u64(o, "start_ms"),
+            end_ms: o["end_ms"].as_u64(),
+            reason: o["reason"].as_str().unwrap_or("").to_string(),
+        })
+        .collect())
+}
+
+/// What rule 10 found: the failures and the report.
+pub(crate) struct Checked {
+    pub failures: Vec<String>,
+    /// Days (or the period) judged.
+    pub judged: usize,
+    pub report: SplitReport,
+}
+
+/// Rule 10 for the miner's receipts on both paths.
+pub(crate) fn check(
+    cfg: &AuditConfig,
+    src: &dyn Sources,
+    info: &Value,
+    declared: Split,
+    federation: &[Receipt],
+    upstream: &[Receipt],
+) -> Result<Checked> {
+    let outages = outages(cfg, src)?;
+    let spans: Vec<(u64, Option<u64>)> = outages.iter().map(|o| (o.start_ms, o.end_ms)).collect();
+    let pick = |rs: &[Receipt]| -> Vec<(u64, u32)> {
+        rs.iter().map(|r| (r.unix_ms, r.local_target)).collect()
+    };
+    let days = tally(&pick(federation), &pick(upstream), &spans);
+    let mut report = SplitReport {
+        declared: declared.label(),
+        outages,
+        ..Default::default()
+    };
+    let mut failures = Vec::new();
+    let mut judged = 0usize;
+    // Days past the hub's receipt retention are not judged.
+    let newest_ms = federation
+        .iter()
+        .chain(upstream)
+        .map(|r| r.unix_ms)
+        .max()
+        .unwrap_or(0);
+    let now_day = now_ms().max(newest_ms) / DAY_MS;
+    let retention = info["receipts_retention_days"]
+        .as_u64()
+        .unwrap_or(30)
+        .max(1);
+    let oldest = now_day.saturating_sub(retention - 1);
+    // `split=auto`: the terms and the share chain.
+    let versions = match declared {
+        Split::Auto => terms(cfg, src)?,
+        Split::Fixed(_) => None,
+    };
+    if declared == Split::Auto && versions.is_none() {
+        report
+            .notes
+            .push("split=auto, but the hub publishes no upstream terms: no target".into());
+    }
+    let mut shares = SrcShares {
+        src,
+        tip: None,
+        cache: BTreeMap::new(),
+    };
+    let mut with_target: Vec<(u64, Tally, u16)> = Vec::new();
+    for (&day, t) in &days {
+        let (target, f) = if day < oldest {
+            report.notes.push(format!(
+                "{}: older than the hub's {retention}-day receipt retention, not judged",
+                label(day)
+            ));
+            (None, None)
+        } else {
+            match (declared, &versions) {
+                (Split::Fixed(b), _) => (Some(b), None),
+                (Split::Auto, None) => (None, None),
+                (Split::Auto, Some(vs)) => match sa::params_for_day(vs, day) {
+                    None => {
+                        report.notes.push(format!(
+                            "{}: no terms in force publish split parameters",
+                            label(day)
+                        ));
+                        (None, None)
+                    }
+                    Some((_, p)) => match sa::compute(&mut shares, day, &p) {
+                        Ok(Some(v)) => (Some(v.upstream_bps), Some(v.f_bps)),
+                        Ok(None) => {
+                            report.notes.push(format!(
+                                "{}: the day before is not final on the share chain read",
+                                label(day)
+                            ));
+                            (None, None)
+                        }
+                        Err(e) => {
+                            report.notes.push(format!(
+                                "{}: the share chain could not be read: {e}",
+                                label(day)
+                            ));
+                            (None, None)
+                        }
+                    },
+                },
+            }
+        };
+        let w = t.work[0].saturating_add(t.work[1]);
+        let fails = target.and_then(|s| day_fails(t, s));
+        if let Some(s) = target {
+            with_target.push((day, *t, s));
+        }
+        if let Some(f) = fails {
+            judged += 1;
+            if f {
+                failures.push(format!(
+                    "{}: {:.2}% of the miner's work went upstream ({} receipts{}), its split is {:.2}%",
+                    label(day),
+                    bps_of(t.work[1], w).unwrap_or(0) as f64 / 100.0,
+                    t.receipts,
+                    if t.left_out > 0 {
+                        format!(", {} in outages left out", t.left_out)
+                    } else {
+                        String::new()
+                    },
+                    target.unwrap_or(0) as f64 / 100.0
+                ));
+            }
+        }
+        report.days.push(SplitDay {
+            day,
+            receipts: t.receipts,
+            left_out: t.left_out,
+            work_federation: t.work[0],
+            work_upstream: t.work[1],
+            upstream_bps: bps_of(t.work[1], w),
+            target_bps: target,
+            f_bps: f,
+            fails,
+        });
+    }
+    // The newest 30 days with a target.
+    if let Some(&(last, _, _)) = with_target.last() {
+        let first = last.saturating_sub(PERIOD_DAYS - 1);
+        let window: Vec<(Tally, u16)> = with_target
+            .iter()
+            .filter(|(d, _, _)| *d >= first)
+            .map(|(_, t, s)| (*t, *s))
+            .collect();
+        let n: u32 = window.iter().map(|(t, _)| t.receipts).sum();
+        let (mut w_up, mut w, mut tw) = (0u128, 0u128, U256::zero());
+        for (t, s) in &window {
+            let d = t.work[0].saturating_add(t.work[1]);
+            w_up = w_up.saturating_add(t.work[1]);
+            w = w.saturating_add(d);
+            tw += U256::from(d) * U256::from(*s);
+        }
+        let target = (w > 0).then(|| (tw / U256::from(w)).low_u64() as u16);
+        let fails = period_fails(&window);
+        if let Some(f) = fails {
+            judged += 1;
+            if f {
+                failures.push(format!(
+                    "{} to {}: {:.2}% of the miner's work went upstream ({n} receipts), its split averages {:.2}%",
+                    label(first),
+                    label(last),
+                    bps_of(w_up, w).unwrap_or(0) as f64 / 100.0,
+                    target.unwrap_or(0) as f64 / 100.0
+                ));
+            }
+        }
+        report.period = Some(PeriodCheck {
+            first_day: first,
+            last_day: last,
+            receipts: n,
+            upstream_bps: bps_of(w_up, w),
+            target_bps: target,
+            fails,
+        });
+    }
+    Ok(Checked {
+        failures,
+        judged,
+        report,
+    })
+}
+
+fn label(day: u64) -> String {
+    hub_api::sv2_upstream::day_label(day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const D: u64 = 20_400;
+    /// Difficulty 1: one share weighs 2^16.
+    const T1: u32 = 0x1d00_ffff;
+
+    fn at(day: u64, i: u64) -> u64 {
+        day * DAY_MS + 1_000 + i * 60_000
+    }
+
+    #[test]
+    fn days_by_path_with_outages_left_out() {
+        let fed: Vec<(u64, u32)> = (0..6).map(|i| (at(D, i), T1)).collect();
+        let up: Vec<(u64, u32)> = (0..4)
+            .map(|i| (at(D, i), T1))
+            .chain([(at(D + 1, 0), T1)])
+            .collect();
+        // An outage over the first two minutes of D, and one still open.
+        let outages = [(at(D, 0), Some(at(D, 2))), (at(D + 1, 0), None)];
+        let t = tally(&fed, &up, &outages);
+        assert_eq!(t[&D].work, [4 << 16, 2 << 16]);
+        assert_eq!((t[&D].receipts, t[&D].left_out), (6, 4));
+        assert_eq!((t[&(D + 1)].receipts, t[&(D + 1)].left_out), (0, 1));
+    }
+
+    #[test]
+    fn a_day_against_its_target() {
+        let day = |up: u128, fed: u128, n: u32| Tally {
+            work: [fed, up],
+            receipts: n,
+            left_out: 0,
+        };
+        // 50% exactly, and at the 2% bounds: 52% passes, 52.01% fails.
+        assert_eq!(day_fails(&day(5_000, 5_000, 500), 5_000), Some(false));
+        assert_eq!(day_fails(&day(5_200, 4_800, 500), 5_000), Some(false));
+        assert_eq!(day_fails(&day(5_201, 4_799, 500), 5_000), Some(true));
+        assert_eq!(day_fails(&day(4_800, 5_200, 500), 5_000), Some(false));
+        assert_eq!(day_fails(&day(4_799, 5_201, 500), 5_000), Some(true));
+        // Too few receipts to judge.
+        assert_eq!(day_fails(&day(0, 10_000, 499), 5_000), None);
+        // 3 points more federation than declared (the skew_split cheat).
+        assert_eq!(day_fails(&day(4_700, 5_300, 2_000), 5_000), Some(true));
+        // Single-path splits, and work past 2^64.
+        assert_eq!(day_fails(&day(0, u128::MAX / 2, 900), 0), Some(false));
+        assert_eq!(day_fails(&day(1, u128::MAX / 2, 900), 10_000), Some(true));
+    }
+
+    #[test]
+    fn thirty_days_against_their_weighted_target() {
+        let day = |up: u128, fed: u128| Tally {
+            work: [fed, up],
+            receipts: 600,
+            left_out: 0,
+        };
+        // Each day within 2%, all of them 1% high: the period fails.
+        let high: Vec<(Tally, u16)> = (0..30).map(|_| (day(5_100, 4_900), 5_000)).collect();
+        assert!(high.iter().all(|(t, s)| day_fails(t, *s) == Some(false)));
+        assert_eq!(period_fails(&high), Some(true));
+        // Off both ways, balanced: the period passes. Targets weigh by work.
+        let mixed: Vec<(Tally, u16)> = (0..30)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (day(5_100, 4_900), 5_000)
+                } else {
+                    (day(2_900, 7_100), 3_000)
+                }
+            })
+            .collect();
+        assert_eq!(period_fails(&mixed), Some(false));
+        // At 0.5% it passes; too few receipts are not judged.
+        let edge: Vec<(Tally, u16)> = (0..30).map(|_| (day(5_050, 4_950), 5_000)).collect();
+        assert_eq!(period_fails(&edge), Some(false));
+        assert_eq!(period_fails(&high[..24]), None);
+    }
+}

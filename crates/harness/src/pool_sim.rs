@@ -20,7 +20,8 @@
 //!
 //! **The read API** ([`serve_api`]): `/chain_info`, `/shares`, `/share_headers`
 //! and `/share?hash=` in P2Poolv2 v0.16.2's JSON shapes, as far as
-//! `hub_api::p2pool_api` reads them.
+//! `hub_api::p2pool_api` reads them; `/share_headers` gives each share's own
+//! `time`, which `split=auto` orders the share chain by (TDR 06 §5.4).
 
 use crate::chain::{SimChain, SUBSIDY};
 use axum::extract::{Query, State};
@@ -81,6 +82,10 @@ struct SimShare {
     share: NodeShare,
     address: String,
     header: Header,
+    /// The share's own time: its Bitcoin header's, raised past the median of
+    /// its 11 ancestors' as P2Poolv2's consensus requires, so the share
+    /// chain's median time past never falls (`split=auto`, TDR 06 §5.4).
+    time: u32,
 }
 
 /// The sharechain: shares in height order, all on one chain.
@@ -158,12 +163,20 @@ impl Sharechain {
             uncles: vec![],
             btc_hash,
         };
+        let ancestors: Vec<u32> = self.shares.iter().rev().take(11).map(|s| s.time).collect();
+        let time = match ancestors.is_empty() {
+            true => header.time,
+            false => header
+                .time
+                .max(hubledger::split_auto::median(&ancestors) + 1),
+        };
         self.by_hash.insert(share.hash, self.shares.len());
         self.index.insert(share.clone());
         self.shares.push(SimShare {
             share,
             address,
             header,
+            time,
         });
     }
 
@@ -532,6 +545,7 @@ async fn share_headers(State(sc): State<Shared>, Query(q): Query<RangeQ>) -> Jso
             json!({
                 "bitcoin_header": header_json(&s.header),
                 "bits": s.share.bits,
+                "time": s.time,
                 "miner_bitcoin_address": s.address,
                 "prev_share_blockhash": display_hex(&s.share.prev.0),
                 "uncles": [],

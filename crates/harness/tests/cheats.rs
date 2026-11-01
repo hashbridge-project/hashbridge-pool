@@ -248,3 +248,34 @@ async fn catches_stale_proof() {
     )
     .await;
 }
+
+/// Amendment 15: a leaf that commits another donation rate than the miner's
+/// fails rule 5, even though the hub pays exactly what that rate gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catches_wrong_rate() {
+    let (net, reports) = run(Some(CheatFlags {
+        wrong_rate: true,
+        ..Default::default()
+    }))
+    .await;
+    for r in &reports {
+        assert_eq!(r.failed_rules(), vec![5], "{}", describe(&reports));
+        assert!(
+            r.failures
+                .iter()
+                .all(|f| f.detail.contains("donation rate") && f.snapshot_seq.is_some()),
+            "{}",
+            describe(&reports)
+        );
+        assert!(r
+            .evidence
+            .iter()
+            .any(|e| e.verify() && e.tag("rule") == Some("5")));
+    }
+    for i in 0..net.miners.len() {
+        if net.miners[i].hub == 1 {
+            let r = net.audit(i, 1).await.unwrap();
+            assert!(r.ok(), "honest hub flagged: {:?}", r.failures);
+        }
+    }
+}

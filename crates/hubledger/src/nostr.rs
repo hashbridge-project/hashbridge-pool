@@ -12,6 +12,8 @@ pub mod kinds {
     pub const RESCALE: u32 = 1380;
     pub const EVIDENCE: u32 = 1381;
     pub const KEY_ROTATION: u32 = 1382;
+    /// A hub's upstream terms, hash-chained by version (TDR 06 §5.6, U1).
+    pub const UPSTREAM_TERMS: u32 = 1383;
     /// NIP-98 HTTP auth.
     pub const HTTP_AUTH: u32 = 27235;
 }

@@ -24,6 +24,9 @@ pub struct MinerConfig {
 pub struct MinerStats {
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
+    /// Refused as stale (Stratum error 21: the job is gone, or its tip is),
+    /// not counted in `rejected`.
+    pub stale: AtomicU64,
     pub submitted: AtomicU64,
     pub hashes: AtomicU64,
     pub jobs: AtomicU64,
@@ -176,6 +179,9 @@ pub fn mine(cfg: &MinerConfig, stop: Arc<AtomicBool>, stats: Arc<MinerStats>) ->
             None => {
                 if msg["result"] == json!(true) {
                     stats.accepted.fetch_add(1, Ordering::Relaxed);
+                } else if msg["error"][0] == json!(21) {
+                    stats.stale.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!("share stale: {}", msg["error"]);
                 } else if !msg["error"].is_null() {
                     stats.rejected.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!("share rejected: {}", msg["error"]);

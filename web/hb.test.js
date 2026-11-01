@@ -65,7 +65,8 @@ test('snapshots.json: rule 3 hash and rule 4 paths', () => {
     assert.deepStrictEqual(HB.decodeHeader(hb), s.header);
     assert.strictEqual(HB.hex(HB.hubLedgerRoot(hb)), s.hub_ledger_root);
     s.leaves.forEach((l, i) => {
-      assert.deepStrictEqual(HB.decodeLeaf(HB.unhex(l.hex)), l.fields);
+      assert.deepStrictEqual(HB.decodeLeaf(HB.unhex(l.hex), s.header.version), l.fields);
+      assert.throws(() => HB.decodeLeaf(HB.unhex(l.hex), 3 - s.header.version));
       const h = HB.leafHash(HB.unhex(l.hex));
       assert.strictEqual(HB.hex(h), l.hash);
       assert(HB.merkleVerify(h, s.proofs[i], HB.unhex(s.tree_root)));

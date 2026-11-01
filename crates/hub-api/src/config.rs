@@ -1,7 +1,9 @@
 //! `hub.toml` (Reference schemas, "Config schema"). Unknown keys are an error.
 //! Only keys this build implements are accepted; the rest of the reference file
-//! (upstream path, mint, wallet descriptor) is rejected until it is built.
+//! (mint, wallet descriptor, TDR 06 §5.10's backup pools) is rejected until it
+//! is built.
 
+use crate::split::{Serves, Split, ALL_BPS};
 use anyhow::{bail, Context, Result};
 use hubledger::scoring::DEFAULT_ALPHA_FP;
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,13 @@ pub struct HubConfig {
     pub identity: IdentityCfg,
     #[serde(default = "default_stratum")]
     pub stratum: Vec<StratumCfg>,
+    /// The per-worker split on `path = "split"` ports (TDR 06 §5.3, §5.10).
+    #[serde(default)]
+    pub split: SplitCfg,
+    /// The SV2 pool the upstream path mines for (TDR 06 §5.2, §5.10).
+    /// Absent, upstream jobs are solo jobs paying the hub (step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamCfg>,
     #[serde(default)]
     pub ledger: LedgerCfg,
     #[serde(default)]
@@ -101,7 +110,12 @@ pub struct IdentityCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct StratumCfg {
     pub listen: String,
-    /// federation | upstream (upstream is not implemented in this build)
+    /// federation | upstream | split: the paths this port serves. A
+    /// `federation` or `upstream` port mines its one path (TDR 06 step 1); a
+    /// `split` port serves both and routes each worker by the split its
+    /// password names, else `[split] default` (step 2). A port that serves
+    /// the upstream path runs the upstream pipeline: solo jobs paying the
+    /// hub, credited to the upstream ledger, until the SV2 link (step 3).
     pub path: String,
     pub version_rolling: bool,
     pub vardiff_target_secs: u64,
@@ -129,6 +143,221 @@ impl Default for StratumCfg {
 
 fn default_stratum() -> Vec<StratumCfg> {
     vec![StratumCfg::default()]
+}
+
+/// `[split] default`: `"auto"` or an upstream percent, as a string or an
+/// integer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SplitSetting {
+    Percent(u32),
+    Name(String),
+}
+
+impl SplitSetting {
+    pub fn split(&self) -> Option<Split> {
+        match self {
+            SplitSetting::Percent(p) if *p <= 100 => Some(Split::Fixed(*p as u16 * 100)),
+            SplitSetting::Percent(_) => None,
+            SplitSetting::Name(n) => Split::parse(n.trim()),
+        }
+    }
+}
+
+/// The per-worker split (TDR 06 §5.3, §5.4, §5.10). Published in the
+/// upstream terms (kind 1383) with `[upstream]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SplitCfg {
+    /// The split of a worker on a split port whose password names none
+    /// (`x`): `"auto"` or the upstream percent, 0 to 100. `"auto"` on a
+    /// split port needs `[upstream]` and `[sidecar] api_url`.
+    pub default: SplitSetting,
+    /// `split=auto`: the federation block rate (per 30 days) at which an auto
+    /// worker mines only the federation (TDR 06 §5.4, `target`).
+    pub auto_target_blocks_per_month: u32,
+    /// `split=auto`: the least federation fraction, basis points (`floor`).
+    pub auto_floor_bps: u16,
+    /// `split=auto`: the share chain's target spacing in seconds, from which
+    /// the expected federation blocks are counted.
+    pub auto_share_interval_secs: u32,
+}
+
+impl Default for SplitCfg {
+    fn default() -> Self {
+        Self {
+            default: SplitSetting::Name("auto".into()),
+            auto_target_blocks_per_month: 10,
+            auto_floor_bps: 1_000,
+            auto_share_interval_secs: 10,
+        }
+    }
+}
+
+impl SplitCfg {
+    /// The `split=auto` parameters.
+    pub fn auto_params(&self) -> hubledger::split_auto::AutoParams {
+        hubledger::split_auto::AutoParams {
+            share_interval_s: self.auto_share_interval_secs,
+            target_blocks_per_month: self.auto_target_blocks_per_month,
+            floor_bps: self.auto_floor_bps,
+        }
+    }
+}
+
+/// `[upstream]`: the hub's SV2 link to its upstream pool, a Job Declaration
+/// client in full-template mode (TDR 06 §5.2, §5.10; TDR 06a). Arrangement 1:
+/// one extended channel under the hub's own account, paid FPPS. The pool's
+/// terms (`scheme`, `pool_fee_bps`, `payout_address`, `settle_days`) are
+/// published as the hub's upstream terms (TDR 06 §5.6, kind 1383); backup
+/// pools and arrangement 2 are refused until they are built.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpstreamCfg {
+    /// The pool's SV2 mining endpoint, `host:port`.
+    pub pool: String,
+    /// The pool's Job Declarator Server, `host:port`.
+    pub jds: String,
+    /// The pool's SV2 authority public key (base58check, version 1): both
+    /// connections' Noise certificates must verify under it.
+    pub authority_pubkey: String,
+    /// The hub's account at the pool (`OpenExtendedMiningChannel.user_identity`
+    /// and the tokens' `user_identifier`).
+    pub user_identity: String,
+    /// `full_template`, the only mode SRI's JDS takes (TDR 06a §0);
+    /// `coinbase_only` is refused until a pool needs it.
+    pub mode: String,
+    /// The channel's nominal hashrate in h/s, from which the pool sets its
+    /// first target. 0: the pool starts at the easiest target the hub takes
+    /// (the lowest `min_difficulty` of its upstream ports), then vardiff.
+    pub nominal_hashrate: f64,
+    /// How long upstream jobs fall back to solo jobs paying the hub when the
+    /// pool or its JDS is unreachable or refuses custom jobs; after that,
+    /// split ports route all work to the federation until the link is back.
+    pub outage_solo_secs: u64,
+    /// Allocated mining-job tokens kept on hand (SRI: a few, not a stockpile).
+    pub token_pool: usize,
+    /// Put `OP_RETURN "HBR1" || upstream root` in upstream coinbases.
+    pub commit_root: bool,
+    /// TCP connect and each Noise handshake read.
+    pub connect_timeout_secs: u64,
+    /// `SetupConnection`, the channel and the first token.
+    pub reply_timeout_secs: u64,
+    /// From a declaration to `DeclareMiningJob.Success`.
+    pub declare_timeout_secs: u64,
+    /// From `SetCustomMiningJob` to its answer.
+    pub custom_job_timeout_secs: u64,
+    /// A submitted share with no verdict after this is unconfirmed (the pool
+    /// acknowledges accepted shares in batches).
+    pub share_ack_timeout_secs: u64,
+    /// After a refused or timed-out job set, the next declaration waits this
+    /// long, unless the tip moves first.
+    pub retry_secs: u64,
+    /// The pool's payout scheme: `fpps` (PPLNS pass-through is TDR 06 step 8).
+    pub scheme: String,
+    /// The pool's fee, in basis points: FPPS value is owed net of it.
+    pub pool_fee_bps: u16,
+    /// Where the pool pays the hub, a hub-wallet address; the hub records the
+    /// payments to it. Default: the hub's own payout script.
+    pub payout_address: Option<String>,
+    /// Days after a UTC day closes before the hub settles it (writes its
+    /// obligations to the ledger): 1 matches a pool that pays the previous
+    /// day each morning.
+    pub settle_days: u32,
+    /// Arrangement 2, miners' own pool accounts (TDR 06 step 7): only
+    /// `false` until it is built.
+    pub allow_miner_accounts: bool,
+}
+
+impl Default for UpstreamCfg {
+    fn default() -> Self {
+        Self {
+            pool: String::new(),
+            jds: String::new(),
+            authority_pubkey: String::new(),
+            user_identity: String::new(),
+            mode: "full_template".into(),
+            nominal_hashrate: 0.0,
+            outage_solo_secs: 600,
+            token_pool: 2,
+            commit_root: true,
+            connect_timeout_secs: 10,
+            reply_timeout_secs: 10,
+            declare_timeout_secs: 10,
+            custom_job_timeout_secs: 10,
+            share_ack_timeout_secs: 600,
+            retry_secs: 5,
+            scheme: "fpps".into(),
+            pool_fee_bps: 0,
+            payout_address: None,
+            settle_days: 1,
+            allow_miner_accounts: false,
+        }
+    }
+}
+
+impl UpstreamCfg {
+    pub fn validate(&self) -> Result<()> {
+        for (key, addr) in [("pool", &self.pool), ("jds", &self.jds)] {
+            match addr.rsplit_once(':') {
+                Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0) => {}
+                _ => bail!("upstream.{key} must be host:port, not {addr:?}"),
+            }
+        }
+        sv2_link::parse_authority_pubkey(&self.authority_pubkey)
+            .map_err(|e| anyhow::anyhow!("upstream.authority_pubkey: {e}"))?;
+        let id = self.user_identity.trim();
+        if id.is_empty() || id.len() > 255 || id != self.user_identity {
+            bail!("upstream.user_identity must be the hub's pool account, 1 to 255 bytes");
+        }
+        // SRI reads `sri/...` identities as payout instructions (TDR 06a §4.2).
+        if id.starts_with("sri/") {
+            bail!("upstream.user_identity must not use SRI's sri/... payout syntax");
+        }
+        match self.mode.as_str() {
+            "full_template" => {}
+            "coinbase_only" => bail!(
+                "upstream.mode = \"coinbase_only\" is not built: SRI's JDS refuses it \
+                 (TDR 06a §0); use full_template"
+            ),
+            m => bail!("upstream.mode must be full_template, not {m:?}"),
+        }
+        if !self.nominal_hashrate.is_finite() || self.nominal_hashrate < 0.0 {
+            bail!("upstream.nominal_hashrate must be a hashrate in h/s, 0 or more");
+        }
+        if !(1..=16).contains(&self.token_pool) {
+            bail!("upstream.token_pool must be 1 to 16");
+        }
+        match self.scheme.as_str() {
+            "fpps" => {}
+            "pplns" => bail!(
+                "upstream.scheme = \"pplns\" (pass-through) is not built (TDR 06 step 8); use fpps"
+            ),
+            s => bail!("upstream.scheme must be fpps, not {s:?}"),
+        }
+        if self.pool_fee_bps > 10_000 {
+            bail!("upstream.pool_fee_bps must be at most 10000");
+        }
+        if self.settle_days > 7 {
+            bail!("upstream.settle_days must be 0 to 7");
+        }
+        if self.allow_miner_accounts {
+            bail!("upstream.allow_miner_accounts (arrangement 2) is not built (TDR 06 step 7)");
+        }
+        for (key, v) in [
+            ("connect_timeout_secs", self.connect_timeout_secs),
+            ("reply_timeout_secs", self.reply_timeout_secs),
+            ("declare_timeout_secs", self.declare_timeout_secs),
+            ("custom_job_timeout_secs", self.custom_job_timeout_secs),
+            ("share_ack_timeout_secs", self.share_ack_timeout_secs),
+            ("retry_secs", self.retry_secs),
+        ] {
+            if v == 0 {
+                bail!("upstream.{key} must be at least 1");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +548,16 @@ pub struct CheatFlags {
     /// Credit a miner who does not exist three times each accepted share's
     /// weight, diluting every real miner (ADR-006 F2).
     pub phantom_miner: bool,
+    /// Commit every miner's donation rate 500 bps above its own in its
+    /// snapshot leaf, and list and split by it (amendment 15).
+    pub wrong_rate: bool,
+    /// Credit each miner 90% of its daily upstream obligation (U2).
+    pub fpps_short: bool,
+    /// Publish a terms change effective 1 h after it instead of 24 h (U1).
+    pub late_terms: bool,
+    /// Route every split worker (strictly between 0 and 100%, `auto`
+    /// included) 300 bps more to the federation than its split (U3).
+    pub skew_split: bool,
 }
 
 impl CheatFlags {
@@ -331,6 +570,10 @@ impl CheatFlags {
             || self.stale_proof
             || self.short_list
             || self.phantom_miner
+            || self.wrong_rate
+            || self.fpps_short
+            || self.late_terms
+            || self.skew_split
     }
 }
 
@@ -352,6 +595,13 @@ impl HubConfig {
                      Stratum proxy: set sidecar.node_url and node_token for a HashBridge node",
                 )
             }
+            // TDR 06 step 6 replaced the fixed auto fraction.
+            Err(e) if e.message().starts_with("unknown field `auto_upstream_bps`") => {
+                return Err(e).context(
+                    "split.auto_upstream_bps is gone: split=auto follows the share chain (TDR 06 \
+                     step 6); set split.auto_target_blocks_per_month and auto_floor_bps",
+                )
+            }
             Err(e) => return Err(e).context("parsing hub.toml"),
         };
         cfg.validate()?;
@@ -371,15 +621,44 @@ impl HubConfig {
             bail!("at least one [[stratum]] listener is required");
         }
         for s in &self.stratum {
-            match s.path.as_str() {
-                "federation" => {}
-                "upstream" => bail!(
-                    "path = \"upstream\" (SV2 Job Declaration) is not implemented in this build"
-                ),
-                other => bail!("unknown stratum path {other}"),
+            if Serves::parse(&s.path).is_none() {
+                bail!(
+                    "unknown stratum path {}: federation, upstream or split",
+                    s.path
+                );
             }
             if s.min_difficulty < 1.0 / 65536.0 {
                 bail!("min_difficulty below 1/65536 gives shares zero weight");
+            }
+        }
+        let default = self.default_split()?;
+        if let Some(why) = self.split.auto_params().problem() {
+            bail!(
+                "split: {why} (auto_share_interval_secs and auto_target_blocks_per_month at \
+                 least 1, auto_floor_bps at most {ALL_BPS})"
+            );
+        }
+        // `split=auto` needs the share chain (the node's read API) and terms
+        // that publish its parameters (TDR 06 §5.4): a split port's default
+        // cannot be auto without them, and `split=auto` is refused at
+        // authorize.
+        let split_port = self.stratum.iter().any(|s| Self::serves(s) == Serves::Both);
+        if split_port && default == Split::Auto && !self.auto_offered() {
+            bail!(
+                "[split] default = \"auto\" needs [upstream] (its terms publish the auto \
+                 parameters) and [sidecar] api_url (the node's read API, whose share chain \
+                 gives the federation fraction); set [split] default to an upstream percent"
+            );
+        }
+        if let Some(u) = &self.upstream {
+            u.validate()?;
+            self.upstream_payout_script()?;
+            if !self
+                .stratum
+                .iter()
+                .any(|s| Self::serves(s).has(hubledger::types::Path::Upstream))
+            {
+                bail!("[upstream] needs a [[stratum]] port with path = \"upstream\" or \"split\"");
             }
         }
         if self.sidecar.node_url.is_some() && self.sidecar.node_token.is_none() {
@@ -392,6 +671,39 @@ impl HubConfig {
         }
         self.storage.share_retention()?;
         Ok(())
+    }
+
+    /// The script the upstream pool pays the hub: `[upstream] payout_address`,
+    /// else the hub's own payout script. `None` without `[upstream]`.
+    pub fn upstream_payout_script(&self) -> Result<Option<Vec<u8>>> {
+        let Some(u) = &self.upstream else {
+            return Ok(None);
+        };
+        Ok(Some(match &u.payout_address {
+            Some(a) => hubledger::btc::address_to_script(a, Some(&self.network.chain))
+                .with_context(|| format!("upstream.payout_address {a}"))?,
+            None => self.payout_script()?,
+        }))
+    }
+
+    /// Whether a split port offers `split=auto` (TDR 06 §5.4): with
+    /// `[upstream]`, whose terms publish its parameters, and the node's read
+    /// API (`[sidecar] api_url`), where the hub reads the share chain.
+    pub fn auto_offered(&self) -> bool {
+        self.upstream.is_some() && self.sidecar.api_url.is_some()
+    }
+
+    /// `[split] default`, parsed.
+    pub fn default_split(&self) -> Result<Split> {
+        self.split
+            .default
+            .split()
+            .context("split.default must be \"auto\" or an upstream percent, 0 to 100")
+    }
+
+    /// The paths a `[[stratum]]` listener serves (validated).
+    pub fn serves(s: &StratumCfg) -> Serves {
+        Serves::parse(&s.path).unwrap_or(Serves::One(hubledger::types::Path::Federation))
     }
 
     pub fn alpha_fp(&self) -> Result<u128> {
@@ -477,18 +789,266 @@ mod tests {
             .contains("node_url and node_token"));
     }
 
+    /// TDR 06 steps 1 and 2: a listener serves the federation, the upstream
+    /// path or both (`split`); an incomplete `[upstream]` is refused.
     #[test]
-    fn upstream_path_rejected() {
+    fn listener_paths() {
+        let c = HubConfig::from_toml(
+            r#"
+            [identity]
+            hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
+            payout_script = "00"
+            [[stratum]]
+            listen = "0.0.0.0:3333"
+            [[stratum]]
+            listen = "0.0.0.0:3334"
+            path = "upstream"
+            [[stratum]]
+            listen = "0.0.0.0:3335"
+            path = "split"
+            [split]
+            default = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.stratum[0].path, "federation");
+        assert_eq!(c.stratum[1].path, "upstream");
+        assert_eq!(HubConfig::serves(&c.stratum[2]), Serves::Both);
         let e = HubConfig::from_toml(
             r#"
             [identity]
             hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
             payout_script = "00"
             [[stratum]]
-            path = "upstream"
+            path = "both"
             "#,
         );
-        assert!(e.unwrap_err().to_string().contains("not implemented"));
+        assert!(format!("{:#}", e.unwrap_err()).contains("unknown stratum path"));
+        let e = HubConfig::from_toml(
+            r#"
+            [identity]
+            hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
+            payout_script = "00"
+            [upstream]
+            pool = "pool.example:3333"
+            "#,
+        );
+        assert!(
+            format!("{:#}", e.unwrap_err()).contains("upstream.jds must be host:port"),
+            "an incomplete [upstream]"
+        );
+    }
+
+    /// A config with `[[stratum]] path = port` and an `[upstream]` section of
+    /// the given lines.
+    fn with_upstream(port: &str, upstream: &[&str]) -> Result<HubConfig> {
+        let mut lines = vec![
+            "[identity]",
+            "hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"",
+            "payout_script = \"00\"",
+            "[[stratum]]",
+        ];
+        let path = format!("path = \"{port}\"");
+        lines.push(&path);
+        // Without the node's read API a split port's default cannot be auto.
+        if port == "split" {
+            lines.push("[split]");
+            lines.push("default = 0");
+        }
+        lines.push("[upstream]");
+        lines.extend_from_slice(upstream);
+        HubConfig::from_toml(&lines.join("\n"))
+    }
+
+    const POOL: [&str; 4] = [
+        "pool = \"pool.example:33333\"",
+        "jds = \"pool.example:33334\"",
+        "authority_pubkey = \"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\"",
+        "user_identity = \"hub1\"",
+    ];
+
+    /// TDR 06 §5.10, steps 3 to 5: `[upstream]` names the pool, its JDS, its
+    /// authority key and the hub's account; everything else has a default
+    /// (the terms: FPPS, no pool fee, paid to the hub's payout address, days
+    /// settled a day after they close); PPLNS, arrangement 2, backups and
+    /// coinbase-only are refused.
+    #[test]
+    fn upstream_settings() {
+        let parse = |port: &str, extra: &[&str]| {
+            let mut lines = POOL.to_vec();
+            lines.extend_from_slice(extra);
+            with_upstream(port, &lines)
+        };
+        let c = parse("split", &[]).unwrap();
+        let u = c.upstream.as_ref().unwrap();
+        assert_eq!(
+            (
+                u.mode.as_str(),
+                u.outage_solo_secs,
+                u.token_pool,
+                u.commit_root
+            ),
+            ("full_template", 600, 2, true)
+        );
+        assert_eq!(
+            (
+                u.scheme.as_str(),
+                u.pool_fee_bps,
+                u.settle_days,
+                &u.payout_address
+            ),
+            ("fpps", 0, 1, &None)
+        );
+        assert_eq!(
+            c.upstream_payout_script().unwrap(),
+            Some(c.payout_script().unwrap())
+        );
+        let script = hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap();
+        let addr = hubledger::btc::script_to_address(&script, "regtest").unwrap();
+        let line = format!("payout_address = \"{addr}\"");
+        let c = parse(
+            "upstream",
+            &[
+                "outage_solo_secs = 60",
+                "nominal_hashrate = 1e12",
+                "pool_fee_bps = 200",
+                "settle_days = 0",
+                &line,
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.upstream_payout_script().unwrap().unwrap(), script);
+        let u = c.upstream.unwrap();
+        assert_eq!(
+            (u.outage_solo_secs, u.pool_fee_bps, u.settle_days),
+            (60, 200, 0)
+        );
+        for (port, extra, says) in [
+            ("federation", "", "needs a [[stratum]] port"),
+            ("split", "mode = \"coinbase_only\"", "not built"),
+            ("split", "mode = \"other\"", "full_template"),
+            ("split", "scheme = \"pplns\"", "step 8"),
+            ("split", "scheme = \"pps\"", "must be fpps"),
+            ("split", "pool_fee_bps = 10001", "pool_fee_bps"),
+            ("split", "settle_days = 8", "settle_days"),
+            ("split", "allow_miner_accounts = true", "step 7"),
+            (
+                "split",
+                "payout_address = \"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\"",
+                "payout_address",
+            ),
+            ("split", "backup = []", "unknown field"),
+            ("split", "token_pool = 0", "token_pool"),
+            ("split", "retry_secs = 0", "retry_secs"),
+            ("split", "nominal_hashrate = -1.0", "nominal_hashrate"),
+        ] {
+            let e = format!("{:#}", parse(port, &[extra]).unwrap_err());
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        for (key, value, says) in [
+            (
+                "authority_pubkey",
+                "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH73",
+                "authority_pubkey",
+            ),
+            ("user_identity", "sri/solo/x", "sri/"),
+            ("user_identity", "", "user_identity"),
+            ("pool", "pool.example", "upstream.pool must be host:port"),
+        ] {
+            let line = format!("{key} = \"{value}\"");
+            let lines: Vec<&str> = POOL
+                .iter()
+                .copied()
+                .filter(|l| !l.starts_with(key))
+                .chain([line.as_str()])
+                .collect();
+            let e = format!("{:#}", with_upstream("split", &lines).unwrap_err());
+            assert!(e.contains(says), "{key}: {e}");
+        }
+    }
+
+    /// TDR 06 §5.4 and §5.10: `[split] default` is auto or a percent, and
+    /// the auto parameters are checked; a split port's default is auto only
+    /// on a hub with `[upstream]` and the node's read API; the old fixed
+    /// fraction's key points to the new ones.
+    #[test]
+    fn split_settings() {
+        let parse = |extra: &str| {
+            HubConfig::from_toml(&format!(
+                "[identity]\n\
+                 hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
+                 payout_script = \"00\"\n{extra}\n"
+            ))
+        };
+        let c = parse("").unwrap();
+        assert_eq!(c.default_split().unwrap(), Split::Auto);
+        assert_eq!(
+            c.split.auto_params(),
+            hubledger::split_auto::AutoParams {
+                share_interval_s: 10,
+                target_blocks_per_month: 10,
+                floor_bps: 1_000
+            }
+        );
+        assert!(!c.auto_offered());
+        for (toml, want) in [
+            ("[split]\ndefault = 50", Split::Fixed(5000)),
+            ("[split]\ndefault = \"70\"", Split::Fixed(7000)),
+            ("[split]\ndefault = 0", Split::FEDERATION),
+            (
+                "[split]\ndefault = \"auto\"\nauto_target_blocks_per_month = 400\nauto_floor_bps = 0",
+                Split::Auto,
+            ),
+            // Auto on a federation port: the hub decides, and it mines the federation.
+            ("[split]\ndefault = \"auto\"\n[[stratum]]\npath = \"federation\"", Split::Auto),
+        ] {
+            let c = parse(toml).unwrap();
+            assert_eq!(c.default_split().unwrap(), want, "{toml}");
+        }
+        for (toml, says) in [
+            ("[split]\ndefault = 101", "split.default"),
+            ("[split]\ndefault = \"half\"", "split.default"),
+            (
+                "[split]\nauto_upstream_bps = 2500",
+                "auto_target_blocks_per_month",
+            ),
+            ("[split]\nauto_floor_bps = 10001", "auto_floor_bps at most"),
+            (
+                "[split]\nauto_target_blocks_per_month = 0",
+                "target_blocks_per_month is 0",
+            ),
+            (
+                "[split]\nauto_share_interval_secs = 0",
+                "share_interval_s is 0",
+            ),
+            (
+                "[[stratum]]\npath = \"both\"",
+                "federation, upstream or split",
+            ),
+            // A split port without [upstream] or the node's read API.
+            ("[[stratum]]\npath = \"split\"", "needs [upstream]"),
+        ] {
+            let e = format!("{:#}", parse(toml).unwrap_err());
+            assert!(e.contains(says), "{toml}: {e}");
+        }
+        // A split port with a fixed default needs neither.
+        let c = parse("[[stratum]]\npath = \"split\"\n[split]\ndefault = 25").unwrap();
+        assert_eq!(c.default_split().unwrap(), Split::Fixed(2500));
+        // With both, auto is offered.
+        let c = parse(&format!(
+            "[[stratum]]\npath = \"split\"\n[sidecar]\napi_url = \"127.0.0.1:46884\"\n[upstream]\n{}",
+            POOL.join("\n")
+        ))
+        .unwrap();
+        assert!(c.auto_offered());
+        assert_eq!(c.default_split().unwrap(), Split::Auto);
+        // [upstream] alone is not enough.
+        let e = parse(&format!(
+            "[[stratum]]\npath = \"split\"\n[upstream]\n{}",
+            POOL.join("\n")
+        ))
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("api_url"), "{e:#}");
     }
 
     #[test]
@@ -517,5 +1077,36 @@ mod example_tests {
         assert_eq!(c.payout_script().unwrap().len(), 34);
         assert_eq!(c.storage.db_path.as_deref(), Some("/data/hub/hub.sqlite"));
         assert_eq!(c.storage.receipts_days_after_maturity, 30);
+        assert!(c.upstream.is_none());
+    }
+
+    /// The commented `[upstream]` example parses once uncommented, with the
+    /// port serving both paths.
+    #[test]
+    fn example_upstream_section_parses() {
+        let mut text = String::new();
+        let mut section = false;
+        for line in include_str!("../../../examples/hub.toml").lines() {
+            let l = line.trim_end_matches('\r');
+            section = (section && !l.is_empty()) || l == "# [upstream]";
+            match l.strip_prefix("# ") {
+                Some(rest) if section && !l.starts_with("#  ") => text.push_str(rest),
+                _ => text.push_str(l),
+            }
+            text.push('\n');
+        }
+        // A split port whose default is auto also needs the node's read API.
+        let text = text
+            .replace("path = \"federation\"", "path = \"split\"")
+            .replace("# api_url = ", "api_url = ");
+        let c = super::HubConfig::from_toml(&text).unwrap();
+        let u = c.upstream.unwrap();
+        assert_eq!((u.user_identity.as_str(), u.retry_secs), ("hub1", 5));
+        assert_eq!(
+            (u.scheme.as_str(), u.pool_fee_bps, u.settle_days),
+            ("fpps", 200, 1)
+        );
+        assert!(u.payout_address.is_some());
+        assert_eq!(u, super::UpstreamCfg { ..u.clone() });
     }
 }

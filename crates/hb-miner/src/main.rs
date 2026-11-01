@@ -238,6 +238,7 @@ fn main() -> Result<()> {
                 tracing::info!(
                     accepted = s2.accepted.load(Ordering::Relaxed),
                     rejected = s2.rejected.load(Ordering::Relaxed),
+                    stale = s2.stale.load(Ordering::Relaxed),
                     mhs = s2.hashes.swap(0, Ordering::Relaxed) as f64 / 10.0 / 1e6,
                     "miner"
                 );

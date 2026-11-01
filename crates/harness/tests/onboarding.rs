@@ -2,7 +2,7 @@
 //! `<address>[.worker]` resolves to the address's miner id and binds the
 //! address's script at authorize, with no event; npub and alias usernames
 //! resolve as before. Mining as an address end to end, through the node IPC
-//! and the auditor, is `tests/upstream.rs`; surviving a restart is
+//! and the auditor, is `tests/node.rs`; surviving a restart is
 //! `tests/storage.rs`.
 
 use harness::chain::SimChain;
@@ -12,6 +12,7 @@ use hb_miner::{binding_event, BindingSpec};
 use hub_api::Engine;
 use hubledger::btc::script_to_address;
 use hubledger::keys::address_miner_id;
+use hubledger::types::Path;
 use hubledger::util::now_ms;
 use hubledger::SigningKey;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ fn usernames_resolve_addresses_npubs_and_aliases() {
     assert!(b.raw_event.is_none() && b.public && b.donation_bps.is_none());
     assert!(e.is_public_miner(&id));
     assert_eq!(e.store().count("bindings").unwrap(), 1);
-    let page = e.miner_body(&id);
+    let page = e.miner_body(Path::Federation, &id);
     assert_eq!(page["binding"]["addr"], addr.as_str());
     assert!(page["binding"]["event_id"].is_null());
     assert!(page["warning"].is_null());

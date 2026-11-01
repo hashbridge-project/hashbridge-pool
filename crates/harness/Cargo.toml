@@ -24,6 +24,8 @@ fed-sidecar.workspace = true
 hub-api.workspace = true
 auditor.workspace = true
 hb-miner.workspace = true
+# The mock SV2 pool + JDS (`sv2_sim`).
+sv2-link = { workspace = true, features = ["sim"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

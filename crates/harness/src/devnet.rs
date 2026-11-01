@@ -191,6 +191,8 @@ impl Devnet {
                     max_difficulty: cfg.local_difficulty,
                     ..Default::default()
                 }],
+                split: SplitCfg::default(),
+                upstream: None,
                 ledger: LedgerCfg::default(),
                 sidecar: SidecarCfg::default(),
                 wallet: WalletCfg {
@@ -233,7 +235,8 @@ impl Devnet {
             tasks.push(tokio::spawn(stratum::run_driver(engine.clone(), tx, 100)));
             let (e2, scfg) = (engine.clone(), hub_cfg.stratum[0].clone());
             tasks.push(tokio::spawn(async move {
-                let _ = stratum::serve(e2, sl, scfg, rx).await;
+                let feeds = stratum::Feeds::single(hubledger::types::Path::Federation, rx);
+                let _ = stratum::serve(e2, sl, scfg, feeds).await;
             }));
             let e3 = engine.clone();
             tasks.push(tokio::spawn(async move {
@@ -388,6 +391,9 @@ impl Devnet {
             grace_blocks,
             credit_tolerance_ppm: 0,
             chain: "regtest".into(),
+            path: hubledger::types::Path::Federation,
+            known_terms: vec![],
+            split: None,
         }
     }
 

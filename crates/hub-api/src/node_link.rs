@@ -10,7 +10,7 @@
 //! bits with the work; and each `SubmitResult` says whether the share went onto
 //! the share chain. While the link is down the engine serves standalone jobs.
 
-use crate::engine::{JobNotify, UpstreamNotify, UpstreamSubmit};
+use crate::engine::{JobNotify, NodeNotify, NodeSubmit};
 use crate::SharedEngine;
 use anyhow::{anyhow, bail, Context, Result};
 use fed_sidecar::node_ipc::{self, Msg};
@@ -53,7 +53,7 @@ pub async fn run(
         };
         tracing::warn!(url = %cfg.url, "node link ended: {why}");
         let e = engine.clone();
-        let _ = tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_down(&why)).await;
+        let _ = tokio::task::spawn_blocking(move || e.lock().unwrap().node_down(&why)).await;
         if started.elapsed() > Duration::from_secs(60) {
             backoff = 1;
         }
@@ -125,7 +125,7 @@ async fn session(
         other => bail!("expected Welcome, got {other:?}"),
     };
     let e = engine.clone();
-    tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_link_up()).await?;
+    tokio::task::spawn_blocking(move || e.lock().unwrap().node_link_up()).await?;
 
     let mut next_id = FIRST_REQUEST_ID;
     let mut in_flight: HashMap<u64, Key32> = HashMap::new();
@@ -137,9 +137,9 @@ async fn session(
                 match env.msg {
                     Msg::Work { job_id, prevhash, coinb1, coinb2, merkle_branch, version, nbits, ntime, clean, share_bits, snapshot_seq } => {
                         tracing::debug!(%job_id, snapshot_seq, "work from the node");
-                        let n = UpstreamNotify { job_id, prevhash, coinb1, coinb2, branch: merkle_branch, version, nbits, ntime, clean, snapshot_seq };
+                        let n = NodeNotify { job_id, prevhash, coinb1, coinb2, branch: merkle_branch, version, nbits, ntime, clean, snapshot_seq };
                         let e = engine.clone();
-                        tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_set_target(from_compact(share_bits))).await?;
+                        tokio::task::spawn_blocking(move || e.lock().unwrap().node_set_target(from_compact(share_bits))).await?;
                         publish(engine, jobs, n, extranonce1.clone()).await?;
                     }
                     Msg::SubmitResult { job_id, hash, share, block, reason } => {
@@ -148,7 +148,7 @@ async fn session(
                         }
                         if let Some(share_hash) = in_flight.remove(&env.id) {
                             let e = engine.clone();
-                            tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_ack(&share_hash, share, reason)).await?;
+                            tokio::task::spawn_blocking(move || e.lock().unwrap().node_ack(&share_hash, share, reason)).await?;
                         }
                     }
                     Msg::Error { message } => bail!("node: {message}"),
@@ -159,7 +159,7 @@ async fn session(
                 let e = engine.clone();
                 let root = tokio::task::spawn_blocking(move || {
                     let mut e = e.lock().unwrap();
-                    let due = e.upstream_root_due()?;
+                    let due = e.node_root_due()?;
                     Ok::<_, anyhow::Error>(due.map(|(seq, root)| {
                         // TDR 05 §4. Without a list the fallback takes the whole
                         // share and the hub owes every leaf from its ledger.
@@ -183,7 +183,7 @@ async fn session(
                     Err(e) => tracing::warn!("snapshot for the node failed: {e:#}"),
                 }
                 let e = engine.clone();
-                let out: Vec<UpstreamSubmit> = tokio::task::spawn_blocking(move || e.lock().unwrap().take_upstream_submits()).await?;
+                let out: Vec<NodeSubmit> = tokio::task::spawn_blocking(move || e.lock().unwrap().take_node_submits()).await?;
                 for s in out {
                     in_flight.insert(next_id, s.share_hash);
                     let msg = Msg::Submit {
@@ -205,11 +205,11 @@ async fn session(
 async fn publish(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
-    n: UpstreamNotify,
+    n: NodeNotify,
     en1: Vec<u8>,
 ) -> Result<()> {
     let e = engine.clone();
-    match tokio::task::spawn_blocking(move || e.lock().unwrap().upstream_job(&n, &en1)).await? {
+    match tokio::task::spawn_blocking(move || e.lock().unwrap().node_job(&n, &en1)).await? {
         Ok(job) => {
             let _ = jobs.send(Some(Arc::new(job)));
         }

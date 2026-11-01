@@ -59,9 +59,15 @@ The username is the miner's payout address, and that is the whole setup
    - User `<tb1 address>.rig`. The address is both the miner's identity and where
      it is paid; `.rig` names the worker. The hub binds the address the first time
      the miner authorizes, at the hub's donation rate.
-   - Password `x`. `path=federation` and `split=0` are accepted too (and `d=` is
-     ignored); `path=upstream`, `split=<n>` above 0 and `upstream=` are refused,
-     because this hub has no upstream path yet.
+   - Password `x`. Port 3333 serves the federation path only, so
+     `path=federation`, `split=0` and `split=auto` are accepted too (and `d=` is
+     ignored); `path=upstream`, `split=<n>` above 0 and `upstream=` are refused.
+     A hub port with `path = "split"` in `hub.toml` (TDR 06 step 2) serves both
+     paths and takes `split=<0..100>` (the upstream percent), `split=auto`,
+     `path=federation`, `path=upstream` or `x` (its `[split] default`); it moves
+     each worker between the paths so that the day's accepted work follows its
+     split, and its upstream jobs pay the hub (solo) until the SV2 link. Every
+     worker on one connection needs the same split.
 3. **Watch it work:**
    - `curl -s 192.168.10.22:8080/metrics`: shares accepted, receipts issued (should
      match), blocks found.
@@ -169,7 +175,22 @@ The auditor rebuilds each paid block's window independently, payee lists,
 dust fold and output cap included, and checks the coinbase against it
 (rules 3, 5, 6 and 7). A miner audits the federated path with
 `P2POOL_API=http://p2pool-a:46884 lab/audit.sh <npub|-> <address>` (add
-`FROM_HEIGHT=<h>` to skip old blocks).
+`FROM_HEIGHT=<h>` to skip old blocks). In this lab start at `FROM_HEIGHT=13700`:
+blocks below it pay hub-shares the node refused and later took as uncles,
+whose snapshots the hub pruned before it learned to keep them (fixed on
+2026-10-31), so rules 3 and 5 fail on that history.
+
+Keep `FROM_HEIGHT` close to the tip. While the signet's difficulty is low enough
+that most shares are blocks, every block pays the whole share chain (the window
+is 120,960 shares), so the audit's memory grows with blocks times shares: from
+11,000 blocks back it ran out of memory on the server's 16 GB, while 500 blocks
+took 23 minutes. A hub moved to a new database file (the step 5 and step 6
+deploys below) cannot account for the shares the old file sent, and the share
+chain keeps paying them: every later block fails rule 3 ("pays the hub and
+commits a root, but the hub does not account for it") and rule 5 ("paying
+snapshot 4294967295 not served") until those shares leave the window. That is
+the audit seeing what an operator who loses a database would cause; the other
+rules still judge the new file's work.
 
 ## CPU smoke test
 
@@ -181,8 +202,165 @@ Onboards a CPU miner from a `testminer` wallet, mines for 60 s on port 3334, and
 prints shares, receipts and blocks. Verified on 2026-10-29: 69 shares, 69 receipts,
 51 blocks accepted by Bitcoin Core.
 
+## Stratum V2 upstream pool (TDR 06)
+
+```bash
+lab/sv2-up.sh
+```
+
+This starts compose profile `sv2`, the upstream pool a hub will connect to
+(TDR 06 §6), and leaves the other services running:
+
+- `pool-bitcoind`: Bitcoin Core 31.2 (`docker/bitcoin-node.Dockerfile`: official
+  binaries checked against `SHA256SUMS`, whose own hash is pinned) on the same
+  private signet, run as `bitcoin -m node -ipcbind=unix:/ipc/node.sock`. It
+  syncs from `bitcoind`, which dials it because `bitcoind` has `listen=0`. That
+  `addnode` is lost when `bitcoind` restarts: re-run `lab/sv2-up.sh` after one.
+- `sv2-pool`: SRI's `stratumv2/pool_sv2:v0.8.0`, pinned by digest, with its
+  embedded Job Declaration Server. It takes templates from `pool-bitcoind`
+  and validates declared jobs against it over IPC (`node.sock` is on the
+  `sv2-ipc` volume). Every block it finds pays the `pool` wallet on
+  `pool-bitcoind`. It keeps no payout accounting.
+
+The first run generates the pool's Noise authority key (`sv2/authority.key`,
+public key in `sv2/authority.pub`), the `pool` wallet, and `sv2/pool.toml`,
+which holds the secret key. Later runs reuse them. To reset only the pool:
+
+```bash
+cd lab && docker compose --profile sv2 rm -sf fpps-sim pool-bitcoind sv2-pool && docker volume rm hashbridge-lab_pool-bitcoin hashbridge-lab_sv2-ipc && rm -rf sv2
+```
+
+| Endpoint (compose network only) | What |
+| --- | --- |
+| `sv2-pool:33333` | SV2 mining. Clients pin the key in `sv2/authority.pub` |
+| `sv2-pool:33334` | Job Declaration Server |
+| `http://sv2-pool:9090/api/v1/` | Monitoring: per channel `user_identity`, `shares_accepted`, `share_work_sum` under `/clients/{id}/channels`; Prometheus at `/metrics` |
+
+Nothing is published on the host. Query the monitoring API from inside:
+`docker compose --profile sv2 exec -T pool-bitcoind curl -s http://sv2-pool:9090/api/v1/clients`.
+
+```bash
+lab/sv2-test-miner.sh 150 4 full-template
+```
+
+This runs SRI's translator as a throwaway container (and in the JD modes, SRI's
+JD client on `pool-bitcoind`'s IPC socket), mines through it with `hb-miner`,
+prints the pool's view and removes the containers. Verified on 2026-10-31:
+
+- `pool` (translator straight to the pool): shares accepted on channel
+  `hb-lab-pool.translator-proxy`. An aggregating translator appends
+  `.translator-proxy` to its `user_identity`.
+- `full-template`: the JDS allocated tokens and accepted `DeclareMiningJob`,
+  the pool accepted `SetCustomMiningJob`, and then 33 shares on the custom job,
+  none rejected.
+- `coinbase-only`: refused. SRI's JDS (v0.8.0, and `main` on 2026-10-31)
+  requires the `DECLARE_TX_DATA` flag, so the JDC gets `SetupConnection.Error`
+  and falls back to solo mining.
+
+Notes:
+
+- The pool exits when it loses IPC, for example when `pool-bitcoind`
+  restarts. The restart policy brings it back within seconds, and clients
+  have to reconnect.
+- Below difficulty 1 (CPU miners), the u64 work fields (`new_shares_sum`,
+  `last_batch_work_sum`) read 0. Use `share_work_sum` (f64).
+- Not exercised: `ProvideMissingTransactions`. Here the JDC and the JDS share
+  one node and so one mempool.
+
+### FPPS simulator
+
+SRI's pool has no payout accounting, so `fpps-sim` (`lab/fpps-sim.py`, stdlib
+Python, compose service `fpps-sim` in profile `sv2`) plays an FPPS pool. Every
+period (a UTC day by default) it pays each account (the `user_identity` up to
+its first `.`) the FPPS value of the work the pool accepted from it, method
+`hb-fpps-1` of TDR 06 §5.7 at a 200 bps pool fee, from the `pool` wallet in
+one transaction, and writes a statement per account and period to
+`sv2/statements/<account>/<period start>.json`. The script's header documents
+the formula, units and statement fields.
+
+```bash
+cd lab && echo '{"hub1": "<tb1 address>"}' > sv2/fpps-accounts.json && chmod 600 sv2/fpps-accounts.json
+```
+
+```bash
+lab/fpps-up.sh                    # the loop, in the background
+FPPS_PERIOD_SECS=300 FPPS_INCLUDE_UNSAFE=1 lab/fpps-up.sh --once --settle-delay-secs 30
+lab/fpps-up.sh --self-test
+```
+
+`--once` settles one period (on a fresh state, the one open now) and exits;
+the state in `sv2/fpps-state/` keeps a period from being paid twice and fixes
+the period length (another length needs another `--state`). The pool wallet is
+funded only by the pool's blocks: on a signet nobody is mining, fund it from
+`bitcoind`'s `hub` wallet and set `FPPS_INCLUDE_UNSAFE=1` to spend the
+unconfirmed funding. Below `--min-payout-sats` (10,000), without an address,
+or without funds, amounts carry to the next period. Work a channel did after
+the last poll (every 30 s; the pool's API lags up to 15 s) before it
+disconnected, or before a pool restart, is lost.
+
 ## Security
 
 This is a lab for a dedicated VM. `config/` is world-readable so the hub container
 (uid 10001) can read the RPC password and hub key. The RPC port is not published
-outside the Docker network. Don't reuse these keys anywhere else.
+outside the Docker network. `sv2/` is 0700 with the keys and configs 0600 (the SRI
+images run as root). Don't reuse these keys anywhere else.
+
+## Audit the upstream path (TDR 06 step 5)
+
+With `[upstream]` the hub owes its miners FPPS by work and publishes its terms
+(`/upstream/terms`), each miner's settled days (`/upstream/days/<address>`) and
+daily statements (`/upstream/statements`). Give the hub the simulator's terms
+(`pool_fee_bps = 200`, and `settle_days = 0`: the simulator settles a day 120 s
+after it closes). `lab/audit.sh` writes `audit/<id>.toml`; add
+`terms_file = "/a/terms.json"` under its `[rules]` and audit the upstream path
+(rules 1 to 5, 8 and 9) with
+`docker run --rm --network hashbridge-lab_default -v "$PWD/audit:/a" hashbridge:0.1 auditor --config /a/<id>.toml --path upstream run`;
+the federation run's rule 5 then counts the upstream dues too. Rule 9 reads
+`getblockstats` for every block of each day. A hub database from before
+step 5 holds upstream receipts older than terms version 1, which rule 8 fails:
+start from a fresh database. Compare each simulator statement
+(`sv2/statements/hub1/`) with the hub's day: `rate` (`reward_per_block_sats`,
+`bits`, `source`) with `rate`, `fpps_sats` with `pool_value_sats`, the payment
+with `payments`, and `carried_sats` over several days.
+
+## `split=auto` on the signet (TDR 06 step 6)
+
+A split port offers `split=auto` once the hub has `[upstream]` and the node's
+read API (`[sidecar] api_url`). On this signet the federation is the whole
+network, so `E`, the federation's expected blocks per 30 days, is about 30
+times the blocks a day it finds (thousands), and at the default
+`auto_target_blocks_per_month = 10` every auto worker mines only the
+federation. To land `f` mid-range, set `[split] auto_share_interval_secs` to
+the node's share spacing, read `E` for a day (`expected_milli / 1000` in
+`GET /split/auto`, or estimate it as 30 times the federated blocks of a day),
+and set `auto_target_blocks_per_month` to about twice it (`f` near 50%).
+The split parameters are terms: on a fresh hub database version 1 takes
+effect at once, otherwise a change takes effect 24 h after the hub restarts
+with it, from the next UTC day, so set them before a 48 h run. Audit a
+miner's split with `lab/audit.sh`'s `SPLIT=` (rule 10, in the federation
+audit): `SPLIT=auto P2POOL_API=http://p2pool-a:46884 lab/audit.sh <address>`
+for the auto CPU miner, `SPLIT=50` for the S21's `split=50`; for `auto`,
+rule 10 recomputes each day's `f` from the node's share chain and the hub's
+terms, so it needs `P2POOL_API`. Shares whose Bitcoin target is more than 4x
+from their day's median are left out of `f` (`left_out` in `/split/auto`).
+The signet retargets every 2,016 blocks, several times a day at the lab's
+block rate, so a day whose difficulty moves more than 4x either way from its
+median loses the shares at its extremes, the same for the hub and the
+auditor; check `left_out` before reading `f` as the day's.
+
+Verified on 2026-11-01. With `[split] default = 50` on the FPPS database, the
+S21 (password `x`, so the hub default) mined 50.47% upstream over 131,429
+receipts that day and passed rule 10. The hub then moved to a new database
+file with `default = "auto"` and `auto_target_blocks_per_month = 220000000`.
+From Oct 31's share chain it computed Nov 1's `f` at 29.99%: 2,627 shares kept,
+78 left out, `E` 65,989,924.698 blocks per 30 days, the same as an independent
+count. Mining at `auto` from 15:45 UTC, the S21 sent 70.08% of 3,264 receipts
+upstream, and the auditor, recomputing the 70.01% target from the share chain
+and the terms, passed rule 10. Both federation audits passed rules 1, 2 and 4
+(and 6 and 7 on the FPPS database, where blocks had matured). Rules 3 and 5
+failed only on the shares of the database before each one (above). The
+upstream audit on the new file passed rules 1 to 4 and 8. On mainnet `E` stays
+below the 4,320 blocks of 30 days, about 4,320 times the federation's share of
+the network, which the default target of 10 is sized for. Here it is in the
+millions only while the signet's difficulty trails the S21 by orders of
+magnitude.

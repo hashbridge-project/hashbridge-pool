@@ -38,6 +38,20 @@ impl BitcoindRpc {
         })
     }
 
+    /// The display hash of the main-chain block at `height`, `None` above the tip.
+    pub fn block_hash(&self, height: u32) -> Result<Option<String>> {
+        match self.call("getblockhash", json!([height]), false) {
+            Ok(h) => Ok(Some(
+                h.as_str()
+                    .ok_or_else(|| anyhow!("getblockhash: not a string"))?
+                    .to_string(),
+            )),
+            // -8: block height out of range.
+            Err(e) if e.to_string().contains("-8") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A node-level RPC call (no wallet), for read-only clients such as the auditor.
     pub fn query(&self, method: &str, params: Value) -> Result<Value> {
         self.call(method, params, false)
@@ -85,19 +99,34 @@ impl ChainBackend for BitcoindRpc {
         };
         let t = self.call("getblocktemplate", json!([{ "rules": rules }]), false)?;
         let mut txids = Vec::new();
+        let mut wtxids = Vec::new();
         let mut txs = Vec::new();
         for tx in t["transactions"].as_array().cloned().unwrap_or_default() {
-            txids.push(from_display_hex(
+            let txid = from_display_hex(
                 tx["txid"]
                     .as_str()
                     .ok_or_else(|| anyhow!("tx without txid"))?,
-            )?);
+            )?;
+            txids.push(txid);
+            // `hash` is the wtxid (Core 0.13 and later); a transaction
+            // without a witness has wtxid = txid.
+            wtxids.push(match tx["hash"].as_str() {
+                Some(h) => from_display_hex(h)?,
+                None => txid,
+            });
             txs.push(hex::decode(
                 tx["data"]
                     .as_str()
                     .ok_or_else(|| anyhow!("tx without data"))?,
             )?);
         }
+        // Core sends `default_witness_commitment` whenever segwit is active;
+        // compute it from the wtxids when a node does not, so every template
+        // carries one (an SV2 coinbase is SegWit-serialized, TDR 06a §0).
+        let witness_commitment = match t["default_witness_commitment"].as_str() {
+            Some(h) => hex::decode(h)?,
+            None => crate::chain::witness_commitment_script(&wtxids),
+        };
         Ok(Template {
             height: u32_field(&t, "height")?,
             prev_hash: from_display_hex(
@@ -113,11 +142,9 @@ impl ChainBackend for BitcoindRpc {
                 .as_u64()
                 .ok_or_else(|| anyhow!("no coinbasevalue"))?,
             txids,
+            wtxids,
             txs,
-            witness_commitment: t["default_witness_commitment"]
-                .as_str()
-                .map(hex::decode)
-                .transpose()?,
+            witness_commitment: Some(witness_commitment),
         })
     }
 
@@ -147,6 +174,53 @@ impl ChainBackend for BitcoindRpc {
             .next()
             .ok_or_else(|| anyhow!("block {hash} has no coinbase"))?;
         Ok(Some((from_display_hex(&hash)?, cb.outputs)))
+    }
+
+    fn header_at(&self, height: u32) -> Result<Option<crate::chain::HeaderInfo>> {
+        let Some(hash) = self.block_hash(height)? else {
+            return Ok(None);
+        };
+        let h = self.call("getblockheader", json!([hash, true]), false)?;
+        let n = |k: &str| {
+            h[k].as_u64()
+                .map(|v| v as u32)
+                .ok_or_else(|| anyhow!("getblockheader {hash}: no {k}"))
+        };
+        let bits = u32::from_str_radix(h["bits"].as_str().unwrap_or(""), 16)
+            .with_context(|| format!("getblockheader {hash}: bits"))?;
+        Ok(Some(crate::chain::HeaderInfo {
+            hash: from_display_hex(&hash)?,
+            facts: hubledger::fpps::BlockFacts {
+                height,
+                time: n("time")?,
+                mediantime: n("mediantime")?,
+                bits,
+            },
+        }))
+    }
+
+    fn reward_at(&self, height: u32) -> Result<(u64, u64)> {
+        let s = self.call(
+            "getblockstats",
+            json!([height, ["subsidy", "totalfee"]]),
+            false,
+        )?;
+        let n = |k: &str| {
+            s[k].as_u64()
+                .ok_or_else(|| anyhow!("getblockstats {height}: no {k}"))
+        };
+        Ok((n("subsidy")?, n("totalfee")?))
+    }
+
+    fn block_txs_at(&self, height: u32) -> Result<Option<(Hash32, Vec<hubledger::btc::BlockTx>)>> {
+        let Some(hash) = self.block_hash(height)? else {
+            return Ok(None);
+        };
+        let raw = self.call("getblock", json!([hash, 0]), false)?;
+        let raw = hex::decode(raw.as_str().unwrap_or(""))?;
+        let (_, txs) =
+            hubledger::btc::parse_block(&raw).map_err(|e| anyhow!("block {hash}: {e:?}"))?;
+        Ok(Some((from_display_hex(&hash)?, txs)))
     }
 
     fn submit_block(&self, block: &[u8]) -> Result<Option<String>> {

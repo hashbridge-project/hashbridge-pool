@@ -23,13 +23,64 @@ relays = ["wss://relay.example"]
 
 [[stratum]]
 listen = "0.0.0.0:3333"
-path = "federation"
+path = "federation"                  # federation | upstream | split (TDR 06): "upstream" mines the
+                                     # upstream path (the [upstream] pool's custom jobs, else solo jobs
+                                     # paying the hub); "split" serves both paths and routes each worker
+                                     # by its password's split
 version_rolling = true
 vardiff_target_secs = 15
 start_difficulty = 1024.0
 min_difficulty = 1.0
 max_difficulty = 0.0                 # 0 = no cap
 alias_usernames = true
+
+# The per-worker split on "split" ports (TDR 06 sections 5.3 and 5.4). A worker's password
+# names it: split=<0..100> (upstream percent), split=auto, path=federation (0),
+# path=upstream (100); x takes the default. Work moves between the paths so each
+# worker's accepted work since 00:00 UTC follows its split. With [upstream] these keys are
+# published in the hub's terms (kind 1383) and audit rule 10 checks the split.
+[split]
+default = "auto"                     # "auto" | 0..100. "auto" on a split port needs [upstream]
+                                     # and [sidecar] api_url (the node's read API)
+# split=auto sends each UTC day's work upstream at 1 - f, f = clamp(E / target, floor, 1),
+# E the federation's expected blocks per 30 days from the day before's share chain
+# (GET /split/auto shows each day's f with its inputs):
+auto_target_blocks_per_month = 10    # target: at this E an auto worker mines only the federation
+auto_floor_bps = 1000                # floor: the least federation fraction
+auto_share_interval_secs = 10        # the share chain's target spacing, seconds
+
+# The SV2 pool the upstream path mines for (TDR 06 section 5.10, steps 3 to 5): the hub
+# declares its own templates to the pool's Job Declarator Server (full-template mode) and
+# mines them as custom jobs on one extended channel under its account. Needs a port with
+# path = "upstream" or "split". Unset, upstream jobs are solo jobs paying the hub.
+# [upstream]
+# pool = "pool.example:33333"         # the pool's SV2 mining port
+# jds = "pool.example:33334"          # its Job Declarator Server
+# authority_pubkey = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"   # base58check
+# user_identity = "hub1"              # the hub's account at the pool
+# mode = "full_template"              # the only mode SRI's JDS takes
+# nominal_hashrate = 0.0              # h/s for the pool's first target; 0: the easiest target
+#                                     # the upstream ports' min_difficulty allows, then vardiff.
+#                                     # Also the least a re-target asks for (UpdateChannel) when the
+#                                     # pool's difficulty is under a port's min_difficulty
+# outage_solo_secs = 600              # pool or JDS down, or custom jobs refused: solo jobs this
+#                                     # long, then split ports mine the federation until it is back
+# token_pool = 2                      # mining-job tokens kept on hand
+# commit_root = true                  # OP_RETURN "HBR1" || upstream root in each coinbase
+# connect_timeout_secs = 10
+# reply_timeout_secs = 10
+# declare_timeout_secs = 10           # declaration -> DeclareMiningJob.Success
+# custom_job_timeout_secs = 10        # SetCustomMiningJob -> its answer
+# share_ack_timeout_secs = 600        # no batch acknowledgement by then: unconfirmed
+# retry_secs = 5                      # after a refused job set, unless the tip moves
+# scheme = "fpps"                     # the terms the hub publishes (kind 1383, GET /upstream/terms,
+#                                     # TDR 06 section 5.6); a change takes effect 24 h after the hub
+#                                     # starts with it. FPPS is the only scheme built
+# pool_fee_bps = 200                  # the pool's fee: what the hub owes is FPPS net of it (U2)
+# payout_address = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
+#                                     # where the pool pays the hub (default: identity.payout_address)
+# settle_days = 1                     # a UTC day's obligations are credited this many days after it
+# allow_miner_accounts = false        # arrangement 2, not built
 
 [ledger]
 alpha_fp = "18446462598732840960"    # 1 - 2^-16, published in GET /hub
@@ -41,7 +92,8 @@ fallback_after_missed_refreshes = 1
 # Unset, the hub runs standalone.
 # node_url = "127.0.0.1:7070"
 # node_token = "the token in the node's [hub_ipc]"
-# With it, pay federated blocks from the node's sharechain window:
+# With it, pay federated blocks from the node's sharechain window, and read the share
+# chain for split=auto's daily federation fraction:
 # api_url = "127.0.0.1:46884"
 
 [wallet]

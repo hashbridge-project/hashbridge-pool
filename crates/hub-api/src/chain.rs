@@ -1,8 +1,12 @@
 //! What the engine needs from a Bitcoin node: templates, the tip, block
-//! submission and (mode A) sending a batched payment.
+//! submission, (mode A) sending a batched payment, and for the upstream
+//! path's FPPS accounting (TDR 06 §5.7) block headers, `getblockstats` and
+//! the payments the pool makes to the hub.
 
-use hubledger::btc::TxOut;
+use hubledger::btc::{BlockTx, TxOut};
+use hubledger::fpps::{BlockFacts, BlockSource, DayRate};
 use hubledger::Hash32;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone)]
 pub struct Template {
@@ -14,11 +18,35 @@ pub struct Template {
     pub curtime: u32,
     pub mintime: u32,
     pub coinbase_value: u64,
-    /// Non-coinbase transactions, in block order.
+    /// Non-coinbase transactions, in block order: txids and wtxids (internal
+    /// byte order; GBT's `txid` and `hash`) and the raw transactions with
+    /// their witnesses (GBT's `data`). An SV2 declaration names every wtxid
+    /// and answers `ProvideMissingTransactions` with the raw transactions
+    /// (TDR 06a §4.4).
     pub txids: Vec<Hash32>,
+    pub wtxids: Vec<Hash32>,
     pub txs: Vec<Vec<u8>>,
-    /// `default_witness_commitment` scriptPubKey when the template has segwit txs.
+    /// The BIP-141 witness commitment output script: GBT's
+    /// `default_witness_commitment`, or computed from `wtxids` when the node
+    /// gives none ([`witness_commitment_script`]). Templates from the hub's
+    /// node always carry one: an SV2 declared coinbase is SegWit-serialized,
+    /// so its block needs one (TDR 06a §0 item 2). `None` only for the node
+    /// link's jobs, which carry no transactions.
     pub witness_commitment: Option<Vec<u8>>,
+}
+
+/// The witness commitment output script (`OP_RETURN aa21a9ed || commitment`)
+/// of a block whose non-coinbase transactions have these wtxids, with the
+/// 32-zero-byte witness reserved value that the hub's coinbases carry.
+pub fn witness_commitment_script(wtxids: &[Hash32]) -> Vec<u8> {
+    sv2_link::coinbase::witness_commitment_script(&sv2_link::coinbase::witness_commitment(wtxids))
+}
+
+/// A main-chain block's hash and what the FPPS rate reads from its header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderInfo {
+    pub hash: Hash32,
+    pub facts: BlockFacts,
 }
 
 pub trait ChainBackend: Send + Sync {
@@ -31,4 +59,116 @@ pub trait ChainBackend: Send + Sync {
     fn send_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> anyhow::Result<Hash32>;
     /// Hash and coinbase outputs of the main-chain block at `height`, `None` above the tip.
     fn coinbase_at(&self, height: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>>;
+    /// The main-chain block at `height`: its hash, header time, median time
+    /// past and bits; `None` above the tip.
+    fn header_at(&self, _height: u32) -> anyhow::Result<Option<HeaderInfo>> {
+        anyhow::bail!("this chain backend reads no block headers")
+    }
+    /// `getblockstats`' `(subsidy, totalfee)` of the main-chain block at `height`.
+    fn reward_at(&self, _height: u32) -> anyhow::Result<(u64, u64)> {
+        anyhow::bail!("this chain backend reads no block stats")
+    }
+    /// The hash and transactions (coinbase first) of the main-chain block at
+    /// `height`; `None` above the tip.
+    fn block_txs_at(&self, _height: u32) -> anyhow::Result<Option<(Hash32, Vec<BlockTx>)>> {
+        anyhow::bail!("this chain backend reads no blocks")
+    }
+}
+
+/// The headers and block stats the FPPS rate has read for a day, kept across
+/// the accounting loop's rounds so a retry does not read the day again, and
+/// the rates it computed that are not settled yet (a final day's rate holds).
+#[derive(Debug, Default)]
+pub struct RateCache {
+    day: Option<u64>,
+    headers: HashMap<u32, BlockFacts>,
+    rewards: HashMap<u32, (u64, u64)>,
+    pub rates: BTreeMap<u64, DayRate>,
+}
+
+impl RateCache {
+    /// Start reading `day`: what another day's reads cached goes.
+    pub fn for_day(&mut self, day: u64) {
+        if self.day != Some(day) {
+            self.day = Some(day);
+            self.headers.clear();
+            self.rewards.clear();
+        }
+    }
+
+    /// Forget the headers (a day not final yet is searched again from the
+    /// tip, which may have been replaced).
+    pub fn clear_headers(&mut self) {
+        self.headers.clear();
+    }
+}
+
+/// The chain as the FPPS rate reads it ([`BlockSource`]): the tip read once
+/// per use, headers and block stats through a [`RateCache`].
+pub struct RateChain<'a> {
+    chain: &'a dyn ChainBackend,
+    tip: Option<u32>,
+    cache: &'a mut RateCache,
+}
+
+impl<'a> RateChain<'a> {
+    pub fn new(chain: &'a dyn ChainBackend, cache: &'a mut RateCache) -> Self {
+        Self {
+            chain,
+            tip: None,
+            cache,
+        }
+    }
+}
+
+impl BlockSource for RateChain<'_> {
+    fn tip(&mut self) -> Result<u32, String> {
+        if let Some(t) = self.tip {
+            return Ok(t);
+        }
+        let t = self.chain.tip().map_err(|e| format!("{e:#}"))?.0;
+        self.tip = Some(t);
+        Ok(t)
+    }
+
+    fn header(&mut self, height: u32) -> Result<BlockFacts, String> {
+        if let Some(f) = self.cache.headers.get(&height) {
+            return Ok(*f);
+        }
+        let f = self
+            .chain
+            .header_at(height)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| format!("no block at height {height}"))?
+            .facts;
+        self.cache.headers.insert(height, f);
+        Ok(f)
+    }
+
+    fn reward(&mut self, height: u32) -> Result<(u64, u64), String> {
+        if let Some(r) = self.cache.rewards.get(&height) {
+            return Ok(*r);
+        }
+        let r = self.chain.reward_at(height).map_err(|e| format!("{e:#}"))?;
+        self.cache.rewards.insert(height, r);
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty block's commitment is the hash of the coinbase's zero wtxid
+    /// and the reserved value, as Bitcoin Core computes it.
+    #[test]
+    fn witness_commitment_of_an_empty_block() {
+        let s = witness_commitment_script(&[]);
+        assert_eq!(s.len(), 38);
+        assert_eq!(&s[..6], &[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]);
+        // sha256d(sha256d-root-of-[0;32] = [0;32] || [0;32])
+        let want = hubledger::sha256d(&[0u8; 64]);
+        assert_eq!(&s[6..], &want[..]);
+        assert!(hubledger::btc::is_witness_commitment(&s));
+    }
 }

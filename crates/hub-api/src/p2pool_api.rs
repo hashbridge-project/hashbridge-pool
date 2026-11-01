@@ -10,6 +10,7 @@ use base64::Engine as _;
 use fed_sidecar::p2pool::{NodeShare, ShareIndex};
 use fed_sidecar::payee::Payee;
 use hubledger::btc::{address_to_script, from_display_hex, Header};
+use hubledger::split_auto::{ShareFacts, ShareSource};
 use hubledger::Key32;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -220,6 +221,48 @@ impl NodeApi {
         Ok(out)
     }
 
+    /// What `split=auto` reads of the confirmed shares at heights `from ..=
+    /// to` (`to` at most the tip), ascending (TDR 06 §5.4): each share's own
+    /// `time`, its share chain `bits` and its `bitcoin_header`'s bits. A
+    /// HashBridge node serves them all in `/share_headers`.
+    pub fn share_facts(&self, from: u32, to: u32) -> Result<Vec<ShareFacts>> {
+        let mut out = Vec::new();
+        let mut h = from;
+        while h <= to {
+            let end = (h + PAGE - 1).min(to);
+            let q = format!("?to={end}&num={}", end - h + 1);
+            let v = self.get(&format!("/share_headers{q}"))?;
+            if v["from_height"].as_u64() != Some(h as u64)
+                || v["to_height"].as_u64() != Some(end as u64)
+            {
+                bail!(
+                    "/share_headers{q} answered {}..{}: the share chain moved",
+                    v["from_height"],
+                    v["to_height"]
+                );
+            }
+            for (i, s) in v["headers"].as_array().into_iter().flatten().enumerate() {
+                let height = h + i as u32;
+                let b = &s["bitcoin_header"];
+                let what = |k: &str| format!("/share_headers share {height}: {k}");
+                out.push(ShareFacts {
+                    height,
+                    time: num(
+                        &s["time"],
+                        &what("time (a HashBridge node gives each share's time)"),
+                    )? as u32,
+                    bits: num(&s["bits"], &what("bits"))? as u32,
+                    btc_bits: num(&b["bits"], &what("bitcoin_header.bits"))? as u32,
+                });
+            }
+            if out.len() as u32 != end - from + 1 {
+                bail!("/share_headers{q} gave fewer headers than asked");
+            }
+            h = end + 1;
+        }
+        Ok(out)
+    }
+
     /// Index confirmed shares from `from` (or from just below the last synced
     /// height) to the tip, and every uncle they name. Returns the tip.
     pub fn sync(
@@ -250,5 +293,15 @@ impl NodeApi {
             h = to + 1;
         }
         Ok(Some(tip))
+    }
+}
+
+/// `split=auto`'s view of the share chain (TDR 06 §5.4).
+impl ShareSource for NodeApi {
+    fn share_tip(&mut self) -> std::result::Result<Option<u32>, String> {
+        NodeApi::tip(self).map_err(|e| format!("{e:#}"))
+    }
+    fn shares(&mut self, from: u32, to: u32) -> std::result::Result<Vec<ShareFacts>, String> {
+        self.share_facts(from, to).map_err(|e| format!("{e:#}"))
     }
 }

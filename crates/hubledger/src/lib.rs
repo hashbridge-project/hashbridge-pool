@@ -11,17 +11,19 @@
 pub mod btc;
 pub mod canon;
 pub mod due;
+pub mod fpps;
 pub mod hash;
 pub mod keys;
 pub mod merkle;
 pub mod nostr;
 pub mod scoring;
 pub mod ser;
+pub mod split_auto;
 pub mod target;
 pub mod types;
 pub mod util;
 
 pub use hash::{sha256, sha256d, tagged_hash, Hash32};
 pub use keys::{parse_pubkey, verify_digest, SigningKey};
-pub use types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
+pub use types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader, SNAPSHOT_V1, SNAPSHOT_V2};
 pub use util::Key32;

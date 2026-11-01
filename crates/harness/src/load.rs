@@ -283,6 +283,8 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
             min_difficulty: MIN_DIFFICULTY,
             ..Default::default()
         }],
+        split: SplitCfg::default(),
+        upstream: None,
         ledger: LedgerCfg::default(),
         sidecar: SidecarCfg::default(),
         wallet: WalletCfg {

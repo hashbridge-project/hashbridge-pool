@@ -1,0 +1,848 @@
+//! The hub's SV2 link to its upstream pool (TDR 06 §5.2, build steps 3 and 4;
+//! TDR 06a): a Job Declaration client in full-template mode, on
+//! [`sv2_link`], next to the node link ([`crate::node_link`]).
+//!
+//! [`run`] keeps one session up for as long as the hub runs, reconnecting
+//! with backoff as `node_link` does. A session is one Noise connection to the
+//! pool's mining port (an extended channel under the hub's account,
+//! `[upstream] user_identity`) and one to its Job Declarator Server. The
+//! engine drives it ([`crate::Engine::upstream_job_due`] and the other
+//! `upstream_*` hooks):
+//!
+//! - **Job sets.** On each new tip and each `template_refresh_secs`, the
+//!   engine freezes an upstream snapshot, takes its node's template (GBT, with
+//!   wtxids, raw transactions and a witness commitment), builds the SV2
+//!   coinbase ([`build_job_set`]: the pool's outputs carrying the whole value,
+//!   `OP_RETURN "HBR1" || root`, the witness commitment, the extranonce last)
+//!   and the session declares it (`DeclareMiningJob`, answering
+//!   `ProvideMissingTransactions`, then `SetCustomMiningJob` at once). Only
+//!   when the pool takes the custom job does the engine issue the Stratum V1
+//!   job, carrying as `max_difficulty` the difficulty of the target the pool
+//!   bound to that job: `SetTarget` binds later jobs only.
+//! - **`min_ntime`** stays fixed per tip ([`min_ntime`]): SRI marks every
+//!   earlier job of the channel stale when it changes. It moves only when the
+//!   tip's is older than [`MIN_NTIME_MAX_AGE`], since a share's ntime must be
+//!   at most `min_ntime + 7200`; that stales the older jobs.
+//! - **Shares.** A share that meets its job's pool target is queued for the
+//!   pool before local accounting runs (as hub-shares go to the node first)
+//!   and recorded in `pool_shares` with each verdict: the pool rejects per
+//!   share and accepts in batches.
+//! - **Blocks.** The pool does not propagate blocks found on custom jobs: the
+//!   hub's own bitcoind gets the block first, then the JDS `PushSolution`,
+//!   then the pool the share.
+//! - **Failures** ([`on_failure`]). A changed channel (extranonce prefix,
+//!   pool outputs) re-declares at once. `stale-chain-tip` is retried on the
+//!   hub's newer tip when its node has one, at most [`STALE_TIP_RETRIES`]
+//!   times in a row; a repeat, or one with no newer tip, is a failure, as is
+//!   every other refusal or timeout and the link going down. A failure opens
+//!   an outage (TDR 06 §5.2): upstream jobs are solo jobs paying the hub for
+//!   `outage_solo_secs`, then split ports route all work to the federation,
+//!   until a custom job is active again. Each outage is recorded
+//!   (`upstream_outages`, `/upstream/outages`, `/upstream/statements`).
+//!
+//! The pool sends a custom-work client no jobs and no tip updates, so a
+//! silent pool looks healthy: outages show only through the per-job-set
+//! round trip and its timeouts (TDR 06a §0 item 7).
+
+use crate::chain::Template;
+use crate::config::UpstreamCfg;
+use crate::engine::{Engine, JobNotify};
+use crate::SharedEngine;
+use anyhow::{anyhow, ensure, Result};
+use hubledger::btc::{self, EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
+use hubledger::target::U256;
+use hubledger::Hash32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sv2_link::client::{ChannelInfo, ClientConfig, Event, JobRequest, Share, TemplateTx};
+use sv2_link::coinbase::{Sv2Coinbase, TxOut as Sv2TxOut};
+use tokio::sync::watch;
+
+/// The bytes of the pool's rollable extranonce the hub's miners fill: the
+/// session's extranonce1 and the miner's extranonce2, as on the federation
+/// path. The hub fixes the rest (TDR 06 §5.2).
+pub const MINER_EXTRANONCE: usize = EXTRANONCE1_SIZE + EXTRANONCE2_SIZE;
+
+/// A tip's `min_ntime` is kept until it is this many seconds old; a share's
+/// ntime must be at most `min_ntime + 7200` at the pool (TDR 06a §4.3).
+pub const MIN_NTIME_MAX_AGE: u32 = 6_600;
+
+/// `stale-chain-tip` answers retried in a row on a newer tip of the hub's
+/// node before the next one counts as a failure.
+pub const STALE_TIP_RETRIES: u32 = 2;
+
+/// `SetCustomMiningJob.min_ntime` for a job set on `tip` whose template says
+/// `curtime`: the tip's previous one, or `curtime` on a new tip or once the
+/// previous one is [`MIN_NTIME_MAX_AGE`] old.
+pub fn min_ntime(prev: Option<(Hash32, u32)>, tip: &Hash32, curtime: u32) -> u32 {
+    match prev {
+        Some((t, m)) if t == *tip && curtime.saturating_sub(m) < MIN_NTIME_MAX_AGE => m,
+        _ => curtime,
+    }
+}
+
+/// What the engine builds for one upstream job set.
+#[derive(Debug, Clone)]
+pub struct JobSet {
+    /// What the session declares.
+    pub request: JobRequest,
+    /// Stratum V1 halves around the miners' extranonce1 || extranonce2:
+    /// `coinb1` ends with the pool's extranonce prefix and the hub's fixed
+    /// bytes, so the miners' coinbase is the one the pool rebuilds.
+    pub coinb1: Vec<u8>,
+    pub coinb2: Vec<u8>,
+    /// The bytes the hub fixes after the pool's prefix: the rollable part
+    /// less [`MINER_EXTRANONCE`], zeros.
+    pub fixed: Vec<u8>,
+}
+
+/// The job set for `t` on the pool's channel `ch` (TDR 06a §6.1): coinbase
+/// version 1, scriptSig `BIP34(height) || PUSH("/hashbridge/") || PUSH(N) ||
+/// extranonce`, and outputs in the order SRI's JDC writes them: the pool's
+/// first output carrying the whole coinbase value (less what the pool's other
+/// outputs carry, zero at SRI), the pool's other outputs, `OP_RETURN "HBR1" ||
+/// root` when given, and the template's witness commitment. No other output
+/// carries value, or the pool may pay less.
+pub fn build_job_set(
+    t: &Template,
+    ch: &ChannelInfo,
+    root: Option<&Hash32>,
+    min_ntime: u32,
+) -> Result<JobSet> {
+    ensure!(
+        ch.extranonce_size >= MINER_EXTRANONCE,
+        "the pool lets the hub roll {} extranonce bytes; it needs {MINER_EXTRANONCE}",
+        ch.extranonce_size
+    );
+    ensure!(
+        t.txids.len() == t.wtxids.len() && t.txids.len() == t.txs.len(),
+        "the template's txids, wtxids and transactions differ in number"
+    );
+    let witness_commitment = t
+        .witness_commitment
+        .clone()
+        .ok_or_else(|| anyhow!("the template has no witness commitment"))?;
+    let (first, rest) = ch
+        .pool_outputs
+        .split_first()
+        .ok_or_else(|| anyhow!("the JDS gave no coinbase outputs"))?;
+    let rest_value: u64 = rest.iter().map(|o| o.value).sum();
+    let value = t
+        .coinbase_value
+        .checked_sub(rest_value)
+        .ok_or_else(|| anyhow!("the pool's other outputs claim more than the coinbase value"))?;
+    let mut outputs = vec![Sv2TxOut {
+        value,
+        script: first.script.clone(),
+    }];
+    outputs.extend(rest.iter().cloned());
+    if let Some(root) = root {
+        outputs.push(Sv2TxOut {
+            value: 0,
+            script: btc::commitment_script(root),
+        });
+    }
+    outputs.push(Sv2TxOut {
+        value: 0,
+        script: witness_commitment,
+    });
+    let coinbase = Sv2Coinbase::new(
+        t.height,
+        Some(btc::COINBASE_TAG),
+        ch.full_extranonce_len(),
+        outputs,
+    )?;
+    let fixed = vec![0u8; ch.extranonce_size - MINER_EXTRANONCE];
+    let (coinb1, coinb2) = coinbase.sv1_parts(&ch.extranonce_prefix, &fixed)?;
+    let transactions = t
+        .txids
+        .iter()
+        .zip(&t.wtxids)
+        .zip(&t.txs)
+        .map(|((txid, wtxid), data)| TemplateTx {
+            txid: *txid,
+            wtxid: *wtxid,
+            data: data.clone(),
+        })
+        .collect();
+    Ok(JobSet {
+        request: JobRequest {
+            version: t.version,
+            prev_hash: t.prev_hash,
+            nbits: t.bits,
+            min_ntime,
+            coinbase,
+            transactions,
+        },
+        coinb1,
+        coinb2,
+        fixed,
+    })
+}
+
+/// The SV2 share for a Stratum V1 share on a job set: the full rolled version
+/// and the pool's rollable extranonce, `fixed || extranonce1 || extranonce2`.
+pub fn share(fixed: &[u8], en1: &[u8], en2: &[u8], ntime: u32, nonce: u32, version: u32) -> Share {
+    Share {
+        nonce,
+        ntime,
+        version,
+        extranonce: [fixed, en1, en2].concat(),
+    }
+}
+
+/// What a refused or failed job set leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnFailure {
+    /// The channel changed under it (a new extranonce prefix or length, new
+    /// pool outputs): declare again at once. Not a failure.
+    Redeclare,
+    /// `stale-chain-tip` while the hub's node has a newer tip than the job
+    /// set's: declare on it at once, counting towards [`STALE_TIP_RETRIES`].
+    RetryNewTip,
+    /// A failure: the upstream path is in an outage until a job set is active.
+    Outage,
+}
+
+/// How the engine answers a failed job set with `code` (the pool's, the
+/// JDS's or the session's own, TDR 06a §5.5). `stale-chain-tip` can come back
+/// when the tip did not move (the pool's node is ahead of the hub's, or on
+/// another branch): retried only when the hub's node saw a newer tip, and
+/// repeats count as failures.
+pub fn on_failure(code: &str, hub_tip_moved: bool, stale_retries: u32) -> OnFailure {
+    match code {
+        "extranonce-prefix-changed" | "stale-extranonce-size" | "pool-outputs-mismatch" => {
+            OnFailure::Redeclare
+        }
+        "stale-chain-tip" if hub_tip_moved && stale_retries < STALE_TIP_RETRIES => {
+            OnFailure::RetryNewTip
+        }
+        _ => OnFailure::Outage,
+    }
+}
+
+/// A target as SV2's `U256`: 32 little-endian bytes.
+pub fn target_le(t: U256) -> Hash32 {
+    let mut b = [0u8; 32];
+    t.to_little_endian(&mut b);
+    b
+}
+
+/// `(year, month, day)` of a day number since 1970-01-01 (UTC), for the
+/// statements' dates.
+pub fn civil_date(days: u64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// `YYYY-MM-DD` of a day number since the epoch.
+pub fn day_label(days: u64) -> String {
+    let (y, m, d) = civil_date(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Something for the session to send: a solution for the JDS or a share for
+/// the pool, in the order the engine queued them.
+#[derive(Debug, Clone)]
+pub enum Outgoing {
+    /// `PushSolution` (after the hub's bitcoind has the block).
+    Solution { sv2_job: u64, share: Share },
+    /// `SubmitSharesExtended`; `tag` keys its `pool_shares` row.
+    Share {
+        sv2_job: u64,
+        tag: u64,
+        share: Share,
+    },
+}
+
+/// A job set declared and not yet active: everything the engine needs to
+/// issue its job when the pool takes it.
+#[derive(Debug, Clone)]
+pub struct Declaring {
+    pub session: u64,
+    pub template_id: u64,
+    pub snapshot_seq: u32,
+    /// The template, its `mintime` raised to the job set's `min_ntime`.
+    pub template: Template,
+    pub set: JobSet,
+    /// The session's id for it, once declared.
+    pub sv2_job: Option<u64>,
+}
+
+/// The engine's side of the link: the session's channel, the job set in
+/// flight, the outage, and the pool shares awaiting a verdict.
+#[derive(Debug, Default)]
+pub struct LinkState {
+    /// Counts sessions; jobs and queued shares name theirs.
+    pub session: u64,
+    /// The pool's channel while a session is up.
+    pub channel: Option<ChannelInfo>,
+    /// At most one job set in flight.
+    pub declaring: Option<Declaring>,
+    /// The tip of the newest job set built.
+    pub declared_tip: Option<Hash32>,
+    /// When the next job set is due on the same tip (the refresh interval,
+    /// or `retry_secs` after a failure).
+    pub next_ms: u64,
+    /// Declare at once (link up, channel changed, retry on a newer tip).
+    pub redeclare: bool,
+    pub stale_retries: u32,
+    /// The current tip's `min_ntime`.
+    pub min_ntime: Option<(Hash32, u32)>,
+    /// The open outage.
+    pub outage: Option<crate::state::OutageRow>,
+    /// Pool shares queued or sent and awaiting a verdict, by tag.
+    pub pending: std::collections::HashMap<u64, crate::state::PoolShareRow>,
+    pub outbox: Vec<Outgoing>,
+    pub next_tag: u64,
+    /// The last 100 verdicts (true: accepted), for the rejection alert.
+    pub verdicts: std::collections::VecDeque<bool>,
+    pub rejection_alerted: bool,
+    /// Upstream shares mined above their job's pool difficulty in the last
+    /// [`RETARGET_WINDOW_MS`], `(unix_ms, difficulty)`: their sessions are
+    /// held at their port's floor (`Engine::upstream_retarget_due`).
+    pub capped: std::collections::VecDeque<(u64, f64)>,
+    /// When the hub last asked the pool to re-target the channel.
+    pub retarget_ms: u64,
+    /// A re-target was asked for: the job set after the pool's next target
+    /// is declared at once, so the new target binds a job without waiting
+    /// for a new tip or the refresh.
+    pub retarget_pending: bool,
+}
+
+/// The window over which shares above the pool's difficulty are counted,
+/// and the least time between two re-targets.
+pub const RETARGET_WINDOW_MS: u64 = 60_000;
+/// Shares above the pool's difficulty in the window before the hub asks for
+/// a re-target: a few arrive after any switch of path, one vardiff window's
+/// worth do not.
+pub const RETARGET_MIN_SHARES: usize = 16;
+
+/// The `sv2_link` session settings for `[upstream]`. `max_target` is the
+/// easiest target the hub takes ([`Engine::upstream_max_target`]).
+pub fn client_config(cfg: &UpstreamCfg, max_target: Hash32) -> Result<ClientConfig> {
+    let authority = sv2_link::parse_authority_pubkey(&cfg.authority_pubkey)?;
+    let mut c = ClientConfig::new(
+        cfg.pool.clone(),
+        cfg.jds.clone(),
+        authority,
+        cfg.user_identity.clone(),
+    );
+    let secs = Duration::from_secs;
+    c.nominal_hashrate = cfg.nominal_hashrate as f32;
+    c.max_target = max_target;
+    c.min_extranonce_size = MINER_EXTRANONCE as u16;
+    c.token_pool = cfg.token_pool;
+    c.firmware = concat!("hashbridge-hub/", env!("CARGO_PKG_VERSION")).into();
+    c.connect_timeout = secs(cfg.connect_timeout_secs);
+    c.reply_timeout = secs(cfg.reply_timeout_secs);
+    c.declare_timeout = secs(cfg.declare_timeout_secs);
+    c.custom_job_timeout = secs(cfg.custom_job_timeout_secs);
+    c.share_ack_timeout = secs(cfg.share_ack_timeout_secs);
+    Ok(c)
+}
+
+/// Run `f` on the engine off the async runtime (the engine may block on
+/// SQLite and bitcoind).
+async fn on_engine<T: Send + 'static>(
+    engine: &SharedEngine,
+    f: impl FnOnce(&mut Engine) -> T + Send + 'static,
+) -> Result<T> {
+    let e = engine.clone();
+    Ok(tokio::task::spawn_blocking(move || f(&mut e.lock().unwrap())).await?)
+}
+
+/// Keep the SV2 link up for as long as the hub runs. Run it beside
+/// [`crate::stratum::run_upstream_driver`], which fills outages with solo
+/// jobs; both publish on the upstream feed.
+pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>>>) {
+    let setup = {
+        let e = engine.lock().unwrap();
+        e.cfg.upstream.as_ref().map(|u| {
+            (
+                client_config(u, e.upstream_max_target()),
+                e.cfg.bitcoind.tip_poll_ms,
+            )
+        })
+    };
+    let (cfg, poll_ms) = match setup {
+        Some((Ok(c), p)) => (c, p),
+        Some((Err(e), _)) => {
+            tracing::error!("upstream SV2 link not started: {e:#}");
+            return;
+        }
+        None => return,
+    };
+    tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
+    let mut backoff = 1u64;
+    loop {
+        let started = Instant::now();
+        let why = match session(&engine, &jobs, &cfg, poll_ms).await {
+            Ok(why) => why,
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!(pool = %cfg.pool_addr, "upstream SV2 link ended: {why}");
+        let _ = on_engine(&engine, move |e| e.upstream_link_down(&why)).await;
+        if started.elapsed() > Duration::from_secs(60) {
+            backoff = 1;
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(60);
+    }
+}
+
+/// One session: connect, then declare due job sets, forward the engine's
+/// shares and solutions, and feed the session's events to the engine until
+/// either connection drops. Returns why it ended.
+async fn session(
+    engine: &SharedEngine,
+    jobs: &watch::Sender<Option<Arc<JobNotify>>>,
+    cfg: &ClientConfig,
+    poll_ms: u64,
+) -> Result<String> {
+    let (h, mut events) = sv2_link::connect(cfg.clone())
+        .await
+        .map_err(|e| anyhow!("connect: {e}"))?;
+    let info = h.channel_info();
+    let session = on_engine(engine, move |e| e.upstream_link_up(info)).await??;
+    let mut out_tick = tokio::time::interval(Duration::from_millis(50));
+    out_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut declare_tick = tokio::time::interval(Duration::from_millis(poll_ms.clamp(50, 1000)));
+    declare_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A new tip seen by another pipeline wakes the declaration at once; the
+    // tick stays as the fallback (and finds tips no job has carried yet).
+    let tip_wake = on_engine(engine, |e| e.tip_wake.clone()).await?;
+    loop {
+        tokio::select! {
+            ev = events.recv() => {
+                let Some(ev) = ev else { return Ok("the session's events ended".into()) };
+                if let Event::Disconnected { reason } = ev {
+                    return Ok(reason);
+                }
+                let info = h.channel_info();
+                if let Some(n) = on_engine(engine, move |e| e.upstream_event(session, ev, info)).await? {
+                    crate::stratum::publish_newer(jobs, n);
+                }
+            }
+            _ = async { tokio::select! { _ = declare_tick.tick() => {}, _ = tip_wake.notified() => {} } } => {
+                // What the engine queued goes out before a job set on a new
+                // tip: the pool stales every earlier job when it takes the
+                // new tip's, and `PushSolution` applies to the latest
+                // declaration. Shares queued after this see the new tip and
+                // are not sent (TDR 06a section 5.4).
+                let (out, due, retarget) = on_engine(engine, |e| {
+                    (e.take_upstream_out(), e.upstream_job_due(), e.upstream_retarget_due())
+                })
+                .await?;
+                if !send_out(&h, out) {
+                    return Ok("the session ended".into());
+                }
+                if let Some((hashrate, max_target)) = retarget {
+                    if h.update_channel(hashrate, max_target).is_err() {
+                        return Ok("the session ended".into());
+                    }
+                }
+                match due {
+                    Ok(Some((template_id, req))) => {
+                        let r = h.declare_job(req).map_err(|e| e.to_string());
+                        on_engine(engine, move |e| e.upstream_declared(template_id, r)).await?;
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("upstream job set not built: {e:#}"),
+                }
+            }
+            _ = out_tick.tick() => {
+                if !send_out(&h, on_engine(engine, |e| e.take_upstream_out()).await?) {
+                    return Ok("the session ended".into());
+                }
+            }
+        }
+    }
+}
+
+/// Hand the engine's solutions and shares to the session, in order; false
+/// when the session has ended.
+fn send_out(h: &sv2_link::Sv2Handle, out: Vec<Outgoing>) -> bool {
+    out.into_iter().all(|o| match o {
+        Outgoing::Solution { sv2_job, share } => h.push_solution(sv2_job, share).is_ok(),
+        Outgoing::Share {
+            sv2_job,
+            tag,
+            share,
+        } => h.submit_share(sv2_job, share, tag).is_ok(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sv2_link::client::set_custom_mining_job_msg;
+    use sv2_link::coinbase::{self, sha256d};
+    use sv2_link::sim::bitcoin::{self, consensus, hashes::Hash, Target};
+    use sv2_link::sim::channels_sv2::extranonce_manager::ExtranonceAllocator;
+    use sv2_link::sim::channels_sv2::server::extended::ExtendedChannel;
+    use sv2_link::sim::channels_sv2::server::share_accounting::ShareValidationResult;
+    use sv2_link::sim::mining_sv2;
+
+    /// A one-input SegWit transaction, unique per `i`.
+    fn tx(i: u8) -> (Hash32, Hash32, Vec<u8>) {
+        let t = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([i; 32]),
+                    vout: 1,
+                },
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::from_slice(&[vec![i; 3]]),
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(5_000 + i as u64),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            }],
+        };
+        (
+            t.compute_txid().to_byte_array(),
+            t.compute_wtxid().to_byte_array(),
+            consensus::serialize(&t),
+        )
+    }
+
+    fn template(n_txs: u8, bits: u32) -> Template {
+        let txs: Vec<_> = (1..=n_txs).map(tx).collect();
+        let wtxids: Vec<Hash32> = txs.iter().map(|t| t.1).collect();
+        Template {
+            height: 920_000,
+            prev_hash: [0x33; 32],
+            version: 0x2000_0000,
+            bits,
+            curtime: 1_761_900_000,
+            mintime: 1_761_890_000,
+            coinbase_value: 312_500_000 + 1_234,
+            txids: txs.iter().map(|t| t.0).collect(),
+            witness_commitment: Some(crate::chain::witness_commitment_script(&wtxids)),
+            wtxids,
+            txs: txs.into_iter().map(|t| t.2).collect(),
+        }
+    }
+
+    /// The pool side of a channel, as `pool_sv2` v0.8.0 runs it: a 4-byte
+    /// prefix and 16 rollable bytes.
+    fn pool_channel(target: Hash32) -> (ExtranonceAllocator, ExtendedChannel) {
+        let mut alloc = ExtranonceAllocator::new(vec![1], 20, 1 << 24).unwrap();
+        let prefix = alloc.allocate_extended(8).unwrap();
+        let mut ch = ExtendedChannel::new_for_pool(
+            1,
+            "hub1".into(),
+            prefix,
+            Target::from_le_bytes([0xff; 32]),
+            0.0,
+            true,
+            16,
+            10,
+            6.0,
+            "pool".into(),
+            None,
+        )
+        .unwrap();
+        ch.set_target(Target::from_le_bytes(target)).unwrap();
+        (alloc, ch)
+    }
+
+    fn info_for(ch: &ExtendedChannel) -> ChannelInfo {
+        ChannelInfo {
+            channel_id: ch.get_channel_id(),
+            extranonce_prefix: ch.get_extranonce_prefix().to_vec(),
+            extranonce_size: ch.get_rollable_extranonce_size() as usize,
+            target: ch.get_target().to_le_bytes(),
+            group_channel_id: 0,
+            pool_outputs: vec![Sv2TxOut {
+                value: 0,
+                script: [vec![0x00, 0x14], vec![0x5a; 20]].concat(),
+            }],
+            pool_flags: 2,
+            jds_flags: 0,
+        }
+    }
+
+    /// The engine's coinbase, as the hub's miners assemble it from `coinb1`,
+    /// their extranonce1 and extranonce2, and `coinb2`, is the coinbase SRI's
+    /// pool rebuilds from our `SetCustomMiningJob` and the share's extranonce:
+    /// same bytes, same txid, and a share the hub grinds on it validates at
+    /// the pool. The JDS's rebuild of the declaration (offset 43, zeros for
+    /// the extranonce) parses, keeps our outputs and starts its scriptSig
+    /// with our prefix; the block the hub would submit deserializes with its
+    /// Merkle root and witness commitment intact.
+    #[test]
+    fn the_pool_rebuilds_the_engines_coinbase() {
+        let easy = {
+            let mut t = [0xff; 32];
+            t[31] = 0x0f;
+            t
+        };
+        for n_txs in [0u8, 1, 3] {
+            let (_alloc, mut ch) = pool_channel(easy);
+            let info = info_for(&ch);
+            let t = template(n_txs, 0x207f_ffff);
+            let root = [0xab; 32];
+            let set = build_job_set(&t, &info, Some(&root), t.curtime).unwrap();
+            assert_eq!(set.fixed, vec![0u8; 8]);
+            let cb = &set.request.coinbase;
+            // Outputs: the pool's with the whole value, the root, the witness commitment.
+            assert_eq!(cb.outputs.len(), 3);
+            assert_eq!(cb.outputs[0].value, t.coinbase_value);
+            assert_eq!(cb.outputs[0].script, info.pool_outputs[0].script);
+            assert_eq!(btc::parse_commitment(&cb.outputs[1].script), Some(root));
+            assert_eq!(Some(&cb.outputs[2].script), t.witness_commitment.as_ref());
+            let scm =
+                set_custom_mining_job_msg(info.channel_id, 7, vec![9; 8], &set.request).unwrap();
+            let job_id = ch.on_set_custom_mining_job(scm).unwrap();
+            let job = ch.get_active_job().unwrap();
+            // The miners' coinbase is the pool's.
+            let (en1, en2) = ([1, 2, 3, 4], [9, 8, 7, 6]);
+            let ours = btc::assemble_coinbase(&set.coinb1, &en1, &en2, &set.coinb2);
+            let x = [&set.fixed[..], &en1, &en2].concat();
+            let theirs = [
+                job.get_coinbase_tx_prefix_without_bip141(),
+                info.extranonce_prefix.clone(),
+                x.clone(),
+                job.get_coinbase_tx_suffix_without_bip141(),
+            ]
+            .concat();
+            assert_eq!(ours, theirs, "{n_txs} transactions");
+            assert_eq!(btc::txid(&ours), sha256d(&theirs));
+            let path: Vec<Hash32> = job.get_merkle_path().iter().map(|u| u.to_array()).collect();
+            assert_eq!(path, btc::merkle_branch(&t.txids));
+            // A share the hub grinds on its own header validates at the pool.
+            let header_at = |n: u32| btc::Header {
+                version: t.version,
+                prev_hash: t.prev_hash,
+                merkle_root: btc::merkle_root_from_branch(&btc::txid(&ours), &path),
+                time: t.curtime,
+                bits: t.bits,
+                nonce: n,
+            };
+            let mut nonce = 0u32;
+            while !coinbase::meets_target(&header_at(nonce).hash(), &easy) {
+                nonce += 1;
+            }
+            let header = header_at(nonce);
+            let s = share(&set.fixed, &en1, &en2, t.curtime, nonce, t.version);
+            let msg = mining_sv2::SubmitSharesExtendedOwned {
+                channel_id: info.channel_id,
+                sequence_number: 1,
+                job_id,
+                nonce: s.nonce,
+                ntime: s.ntime,
+                version: s.version,
+                extranonce: s.extranonce.clone().try_into().unwrap(),
+            };
+            assert!(matches!(
+                ch.validate_share(msg),
+                Ok(ShareValidationResult::Valid(_) | ShareValidationResult::BlockFound(..))
+            ));
+            // The JDS's rebuild of the declaration.
+            let (prefix, suffix) = cb.segwit_parts();
+            let (raw, n) = coinbase::jds_rebuild_coinbase(&prefix, &suffix).unwrap();
+            assert_eq!(n, info.full_extranonce_len());
+            let declared: bitcoin::Transaction = consensus::deserialize(&raw).unwrap();
+            assert!(declared.input[0]
+                .script_sig
+                .as_bytes()
+                .starts_with(&cb.coinbase_prefix()));
+            assert_eq!(consensus::serialize(&declared.output), cb.outputs_bytes());
+            // The block the hub submits (its bitcoind first).
+            let block = btc::block_bytes(&header, &ours, true, &t.txs);
+            let block: bitcoin::Block = consensus::deserialize(&block).unwrap();
+            assert!(block.check_merkle_root(), "{n_txs} transactions");
+            assert!(block.check_witness_commitment(), "{n_txs} transactions");
+            assert_eq!(block.block_hash().to_byte_array(), header.hash());
+        }
+    }
+
+    /// No root output without `commit_root`; the pool's other outputs keep
+    /// their value and the first carries the rest; a channel that leaves the
+    /// miners less than 8 bytes, a template without a witness commitment and
+    /// outputs claiming more than the coinbase are refused.
+    #[test]
+    fn job_set_outputs_and_limits() {
+        let (_alloc, ch) = pool_channel([0xff; 32]);
+        let mut info = info_for(&ch);
+        info.pool_outputs.push(Sv2TxOut {
+            value: 1_000,
+            script: vec![0x6a, 0x01, 0x07],
+        });
+        let t = template(2, 0x1d00_ffff);
+        let set = build_job_set(&t, &info, None, 5).unwrap();
+        let outs = &set.request.coinbase.outputs;
+        assert_eq!(outs.len(), 3);
+        assert_eq!(outs[0].value, t.coinbase_value - 1_000);
+        assert_eq!(outs[1].value, 1_000);
+        assert!(btc::is_witness_commitment(&outs[2].script));
+        assert_eq!(set.request.min_ntime, 5);
+        assert_eq!(set.request.transactions.len(), 2);
+        assert_eq!(set.request.transactions[1].wtxid, t.wtxids[1]);
+        let mut small = info.clone();
+        small.extranonce_size = 7;
+        assert!(build_job_set(&t, &small, None, 5).is_err());
+        let mut none = t.clone();
+        none.witness_commitment = None;
+        assert!(build_job_set(&none, &info, None, 5).is_err());
+        let mut over = info.clone();
+        over.pool_outputs[1].value = t.coinbase_value + 1;
+        assert!(build_job_set(&t, &over, None, 5).is_err());
+        // A prefix of another length changes N and coinb1.
+        let mut longer = info.clone();
+        longer.extranonce_prefix.push(0xee);
+        let set2 = build_job_set(&t, &longer, None, 5).unwrap();
+        assert_eq!(set2.request.coinbase.full_extranonce_len, 21);
+        assert_eq!(set2.coinb1.len(), set.coinb1.len() + 1);
+    }
+
+    /// TDR 06a §5.4: `min_ntime` is constant per tip, so a refresh does not
+    /// stale the tip's earlier jobs at the pool; a new tip takes the
+    /// template's time, and so does a tip whose `min_ntime` is about to leave
+    /// shares outside the pool's two-hour window.
+    #[test]
+    fn min_ntime_is_kept_per_tip() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(min_ntime(None, &a, 1_000), 1_000);
+        assert_eq!(min_ntime(Some((a, 1_000)), &a, 1_030), 1_000);
+        assert_eq!(min_ntime(Some((a, 1_000)), &a, 1_000 + 6_599), 1_000);
+        assert_eq!(min_ntime(Some((a, 1_000)), &a, 1_000 + 6_600), 7_600);
+        assert_eq!(min_ntime(Some((a, 1_000)), &b, 1_030), 1_030);
+        // A clock that steps back keeps the tip's.
+        assert_eq!(min_ntime(Some((a, 1_000)), &a, 990), 1_000);
+    }
+
+    #[test]
+    fn failures() {
+        use OnFailure::*;
+        for code in [
+            "extranonce-prefix-changed",
+            "stale-extranonce-size",
+            "pool-outputs-mismatch",
+        ] {
+            assert_eq!(on_failure(code, false, 9), Redeclare, "{code}");
+        }
+        assert_eq!(on_failure("stale-chain-tip", true, 0), RetryNewTip);
+        assert_eq!(on_failure("stale-chain-tip", true, 1), RetryNewTip);
+        assert_eq!(
+            on_failure("stale-chain-tip", true, STALE_TIP_RETRIES),
+            Outage,
+            "repeats count as failures"
+        );
+        assert_eq!(
+            on_failure("stale-chain-tip", false, 0),
+            Outage,
+            "the hub's node has no newer tip"
+        );
+        for code in [
+            "invalid-job",
+            "missing-txs",
+            "invalid-mining-job-token",
+            "timeout",
+            "disconnected",
+            "duplicate-token",
+            "invalid-coinbase-tx-outputs",
+        ] {
+            assert_eq!(on_failure(code, true, 0), Outage, "{code}");
+        }
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(day_label(0), "1970-01-01");
+        assert_eq!(day_label(11_016), "2000-02-29");
+        assert_eq!(day_label(20_392), "2025-10-31");
+        assert_eq!(day_label(20_757), "2026-10-31");
+        assert_eq!(civil_date(20_454), (2026, 1, 1));
+    }
+
+    #[test]
+    fn targets_round_trip_as_le_bytes() {
+        let t = hubledger::target::target_from_difficulty(1.0 / 8192.0);
+        assert_eq!(U256::from_little_endian(&target_le(t)), t);
+        assert_eq!(target_le(U256::MAX), [0xff; 32]);
+    }
+
+    /// Shares mined above the pool's difficulty (sessions held at their
+    /// port's floor) make the hub ask for a re-target: once a vardiff
+    /// window's worth have come in, at most once a minute, at the larger of
+    /// the nominal hashrate and the window's work; the job set after the
+    /// pool's new target is declared at once.
+    #[test]
+    fn shares_above_the_pools_difficulty_ask_for_a_re_target() {
+        let clock = hubledger::util::Clock::starting_at(1_793_491_200_000);
+        let mut e = crate::engine::split_auto::test_engine(clock.clone(), Default::default());
+        e.cfg.upstream.as_mut().unwrap().nominal_hashrate = 1e12;
+        let info = |d: f64| ChannelInfo {
+            channel_id: 1,
+            extranonce_prefix: vec![1, 0, 0, 0],
+            extranonce_size: 16,
+            target: target_le(hubledger::target::target_from_difficulty(d)),
+            group_channel_id: 0,
+            pool_outputs: vec![],
+            pool_flags: 0,
+            jds_flags: 0,
+        };
+        e.sv2.session = 1;
+        e.sv2.channel = Some(info(1.0 / 65536.0));
+        let now = clock.now_ms();
+        let cap = |e: &mut Engine, n: usize, d: f64| {
+            e.sv2.capped.extend(std::iter::repeat_n((now, d), n));
+        };
+        assert_eq!(e.upstream_retarget_due(), None, "no shares above it");
+        cap(&mut e, RETARGET_MIN_SHARES - 1, 16.0);
+        assert_eq!(
+            e.upstream_retarget_due(),
+            None,
+            "fewer than a window's worth"
+        );
+        cap(&mut e, 1, 16.0);
+        let (hashrate, max_target) = e.upstream_retarget_due().expect("a re-target");
+        assert_eq!(
+            hashrate, 1e12,
+            "the nominal hashrate, above the window's work"
+        );
+        assert_eq!(max_target, e.upstream_max_target());
+        assert_eq!(e.metrics.upstream_retargets, 1);
+        assert_eq!(e.upstream_retarget_due(), None, "once a minute");
+        // A minute on, the old shares have left the window; a lot of new
+        // work asks for more than the nominal hashrate.
+        clock.advance_ms(RETARGET_WINDOW_MS as i64 + 1);
+        assert_eq!(e.upstream_retarget_due(), None);
+        let now = clock.now_ms();
+        e.sv2
+            .capped
+            .extend(std::iter::repeat_n((now, 1_000_000.0), RETARGET_MIN_SHARES));
+        let (hashrate, _) = e.upstream_retarget_due().expect("a second re-target");
+        let work = 1_000_000.0 * RETARGET_MIN_SHARES as f64 * 4_294_967_296.0 / 60.0;
+        assert!((hashrate as f64 / work - 1.0).abs() < 1e-6, "{hashrate}");
+        // The pool's answer: the next job set is declared at once.
+        e.sv2.redeclare = false;
+        let ev = Event::TargetChanged {
+            target: info(4096.0).target,
+        };
+        assert!(e.upstream_event(1, ev, info(4096.0)).is_none());
+        assert!(e.sv2.redeclare && !e.sv2.retarget_pending);
+        // A target the pool's own vardiff sets does not.
+        e.sv2.redeclare = false;
+        let ev = Event::TargetChanged {
+            target: info(8192.0).target,
+        };
+        e.upstream_event(1, ev, info(8192.0));
+        assert!(!e.sv2.redeclare);
+    }
+}

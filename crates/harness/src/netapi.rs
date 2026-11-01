@@ -1,5 +1,6 @@
 //! The devnet's public read API: the sharechain (what a sidecar would serve),
-//! the chain (what Esplora would serve), and a toy relay for evidence events.
+//! the chain (what Esplora and a node's `getblockstats` would serve), and a
+//! toy relay for evidence events.
 
 use crate::chain::SimChain;
 use axum::extract::{Path, Query, State};
@@ -57,6 +58,34 @@ async fn payments(State(s): State<NetState>, Path(script): Path<String>) -> Json
     Json(serde_json::to_value(s.chain.payments_to(&script)).unwrap())
 }
 
+/// The block at a height as Esplora and `getblockstats` would give it: header
+/// time, median time past, bits, subsidy and fees (TDR 06 §5.7).
+async fn chain_header(
+    State(s): State<NetState>,
+    Path(height): Path<u32>,
+) -> Result<Json<Value>, axum::http::StatusCode> {
+    use hub_api::chain::ChainBackend;
+    let h = s
+        .chain
+        .header_at(height)
+        .ok()
+        .flatten()
+        .ok_or(axum::http::StatusCode::NOT_FOUND)?;
+    let (subsidy, totalfee) = s
+        .chain
+        .reward_at(height)
+        .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "height": h.facts.height,
+        "hash": hex::encode(h.hash),
+        "time": h.facts.time,
+        "mediantime": h.facts.mediantime,
+        "bits": h.facts.bits,
+        "subsidy": subsidy,
+        "totalfee": totalfee,
+    })))
+}
+
 async fn chain_blocks(State(s): State<NetState>) -> Json<Value> {
     let b: Vec<_> = s
         .chain
@@ -92,6 +121,7 @@ pub fn router(state: NetState) -> Router {
         .route("/fed/blocks", get(blocks))
         .route("/chain/tip", get(tip))
         .route("/chain/blocks", get(chain_blocks))
+        .route("/chain/header/:height", get(chain_header))
         .route("/chain/payments/:script", get(payments))
         .route("/relay/events", get(get_events).post(post_event))
         .with_state(state)

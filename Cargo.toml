@@ -7,6 +7,7 @@ members = [
     "crates/auditor",
     "crates/hb-miner",
     "crates/harness",
+    "crates/sv2-link",
 ]
 
 [workspace.package]
@@ -22,6 +23,7 @@ fed-sidecar = { path = "crates/fed-sidecar" }
 hub-api = { path = "crates/hub-api" }
 auditor = { path = "crates/auditor" }
 hb-miner = { path = "crates/hb-miner" }
+sv2-link = { path = "crates/sv2-link" }
 
 anyhow = "1"
 thiserror = "1"

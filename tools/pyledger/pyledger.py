@@ -2,8 +2,10 @@
 """Second, independent implementation of the hubledger formats (Phase plan 1.1, 1.2, 2.2).
 
 Standard library only. Reproduces every hash, signature, Merkle proof, score,
-payout split and coinbase payout (ADR-004) in fixtures/v1 bit-for-bit, or exits
-non-zero.
+payout split and coinbase payout (ADR-004) in fixtures/v1 bit-for-bit, the
+upstream path's terms chain, daily FPPS rates and obligations (TDR 06 step 5,
+method hb-fpps-1), and split=auto's daily federation fraction from the share
+chain (TDR 06 step 6, method hb-auto-1), or exits non-zero.
 
     python3 tools/pyledger/pyledger.py fixtures/v1
 """
@@ -191,15 +193,41 @@ def receipt_body(f) -> bytes:
             + le(int(f["total_stored_after"]), 16) + le(f["unix_ms"], 8))
 
 
+# Snapshot format versions (amendment 15). Version 1's bytes never change, so
+# roots committed before version 2 keep verifying. Version 2 appends each
+# leaf's donation rate (u16) and a version byte to the header; a version-1
+# header has no such byte, so the two are told apart by length.
+SNAPSHOT_V1, SNAPSHOT_V2 = 1, 2
+HEADER_V1_LEN = 32 + 1 + 4 + 2 + 16 + 16 + 4 + 32 + 2 + 8
+
+
 def leaf_bytes(f) -> bytes:
+    """(npub, script, score), then the donation rate when the leaf commits one (version 2)."""
     s = H(f["payout_script"])
-    return H(f["miner_npub"]) + compact_size(len(s)) + s + le(int(f["stored_score"]), 16)
+    b = H(f["miner_npub"]) + compact_size(len(s)) + s + le(int(f["stored_score"]), 16)
+    if "donation_bps" in f:
+        b += le(f["donation_bps"], 2)
+    return b
 
 
 def header_bytes(f) -> bytes:
-    return (H(f["hub_npub"]) + bytes([PATH[f["path"]]]) + le(f["snapshot_seq"], 4) + le(f["scale_gen"], 2)
-            + le(int(f["d_at_snapshot"]), 16) + le(int(f["total_stored"]), 16) + le(f["leaf_count"], 4)
-            + H(f["tree_root"]) + le(f["donation_bps_committed"], 2) + le(f["taken_at_ms"], 8))
+    """Version 1's 117 bytes, then the version byte for any other version."""
+    b = (H(f["hub_npub"]) + bytes([PATH[f["path"]]]) + le(f["snapshot_seq"], 4) + le(f["scale_gen"], 2)
+         + le(int(f["d_at_snapshot"]), 16) + le(int(f["total_stored"]), 16) + le(f["leaf_count"], 4)
+         + H(f["tree_root"]) + le(f["donation_bps_committed"], 2) + le(f["taken_at_ms"], 8))
+    version = f.get("version", SNAPSHOT_V1)
+    if version != SNAPSHOT_V1:
+        b += bytes([version])
+    return b
+
+
+def header_version(b: bytes):
+    """SnapshotHeader::from_bytes's version rule; None for bytes it refuses."""
+    if len(b) == HEADER_V1_LEN:
+        return SNAPSHOT_V1
+    if len(b) == HEADER_V1_LEN + 1 and b[-1] == SNAPSHOT_V2:
+        return SNAPSHOT_V2
+    return None
 
 
 def rescale_body(f) -> bytes:
@@ -414,6 +442,349 @@ def pay(weights, total, donation, fee, chain):
         outs.append((v, script))
     return outs, taken[0], taken[1], cuts
 
+# ---------------------------------------------------------------- upstream FPPS (TDR 06 sections 5.6, 5.7)
+
+DAY_S = 86_400
+TERMS_DELAY_S = 86_400
+PAST_SLACK_S = 7_200
+UPSTREAM_TERMS = 1383
+
+
+def nostr_id(ev) -> bytes:
+    ser = json.dumps([0, ev["pubkey"], ev["created_at"], ev["kind"], ev["tags"], ev["content"]],
+                     separators=(",", ":"), ensure_ascii=False)
+    return sha256(ser.encode())
+
+
+def tag_of(ev, name):
+    for t in ev["tags"]:
+        if t and t[0] == name and len(t) > 1:
+            return t[1]
+    return None
+
+
+def check_terms_chain(hub_hex, events):
+    """hubledger::fpps::check_terms_chain: (versions, [(seq, why)])."""
+    versions, problems = [], []
+    for i, ev in enumerate(events):
+        want = i + 1
+        ok = (nostr_id(ev).hex() == ev["id"]
+              and schnorr_verify(H(ev["id"]), H(ev["pubkey"]), H(ev["sig"])))
+        if not ok:
+            problems.append((want, "the event does not verify"))
+            continue
+        if ev["pubkey"] != hub_hex or ev["kind"] != UPSTREAM_TERMS:
+            problems.append((want, "the event is not the hub's terms"))
+            continue
+        t = json.loads(ev["content"])
+        if (tag_of(ev, "seq") != str(t["seq"]) or tag_of(ev, "effective_from") != str(t["effective_from"])
+                or tag_of(ev, "prev") != t["prev"]):
+            problems.append((want, "the event has tags its content disagrees with"))
+            continue
+        if t["seq"] != want:
+            problems.append((t["seq"], "is version %d of the chain, numbered %d" % (want, t["seq"])))
+        prev = versions[-1] if versions else None
+        if t["prev"] != (prev[0]["id"] if prev else None):
+            problems.append((t["seq"], "does not name the version before it (a rewritten history)"))
+        if prev is not None:
+            if t["effective_from"] <= prev[1]["effective_from"]:
+                problems.append((t["seq"], "takes effect no later than the version before it"))
+            if ev["created_at"] < prev[0]["created_at"]:
+                problems.append((t["seq"], "was published before the version before it"))
+        delay = 0 if t["seq"] == 1 else TERMS_DELAY_S
+        if t["effective_from"] < ev["created_at"] + delay:
+            problems.append((t["seq"], "took effect %d s after it was published; a %s needs %d s" % (
+                t["effective_from"] - ev["created_at"], "first version" if t["seq"] == 1 else "change", delay)))
+        if t["fpps_method"] != "hb-fpps-1":
+            problems.append((t["seq"], "names method %r" % t["fpps_method"]))
+        if not t["pools"] or t["pools"][0]["scheme"] != "fpps":
+            problems.append((t["seq"], "names no FPPS pool"))
+        why = split_problem(t["split"]) if t.get("split") is not None else None
+        if why:
+            problems.append((t["seq"], "has split terms that cannot be used: " + why))
+        versions.append((ev, t))
+    return versions, problems
+
+
+def split_problem(sp):
+    """hubledger::split_auto::SplitTerms::problem."""
+    d = sp["default"]
+    if not (d == "auto" or (d.isascii() and d.isdigit() and str(int(d)) == d and int(d) <= 100)):
+        return "default is neither auto nor a percent"
+    if sp["share_interval_s"] == 0:
+        return "share_interval_s is 0"
+    if sp["target_blocks_per_month"] == 0:
+        return "target_blocks_per_month is 0"
+    if sp["floor_bps"] > BPS:
+        return "floor_bps is above 10000"
+    return None
+
+
+def in_force(versions, unix_ms):
+    for ev, t in reversed(versions):
+        if t["effective_from"] * 1000 <= unix_ms:
+            return t
+    return None
+
+
+def mtp(times, h):
+    w = sorted(times[max(0, h - 10):h + 1])
+    return w[len(w) // 2]
+
+
+def first_mtp_at_least(chain, t):
+    for b in chain:
+        if b["mediantime"] >= t:
+            return b["height"]
+    return None
+
+
+def day_blocks(chain, day):
+    """The day's blocks by the range rule, and the top of the range; None if not final."""
+    start, end = day * DAY_S, (day + 1) * DAY_S
+    hi = first_mtp_at_least(chain, end)
+    if hi is None:
+        return None
+    lo = min(first_mtp_at_least(chain, start - PAST_SLACK_S), hi)
+    return hi, [chain[h] for h in range(lo, hi + 1) if start <= chain[h]["time"] < end]
+
+
+def rate_of(day, source, from_day, blocks):
+    subsidy = sum(b["subsidy"] for b in blocks)
+    fees = sum(b["totalfee"] for b in blocks)
+    hardest = min(blocks, key=lambda b: from_compact(b["bits"]))
+    return {"day": day, "source": source, "from_day": from_day, "blocks": len(blocks),
+            "first_height": min(b["height"] for b in blocks), "last_height": max(b["height"] for b in blocks),
+            "subsidy_sats": subsidy, "fees_sats": fees, "reward_sats": min((subsidy + fees) // len(blocks), U64),
+            "bits": hardest["bits"]}
+
+
+def rate_for(chain, day, first_day, memo):
+    if day in memo:
+        return memo[day]
+    found = day_blocks(chain, day)
+    if found is None:
+        return None
+    hi, blocks = found
+    if blocks:
+        r = rate_of(day, "day", day, blocks)
+    elif day <= first_day:
+        h = hi
+        while chain[h]["time"] >= (day + 1) * DAY_S:
+            h -= 1
+        r = rate_of(day, "tip", day, [chain[h]])
+    else:
+        p = rate_for(chain, day - 1, first_day, memo)
+        if p is None:
+            return None
+        r = dict(p, day=day, source="previous", blocks=0, first_height=None, last_height=None,
+                 subsidy_sats=0, fees_sats=0)
+    memo[day] = r
+    return r
+
+
+def fpps_value(work, bits, reward, pool_fee):
+    keep = BPS - min(pool_fee, BPS)
+    return min(work * from_compact(bits) * reward * keep // ((DIFF1 << 16) * BPS), U64)
+
+
+def check_upstream(f, hub_sk):
+    """fixtures/v1/upstream-fpps.json."""
+    chain = f["chain"]
+    times = [b["time"] for b in chain]
+    for b in chain:
+        check(b["mediantime"] == mtp(times, b["height"]), f"fpps block {b['height']} median time past")
+    memo = {}
+    for r in f["rates"]:
+        got = rate_for(chain, r["day"], f["first_day"], memo)
+        check(got == r["rate"], f"fpps rate of day {r['day']}")
+    sources = {r["rate"]["source"] for r in f["rates"] if r["rate"]}
+    check(sources == {"tip", "day", "previous"} and f["rates"][-1]["rate"] is None,
+          "fpps rates cover the tip rule, a day, a previous day and a day not final")
+    check(any(len({b["bits"] for b in day_blocks(chain, r["day"])[1]}) > 1
+              for r in f["rates"] if r["rate"] and r["rate"]["source"] == "day"), "fpps a retarget day")
+    hub_hex = f["terms"]["hub"]
+    check(pubkey(hub_sk).hex() == hub_hex, "fpps terms hub key")
+    events = f["terms"]["events"]
+    for ev in events:
+        content = json.loads(ev["content"])
+        check(json.dumps(content, separators=(",", ":"), ensure_ascii=False) == ev["content"],
+              f"terms {ev['id'][:8]} canonical content")
+        check(schnorr_sign(H(ev["id"]), hub_sk).hex() == ev["sig"], f"terms {ev['id'][:8]} signature")
+    versions, problems = check_terms_chain(hub_hex, events)
+    check(problems == [] and len(versions) == 3, "fpps terms chain")
+    _, late = check_terms_chain(hub_hex, f["terms"]["late"]["events"])
+    check(late == [(p["seq"], p["why"]) for p in f["terms"]["late"]["problems"]] and late,
+          "fpps late terms refused")
+    work, early = {}, 0
+    for r in f["receipts"]:
+        t = in_force(versions, r["unix_ms"])
+        if t is None:
+            early += 1
+            continue
+        k = (r["unix_ms"] // 86_400_000, r["miner"], t["seq"])
+        w, n = work.get(k, (0, 0))
+        work[k] = (min(w + share_weight(r["local_target"]), U128), n + 1)
+    check(early == f["early_receipts"], "fpps receipts before the first terms")
+    want = {}
+    for (day, miner, seq), (w, n) in work.items():
+        if memo.get(day) is not None:
+            want[(day, miner, seq)] = (w, n)
+    got = {(o["day"], o["miner"], o["terms_seq"]): o for o in f["obligations"]}
+    check(set(got) == set(want), "fpps obligation rows")
+    for k, o in got.items():
+        w, n = want.get(k, (None, None))
+        t = versions[k[2] - 1][1]
+        rate = memo[k[0]]
+        v = fpps_value(int(o["work"]), rate["bits"], rate["reward_sats"], t["pools"][0]["pool_fee_bps"])
+        gross, fee, net = miner_due(v, 1, 1, o["donation_bps"], 0, t["hub_fee_bps"])
+        ob = {"value": v, "gross": gross, "donation": v - gross, "fee": fee, "net": net}
+        check(str(w) == o["work"] and n == o["receipts"] and ob == o["obligation"], f"fpps obligation {k}")
+    for i, c in enumerate(f["values"]):
+        check(fpps_value(int(c["work"]), c["bits"], c["reward_sats"], c["pool_fee_bps"]) == c["value"],
+              f"fpps value {i}")
+    return len(f["rates"]), len(f["obligations"])
+
+# ---------------------------------------------------------------- split=auto (TDR 06 section 5.4)
+
+PERIOD_S = 2_592_000
+AUTO_PAST_SLACK_S = 7_200
+FINAL_DEPTH = 10
+
+
+def median(times):
+    w = sorted(times)
+    return w[len(w) // 2]
+
+
+def share_mtps(chain):
+    """The share chain's median time past at each height (share times)."""
+    times = [x["time"] for x in chain]
+    return [median(times[max(0, h - 10):h + 1]) for h in range(len(times))]
+
+
+def auto_day_shares(chain, mtps, day):
+    """A day's shares by the range rule, linearly: (lo, hi, shares), None if not final."""
+    start, end = day * DAY_S, (day + 1) * DAY_S
+    hi = next((h for h, m in enumerate(mtps) if m >= end), None)
+    if hi is None or len(chain) - 1 < hi + FINAL_DEPTH:
+        return None
+    lo = min(next((h for h, m in enumerate(mtps) if m >= max(start - AUTO_PAST_SLACK_S, 0)), hi), hi)
+    return lo, hi, [chain[h] for h in range(lo, hi + 1) if start <= chain[h]["time"] < end]
+
+
+def auto_kept(shares):
+    """The shares whose Bitcoin target is within 4x of the day's median (upper middle); and how many left out."""
+    if not shares:
+        return [], 0
+    m = sorted(from_compact(x["btc_bits"]) for x in shares)[len(shares) // 2]
+    kept = [x for x in shares if from_compact(x["btc_bits"]) <= 4 * m and 4 * from_compact(x["btc_bits"]) >= m]
+    return kept, len(shares) - len(kept)
+
+
+def ratio_q64(btc_bits, bits):
+    return (from_compact(btc_bits) << 64) // max(from_compact(bits), 1)
+
+
+def raw_bps(p, m):
+    return min(PERIOD_S * m * BPS // ((p["share_interval_s"] * p["target_blocks_per_month"]) << 64), U64)
+
+
+def expected_milli(p, m):
+    return min(PERIOD_S * m * 1000 // (p["share_interval_s"] << 64), U64)
+
+
+def f_bps(p, m):
+    floor = min(p["floor_bps"], BPS)
+    return floor if m is None else min(max(raw_bps(p, m), floor), BPS)
+
+
+def auto_value(chain, mtps, day, p):
+    """Day `day`'s value from day - 1's shares; None while that day is not final."""
+    found = auto_day_shares(chain, mtps, day - 1)
+    if found is None:
+        return None
+    lo, hi, shares = found
+    kept, left_out = auto_kept(shares)
+    m = sum(ratio_q64(x["btc_bits"], x["bits"]) for x in kept) // len(kept) if kept else None
+    f = f_bps(p, m)
+    ref = lambda x: {"height": x["height"], "time": x["time"]}
+    return {"day": day, "from_day": day - 1, "params": p, "lo": lo, "hi": hi, "shares": len(kept),
+            "left_out": left_out,
+            "first": ref(shares[0]) if shares else None, "last": ref(shares[-1]) if shares else None,
+            "mean_q64": None if m is None else str(m),
+            "expected_milli": None if m is None else expected_milli(p, m),
+            "f_bps": f, "upstream_bps": BPS - f}
+
+
+def auto_params_for_day(versions, day):
+    """The split terms in force at the day's start, or version 1's on its first day."""
+    t = in_force(versions, day * 86_400_000)
+    if t is None and versions and versions[0][1]["effective_from"] // DAY_S == day:
+        t = versions[0][1]
+    sp = t.get("split") if t is not None else None
+    if sp is None or split_problem(sp):
+        return None
+    return t["seq"], {k: sp[k] for k in ("share_interval_s", "target_blocks_per_month", "floor_bps")}
+
+
+def check_split_auto(f, hub_sk):
+    """fixtures/v1/split-auto.json."""
+    chain = f["chain"]
+    check([x["height"] for x in chain] == list(range(len(chain))), "auto chain heights")
+    mtps = share_mtps(chain)
+    check(all(a <= b for a, b in zip(mtps, mtps[1:])), "auto chain median time past never falls")
+    kinds = set()
+    for d in f["days"]:
+        got = auto_value(chain, mtps, d["day"], d["params"])
+        check(got == d["value"], f"auto value of day {d['day']} at {d['params']}")
+        if got is not None:
+            kinds.add("no shares" if got["mean_q64"] is None else
+                      "floor" if got["f_bps"] == d["params"]["floor_bps"] else
+                      "clamp" if got["f_bps"] == BPS else "mid")
+        else:
+            kinds.add("not final")
+    check(kinds == {"no shares", "floor", "clamp", "mid", "not final"}, f"auto days cover every case: {kinds}")
+    check(any(d["value"] and d["value"]["left_out"] for d in f["days"]), "auto a day leaves a share out")
+    for i, r in enumerate(f["ratios"]):
+        check(str(ratio_q64(r["btc_bits"], r["bits"])) == r["ratio_q64"], f"auto ratio {i}")
+    p = f["filters"]["params"]
+    outs = []
+    for i, c in enumerate(f["filters"]["cases"]):
+        kept, left_out = auto_kept(c["shares"])
+        m = sum(ratio_q64(x["btc_bits"], x["bits"]) for x in kept) // len(kept) if kept else None
+        check(left_out == c["left_out"] and (None if m is None else str(m)) == c["mean_q64"]
+              and f_bps(p, m) == c["f_bps"], f"auto filter {i}")
+        outs.append(left_out)
+    check(0 in outs and 1 in outs and 2 in outs, "auto filters keep, leave one out, leave two out")
+    for i, c in enumerate(f["fractions"]):
+        p = c["params"]
+        m = None if c["mean_q64"] is None else int(c["mean_q64"])
+        check(f_bps(p, m) == c["f_bps"], f"auto fraction {i}")
+        if m is not None:
+            check(raw_bps(p, m) == c["raw_bps"] and expected_milli(p, m) == c["expected_milli"],
+                  f"auto fraction {i} raw and expected")
+    hub_hex = f["terms"]["hub"]
+    check(pubkey(hub_sk).hex() == hub_hex, "auto terms hub key")
+    events = f["terms"]["events"]
+    for ev in events + [f["terms"]["bad"]["event"], f["terms"]["legacy"]]:
+        content = json.loads(ev["content"])
+        check(json.dumps(content, separators=(",", ":"), ensure_ascii=False) == ev["content"],
+              f"auto terms {ev['id'][:8]} canonical content")
+        check(nostr_id(ev).hex() == ev["id"], f"auto terms {ev['id'][:8]} id")
+        check(schnorr_sign(H(ev["id"]), hub_sk).hex() == ev["sig"], f"auto terms {ev['id'][:8]} signature")
+    versions, problems = check_terms_chain(hub_hex, events)
+    check(problems == [] and len(versions) == 2, "auto terms chain")
+    _, bad = check_terms_chain(hub_hex, [f["terms"]["bad"]["event"]])
+    check(bad == [(p["seq"], p["why"]) for p in f["terms"]["bad"]["problems"]] and bad, "auto bad split terms refused")
+    for c in f["terms"]["params_for_day"]:
+        got = auto_params_for_day(versions, c["day"])
+        want = None if c["terms_seq"] is None else (c["terms_seq"], c["params"])
+        check(got == want, f"auto params of day {c['day']}")
+    legacy, _ = check_terms_chain(hub_hex, [f["terms"]["legacy"]])
+    check(auto_params_for_day(legacy, f["terms"]["params_for_day"][2]["day"]) is None, "auto legacy terms give none")
+    return len(f["days"]), len(f["fractions"]), len(f["filters"]["cases"])
+
 # ---------------------------------------------------------------- checks
 
 FAILS = []
@@ -448,9 +819,16 @@ def main(d):
         check(sig.hex() == r["sig"], f"receipt {i} signature")
         check(schnorr_verify(dg, pubkey(hub_sk), sig), f"receipt {i} verify")
 
+    versions = set()
     for i, s in enumerate(load("snapshots.json")["snapshots"]):
+        version = s["header"].get("version", SNAPSHOT_V1)
+        versions.add(version)
+        check(header_version(H(s["header_hex"])) == version, f"snapshot {i} version from its length")
         hashes = []
         for j, l in enumerate(s["leaves"]):
+            # The header's version fixes the leaves' layout: a rate in each
+            # version-2 leaf, none in a version-1 leaf.
+            check(("donation_bps" in l["fields"]) == (version == SNAPSHOT_V2), f"snapshot {i} leaf {j} layout")
             b = leaf_bytes(l["fields"])
             check(b.hex() == l["hex"], f"snapshot {i} leaf {j} bytes")
             h = tagged_hash("hubledger/leaf", b)
@@ -465,6 +843,8 @@ def main(d):
         hb = header_bytes(s["header"])
         check(hb.hex() == s["header_hex"], f"snapshot {i} header bytes")
         check(tagged_hash("hubledger/root", hb).hex() == s["hub_ledger_root"], f"snapshot {i} hub_ledger_root")
+        if version == SNAPSHOT_V2:
+            check([l["fields"]["donation_bps"] for l in s["leaves"]] == s["miner_bps"], f"snapshot {i} committed rates")
         pairs = [(int(l["fields"]["stored_score"]), b) for l, b in zip(s["leaves"], s["miner_bps"])]
         cbps = weighted_bps(pairs)
         check(cbps == s["header"]["donation_bps_committed"], f"snapshot {i} committed donation")
@@ -472,6 +852,7 @@ def main(d):
         for j, (l, due) in enumerate(zip(s["leaves"], s["dues"])):
             g, f, n = miner_due(due["v_s"], int(l["fields"]["stored_score"]), total, due["miner_bps"], cbps, due["fee_bps"])
             check((g, f, n) == (due["gross"], due["fee"], due["net"]), f"snapshot {i} due {j}")
+    check(versions == {SNAPSHOT_V1, SNAPSHOT_V2}, "snapshots of both versions")
 
     rs = load("rescale.json")
     body = rescale_body(rs["fields"])
@@ -552,15 +933,20 @@ def main(d):
         check([{"script": sc.hex(), "part": pt} for sc, pt in r] == out.get("list"), f"derive case {i} list")
         check(payee_root(r).hex() == out.get("payee_root"), f"derive case {i} payee_root")
 
+    n_rates, n_obligations = check_upstream(load("upstream-fpps.json"), hub_sk)
+    n_auto_days, n_auto_fractions, n_auto_filters = check_split_auto(load("split-auto.json"), hub_sk)
+
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")
         for f in FAILS[:30]:
             print("  " + f)
         return 1
     n_receipts = len(load("receipts.json")["receipts"])
-    print(f"OK: keys, {len(keys['address_miners'])} address miner ids, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots, "
+    print(f"OK: keys, {len(keys['address_miners'])} address miner ids, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots (versions 1 and 2), "
           f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows, {len(pl['windows'])} payee-list windows, "
-          f"{len(pl['derive'])} hub lists and {len(lab['cases'])} P2Poolv2 lab coinbases reproduced bit-for-bit")
+          f"{len(pl['derive'])} hub lists, {len(lab['cases'])} P2Poolv2 lab coinbases, an upstream terms chain, "
+          f"{n_rates} daily FPPS rates, {n_obligations} upstream obligations, {n_auto_days} split=auto days"
+          f", {n_auto_fractions} auto fractions and {n_auto_filters} Bitcoin-target filters reproduced bit-for-bit")
     return 0
 
 

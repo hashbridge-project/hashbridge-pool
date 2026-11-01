@@ -58,7 +58,11 @@ async fn run(cfg: HubConfig) -> Result<()> {
         None,
     )?));
 
+    // One job feed per path (TDR 06 §5.1): the federation's, from the node or
+    // the hub's own template, and the upstream path's, from the hub's template.
+    // A listener follows its path's feed, or both on a split port (§5.3).
     let (tx, rx) = tokio::sync::watch::channel(None);
+    let (up_tx, up_rx) = tokio::sync::watch::channel(None);
     if let Some(url) = &cfg.sidecar.node_url {
         let payout_address =
             hub_api::bitcoind::script_to_address(&cfg.payout_script()?, &cfg.network.chain)?;
@@ -98,10 +102,45 @@ async fn run(cfg: HubConfig) -> Result<()> {
         tx,
         cfg.bitcoind.tip_poll_ms,
     ));
+    if engine.lock().unwrap().upstream_enabled() {
+        match &cfg.upstream {
+            // The pool's custom jobs, with solo jobs in its outages (TDR 06 §5.2).
+            Some(u) => {
+                tracing::info!(pool = %u.pool, jds = %u.jds, "serving the upstream path: custom jobs for the SV2 pool");
+                tokio::spawn(hub_api::sv2_upstream::run(engine.clone(), up_tx.clone()));
+            }
+            None => tracing::info!(
+                "serving the upstream path: solo jobs on the hub's template (no [upstream] pool)"
+            ),
+        }
+        tokio::spawn(stratum::run_upstream_driver(
+            engine.clone(),
+            up_tx,
+            cfg.bitcoind.tip_poll_ms,
+        ));
+    }
+    // The upstream FPPS accounting (TDR 06 step 5): days settled and the
+    // pool's payments read, the chain reads outside the engine lock.
+    if engine.lock().unwrap().upstream_accounting_enabled() {
+        tokio::spawn(hub_api::engine::fpps::run(
+            engine.clone(),
+            cfg.bitcoind.tip_poll_ms,
+        ));
+    }
+    // split=auto's daily federation fraction (TDR 06 step 6): the share
+    // chain read from the node's API, outside the engine lock.
+    if engine.lock().unwrap().auto_available() {
+        tracing::info!("split=auto: the federation fraction follows the share chain");
+        tokio::spawn(hub_api::engine::split_auto::run(
+            engine.clone(),
+            cfg.bitcoind.tip_poll_ms.max(1_000),
+        ));
+    }
     for s in &cfg.stratum {
         let l = tokio::net::TcpListener::bind(&s.listen).await?;
         tracing::info!(listen = %s.listen, path = %s.path, "stratum listening");
-        tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), rx.clone()));
+        let feeds = stratum::Feeds::for_listener(s, &rx, &up_rx);
+        tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), feeds));
     }
     let l = tokio::net::TcpListener::bind(&cfg.api.listen).await?;
     tracing::info!(listen = %cfg.api.listen, "api listening");

@@ -132,10 +132,27 @@
       ['donation default', bps(hub.donation_bps)],
       ['distribution', `${Number(hub.distribution.interval_days) > 0 ? `every ${esc(hub.distribution.interval_days)} d or ` : ''}≥ ${sats(hub.distribution.min_sats)}`],
       ['template', `${esc(hub.template_policy.node)} (${esc(hub.template_source)})`],
+      ...autoToday(hub),
       ['version', esc(hub.software_version)],
     ]
       .map(([k, v]) => `<span>${k} <b>${v}</b></span>`)
       .join('');
+  }
+
+  // split=auto today (TDR 06 §5.4): the federation fraction f the hub computed
+  // from yesterday's share chain, and the upstream share auto workers mine
+  // (1 − f), or the floor while today's value is pending. GET /split/auto
+  // lists each day's value with its inputs.
+  function autoToday(h) {
+    const a = h.split && h.split.auto;
+    if (!a || !a.available || !a.today) return [];
+    const t = a.today;
+    const up = bps(t.upstream_bps);
+    const v =
+      t.status === 'computed'
+        ? `federation ${bps(t.f_bps)}, upstream ${up}`
+        : `upstream ${up} (${t.status === 'pending' ? 'floor, pending' : 'floor, no terms'})`;
+    return [['split=auto today', `<span title="E target ${esc(a.target_blocks_per_month)} blocks / 30 d, floor ${bps(a.floor_bps)}">${v}</span>`]];
   }
 
   // ---- formatting ----
@@ -306,6 +323,24 @@
 
   // ---- pages ----
 
+  // A worker's split (TDR 06 §5.3): what its password asked for, while it is
+  // connected, and the upstream share of the work it did today.
+  function splitCell(w) {
+    if (w.split == null) return '<span class="muted">—</span>';
+    const pct = (Number(w.split_upstream_bps) / 100).toString();
+    return w.split === 'auto' ? `auto (${esc(pct)}% up)` : `${esc(w.split)}% up`;
+  }
+
+  function todayCell(w) {
+    const t = w.work_today || {};
+    const fed = Number(t.federation || 0);
+    const up = Number(t.upstream || 0);
+    if (fed + up === 0) return '<span class="muted">—</span>';
+    // Work units are share difficulty × 65536.
+    const title = `federation ${diff(fed / 65536)}, upstream ${diff(up / 65536)} (difficulty)`;
+    return `<span title="${esc(title)}">${((100 * up) / (fed + up)).toFixed(2)}% up</span>`;
+  }
+
   function pageWorkers(m) {
     const ws = m.workers.slice().sort((a, b) => a.name.localeCompare(b.name));
     const online = ws.filter((w) => w.online).length;
@@ -315,7 +350,9 @@
       (w) => `<tr>
         <td><span class="dot ${w.online ? 'on' : 'off'}"></span><span class="mono">${esc(m.alias || short(m.npub, 10))}.${esc(w.name || '(default)')}</span></td>
         <td>${w.online ? '<span class="ok">online</span>' : '<span class="bad">offline</span>'}</td>
-        <td>${esc(w.path)}</td>
+        <td>${esc(w.path || '')}</td>
+        <td>${splitCell(w)}</td>
+        <td class="num">${todayCell(w)}</td>
         <td title="${esc(time(w.last_share_ms))}">${esc(ago(w.last_share_ms))}</td>
         <td class="num">${hashrate(w.hashrate_5m)}</td>
         <td class="num">${hashrate(w.hashrate_1h)}</td>
@@ -337,8 +374,8 @@
       </div>
       <div class="card">
         <h2>Workers</h2>
-        ${table(['Worker', 'Status', 'Path', 'Last share', '#5 m', '#1 h', '#24 h', '#Accepted', '#Stale', '#Rejected', '#Best share'], rows, 'No workers have submitted shares yet. Point a miner at the stratum URL as <code>' + esc(m.npub) + '.worker</code>.')}
-        <p class="note">Hashrates are estimates from accepted share difficulty over each window, the standard pool method (spec §8).</p>
+        ${table(['Worker', 'Status', 'Path', 'Split', '#Today', 'Last share', '#5 m', '#1 h', '#24 h', '#Accepted', '#Stale', '#Rejected', '#Best share'], rows, 'No workers have submitted shares yet. Point a miner at the stratum URL as <code>' + esc(m.npub) + '.worker</code>.')}
+        <p class="note">Hashrates are estimates from accepted share difficulty over each window, the standard pool method (spec §8). <b>Path</b> is the path the worker mines now; on a split port it moves between the federation and upstream paths so that its accepted work since 00:00 UTC (<b>Today</b>) follows its <b>Split</b>, the upstream share its password asked for (<code>split=</code>, <code>path=</code>, or the hub's default for <code>x</code>).</p>
       </div>`;
   }
 
@@ -466,7 +503,8 @@
     return { total: all.length, good, problems, accepted };
   }
 
-  async function checkSnapshot(seq) {
+  /** Rules 3 and 4 for snapshot `seq`; `rate` is the miner's donation rate. */
+  async function checkSnapshot(seq, rate) {
     const out = { seq, rule3: 'na', rule4: 'na', notes: [] };
     let led;
     try {
@@ -490,7 +528,7 @@
     try {
       const p = (await api(`/proof/${seq}/${session.npub}`)).body;
       const leafBytes = HB.unhex(p.leaf_hex);
-      const leaf = HB.decodeLeaf(leafBytes);
+      const leaf = HB.decodeLeaf(leafBytes, header.version);
       out.leaf = leaf;
       const reaches = HB.merkleVerify(HB.leafHash(leafBytes), p.path, HB.unhex(header.tree_root));
       const sameHeader = p.header_hex === led.header_hex && p.tree_root === header.tree_root;
@@ -499,6 +537,10 @@
       if (!reaches) out.notes.push('Merkle path does not reach header.tree_root');
       if (!sameHeader) out.notes.push('/proof and /ledger serve different headers');
       if (!mine) out.notes.push('leaf belongs to another miner');
+      // Version 2 commits your donation rate in the leaf (amendment 15).
+      if (leaf.donation_bps != null && leaf.donation_bps !== rate) {
+        out.notes.push(`leaf commits a donation rate of ${leaf.donation_bps} bps, yours is ${rate}`);
+      }
     } catch (e) {
       if (e.status === 404) out.notes.push('no leaf for you in this snapshot');
       else {
@@ -509,12 +551,14 @@
     return out;
   }
 
+  const minerRate = (m) => (m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : hub.donation_bps);
+
   async function pageAudit(m) {
     const n = Math.max(1, Math.min(50, Number(store.get('audit.n', '5'))));
     const latest = Number(m.ledgers.federation.snapshot_seq);
     const seqs = [];
     for (let s = latest; s >= 0 && seqs.length < n; s--) seqs.push(s);
-    const [rc, snaps] = await Promise.all([checkReceipts(m), Promise.all(seqs.map(checkSnapshot))]);
+    const [rc, snaps] = await Promise.all([checkReceipts(m), Promise.all(seqs.map((s) => checkSnapshot(s, minerRate(m))))]);
     const rows = snaps.map(
       (s) => `<tr>
         <td class="num">#${s.seq}</td>

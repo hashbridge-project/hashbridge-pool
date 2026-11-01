@@ -1,0 +1,1189 @@
+//! TDR 06 steps 3 and 4: the upstream path mines custom jobs for an SV2 pool
+//! (`[upstream]`, `hub_api::sv2_upstream`), against the mock pool and JDS of
+//! `harness::sv2_sim` (SRI's own pool-side channel code).
+//!
+//! `the_upstream_path_mines_custom_jobs_for_an_sv2_pool`: a hub with a split
+//! port and an upstream port, its federation path on a HashBridge node (the
+//! pool simulator), CPU miners with `split=50` and `path=upstream` on the
+//! split port and `x` on the upstream port, templates carrying transactions
+//! the JDS does not know, and blocks found by the rest of the network. The
+//! hub declares a job set per tip and refresh, the pool takes them as custom
+//! jobs and they are issued then, with the pool's difficulty as their
+//! ceiling; shares meeting the pool target go to the pool and come back
+//! accepted in batches, each recorded in `pool_shares`; every share is
+//! credited to the upstream ledger; blocks go to the hub's node first, then
+//! to the JDS. Then, on the same hub: shares the pool rejects are recorded
+//! with its code; a new pool target binds only the job sets set after it;
+//! new extranonce prefixes (same length, longer, and one that arrives
+//! between a declaration and its custom job) make the hub declare again.
+//! None of it is an outage. Federation audits (rules 1 to 7) pass for the
+//! split worker, upstream audits (rules 1 to 4) for every upstream worker,
+//! and the split holds. Last, a share on a custom job whose tip the path has
+//! left (the hub declared a job set on a new block) is refused as stale
+//! (Stratum error 21) with no receipt, and one on the new tip's job is not.
+//!
+//! `an_outage_falls_back_to_solo_then_to_the_federation`: refused
+//! declarations open an outage: upstream jobs become solo jobs at once,
+//! after `outage_solo_secs` split sessions (`split=50` and `path=upstream`)
+//! mine the federation only while the upstream port keeps mining solo, and
+//! the first custom job the pool takes again ends it and routes the split
+//! sessions back. A refused custom job, a `stale-chain-tip` that repeats
+//! after its retry on the new tip, and a dropped connection (with the
+//! reconnect) are outages too; each is recorded and served.
+
+use fed_sidecar::federation::ChainView;
+use harness::chain::SimChain;
+use harness::devnet::p2wpkh_for;
+use harness::load::{bits_for, hub_config};
+use harness::pool_sim::{self, PoolStats};
+use harness::sv2_sim::{self, PrefixChange, Refuse, Sim, SimConfig};
+use hub_api::config::{SplitSetting, StratumCfg};
+use hub_api::engine::{Job, SubmitError, SubmitParams};
+use hub_api::state::{PoolShareRow, PoolVerdict};
+use hub_api::{api, fedwatch, node_link, stratum, sv2_upstream, Engine, SharedEngine};
+use hubledger::canon::Envelope;
+use hubledger::keys::address_miner_id;
+use hubledger::target::{from_compact, meets, share_weight, to_compact, U256};
+use hubledger::types::Path;
+use hubledger::util::now_ms;
+use hubledger::Key32;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TOKEN: &str = "test-token";
+/// Session difficulty on both ports.
+const DIFF: f64 = 1.0 / 65536.0;
+/// The pool's channel difficulty: one share in eight goes to the pool.
+const POOL_DIFF: f64 = 1.0 / 8192.0;
+const USER: &str = "hub1";
+
+fn port(listen: String, path: &str) -> StratumCfg {
+    StratumCfg {
+        listen,
+        path: path.into(),
+        start_difficulty: DIFF,
+        min_difficulty: DIFF,
+        max_difficulty: DIFF,
+        ..Default::default()
+    }
+}
+
+struct Hub {
+    engine: SharedEngine,
+    chain: Arc<SimChain>,
+    sim: Arc<Sim>,
+    api_url: String,
+    split_port: String,
+    up_port: String,
+    hub_npub: Key32,
+    /// With a node: its API, and what it saw.
+    node: Option<(String, Arc<Mutex<PoolStats>>)>,
+    stop: Arc<AtomicBool>,
+}
+
+/// A hub mining its upstream path for the mock pool, its federation path on
+/// the pool simulator (`node`) or standalone.
+async fn start(scfg: SimConfig, bits: u32, node: bool) -> Hub {
+    let chain = Arc::new(SimChain::new(bits, 2));
+    let sim = sv2_sim::start(&chain, scfg).await.unwrap();
+    let mut cfg = hub_config(None, "normal", 1);
+    let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let split_port = sl.local_addr().unwrap().to_string();
+    let up_port = ul.local_addr().unwrap().to_string();
+    cfg.stratum = vec![
+        port(split_port.clone(), "split"),
+        port(up_port.clone(), "upstream"),
+    ];
+    // Without the node's read API a split port's default cannot be auto
+    // (TDR 06 §5.4); these workers name their split.
+    cfg.split.default = SplitSetting::Percent(0);
+    cfg.wallet.coinbase_maturity = 2;
+    cfg.upstream = Some(sv2_sim::upstream_cfg(&sim, USER));
+    let mut node_info = None;
+    if node {
+        let stats = Arc::new(Mutex::new(PoolStats::default()));
+        let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"sv2 test node"), 3);
+        let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool_addr = pl.local_addr().unwrap().to_string();
+        tokio::spawn(pool_sim::serve_ipc(
+            pl,
+            chain.clone(),
+            sharechain.clone(),
+            1.0 / 2048.0,
+            stats.clone(),
+            TOKEN.into(),
+        ));
+        let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_api = nl.local_addr().unwrap().to_string();
+        tokio::spawn(pool_sim::serve_api(nl, sharechain));
+        cfg.sidecar.node_url = Some(pool_addr);
+        cfg.sidecar.node_token = Some(TOKEN.into());
+        node_info = Some((node_api, stats));
+    }
+    cfg.validate().unwrap();
+    let key = cfg.hub_key().unwrap();
+    let hub_npub = key.pubkey();
+    let hub_script = cfg.payout_script().unwrap();
+    let engine = Arc::new(Mutex::new(
+        Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap(),
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (up_tx, up_rx) = tokio::sync::watch::channel(None);
+    if let Some((node_api, _)) = &node_info {
+        tokio::spawn(node_link::run(
+            engine.clone(),
+            tx.clone(),
+            node_link::NodeLinkCfg {
+                url: cfg.sidecar.node_url.clone().unwrap(),
+                token: TOKEN.into(),
+                payout_address: pool_sim::address_for(&hub_script),
+            },
+        ));
+        tokio::spawn(fedwatch::run(
+            engine.clone(),
+            fedwatch::FedWatchCfg {
+                api_url: node_api.clone(),
+                api_user: None,
+                api_password: None,
+                params: pool_sim::SIM_PARAMS,
+                poll_ms: 200,
+            },
+        ));
+    }
+    tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
+    tokio::spawn(stratum::run_upstream_driver(
+        engine.clone(),
+        up_tx.clone(),
+        100,
+    ));
+    tokio::spawn(sv2_upstream::run(engine.clone(), up_tx));
+    for (l, s) in [(sl, &cfg.stratum[0]), (ul, &cfg.stratum[1])] {
+        let feeds = stratum::Feeds::for_listener(s, &rx, &up_rx);
+        tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), feeds));
+    }
+    let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", al.local_addr().unwrap());
+    tokio::spawn(api::serve(engine.clone(), al));
+    Hub {
+        engine,
+        chain,
+        sim,
+        api_url,
+        split_port,
+        up_port,
+        hub_npub,
+        node: node_info,
+        stop: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// A miner that mines as its payout address.
+struct Miner {
+    id: Key32,
+    script: Vec<u8>,
+    stats: Arc<hb_miner::client::MinerStats>,
+}
+
+impl Hub {
+    fn miner(&self, port: &str, seed: &[u8], password: &str, threads: usize) -> Miner {
+        let script = p2wpkh_for(seed);
+        let stats = Arc::new(hb_miner::client::MinerStats::default());
+        let cfg = hb_miner::client::MinerConfig {
+            url: port.into(),
+            user: format!("{}.cpu0", pool_sim::address_for(&script)),
+            password: password.into(),
+            threads,
+        };
+        let (stop, s) = (self.stop.clone(), stats.clone());
+        std::thread::spawn(move || hb_miner::client::mine_forever(&cfg, stop, s));
+        Miner {
+            id: address_miner_id(&script),
+            script,
+            stats,
+        }
+    }
+
+    fn rows(&self) -> Vec<PoolShareRow> {
+        self.engine
+            .lock()
+            .unwrap()
+            .store()
+            .pool_shares(0, u64::MAX, 1_000_000)
+            .unwrap()
+    }
+
+    /// Wait until `f` holds, polling every 100 ms.
+    async fn wait(&self, secs: u64, what: &str, mut f: impl FnMut(&Hub) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while !f(self) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: not within {secs} s; alerts {:?}; sim log {:?}",
+                self.engine.lock().unwrap().alerts,
+                {
+                    let l = self.sim.log();
+                    (l.declarations.len(), l.custom_jobs.len(), l.shares.len())
+                }
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The newest upstream job: its id and whether it is a custom job.
+    fn newest_upstream(&self) -> Option<(u64, bool)> {
+        let e = self.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream)
+            .map(|j| (j.job_id, j.sv2.is_some()))
+    }
+
+    /// `(federation, upstream)` receipts of `miner` issued after `after_ms`.
+    fn receipts_after(&self, miner: &Key32, after_ms: u64) -> (i64, i64) {
+        let e = self.engine.lock().unwrap();
+        let n = |path: &str| -> i64 {
+            e.store()
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM receipts WHERE npub = ?1 AND path = ?2 AND unix_ms > ?3",
+                    (&miner.0[..], path, after_ms as i64),
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        (n("federation"), n("upstream"))
+    }
+
+    /// An API answer, verified.
+    async fn get(&self, path: &str) -> Envelope {
+        let (url, hub) = (format!("{}{path}", self.api_url), self.hub_npub);
+        tokio::task::spawn_blocking(move || {
+            let env: Envelope = ureq::get(&url)
+                .call()
+                .unwrap_or_else(|e| panic!("{url}: {e}"))
+                .into_json()
+                .unwrap();
+            assert!(env.verify() && env.hub_npub == hub, "{url}");
+            env
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn get_text(&self, path: &str) -> String {
+        let url = format!("{}{path}", self.api_url);
+        tokio::task::spawn_blocking(move || ureq::get(&url).call().unwrap().into_string().unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// Run the auditor for `m` on `path` (with the node's share chain on the
+    /// federation path).
+    async fn audit(&self, path: Path, m: &Miner) -> auditor::Report {
+        let (chain, api_url, hub_npub) = (self.chain.clone(), self.api_url.clone(), self.hub_npub);
+        let node = self.node.as_ref().map(|n| n.0.clone());
+        let (id, script, accepted) = (
+            m.id,
+            m.script.clone(),
+            m.stats.accepted.load(Ordering::Relaxed),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut src = auditor::NodeSources::new(api_url, chain, Some(script.clone()), 0);
+            if let (Path::Federation, Some(node)) = (path, node) {
+                src = src.with_p2pool(
+                    hub_api::p2pool_api::NodeApi::new(&node, None, None, "regtest"),
+                    pool_sim::SIM_PARAMS,
+                );
+            }
+            auditor::audit(
+                &auditor::AuditConfig {
+                    miner_npub: id,
+                    miner_key: None,
+                    hub_npub,
+                    expected_script: Some(script),
+                    donation_bps: None,
+                    accepted_shares: Some(accepted),
+                    grace_blocks: 0,
+                    credit_tolerance_ppm: 0,
+                    chain: "regtest".into(),
+                    path,
+                    known_terms: vec![],
+                    split: None,
+                },
+                &src,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+}
+
+fn verdicts(rows: &[PoolShareRow]) -> BTreeMap<&'static str, usize> {
+    let mut m = BTreeMap::new();
+    for r in rows {
+        *m.entry(r.verdict.as_str()).or_default() += 1;
+    }
+    m
+}
+
+/// A share on `job` that meets the session difficulty but not the Bitcoin
+/// target: `(extranonce2, nonce)`.
+fn grind(job: &Job, en1: &[u8], target: U256) -> (Vec<u8>, u32) {
+    let en2 = vec![0x5a; 4];
+    let cb = hubledger::btc::assemble_coinbase(&job.coinb1, en1, &en2, &job.coinb2);
+    let root = hubledger::btc::merkle_root_from_branch(&hubledger::btc::txid(&cb), &job.branch);
+    for nonce in 0u32.. {
+        let h = hubledger::btc::Header {
+            version: job.template.version,
+            prev_hash: job.template.prev_hash,
+            merkle_root: root,
+            time: job.template.curtime,
+            bits: job.template.bits,
+            nonce,
+        }
+        .hash();
+        if meets(&h, target) && !meets(&h, from_compact(job.template.bits)) {
+            return (en2, nonce);
+        }
+    }
+    unreachable!()
+}
+
+/// Submit a ground share on `job` as `miner`.
+fn probe(hub: &Hub, job: &Job, miner: Key32, en1: [u8; 4]) -> Result<Key32, SubmitError> {
+    let target = hubledger::target::target_from_difficulty(DIFF);
+    let (en2, nonce) = grind(job, &en1, target);
+    let p = SubmitParams {
+        extranonce1: en1.to_vec(),
+        extranonce2: en2,
+        job_id: job.job_id,
+        ntime: job.template.curtime,
+        nonce,
+        version: job.template.version,
+        targets: vec![target],
+    };
+    let mut e = hub.engine.lock().unwrap();
+    e.submit(miner, "probe", &p).map(|a| a.share_hash)
+}
+
+fn accepted_rows(h: &Hub) -> usize {
+    h.rows()
+        .iter()
+        .filter(|r| r.verdict == PoolVerdict::Accepted)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
+    let scfg = SimConfig {
+        channel_target: Some(sv2_sim::target_for(POOL_DIFF)),
+        share_batch_size: 5,
+        ..Default::default()
+    };
+    // One share in 128 is a block.
+    let hub = start(scfg, bits_for(1.0 / 512.0), true).await;
+    let pool_bits = to_compact(U256::from_little_endian(&sv2_sim::target_for(POOL_DIFF)));
+    // Templates carry transactions the pool's JDS has not seen.
+    for i in 0..3 {
+        hub.chain.add_tx(sv2_sim::segwit_tx(i)).unwrap();
+    }
+    // The rest of the network finds a block every 3 s, and a new
+    // transaction reaches the hub's node as often: declarations keep
+    // needing `ProvideMissingTransactions`.
+    let added = Arc::new(std::sync::atomic::AtomicU32::new(3));
+    {
+        let (chain, stop, added) = (hub.chain.clone(), hub.stop.clone(), added.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                chain.advance(1);
+                let i = added.fetch_add(1, Ordering::SeqCst);
+                chain.add_tx(sv2_sim::segwit_tx(i)).unwrap();
+            }
+        });
+    }
+    let half = hub.miner(&hub.split_port.clone(), b"sv2-split-miner", "split=50", 2);
+    let up = hub.miner(
+        &hub.split_port.clone(),
+        b"sv2-upstream-miner",
+        "path=upstream",
+        1,
+    );
+    let solo = hub.miner(&hub.up_port.clone(), b"sv2-upstream-port-miner", "x", 1);
+    let pool_script = SimConfig::default().pool_script;
+
+    // Custom jobs declared (one after a round of missing transactions) and
+    // taken, pool shares accepted in batches, the upstream ledger credited,
+    // a block found on a custom job, both paths at work.
+    hub.wait(300, "custom jobs, pool shares and a block", |h| {
+        let log = h.sim.log();
+        let blocks_on_custom_jobs = h
+            .rows()
+            .iter()
+            .filter(|r| r.block && h.chain.block_height(&r.share_hash).is_some())
+            .count();
+        let e = h.engine.lock().unwrap();
+        log.accepted_shares() >= 40
+            && log.acks.len() >= 4
+            && log
+                .declarations
+                .iter()
+                .any(|d| d.missing_tx_rounds > 0 && d.result.is_ok())
+            && e.metrics.upstream_jobs_active >= 5
+            && e.metrics.path_receipts[Path::Upstream.byte() as usize] >= 100
+            && blocks_on_custom_jobs >= 1
+            && half.stats.accepted.load(Ordering::Relaxed) >= 300
+            && e.state
+                .hub_shares
+                .iter()
+                .filter(|r| r.accepted == Some(true))
+                .count()
+                >= 5
+            // The node's windows paid, so the federation audit has blocks
+            // and snapshots to check.
+            && e.metrics.node_window_payouts >= 2
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert!(e.sv2.outage.is_none(), "{:?}", e.sv2.outage);
+        // The newest upstream job is a custom job at the pool's difficulty.
+        let j = e.current_job_on(Path::Upstream).unwrap();
+        let s = j.sv2.as_ref().expect("a custom job");
+        assert_eq!(s.pool_bits, pool_bits);
+        assert_eq!(s.fixed, vec![0u8; 8]);
+        // Its coinbase ends coinb1 with the pool's prefix and the hub's bytes.
+        let ch = e.sv2.channel.as_ref().unwrap();
+        assert!(j
+            .coinb1
+            .ends_with(&[&ch.extranonce_prefix[..], &[0u8; 8]].concat()));
+        assert!(e.state.upstream.ledger.stored(&up.id) > 0);
+        assert!(e.state.upstream.ledger.stored(&solo.id) > 0);
+    }
+
+    // Shares the pool rejects: recorded with its code, and alerted.
+    hub.sim
+        .update_faults(|f| f.reject_shares = Some((3, "invalid-share".into())));
+    hub.wait(60, "rejected pool shares", |h| {
+        h.rows()
+            .iter()
+            .filter(|r| r.verdict == PoolVerdict::Rejected)
+            .count()
+            >= 4
+    })
+    .await;
+    hub.sim.update_faults(|f| f.reject_shares = None);
+
+    // A new pool target binds the job sets the pool sets after it; shares on
+    // earlier jobs still go out at theirs.
+    let harder = sv2_sim::target_for(POOL_DIFF * 2.0);
+    let harder_bits = to_compact(U256::from_little_endian(&harder));
+    let (before_target, _) = hub.newest_upstream().unwrap();
+    hub.sim.set_target(harder);
+    hub.wait(60, "pool shares at the new target", |h| {
+        h.rows()
+            .iter()
+            .filter(|r| r.target == harder_bits && r.verdict == PoolVerdict::Accepted)
+            .count()
+            >= 2
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        let j = e.current_job_on(Path::Upstream).unwrap();
+        assert_eq!(j.sv2.as_ref().unwrap().pool_bits, harder_bits);
+        assert!(
+            e.sv2.channel.as_ref().unwrap().target == harder,
+            "the channel's target"
+        );
+    }
+    for r in hub.rows() {
+        assert!(r.target == pool_bits || r.target == harder_bits, "{r:?}");
+        if r.job_id <= before_target {
+            assert_eq!(r.target, pool_bits, "a job set before the change: {r:?}");
+        }
+    }
+
+    // A new extranonce prefix that arrives between a declaration and its
+    // custom job fails that job set, and the hub declares again.
+    let redeclares = hub.engine.lock().unwrap().metrics.upstream_redeclares;
+    let nth = hub.sim.log().custom_jobs.len() as u32 + 2;
+    hub.sim.update_faults(|f| {
+        f.prefix_change_before_custom_job = Some((nth, PrefixChange::SameLength))
+    });
+    hub.wait(
+        30,
+        "a job set failed by a prefix change, declared again",
+        |h| {
+            h.sim.log().custom_jobs.len() as u32 > nth
+                && h.engine.lock().unwrap().metrics.upstream_redeclares > redeclares
+        },
+    )
+    .await;
+    hub.sim
+        .update_faults(|f| f.prefix_change_before_custom_job = None);
+    let (after_change, _) = hub.newest_upstream().unwrap();
+    hub.wait(30, "pool shares accepted after the failed job set", |h| {
+        h.rows()
+            .iter()
+            .any(|r| r.job_id >= after_change && r.verdict == PoolVerdict::Accepted)
+    })
+    .await;
+
+    // A new extranonce prefix: the hub declares again on it; then a longer
+    // one (21 bytes of full extranonce).
+    for (change, len) in [(PrefixChange::SameLength, 4), (PrefixChange::Longer, 5)] {
+        let old = hub
+            .engine
+            .lock()
+            .unwrap()
+            .sv2
+            .channel
+            .clone()
+            .unwrap()
+            .extranonce_prefix;
+        hub.sim.change_extranonce_prefix(change);
+        let mut prefix = old.clone();
+        hub.wait(30, "a custom job on the new prefix", |h| {
+            let e = h.engine.lock().unwrap();
+            let ch = e.sv2.channel.as_ref().unwrap();
+            if ch.extranonce_prefix == old {
+                return false;
+            }
+            prefix = ch.extranonce_prefix.clone();
+            e.current_job_on(Path::Upstream).is_some_and(|j| {
+                j.coinb1
+                    .ends_with(&[&ch.extranonce_prefix[..], &[0u8; 8]].concat())
+            })
+        })
+        .await;
+        assert_eq!(prefix.len(), len);
+        let (first_new, _) = hub.newest_upstream().unwrap();
+        hub.wait(30, "pool shares accepted on the new prefix", |h| {
+            h.rows()
+                .iter()
+                .any(|r| r.job_id >= first_new && r.verdict == PoolVerdict::Accepted)
+        })
+        .await;
+    }
+    // Quiet: stop mining and let the last verdicts in.
+    hub.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let log = hub.sim.log();
+    let rows = hub.rows();
+    let (metrics, accepted, rejected) = {
+        let e = hub.engine.lock().unwrap();
+
+        // Nothing above was an outage.
+        assert!(e.sv2.outage.is_none());
+        assert!(e.store().outages(0, u64::MAX).unwrap().is_empty());
+        assert_eq!(e.metrics.upstream_outages, 0);
+        assert_eq!(e.metrics.upstream_sessions, 1);
+        // No token was presented twice; declarations failed only on a tip race,
+        // and were retried.
+        assert!(log.reused_tokens().is_empty());
+        for d in &log.declarations {
+            if let Err(code) = &d.result {
+                assert_eq!(code, "stale-chain-tip", "{d:?}");
+            }
+        }
+        assert!(e.metrics.upstream_missing_tx_rounds > 0);
+        // Every share the pool saw is a row with its sequence number, and the
+        // row has the pool's verdict: rejections with the pool's code, the
+        // batches' acceptances, and the last partial batch submitted.
+        let by_seq: HashMap<u32, &PoolShareRow> =
+            rows.iter().filter_map(|r| r.seq.map(|s| (s, r))).collect();
+        assert_eq!(by_seq.len(), log.shares.len(), "{:?}", verdicts(&rows));
+        let last_ack = log.acks.last().unwrap().0;
+        for s in &log.shares {
+            let r = by_seq[&s.seq];
+            match &s.result {
+                Ok(_) if s.seq <= last_ack => {
+                    assert_eq!(r.verdict, PoolVerdict::Accepted, "{r:?}");
+                    assert!(r.ack_seq.is_some_and(|a| a >= s.seq));
+                }
+                Ok(_) => assert_eq!(r.verdict, PoolVerdict::Submitted, "{r:?}"),
+                Err(code) => {
+                    assert_eq!(r.verdict, PoolVerdict::Rejected);
+                    assert_eq!(r.code.as_deref(), Some(code.as_str()));
+                }
+            }
+            assert_eq!(r.pool_job_id, s.job_id);
+        }
+        let accepted: Vec<&PoolShareRow> = rows
+            .iter()
+            .filter(|r| r.verdict == PoolVerdict::Accepted)
+            .collect();
+        assert_eq!(
+            accepted.len() as u32,
+            log.acks.iter().map(|a| a.1).sum::<u32>(),
+            "batches"
+        );
+        let rejected = rows
+            .iter()
+            .filter(|r| r.verdict == PoolVerdict::Rejected)
+            .count();
+        assert_eq!(
+            e.metrics.upstream_rejections.get("invalid-share").copied(),
+            Some(rejected as u64),
+            "{:?} {:?} {:?}",
+            e.metrics.upstream_rejections,
+            e.metrics.upstream_pool_shares,
+            rows.iter()
+                .filter(|r| r.verdict == PoolVerdict::Rejected)
+                .collect::<Vec<_>>()
+        );
+        assert!(rejected >= 4);
+        // Each row's share meets its target; no share the pool took was below it.
+        for r in &rows {
+            assert!(meets(&r.share_hash.0, from_compact(r.target)), "{r:?}");
+            assert_ne!(r.code.as_deref(), Some("difficulty-too-low"));
+        }
+        // Every upstream share on a custom job that met the job's pool target
+        // has a row.
+        let job_target: HashMap<u64, u32> = rows.iter().map(|r| (r.job_id, r.target)).collect();
+        let in_rows: HashSet<Key32> = rows.iter().map(|r| r.share_hash).collect();
+        let shares: Vec<(Vec<u8>, i64)> = {
+            let mut q = e
+                .store()
+                .conn()
+                .prepare("SELECT share_hash, job_id FROM shares WHERE path = 'upstream'")
+                .unwrap();
+            let it = q
+                .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap();
+            it.map(Result::unwrap).collect()
+        };
+        let mut checked = 0;
+        for (hash, job) in shares {
+            let Some(t) = job_target.get(&(job as u64)) else {
+                continue;
+            };
+            let hash: [u8; 32] = hash.try_into().unwrap();
+            if meets(&hash, from_compact(*t)) {
+                assert!(in_rows.contains(&Key32(hash)));
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, rows.len());
+
+        // Blocks on custom jobs: the hub's node took them (coinbase paying the
+        // pool the whole value, committing the root of the job's upstream
+        // snapshot, which the hub keeps), and the JDS got PushSolution.
+        let blocks = hub.chain.blocks();
+        let mut found = 0;
+        for r in rows.iter().filter(|r| r.block) {
+            let Some(b) = blocks.iter().find(|b| b.hash == r.share_hash) else {
+                continue; // a stale block: the tip moved first
+            };
+            found += 1;
+            assert!(!b.external);
+            let paid: u64 = b
+                .coinbase_outputs
+                .iter()
+                .filter(|o| o.script == pool_script)
+                .map(|o| o.value)
+                .sum();
+            assert_eq!(paid, harness::chain::SUBSIDY);
+            let root = b
+                .coinbase_outputs
+                .iter()
+                .find_map(|o| hubledger::btc::parse_commitment(&o.script))
+                .expect("a custom job commits its root");
+            let seq: u32 = e
+                .store()
+                .conn()
+                .query_row(
+                    "SELECT n.snapshot_seq FROM shares s JOIN snapshots n
+                 ON n.template_id = s.template_id AND n.path = 'upstream'
+                 WHERE s.share_hash = ?1",
+                    [&r.share_hash.0[..]],
+                    |x| x.get(0),
+                )
+                .unwrap();
+            let led = e.ledger_body(Path::Upstream, seq).unwrap();
+            assert_eq!(led["hub_ledger_root"], hex::encode(root));
+            assert_eq!(led["referenced_by"], json!(r.share_hash));
+            assert!(!e.window_paid(&r.share_hash));
+        }
+        assert!(found >= 1);
+        let blocks_rows = rows.iter().filter(|r| r.block).count() as u64;
+        assert_eq!(
+            e.metrics.upstream_solutions_pushed + e.metrics.upstream_solutions_not_pushed,
+            blocks_rows
+        );
+        assert!(!log.solutions.is_empty());
+        for s in &log.solutions {
+            assert!(s.valid_pow && s.prev_hash_matches, "{s:?}");
+            assert!(rows.iter().any(|r| r.share_hash.0 == s.block_hash));
+        }
+        // Transactions from the mempool went into the blocks the hub found.
+        assert!(hub.chain.mempool_len() < added.load(Ordering::SeqCst) as usize);
+        // No custom-job block was kept as the hub's own.
+        assert!(e
+            .state
+            .standalone_blocks
+            .iter()
+            .all(|b| !rows.iter().any(|r| r.share_hash == b.block_hash)));
+
+        // The split: the split=50 worker's receipted work, within 5 pp (step
+        // 2's test carries the precision).
+        let work = |miner: &Key32| -> [u128; 2] {
+            let mut q = e
+                .store()
+                .conn()
+                .prepare("SELECT path, local_target FROM receipts WHERE npub = ?1")
+                .unwrap();
+            let mut w = [0u128; 2];
+            for row in q
+                .query_map([&miner.0[..]], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                })
+                .unwrap()
+            {
+                let (p, t) = row.unwrap();
+                w[Path::parse(&p).unwrap().byte() as usize] += share_weight(t) as u128;
+            }
+            w
+        };
+        let w = work(&half.id);
+        let pct = w[1] as f64 * 100.0 / (w[0] + w[1]) as f64;
+        eprintln!(
+            "split=50: {pct:.2}% upstream; pool shares {:?}",
+            verdicts(&rows)
+        );
+        assert!((pct - 50.0).abs() <= 5.0, "split=50 at {pct}%");
+        assert_eq!(work(&up.id)[0], 0);
+        assert_eq!(work(&solo.id)[0], 0);
+        (e.metrics_text(), accepted, rejected)
+    };
+    for m in [
+        "hb_upstream_link_up 1",
+        "hb_upstream_outage 0",
+        "hb_upstream_pool_shares_total{verdict=\"accepted\"}",
+        "hb_upstream_rejections_total{code=\"invalid-share\"}",
+        "hb_upstream_declares_total{result=\"active\"}",
+        "hb_upstream_pool_difficulty",
+    ] {
+        assert!(metrics.contains(m), "{m}");
+    }
+
+    // Over HTTP: `/hub` shows the pool the upstream path mines for, the
+    // statements count the pool's verdicts, and there was no outage.
+    let hubv = hub.get("/hub").await;
+    let u = &hubv.body["upstream"];
+    let sim_cfg = sv2_sim::upstream_cfg(&hub.sim, USER);
+    assert_eq!(u["pool"], sim_cfg.pool.as_str());
+    assert_eq!(u["jds"], sim_cfg.jds.as_str());
+    assert_eq!(u["authority_pubkey"], sim_cfg.authority_pubkey.as_str());
+    assert_eq!(u["user_identity"], USER);
+    assert_eq!(
+        (&u["mode"], &u["link"], &u["jobs"], &u["outage"]),
+        (
+            &json!("full_template"),
+            &json!("up"),
+            &json!("sv2"),
+            &Value::Null
+        )
+    );
+    assert_eq!(u["listen"], hub.up_port.as_str());
+    assert_eq!(hubv.body["upstream_pool"], sim_cfg.pool.as_str());
+    let d = u["channel"]["difficulty"].as_f64().unwrap();
+    assert!((d / (POOL_DIFF * 2.0) - 1.0).abs() < 1e-6, "{d}");
+    let outages = hub.get("/upstream/outages").await;
+    assert_eq!(outages.body["outages"], json!([]));
+    let st = hub.get("/upstream/statements").await;
+    let days = st.body["days"].as_array().unwrap();
+    let today = days.last().unwrap();
+    assert_eq!(
+        today["day"],
+        sv2_upstream::day_label(now_ms() / 86_400_000).as_str()
+    );
+    let n = |v: &str| -> u64 {
+        days.iter()
+            .map(|d| d["pool_shares"][v].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(n("accepted"), accepted.len() as u64);
+    assert_eq!(n("rejected"), rejected as u64);
+    let want_work: u128 = accepted
+        .iter()
+        .map(|r| share_weight(r.target) as u128)
+        .sum();
+    let got_work: u128 = days
+        .iter()
+        .map(|d| {
+            d["accepted_work"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+        })
+        .sum();
+    assert_eq!(got_work, want_work);
+    assert_eq!(
+        today["rejected_by_code"]["invalid-share"].as_u64(),
+        Some(rejected as u64),
+        "{today}"
+    );
+    let health: Value = serde_json::from_str(&hub.get_text("/health").await).unwrap();
+    assert_eq!(health["upstream"]["link"], "up");
+
+    // The auditors: rules 1 to 7 on the federation path for the split
+    // worker, rules 1 to 4 on the upstream path for every upstream worker.
+    let r = hub.audit(Path::Federation, &half).await;
+    assert!(r.ok(), "split=50 federation audit: {:?}", r.failures);
+    for rule in 1..=6u8 {
+        assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+    assert_ne!(r.rules[&7], auditor::Status::Fail);
+    for (who, m) in [
+        ("split=50", &half),
+        ("path=upstream", &up),
+        ("upstream port", &solo),
+    ] {
+        let r = hub.audit(Path::Upstream, m).await;
+        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        for rule in 1..=4u8 {
+            assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
+        }
+        assert!(r.snapshots_checked > 0);
+    }
+    for (who, m) in [
+        ("split=50", &half),
+        ("path=upstream", &up),
+        ("upstream port", &solo),
+    ] {
+        assert_eq!(m.stats.rejected.load(Ordering::Relaxed), 0, "{who}");
+    }
+    assert!(hub.node.as_ref().unwrap().1.lock().unwrap().accepted.len() >= 3);
+
+    // A new block: once the hub declares a job set on it, a share on the
+    // old tip's custom job is stale (error 21), with no receipt and no
+    // credit; one on the new tip's custom job is credited.
+    let old = {
+        let e = hub.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream).cloned().unwrap()
+    };
+    assert!(old.sv2.is_some());
+    let stale_before = hub.engine.lock().unwrap().metrics.upstream_stale_shares;
+    hub.chain.advance(1);
+    let new_tip = hub.chain.blocks().last().unwrap().hash.0;
+    hub.wait(30, "a custom job on the new tip", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2.declared_tip == Some(new_tip)
+            && e.current_job_on(Path::Upstream)
+                .is_some_and(|j| j.sv2.is_some() && j.template.prev_hash == new_tip)
+    })
+    .await;
+    assert!(
+        hub.engine.lock().unwrap().job(old.job_id).is_some(),
+        "the old job is still kept"
+    );
+    let prober = address_miner_id(&p2wpkh_for(b"sv2-stale-probe"));
+    let e = probe(&hub, &old, prober, [0xee, 0, 0, 1]).unwrap_err();
+    assert_eq!(e, SubmitError::Stale);
+    assert_eq!(e.stratum().0, 21);
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.metrics.upstream_stale_shares, stale_before + 1);
+        assert_eq!(e.state.upstream.ledger.stored(&prober), 0, "no credit");
+        let receipts: i64 = e
+            .store()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM receipts WHERE npub = ?1",
+                [&prober.0[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 0, "no receipt");
+    }
+    let fresh = {
+        let e = hub.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream).cloned().unwrap()
+    };
+    let share = probe(&hub, &fresh, prober, [0xee, 0, 0, 2]).unwrap();
+    {
+        let e = hub.engine.lock().unwrap();
+        assert!(e.state.upstream.ledger.stored(&prober) > 0);
+        assert!(e
+            .store()
+            .receipts_after(Path::Upstream, &prober, 0, 10)
+            .unwrap()
+            .iter()
+            .any(|r| r.receipt.share_hash == share));
+    }
+    assert!(hub
+        .get_text("/metrics")
+        .await
+        .contains("hb_upstream_stale_shares_total"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_falls_back_to_solo_then_to_the_federation() {
+    let scfg = SimConfig {
+        channel_target: Some(sv2_sim::target_for(POOL_DIFF)),
+        share_batch_size: 3,
+        ..Default::default()
+    };
+    // No blocks: the tip moves only when the test moves it. The federation
+    // path is standalone.
+    let hub = start(scfg, bits_for(1.0), false).await;
+    let half = hub.miner(
+        &hub.split_port.clone(),
+        b"outage-split-miner",
+        "split=50",
+        2,
+    );
+    let up = hub.miner(
+        &hub.split_port.clone(),
+        b"outage-upstream-miner",
+        "path=upstream",
+        1,
+    );
+    let solo = hub.miner(&hub.up_port.clone(), b"outage-upstream-port-miner", "x", 1);
+    hub.wait(120, "custom jobs and accepted pool shares", |h| {
+        let active = h.engine.lock().unwrap().metrics.upstream_jobs_active;
+        active >= 2
+            && accepted_rows(h) >= 3
+            && h.receipts_after(&half.id, 0).0 > 0
+            && h.receipts_after(&half.id, 0).1 > 0
+    })
+    .await;
+    let outage = |h: &Hub| h.engine.lock().unwrap().sv2.outage.clone();
+
+    // Refused declarations: an outage. Upstream jobs are solo jobs at once;
+    // split sessions keep their split for `outage_solo_secs` (3 s here).
+    hub.sim
+        .update_faults(|f| f.refuse_declare = Some(Refuse::every("invalid-job")));
+    hub.wait(10, "an outage", |h| outage(h).is_some()).await;
+    let o = outage(&hub).unwrap();
+    assert_eq!(o.reason, "declaration failed: invalid-job");
+    assert!(o.routed_ms.is_none());
+    hub.wait(5, "a solo upstream job", |h| {
+        h.newest_upstream().is_some_and(|(_, sv2)| !sv2)
+    })
+    .await;
+    let solo_job = hub.newest_upstream().unwrap().0;
+    hub.wait(10, "receipts on the solo jobs", |h| {
+        let e = h.engine.lock().unwrap();
+        e.store()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM shares WHERE path = 'upstream' AND job_id >= ?1",
+                [solo_job as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            >= 5
+    })
+    .await;
+    assert!(
+        hub.rows().iter().all(|r| r.job_id < solo_job),
+        "no pool share for a solo job"
+    );
+    // Past the solo window: split sessions mine the federation only, both
+    // `split=50` and `path=upstream`; the upstream port keeps mining solo.
+    hub.wait(10, "federation routing", |h| {
+        h.engine.lock().unwrap().upstream_routes_federation()
+    })
+    .await;
+    let routed = outage(&hub).unwrap().routed_ms.unwrap();
+    assert!(routed >= o.start_ms + 3_000);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let settled = routed + 1_500;
+    for (who, m) in [("split=50", &half), ("path=upstream", &up)] {
+        let (fed, upstream) = hub.receipts_after(&m.id, settled);
+        assert_eq!(
+            upstream, 0,
+            "{who} mined upstream while routed to the federation"
+        );
+        assert!(fed > 0, "{who} did not mine the federation");
+    }
+    assert!(
+        hub.receipts_after(&solo.id, settled).1 > 0,
+        "the upstream port stopped"
+    );
+    {
+        let hubv = hub.get("/hub").await;
+        let u = &hubv.body["upstream"];
+        assert_eq!((&u["jobs"], &u["link"]), (&json!("solo"), &json!("up")));
+        assert_eq!(u["outage"]["routing"], "federation");
+        assert_eq!(u["outage"]["reason"], "declaration failed: invalid-job");
+        let metrics = hub.get_text("/metrics").await;
+        assert!(metrics.contains("hb_upstream_outage 2"));
+    }
+    // The pool takes custom jobs again: the outage ends with the first one,
+    // and the split sessions go back to their split.
+    hub.sim.update_faults(|f| f.refuse_declare = None);
+    hub.wait(10, "the outage's end", |h| outage(h).is_none())
+        .await;
+    let back = now_ms();
+    assert!(hub.newest_upstream().unwrap().1, "a custom job");
+    hub.wait(20, "split sessions back upstream", |h| {
+        h.receipts_after(&half.id, back + 1_000).1 > 0
+            && h.receipts_after(&up.id, back + 1_000).1 > 0
+    })
+    .await;
+    assert_eq!(
+        hub.receipts_after(&up.id, back + 1_000).0,
+        0,
+        "path=upstream is upstream again"
+    );
+    {
+        let rows = hub
+            .engine
+            .lock()
+            .unwrap()
+            .store()
+            .outages(0, u64::MAX)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].start_ms, rows[0].routed_ms),
+            (o.start_ms, Some(routed))
+        );
+        assert!(rows[0].end_ms.is_some_and(|e| e >= routed));
+    }
+
+    // A refused custom job: an outage too, short of the routing.
+    hub.sim
+        .update_faults(|f| f.refuse_custom_job = Some(Refuse::every("invalid-mining-job-token")));
+    hub.wait(10, "an outage", |h| outage(h).is_some()).await;
+    assert_eq!(
+        outage(&hub).unwrap().reason,
+        "custom job failed: invalid-mining-job-token"
+    );
+    hub.sim.update_faults(|f| f.refuse_custom_job = None);
+    hub.wait(10, "the outage's end", |h| outage(h).is_none())
+        .await;
+
+    // `stale-chain-tip`: retried on the hub's new tip, and its repeat with
+    // no newer tip is an outage.
+    hub.sim.update_faults(|f| {
+        f.slow_declare = Some(Duration::from_millis(1_000));
+        f.refuse_declare = Some(Refuse::every("stale-chain-tip"));
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (declared, redeclares) = {
+        let e = hub.engine.lock().unwrap();
+        (e.metrics.upstream_declared, e.metrics.upstream_redeclares)
+    };
+    hub.wait(10, "a declaration in flight", |h| {
+        let e = h.engine.lock().unwrap();
+        e.metrics.upstream_declared > declared
+            && e.sv2
+                .declaring
+                .as_ref()
+                .is_some_and(|d| d.sv2_job.is_some())
+    })
+    .await;
+    hub.chain.advance(1);
+    hub.wait(10, "an outage", |h| outage(h).is_some()).await;
+    assert_eq!(
+        outage(&hub).unwrap().reason,
+        "declaration failed: stale-chain-tip"
+    );
+    assert!(hub.engine.lock().unwrap().metrics.upstream_redeclares > redeclares);
+    assert!(
+        hub.sim
+            .log()
+            .declarations
+            .iter()
+            .filter(|d| d.result == Err("stale-chain-tip".to_string()))
+            .count()
+            >= 2
+    );
+    hub.sim.update_faults(|f| {
+        f.slow_declare = None;
+        f.refuse_declare = None;
+    });
+    hub.wait(10, "the outage's end", |h| outage(h).is_none())
+        .await;
+
+    // The pool drops the connection: an outage until the hub reconnects
+    // (1 s of backoff) and the pool takes a custom job on the new channel.
+    let (sessions, channel) = {
+        let e = hub.engine.lock().unwrap();
+        (
+            e.metrics.upstream_sessions,
+            e.sv2.channel.as_ref().unwrap().channel_id,
+        )
+    };
+    hub.sim.disconnect(sv2_link::Conn::Pool);
+    hub.wait(10, "an outage", |h| outage(h).is_some()).await;
+    assert!(
+        outage(&hub).unwrap().reason.starts_with("link lost:"),
+        "{:?}",
+        outage(&hub)
+    );
+    hub.wait(20, "the reconnect and the outage's end", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2.outage.is_none()
+            && e.metrics.upstream_sessions > sessions
+            && e.sv2
+                .channel
+                .as_ref()
+                .is_some_and(|c| c.channel_id != channel)
+    })
+    .await;
+    let after = hub.newest_upstream().unwrap().0;
+    hub.wait(30, "pool shares accepted on the new channel", |h| {
+        h.rows()
+            .iter()
+            .any(|r| r.job_id >= after && r.verdict == PoolVerdict::Accepted)
+    })
+    .await;
+
+    hub.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Four outages, each recorded and closed; the routing reached only by
+    // the first.
+    let rows = hub
+        .engine
+        .lock()
+        .unwrap()
+        .store()
+        .outages(0, u64::MAX)
+        .unwrap();
+    let reasons: Vec<&str> = rows.iter().map(|o| o.reason.as_str()).collect();
+    assert_eq!(rows.len(), 4, "{reasons:?}");
+    assert_eq!(
+        reasons[..3],
+        [
+            "declaration failed: invalid-job",
+            "custom job failed: invalid-mining-job-token",
+            "declaration failed: stale-chain-tip",
+        ]
+    );
+    assert!(reasons[3].starts_with("link lost:"));
+    assert!(rows.iter().all(|o| o.end_ms.is_some()));
+    assert!(rows[1].routed_ms.is_none() && rows[2].routed_ms.is_none());
+    let served = hub.get("/upstream/outages").await;
+    let list = served.body["outages"].as_array().unwrap();
+    assert_eq!(list.len(), 4);
+    assert_eq!(list[0]["routed_ms"], json!(routed));
+    let st = hub.get("/upstream/statements").await;
+    let today = st.body["days"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(today["outages"].as_array().unwrap().len(), 4, "{today}");
+    let metrics = hub.get_text("/metrics").await;
+    for m in [
+        "hb_upstream_outages_total 4",
+        "hb_upstream_outage 0",
+        "hb_upstream_link_up 1",
+    ] {
+        assert!(metrics.contains(m), "{m}");
+    }
+    assert!(hub.sim.log().reused_tokens().is_empty());
+    // The upstream audit passes for the worker that mined custom jobs and
+    // solo jobs through all of it.
+    let r = hub.audit(Path::Upstream, &solo).await;
+    assert!(r.ok(), "upstream port audit: {:?}", r.failures);
+    for rule in 1..=4u8 {
+        assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+}

@@ -5,6 +5,12 @@ nsec_file = "~/.hashbridge/miner.nsec"   # signs NIP-98 requests and evidence
 payout_address = "tb1q..."               # what your binding says, or your username's address
 donation_bps = 100                       # what your binding says
 chain = "signet"
+path = "federation"                      # or upstream: rules 1-5, 8 and 9 on the upstream ledger (or --path)
+# The split your workers' passwords name, "auto" or the upstream percent (or --split).
+# Set, the federation audit runs rule 10: each UTC day's upstream share of your receipted
+# work against it (auto: 1 - f recomputed from the share chain and the hub's terms, which
+# needs p2pool_api below), leaving out the outages the hub lists.
+# split = 50
 
 [hub]
 api_base = "https://hub.example"
@@ -18,11 +24,13 @@ network = "http://127.0.0.1:3339"
 # rpc_url = "http://127.0.0.1:38332"
 # rpc_cookie = "~/.bitcoin/signet/.cookie"   # or rpc_user + rpc_password
 # from_height = 0                            # first height to scan
-# p2pool_api = "http://127.0.0.1:46884"      # a federated hub: a P2Poolv2 node on its sharechain
+# p2pool_api = "http://127.0.0.1:46884"      # a federated hub: a HashBridge node on its sharechain
+#                                            # (also what split=auto's rule 10 reads)
 
 [rules]
 credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring
 grace_blocks = 1008                      # ~7 days, the hub's distribution policy
+# terms_file = "~/.hashbridge/terms.json"  # the hub's upstream terms chain, kept between runs (rule 8)
 
 [alerts]
 webhook = ""

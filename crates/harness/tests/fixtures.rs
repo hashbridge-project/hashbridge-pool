@@ -24,6 +24,8 @@ fn fixtures_are_current() {
         "scoring.json",
         "payout.json",
         "payout-lists.json",
+        "upstream-fpps.json",
+        "split-auto.json",
     ] {
         let want = std::fs::read(repo.join(name)).unwrap_or_default();
         let got = std::fs::read(dir.join(name)).unwrap();

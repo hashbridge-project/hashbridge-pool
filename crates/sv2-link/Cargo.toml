@@ -1,0 +1,49 @@
+[package]
+name = "sv2-link"
+description = "Stratum V2 client for the HashBridge hub: Noise transport, Mining + Job Declaration (full-template), SV2 coinbase bytes, and a mock pool/JDS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Mock pool + JDS (`sim` module) on SRI's pool-side channel code. For this
+# crate's tests and the hub's harness only: the hub itself never enables it,
+# so `bitcoin` 0.32 and `channels_sv2` stay out of `hb-hub`.
+sim = ["dep:channels_sv2", "dep:bitcoin"]
+
+[dependencies]
+# One SRI release set: stratum v1.12.0 / stratum-core 0.6.0, sv2-apps v0.8.0
+# (2026-09-17). Bump all together; each release bumps majors (TDR 06a §1).
+# noise_sv2 brings secp256k1 0.28 beside the hub's 0.29 (separate `links`,
+# version-prefixed C symbols); the two never exchange types.
+codec_sv2 = { version = "=7.0.0", features = ["noise_sv2"] }
+noise_sv2 = "=2.0.0"
+framing_sv2 = "=8.0.0"
+binary_sv2 = "=7.0.0"
+parsers_sv2 = "=0.6.0"
+common_messages_sv2 = "=9.0.0"
+mining_sv2 = "=12.0.0"
+job_declaration_sv2 = "=10.0.0"
+bs58 = { version = "=0.5.1", features = ["check"] }
+sha2.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+channels_sv2 = { version = "=8.0.0", optional = true }
+bitcoin = { version = "0.32", optional = true }
+
+[dev-dependencies]
+# The tests run against the mock pool: enable `sim` for them.
+sv2-link = { path = ".", features = ["sim"] }
+hex.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+
+[[example]]
+name = "probe"
+required-features = []

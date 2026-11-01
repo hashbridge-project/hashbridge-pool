@@ -1,15 +1,25 @@
-//! A simulated Bitcoin chain: checks proof of work, the prev link and the Merkle
-//! root of submitted blocks, tracks coinbase maturity per script and refuses to
-//! spend immature or missing funds. No mempool, no fees, no reorgs.
+//! A simulated Bitcoin chain: checks proof of work, the prev link, the Merkle
+//! root and the witness commitment of submitted blocks, tracks coinbase
+//! maturity per script and refuses to spend immature or missing funds. Its
+//! mempool holds the transactions tests add ([`SimChain::add_tx`]); templates
+//! carry them with their wtxids and a witness commitment, as Bitcoin Core's
+//! do, and a block may include them. No transaction validation, no reorgs.
+//!
+//! For the upstream path's FPPS accounting (TDR 06 step 5) it serves headers
+//! (time, median time past, bits), `getblockstats`' subsidy and fees (blocks
+//! the rest of the network finds may carry fees, [`SimChain::advance_with_fees`]),
+//! and payments from outside the hub's wallet ([`SimChain::pay_external`], an
+//! upstream pool paying the hub), which count as the payee's funds once a
+//! block confirms them. Its time is a [`Clock`] the test can move.
 
 use anyhow::{bail, Result};
 use auditor::Payment;
 use fed_sidecar::federation::ChainView;
-use hub_api::chain::{ChainBackend, Template};
-use hubledger::btc::{self, Header, TxOut};
-use hubledger::ser::Reader;
+use hub_api::chain::{witness_commitment_script, ChainBackend, Template};
+use hubledger::btc::{self, TxOut};
+use hubledger::fpps::{median_time_past, BlockFacts};
 use hubledger::target::{from_compact, meets};
-use hubledger::util::now_ms;
+use hubledger::util::Clock;
 use hubledger::{Hash32, Key32};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -24,7 +34,23 @@ pub struct SimBlock {
     pub time: u32,
     pub coinbase_outputs: Vec<TxOut>,
     pub external: bool,
+    /// The fees `getblockstats` reports for it.
+    pub totalfee: u64,
 }
+
+/// A mempool transaction: txid and wtxid (internal byte order) and its
+/// network serialization.
+#[derive(Debug, Clone)]
+struct SimTx {
+    txid: Hash32,
+    wtxid: Hash32,
+    raw: Vec<u8>,
+}
+
+/// Called with `(height, hash, bits)` of each new tip, inside the chain's
+/// lock, so whoever listens sees the tip before anyone can read it from the
+/// chain.
+pub type TipListener = Box<dyn Fn(u32, Hash32, u32) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 struct PaymentRec {
@@ -38,10 +64,24 @@ struct PaymentRec {
 struct Inner {
     bits: u32,
     maturity: u32,
+    clock: Clock,
     blocks: Vec<SimBlock>,
     by_hash: HashMap<Key32, u32>,
     payments: Vec<PaymentRec>,
+    /// Payments [`SimChain::pay_external`] made.
+    external_in: Vec<Key32>,
     spent_by_script: HashMap<Vec<u8>, u64>,
+    mempool: Vec<SimTx>,
+    listeners: Vec<TipListener>,
+}
+
+impl Inner {
+    fn new_tip(&self) {
+        let t = self.blocks.last().unwrap();
+        for l in &self.listeners {
+            l(t.height, t.hash.0, self.bits);
+        }
+    }
 }
 
 pub struct SimChain {
@@ -50,12 +90,18 @@ pub struct SimChain {
 
 impl SimChain {
     pub fn new(bits: u32, maturity: u32) -> Self {
+        Self::with_clock(bits, maturity, Clock::default())
+    }
+
+    /// A chain whose blocks and templates take their time from `clock`.
+    pub fn with_clock(bits: u32, maturity: u32, clock: Clock) -> Self {
         let genesis = SimBlock {
             hash: Key32(hubledger::sha256(b"hashbridge devnet genesis")),
             height: 0,
-            time: (now_ms() / 1000) as u32,
+            time: (clock.now_ms() / 1000) as u32,
             coinbase_outputs: vec![],
             external: true,
+            totalfee: 0,
         };
         let mut by_hash = HashMap::new();
         by_hash.insert(genesis.hash, 0);
@@ -63,12 +109,51 @@ impl SimChain {
             inner: Mutex::new(Inner {
                 bits,
                 maturity,
+                clock,
                 blocks: vec![genesis],
                 by_hash,
                 payments: vec![],
+                external_in: vec![],
                 spent_by_script: HashMap::new(),
+                mempool: vec![],
+                listeners: vec![],
             }),
         }
+    }
+
+    /// The chain's difficulty bits.
+    pub fn bits(&self) -> u32 {
+        self.inner.lock().unwrap().bits
+    }
+
+    /// Call `f` with each new tip (see [`TipListener`]).
+    pub fn on_tip(&self, f: TipListener) {
+        self.inner.lock().unwrap().listeners.push(f);
+    }
+
+    /// Add a transaction (network serialization, with or without witness) to
+    /// the mempool: templates carry it until a block includes it. Returns its
+    /// txid.
+    pub fn add_tx(&self, raw: Vec<u8>) -> Result<Hash32> {
+        // `parse_block` computes txids over the legacy serialization: read
+        // the transaction as a block's only one.
+        let mut block = vec![0u8; 80];
+        block.push(1);
+        block.extend_from_slice(&raw);
+        let (_, txs) =
+            btc::parse_block(&block).map_err(|e| anyhow::anyhow!("not a transaction: {e:?}"))?;
+        let txid = txs[0].txid;
+        let wtxid = hubledger::sha256d(&raw);
+        let mut g = self.inner.lock().unwrap();
+        if !g.mempool.iter().any(|t| t.txid == txid) {
+            g.mempool.push(SimTx { txid, wtxid, raw });
+        }
+        Ok(txid)
+    }
+
+    /// Transactions in the mempool.
+    pub fn mempool_len(&self) -> usize {
+        self.inner.lock().unwrap().mempool.len()
     }
 
     pub fn height(&self) -> u32 {
@@ -81,10 +166,18 @@ impl SimChain {
 
     /// Mine `n` blocks found by the rest of the network.
     pub fn advance(&self, n: u32) {
+        self.advance_with_fees(n, 0);
+    }
+
+    /// Mine `n` blocks found by the rest of the network, each with
+    /// `totalfee` sats of fees.
+    pub fn advance_with_fees(&self, n: u32, totalfee: u64) {
         let mut g = self.inner.lock().unwrap();
         for _ in 0..n {
             let height = g.blocks.len() as u32;
-            let prev = g.blocks.last().unwrap().hash;
+            let last = g.blocks.last().unwrap();
+            let prev = last.hash;
+            let time = ((g.clock.now_ms() / 1000) as u32).max(last.time + 1);
             let hash = Key32(hubledger::sha256(
                 &[prev.0.as_slice(), b"external"].concat(),
             ));
@@ -92,11 +185,53 @@ impl SimChain {
             g.blocks.push(SimBlock {
                 hash,
                 height,
-                time: (now_ms() / 1000) as u32,
+                time,
                 coinbase_outputs: vec![],
                 external: true,
+                totalfee,
             });
+            g.new_tip();
         }
+    }
+
+    /// A payment of `sats` to `script` from outside the chain's wallets (an
+    /// upstream pool paying the hub): in the next block, and the payee's
+    /// funds from then on. Returns its txid.
+    pub fn pay_external(&self, script: &[u8], sats: u64) -> Hash32 {
+        let mut g = self.inner.lock().unwrap();
+        let height = g.blocks.len() as u32;
+        let mut ser = b"external payment".to_vec();
+        ser.extend_from_slice(&(g.payments.len() as u64).to_le_bytes());
+        ser.extend_from_slice(script);
+        let txid = Key32(hubledger::sha256d(&ser));
+        g.payments.push(PaymentRec {
+            txid,
+            vout: 0,
+            script: script.to_vec(),
+            sats,
+            height,
+        });
+        g.external_in.push(txid);
+        txid.0
+    }
+
+    /// The chain's clock.
+    pub fn clock(&self) -> Clock {
+        self.inner.lock().unwrap().clock.clone()
+    }
+
+    fn facts(g: &Inner, height: u32) -> Option<BlockFacts> {
+        let b = g.blocks.get(height as usize)?;
+        let times: Vec<u32> = g.blocks[..=height as usize]
+            .iter()
+            .map(|b| b.time)
+            .collect();
+        Some(BlockFacts {
+            height,
+            time: b.time,
+            mediantime: median_time_past(&times, height as usize),
+            bits: g.bits,
+        })
     }
 
     /// Matured coinbase value paid to `script`, minus what it already spent.
@@ -115,7 +250,14 @@ impl SimChain {
             .filter(|o| o.script == script)
             .map(|o| o.value)
             .sum();
-        matured - g.spent_by_script.get(script).copied().unwrap_or(0)
+        // Confirmed payments from outside the chain's wallets.
+        let received: u64 = g
+            .payments
+            .iter()
+            .filter(|p| p.script == script && p.height <= tip && g.external_in.contains(&p.txid))
+            .map(|p| p.sats)
+            .sum();
+        (matured + received).saturating_sub(g.spent_by_script.get(script).copied().unwrap_or(0))
     }
 
     pub fn payments_to(&self, script: &[u8]) -> Vec<Payment> {
@@ -137,7 +279,8 @@ impl ChainBackend for SimChain {
     fn template(&self) -> Result<Template> {
         let g = self.inner.lock().unwrap();
         let tip = g.blocks.last().unwrap();
-        let now = (now_ms() / 1000) as u32;
+        let now = (g.clock.now_ms() / 1000) as u32;
+        let wtxids: Vec<Hash32> = g.mempool.iter().map(|t| t.wtxid).collect();
         Ok(Template {
             height: tip.height + 1,
             prev_hash: tip.hash.0,
@@ -146,9 +289,10 @@ impl ChainBackend for SimChain {
             curtime: now.max(tip.time + 1),
             mintime: tip.time.saturating_sub(3600),
             coinbase_value: SUBSIDY,
-            txids: vec![],
-            txs: vec![],
-            witness_commitment: None,
+            txids: g.mempool.iter().map(|t| t.txid).collect(),
+            txs: g.mempool.iter().map(|t| t.raw.clone()).collect(),
+            witness_commitment: Some(witness_commitment_script(&wtxids)),
+            wtxids,
         })
     }
 
@@ -159,16 +303,13 @@ impl ChainBackend for SimChain {
     }
 
     fn submit_block(&self, block: &[u8]) -> Result<Option<String>> {
-        if block.len() < 81 {
-            return Ok(Some("block too short".into()));
+        let (header, txs) = match btc::parse_block(block) {
+            Ok(b) => b,
+            Err(e) => return Ok(Some(format!("bad-blk: {e:?}"))),
+        };
+        if txs.is_empty() {
+            return Ok(Some("bad-blk-length".into()));
         }
-        let header = Header::from_bytes(block[..80].try_into().unwrap());
-        let mut r = Reader::new(&block[80..]);
-        let n = r.compact_size()?;
-        if n != 1 {
-            return Ok(Some("devnet blocks carry only the coinbase".into()));
-        }
-        let cb = &block[80 + 1..];
         let hash = Key32(header.hash());
         let mut g = self.inner.lock().unwrap();
         if g.by_hash.contains_key(&hash) {
@@ -181,13 +322,35 @@ impl ChainBackend for SimChain {
         if header.bits != g.bits || !meets(&hash.0, from_compact(g.bits)) {
             return Ok(Some("high-hash".into()));
         }
-        if btc::txid(cb) != header.merkle_root {
+        let txids: Vec<Hash32> = txs.iter().map(|t| t.txid).collect();
+        if btc::merkle_root_from_branch(&txids[0], &btc::merkle_branch(&txids[1..]))
+            != header.merkle_root
+        {
             return Ok(Some("bad-txnmrklroot".into()));
         }
-        let outs = match btc::parse_outputs(cb) {
-            Ok(o) => o,
-            Err(e) => return Ok(Some(format!("bad-cb: {e}"))),
-        };
+        // Every other transaction comes from the mempool; the witness
+        // commitment, when the coinbase has one, commits their wtxids.
+        let mut wtxids = Vec::new();
+        for txid in &txids[1..] {
+            match g.mempool.iter().find(|t| t.txid == *txid) {
+                Some(t) => wtxids.push(t.wtxid),
+                None => return Ok(Some("bad-txns-inputs-missingorspent".into())),
+            }
+        }
+        let outs = txs[0].outputs.clone();
+        match outs
+            .iter()
+            .rev()
+            .find(|o| btc::is_witness_commitment(&o.script))
+        {
+            Some(o) if o.script[..38] != witness_commitment_script(&wtxids)[..] => {
+                return Ok(Some("bad-witness-merkle-match".into()))
+            }
+            None if wtxids.iter().zip(&txids[1..]).any(|(w, t)| w != t) => {
+                return Ok(Some("unexpected-witness".into()))
+            }
+            _ => {}
+        }
         let total: u64 = outs.iter().map(|o| o.value).sum();
         if total > SUBSIDY {
             return Ok(Some("bad-cb-amount".into()));
@@ -200,7 +363,10 @@ impl ChainBackend for SimChain {
             time: header.time,
             coinbase_outputs: outs,
             external: false,
+            totalfee: 0,
         });
+        g.mempool.retain(|t| !txids.contains(&t.txid));
+        g.new_tip();
         Ok(None)
     }
 
@@ -209,6 +375,36 @@ impl ChainBackend for SimChain {
         Ok(g.blocks
             .get(height as usize)
             .map(|b| (b.hash.0, b.coinbase_outputs.clone())))
+    }
+
+    fn header_at(&self, height: u32) -> Result<Option<hub_api::chain::HeaderInfo>> {
+        let g = self.inner.lock().unwrap();
+        Ok(
+            Self::facts(&g, height).map(|facts| hub_api::chain::HeaderInfo {
+                hash: g.blocks[height as usize].hash.0,
+                facts,
+            }),
+        )
+    }
+
+    fn reward_at(&self, height: u32) -> Result<(u64, u64)> {
+        let g = self.inner.lock().unwrap();
+        match g.blocks.get(height as usize) {
+            Some(b) => Ok((SUBSIDY, b.totalfee)),
+            None => bail!("no block at {height}"),
+        }
+    }
+
+    fn block_txs_at(&self, height: u32) -> Result<Option<(Hash32, Vec<btc::BlockTx>)>> {
+        let hash = {
+            let g = self.inner.lock().unwrap();
+            match g.blocks.get(height as usize) {
+                Some(b) => b.hash,
+                None => return Ok(None),
+            }
+        };
+        let txs = auditor::node::BlockReader::block_txs(self, &hash)?;
+        Ok(Some((hash.0, txs)))
     }
 
     fn send_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> Result<Hash32> {
@@ -253,6 +449,15 @@ impl auditor::node::BlockReader for SimChain {
             Some(b) => Ok(b.hash),
             None => bail!("no block at {height}"),
         }
+    }
+
+    fn header_facts(&self, height: u32) -> Result<BlockFacts> {
+        let g = self.inner.lock().unwrap();
+        Self::facts(&g, height).ok_or_else(|| anyhow::anyhow!("no block at {height}"))
+    }
+
+    fn reward(&self, height: u32) -> Result<(u64, u64)> {
+        ChainBackend::reward_at(self, height)
     }
 
     fn block_txs(&self, hash: &Key32) -> Result<Vec<btc::BlockTx>> {

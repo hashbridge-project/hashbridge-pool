@@ -18,10 +18,51 @@
 //! strings throughout. A miner that mines as its payout address (ADR-006 §6)
 //! has a `bindings` row with no event: `event_id` is its address id and
 //! `raw_event` is `null` (schema version 2; version 1 had none, and a version-1
-//! database is upgraded in place).
+//! database is upgraded in place). `snapshots.version` is the snapshot's format
+//! version (amendment 15), which fixes its header bytes and the layout of its
+//! `leaves`. Schema version 3 added the column; an older database gains it on
+//! open, with every snapshot it holds at version 1, which is what they are.
+//!
+//! Each path keeps its own ledger (TDR 06 §5.1): `ledger_state`, `scores`,
+//! `snapshots`, `rescales`, `receipts`, `shares`, `workers` and
+//! `ledger_entries` carry the path of each row, and a snapshot is keyed by
+//! `(snapshot_seq, path)`, each path numbering its own. Schema version 4
+//! writes upstream rows: it adds `standalone_blocks.path` (a block found on
+//! an upstream job is the hub's, not a snapshot's to split) and indexes
+//! receipts by `(npub, path, seq)`. An older database is upgraded in place;
+//! everything it holds is federation, the column's default, and it gains an
+//! empty upstream ledger. The version is raised so an older build, which
+//! reads one ledger and prunes snapshots and receipts without regard to path,
+//! refuses the file.
+//!
+//! Schema version 5 adds the SV2 upstream link's tables (TDR 06 §5.2, steps 3
+//! and 4): `pool_shares`, every hub share that met its upstream job's pool
+//! target with the pool's verdict, and `upstream_outages`, each interval the
+//! pool or its JDS was unreachable or refused custom jobs. An older database
+//! gains both, empty, on open; the version is raised so an older build, which
+//! would neither write nor keep them, refuses the file. Neither is pruned yet:
+//! step 5's statements read them.
+//!
+//! Schema version 6 adds the upstream path's FPPS accounting (TDR 06 §5.5 to
+//! §5.7, step 5): `upstream_terms` (the hub's kind-1383 terms chain),
+//! `upstream_rates` (each settled UTC day's `R` and `T`), `upstream_days`
+//! (what the hub owes each miner per day and terms version, as credited),
+//! `upstream_payments` (the pool's payments to the hub's upstream payout
+//! script, as its blocks show them) and `ledger_entries.period_day` (the day
+//! an upstream credit, fee or donation is for). The chain scan's next height
+//! and its last block's hash are `hub_meta` keys. An older database gains the
+//! tables and the column (null on every older entry) on open.
+//!
+//! Schema version 7 adds `split_auto` (TDR 06 §5.4, step 6): each UTC day's
+//! `split=auto` federation fraction as the hub computed it from the share
+//! chain, with its inputs (the share range searched, the shares counted and
+//! left out, the Q64 mean of their ratios), the terms version whose split
+//! parameters it
+//! used and when. An older database gains the table, empty, on open.
 
 use crate::state::*;
 use anyhow::{bail, Context, Result};
+use hubledger::fpps::{DayRate, RateSource};
 use hubledger::nostr::Event;
 use hubledger::scoring::{ScoreLedger, StoredScore};
 use hubledger::types::{
@@ -32,8 +73,9 @@ use hubledger::Hash32;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 2;
-const PATH: &str = "federation";
+const SCHEMA_VERSION: i64 = 7;
+const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
+const DAY_MS: i64 = 86_400_000;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS hub_meta (
@@ -126,7 +168,8 @@ CREATE TABLE IF NOT EXISTS receipts (
   unix_ms         INTEGER NOT NULL,
   sig             BLOB NOT NULL
 );
-CREATE INDEX IF NOT EXISTS receipts_npub_seq ON receipts (npub, seq);
+CREATE INDEX IF NOT EXISTS receipts_npub_path_seq ON receipts (npub, path, seq);
+CREATE INDEX IF NOT EXISTS receipts_upstream_time ON receipts (unix_ms) WHERE path = 'upstream';
 CREATE TABLE IF NOT EXISTS snapshots (
   snapshot_seq    INTEGER NOT NULL,
   path            TEXT NOT NULL,
@@ -141,6 +184,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
   taken_at_ms     INTEGER NOT NULL,
   leaves          BLOB NOT NULL,
   referenced_by   BLOB,
+  version         INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (snapshot_seq, path)
 );
 CREATE INDEX IF NOT EXISTS snapshots_prunable ON snapshots (template_id) WHERE referenced_by IS NULL;
@@ -198,7 +242,8 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   block_hash      BLOB,
   snapshot_seq    INTEGER,
   txid            BLOB,
-  created_ms      INTEGER NOT NULL
+  created_ms      INTEGER NOT NULL,
+  period_day      INTEGER
 );
 CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
 CREATE TABLE IF NOT EXISTS distributions (
@@ -222,11 +267,103 @@ CREATE TABLE IF NOT EXISTS standalone_blocks (
   height          INTEGER NOT NULL,
   value           INTEGER NOT NULL,
   snapshot_seq    INTEGER NOT NULL,
-  paid            INTEGER NOT NULL DEFAULT 0
+  paid            INTEGER NOT NULL DEFAULT 0,
+  path            TEXT NOT NULL DEFAULT 'federation'
 );
 CREATE TABLE IF NOT EXISTS pay_scripts (
   npub            BLOB PRIMARY KEY,
   script          BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pool_shares (
+  share_hash      BLOB PRIMARY KEY,
+  job_id          INTEGER NOT NULL,
+  pool_job_id     INTEGER NOT NULL,
+  channel_id      INTEGER NOT NULL,
+  target          INTEGER NOT NULL,
+  seq             INTEGER,
+  verdict         TEXT NOT NULL CHECK (verdict IN
+                    ('pending','submitted','accepted','rejected','unconfirmed','dropped')),
+  code            TEXT,
+  ack_seq         INTEGER,
+  block           INTEGER NOT NULL DEFAULT 0,
+  created_ms      INTEGER NOT NULL,
+  updated_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pool_shares_created ON pool_shares (created_ms);
+CREATE TABLE IF NOT EXISTS upstream_outages (
+  id              INTEGER PRIMARY KEY,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  routed_ms       INTEGER,
+  reason          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_terms (
+  seq             INTEGER PRIMARY KEY,
+  event_id        TEXT NOT NULL UNIQUE,
+  created_at      INTEGER NOT NULL,
+  effective_from  INTEGER NOT NULL,
+  raw_event       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_rates (
+  day             INTEGER PRIMARY KEY,
+  source          TEXT NOT NULL CHECK (source IN ('day','previous','tip')),
+  from_day        INTEGER NOT NULL,
+  blocks          INTEGER NOT NULL,
+  first_height    INTEGER,
+  last_height     INTEGER,
+  subsidy_sats    INTEGER NOT NULL,
+  fees_sats       INTEGER NOT NULL,
+  reward_sats     INTEGER NOT NULL,
+  bits            INTEGER NOT NULL,
+  settled_ms      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_days (
+  day             INTEGER NOT NULL,
+  npub            BLOB NOT NULL,
+  terms_seq       INTEGER NOT NULL,
+  work            TEXT NOT NULL,
+  receipts        INTEGER NOT NULL,
+  snapshot_seq    INTEGER,
+  donation_bps    INTEGER NOT NULL,
+  value_sats      INTEGER NOT NULL,
+  gross_sats      INTEGER NOT NULL,
+  donation_sats   INTEGER NOT NULL,
+  fee_sats        INTEGER NOT NULL,
+  net_sats        INTEGER NOT NULL,
+  settled_ms      INTEGER NOT NULL,
+  PRIMARY KEY (day, npub, terms_seq)
+);
+CREATE INDEX IF NOT EXISTS upstream_days_npub ON upstream_days (npub, day);
+CREATE TABLE IF NOT EXISTS upstream_payments (
+  txid            BLOB NOT NULL,
+  vout            INTEGER NOT NULL,
+  sats            INTEGER NOT NULL,
+  height          INTEGER NOT NULL,
+  block_hash      BLOB NOT NULL,
+  block_time      INTEGER NOT NULL,
+  day             INTEGER NOT NULL,
+  seen_ms         INTEGER NOT NULL,
+  PRIMARY KEY (txid, vout)
+);
+CREATE TABLE IF NOT EXISTS split_auto (
+  day             INTEGER PRIMARY KEY,
+  from_day        INTEGER NOT NULL,
+  terms_seq       INTEGER NOT NULL,
+  share_interval_s INTEGER NOT NULL,
+  target_blocks_per_month INTEGER NOT NULL,
+  floor_bps       INTEGER NOT NULL,
+  lo_height       INTEGER NOT NULL,
+  hi_height       INTEGER NOT NULL,
+  shares          INTEGER NOT NULL,
+  left_out        INTEGER NOT NULL,
+  first_height    INTEGER,
+  first_time      INTEGER,
+  last_height     INTEGER,
+  last_time       INTEGER,
+  mean_q64        TEXT,
+  expected_milli  TEXT,
+  f_bps           INTEGER NOT NULL,
+  computed_ms     INTEGER NOT NULL
 );
 "#;
 
@@ -239,11 +376,10 @@ pub struct Meta {
     pub last_distribution_ms: u64,
 }
 
-/// What one accepted share writes, beside the ledger itself.
+/// What one accepted share writes, beside the ledger itself. The share, its
+/// receipt and the ledger it credits are all on `worker.path`, its job's.
 pub struct ShareWrite<'a> {
-    pub worker_key: &'a str,
-    pub npub: Key32,
-    pub worker: &'a str,
+    pub worker: &'a WorkerId,
     pub job_id: u64,
     pub template_id: u64,
     pub version: u32,
@@ -259,6 +395,56 @@ pub struct ShareWrite<'a> {
     pub accepted_ms: u64,
 }
 
+/// One group of `pool_shares` rows ([`Store::pool_share_counts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolShareCount {
+    /// Days since the Unix epoch, UTC, of the rows' `created_ms`.
+    pub day: u64,
+    pub verdict: PoolVerdict,
+    pub code: Option<String>,
+    /// Compact target.
+    pub target: u32,
+    pub count: u64,
+}
+
+/// Milliseconds as SQLite's signed integer.
+fn ms_i64(ms: u64) -> i64 {
+    ms.min(i64::MAX as u64) as i64
+}
+
+/// Satoshis as SQLite's signed integer (no amount comes near the bound).
+fn sats_i64(s: u64) -> i64 {
+    s.min(i64::MAX as u64) as i64
+}
+
+/// Days since the epoch as SQLite's signed integer.
+fn day_i64(d: u64) -> i64 {
+    d.min(i64::MAX as u64) as i64
+}
+
+fn rate_source_str(s: RateSource) -> &'static str {
+    match s {
+        RateSource::Day => "day",
+        RateSource::Previous => "previous",
+        RateSource::Tip => "tip",
+    }
+}
+
+fn rate_source_of(s: &str) -> rusqlite::Result<RateSource> {
+    Ok(match s {
+        "day" => RateSource::Day,
+        "previous" => RateSource::Previous,
+        "tip" => RateSource::Tip,
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("unknown rate source {other}").into(),
+            ))
+        }
+    })
+}
+
 /// Bytes on disk per table and index (from SQLite's `dbstat`, when compiled in).
 #[derive(Debug, Clone, Default)]
 pub struct SizeReport {
@@ -270,9 +456,22 @@ pub struct SizeReport {
 pub struct Store {
     conn: Connection,
     hub: Key32,
-    worker_ids: HashMap<String, i64>,
-    dirty_workers: HashSet<String>,
+    worker_ids: HashMap<WorkerId, i64>,
+    dirty_workers: HashSet<WorkerId>,
     dirty_miners: HashSet<Key32>,
+}
+
+/// A stored snapshot's header and the hub-share or block that references it.
+pub type HeaderRow = (SnapshotHeader, Option<Key32>);
+
+fn path_of(s: &str) -> rusqlite::Result<Path> {
+    Path::parse(s).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("unknown path {s}").into(),
+        )
+    })
 }
 
 /// A hub-share's header, coinbase and merkle branch (`hub_share_proofs`).
@@ -373,14 +572,46 @@ impl Store {
                 )?;
             }
             Some(v) if v == SCHEMA_VERSION.to_string() => {}
-            // Version 2 adds address bindings (`raw_event` may be `null`); the
-            // tables are unchanged, so a version-1 database only needs the
-            // version raised, which stops an older build from misreading it.
-            Some(v) if v == "1" => {
-                conn.execute(
+            // Version 2 adds address bindings (`raw_event` may be `null`), with
+            // the tables unchanged. Version 3 adds `snapshots.version`; every
+            // snapshot stored before it is version 1, the column's default.
+            // Version 4 adds `standalone_blocks.path` (every older block is
+            // federation, the default) and replaces the receipts index with
+            // one by path; `load` adds the upstream ledger row. Version 5
+            // adds `pool_shares` and `upstream_outages`, which `SCHEMA` has
+            // just created; version 6 the upstream FPPS tables, also just
+            // created, and `ledger_entries.period_day`; version 7
+            // `split_auto`, just created too. Raising the version stops an
+            // older build from misreading it. One transaction, so a crash
+            // cannot add a column and keep the version.
+            Some(v) if ["1", "2", "3", "4", "5", "6"].contains(&v.as_str()) => {
+                let tx = conn.unchecked_transaction()?;
+                let has = |table: &str, column: &str| -> rusqlite::Result<bool> {
+                    tx.query_row(
+                        "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+                        params![table, column],
+                        |r| r.get(0),
+                    )
+                };
+                if !has("snapshots", "version")? {
+                    tx.execute_batch(
+                        "ALTER TABLE snapshots ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
+                    )?;
+                }
+                if !has("standalone_blocks", "path")? {
+                    tx.execute_batch(
+                        "ALTER TABLE standalone_blocks ADD COLUMN path TEXT NOT NULL DEFAULT 'federation';",
+                    )?;
+                }
+                if !has("ledger_entries", "period_day")? {
+                    tx.execute_batch("ALTER TABLE ledger_entries ADD COLUMN period_day INTEGER;")?;
+                }
+                tx.execute_batch("DROP INDEX IF EXISTS receipts_npub_seq;")?;
+                tx.execute(
                     "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
                     [SCHEMA_VERSION.to_string()],
                 )?;
+                tx.commit()?;
             }
             Some(v) => bail!("database schema version {v}, this build reads {SCHEMA_VERSION}"),
         }
@@ -403,13 +634,20 @@ impl Store {
         }
         let mut worker_ids = HashMap::new();
         {
-            let mut st = conn.prepare("SELECT id, npub, name FROM workers")?;
+            let mut st = conn.prepare("SELECT id, npub, name, path FROM workers")?;
             let rows = st.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, key(r.get(1)?)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    WorkerId {
+                        npub: key(r.get(1)?)?,
+                        name: r.get(2)?,
+                        path: path_of(&r.get::<_, String>(3)?)?,
+                    },
+                ))
             })?;
             for row in rows {
-                let (id, npub, name) = row?;
-                worker_ids.insert(format!("{}.{}", npub.hex(), name), id);
+                let (id, w) = row?;
+                worker_ids.insert(w, id);
             }
         }
         Ok(Self {
@@ -458,15 +696,19 @@ impl Store {
         Ok(n == 0)
     }
 
-    /// Write the initial ledger row for a fresh database.
+    /// Write the initial ledger rows, one per path, for a fresh database.
     pub fn init(&mut self, state: &HubState) -> Result<()> {
         let tx = self.conn.transaction()?;
-        Self::write_ledger_state(&tx, &state.ledger, state.next_snapshot_seq)?;
-        Self::put_meta_tx(&tx, "alpha_fp", state.ledger.alpha_fp.to_string())?;
+        for path in PATHS {
+            let pl = state.path(path);
+            Self::write_ledger_state(&tx, path, &pl.ledger, pl.next_snapshot_seq)?;
+        }
+        let l = &state.federation.ledger;
+        Self::put_meta_tx(&tx, "alpha_fp", l.alpha_fp.to_string())?;
         Self::put_meta_tx(
             &tx,
             "rescale_log2_threshold",
-            state.ledger.rescale_log2_threshold.to_string(),
+            l.rescale_log2_threshold.to_string(),
         )?;
         tx.commit()?;
         Ok(())
@@ -474,6 +716,7 @@ impl Store {
 
     fn write_ledger_state(
         tx: &Transaction<'_>,
+        path: Path,
         l: &ScoreLedger,
         next_snapshot_seq: u32,
     ) -> rusqlite::Result<()> {
@@ -483,7 +726,7 @@ impl Store {
              ON CONFLICT (path) DO UPDATE SET d_fp = excluded.d_fp, scale_gen = excluded.scale_gen,
                total_stored = excluded.total_stored, next_snapshot_seq = excluded.next_snapshot_seq",
             params![
-                PATH,
+                path.as_str(),
                 l.d_fp.to_string(),
                 l.scale_gen,
                 l.total_stored.to_string(),
@@ -493,36 +736,42 @@ impl Store {
         Ok(())
     }
 
-    fn write_score(tx: &Transaction<'_>, npub: &Key32, score: u128) -> rusqlite::Result<()> {
+    fn write_score(
+        tx: &Transaction<'_>,
+        path: Path,
+        npub: &Key32,
+        score: u128,
+    ) -> rusqlite::Result<()> {
         tx.prepare_cached(
             "INSERT INTO scores (npub, path, stored_score) VALUES (?1, ?2, ?3)
              ON CONFLICT (npub, path) DO UPDATE SET stored_score = excluded.stored_score",
         )?
-        .execute(params![blob(npub), PATH, score.to_string()])?;
+        .execute(params![blob(npub), path.as_str(), score.to_string()])?;
         Ok(())
     }
 
-    fn worker_id(&mut self, wkey: &str, npub: &Key32, name: &str) -> rusqlite::Result<i64> {
-        if let Some(id) = self.worker_ids.get(wkey) {
+    fn worker_id(&mut self, w: &WorkerId) -> rusqlite::Result<i64> {
+        if let Some(id) = self.worker_ids.get(w) {
             return Ok(*id);
         }
         self.conn.execute(
             "INSERT INTO workers (npub, name, path) VALUES (?1, ?2, ?3)
              ON CONFLICT (npub, name, path) DO NOTHING",
-            params![blob(npub), name, PATH],
+            params![blob(&w.npub), w.name, w.path.as_str()],
         )?;
         let id: i64 = self.conn.query_row(
             "SELECT id FROM workers WHERE npub = ?1 AND name = ?2 AND path = ?3",
-            params![blob(npub), name, PATH],
+            params![blob(&w.npub), w.name, w.path.as_str()],
             |r| r.get(0),
         )?;
-        self.worker_ids.insert(wkey.to_string(), id);
+        self.worker_ids.insert(w.clone(), id);
         Ok(id)
     }
 
     /// The hot path: one transaction per accepted share. `receipt` is `None` only
     /// when the withhold-receipt cheat is on; `rescale` carries a rescale this
-    /// share triggered (all scores are rewritten with it).
+    /// share triggered (all scores are rewritten with it). `ledger` and
+    /// `next_snapshot_seq` are the share's path's.
     pub fn record_share(
         &mut self,
         s: &ShareWrite<'_>,
@@ -532,9 +781,11 @@ impl Store {
         receipt: Option<&StoredReceipt>,
         new_miner: Option<&MinerRow>,
     ) -> Result<()> {
-        let worker_id = self.worker_id(s.worker_key, &s.npub, s.worker)?;
-        self.dirty_workers.insert(s.worker_key.to_string());
-        self.dirty_miners.insert(s.npub);
+        let path = s.worker.path;
+        let npub = s.worker.npub;
+        let worker_id = self.worker_id(s.worker)?;
+        self.dirty_workers.insert(s.worker.clone());
+        self.dirty_miners.insert(npub);
         let tx = self.conn.transaction()?;
         tx.prepare_cached(
             "INSERT INTO shares (worker_id, path, job_id, template_id, version, ntime, nonce,
@@ -544,7 +795,7 @@ impl Store {
         )?
         .execute(params![
             worker_id,
-            PATH,
+            path.as_str(),
             s.job_id as i64,
             s.template_id as i64,
             s.version,
@@ -586,7 +837,7 @@ impl Store {
                 "INSERT INTO rescales (path, scale_gen_new, scale_gen_old, factor_fp, at_snapshot_seq, sig)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
-                    PATH,
+                    ev.path.as_str(),
                     ev.scale_gen_new,
                     ev.scale_gen_old,
                     ev.factor_fp.to_string(),
@@ -595,24 +846,28 @@ impl Store {
                 ],
             )?;
             for (npub, sc) in &ledger.scores {
-                Self::write_score(&tx, npub, sc.0)?;
+                Self::write_score(&tx, path, npub, sc.0)?;
             }
         } else {
-            Self::write_score(&tx, &s.npub, ledger.stored(&s.npub))?;
+            Self::write_score(&tx, path, &npub, ledger.stored(&npub))?;
         }
-        tx.prepare_cached(
-            "UPDATE ledger_state SET d_fp = ?2, scale_gen = ?3, total_stored = ?4,
-               next_snapshot_seq = ?5 WHERE path = ?1",
-        )?
-        .execute(params![
-            PATH,
-            ledger.d_fp.to_string(),
-            ledger.scale_gen,
-            ledger.total_stored.to_string(),
-            next_snapshot_seq
-        ])?;
+        let n = tx
+            .prepare_cached(
+                "UPDATE ledger_state SET d_fp = ?2, scale_gen = ?3, total_stored = ?4,
+                   next_snapshot_seq = ?5 WHERE path = ?1",
+            )?
+            .execute(params![
+                path.as_str(),
+                ledger.d_fp.to_string(),
+                ledger.scale_gen,
+                ledger.total_stored.to_string(),
+                next_snapshot_seq
+            ])?;
+        if n != 1 {
+            bail!("no ledger_state row for path {}", path.as_str());
+        }
         if let Some(m) = new_miner {
-            Self::write_miner(&tx, &s.npub, m)?;
+            Self::write_miner(&tx, &npub, m)?;
         }
         tx.commit()?;
         Ok(())
@@ -633,21 +888,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn note_worker(&mut self, wkey: &str) {
-        self.dirty_workers.insert(wkey.to_string());
+    pub fn note_worker(&mut self, w: &WorkerId) {
+        self.dirty_workers.insert(w.clone());
     }
 
     /// Write worker counters and miner last-seen times changed since the last flush,
     /// plus the counters in `hub_meta`. Runs on every template refresh.
     pub fn flush(&mut self, state: &HubState, meta: Meta) -> Result<()> {
-        let workers: Vec<String> = self.dirty_workers.drain().collect();
+        let workers: Vec<WorkerId> = self.dirty_workers.drain().collect();
         let mut ids = Vec::with_capacity(workers.len());
-        for wk in &workers {
-            if let Some((npub_hex, name)) = wk.split_once('.') {
-                if let Ok(npub) = Key32::from_hex(npub_hex) {
-                    ids.push((wk, self.worker_id(wk, &npub, name)?));
-                }
-            }
+        for w in &workers {
+            ids.push((w, self.worker_id(w)?));
         }
         let tx = self.conn.transaction()?;
         for (wk, id) in ids {
@@ -701,8 +952,8 @@ impl Store {
         tx.execute(
             "INSERT INTO snapshots (snapshot_seq, path, scale_gen, d_at_snapshot, total_stored,
                leaf_count, tree_root, hub_ledger_root, donation_bps_committed, template_id,
-               taken_at_ms, leaves, referenced_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+               taken_at_ms, leaves, referenced_by, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 h.snapshot_seq,
                 h.path.as_str(),
@@ -717,36 +968,40 @@ impl Store {
                 h.taken_at_ms as i64,
                 leaves_to_bytes(&s.leaves),
                 s.referenced_by.as_ref().map(|k| k.0.to_vec()),
+                h.version,
             ],
         )?;
-        Self::write_ledger_state(&tx, ledger, next_snapshot_seq)?;
+        Self::write_ledger_state(&tx, h.path, ledger, next_snapshot_seq)?;
         Self::write_meta(&tx, meta)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn set_snapshot_referenced(&mut self, seq: u32, by: &Key32) -> Result<()> {
+    /// Mark a snapshot as referenced by a hub-share or block, which keeps it
+    /// from retention.
+    pub fn set_snapshot_referenced(&mut self, path: Path, seq: u32, by: &Key32) -> Result<()> {
         self.conn.execute(
             "UPDATE snapshots SET referenced_by = ?3 WHERE snapshot_seq = ?1 AND path = ?2",
-            params![seq, PATH, blob(by)],
+            params![seq, path.as_str(), blob(by)],
         )?;
         Ok(())
     }
 
-    pub fn snapshot(&self, seq: u32) -> Result<Option<StoredSnapshot>> {
+    pub fn snapshot(&self, path: Path, seq: u32) -> Result<Option<StoredSnapshot>> {
         let hub = self.hub;
         let row = self
             .conn
             .query_row(
                 "SELECT scale_gen, d_at_snapshot, total_stored, leaf_count, tree_root,
-                   donation_bps_committed, template_id, taken_at_ms, leaves, referenced_by
+                   donation_bps_committed, template_id, taken_at_ms, leaves, referenced_by,
+                   version
                  FROM snapshots WHERE snapshot_seq = ?1 AND path = ?2",
-                params![seq, PATH],
+                params![seq, path.as_str()],
                 |r| {
                     Ok((
                         SnapshotHeader {
                             hub_npub: hub,
-                            path: Path::Federation,
+                            path,
                             snapshot_seq: seq,
                             scale_gen: r.get(0)?,
                             d_at_snapshot: u128_of(r.get(1)?)?,
@@ -755,6 +1010,7 @@ impl Store {
                             tree_root: key(r.get(4)?)?,
                             donation_bps_committed: r.get(5)?,
                             taken_at_ms: r.get::<_, i64>(7)? as u64,
+                            version: r.get(10)?,
                         },
                         r.get::<_, i64>(6)? as u64,
                         r.get::<_, Vec<u8>>(8)?,
@@ -767,12 +1023,580 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(StoredSnapshot {
-            header,
-            leaves: leaves_from_bytes(&leaves)
+            leaves: leaves_from_bytes(&leaves, header.version)
                 .map_err(|e| anyhow::anyhow!("snapshot {seq} leaves: {e:?}"))?,
+            header,
             template_id,
             referenced_by: referenced_by.map(key).transpose()?,
         }))
+    }
+
+    /// Headers of the snapshots kept on `path` with `snapshot_seq > after`,
+    /// oldest first, up to `limit`, each with what references it.
+    pub fn snapshot_headers(&self, path: Path, after: u32, limit: usize) -> Result<Vec<HeaderRow>> {
+        let hub = self.hub;
+        let mut st = self.conn.prepare_cached(
+            "SELECT snapshot_seq, scale_gen, d_at_snapshot, total_stored, leaf_count, tree_root,
+               donation_bps_committed, taken_at_ms, referenced_by, version
+             FROM snapshots WHERE path = ?1 AND snapshot_seq > ?2
+             ORDER BY snapshot_seq LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![path.as_str(), after, limit as i64], |r| {
+            Ok((
+                SnapshotHeader {
+                    hub_npub: hub,
+                    path,
+                    snapshot_seq: r.get(0)?,
+                    scale_gen: r.get(1)?,
+                    d_at_snapshot: u128_of(r.get(2)?)?,
+                    total_stored: u128_of(r.get(3)?)?,
+                    leaf_count: r.get(4)?,
+                    tree_root: key(r.get(5)?)?,
+                    donation_bps_committed: r.get(6)?,
+                    taken_at_ms: r.get::<_, i64>(7)? as u64,
+                    version: r.get(9)?,
+                },
+                r.get::<_, Option<Vec<u8>>>(8)?.map(key).transpose()?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Insert or update a `pool_shares` row (TDR 06 §5.2).
+    pub fn put_pool_share(&mut self, r: &PoolShareRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pool_shares (share_hash, job_id, pool_job_id, channel_id, target, seq,
+               verdict, code, ack_seq, block, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
+               verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
+               updated_ms = excluded.updated_ms",
+            params![
+                blob(&r.share_hash),
+                r.job_id as i64,
+                r.pool_job_id,
+                r.channel_id,
+                r.target,
+                r.seq,
+                r.verdict.as_str(),
+                r.code,
+                r.ack_seq,
+                r.block,
+                r.created_ms as i64,
+                r.updated_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `pool_shares` rows created in `[from_ms, to_ms)`, oldest first, at
+    /// most `limit`.
+    pub fn pool_shares(&self, from_ms: u64, to_ms: u64, limit: usize) -> Result<Vec<PoolShareRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT share_hash, job_id, pool_job_id, channel_id, target, seq, verdict, code,
+                    ack_seq, block, created_ms, updated_ms
+             FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
+             ORDER BY created_ms, rowid LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms), limit as i64], |r| {
+            let verdict: String = r.get(6)?;
+            Ok(PoolShareRow {
+                share_hash: key(r.get(0)?)?,
+                job_id: r.get::<_, i64>(1)? as u64,
+                pool_job_id: r.get(2)?,
+                channel_id: r.get(3)?,
+                target: r.get(4)?,
+                seq: r.get(5)?,
+                verdict: PoolVerdict::parse(&verdict).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        format!("unknown pool share verdict {verdict}").into(),
+                    )
+                })?,
+                code: r.get(7)?,
+                ack_seq: r.get(8)?,
+                block: r.get(9)?,
+                created_ms: r.get::<_, i64>(10)? as u64,
+                updated_ms: r.get::<_, i64>(11)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `(day, verdict, code, target, count)`: how many `pool_shares` rows
+    /// created in `[from_ms, to_ms)` have that verdict, code and target, per
+    /// UTC day (days since the epoch).
+    pub fn pool_share_counts(&self, from_ms: u64, to_ms: u64) -> Result<Vec<PoolShareCount>> {
+        let mut st = self.conn.prepare(
+            "SELECT created_ms / ?3 AS day, verdict, code, target, COUNT(*)
+             FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
+             GROUP BY day, verdict, code, target ORDER BY day",
+        )?;
+        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms), DAY_MS], |r| {
+            let verdict: String = r.get(1)?;
+            Ok(PoolShareCount {
+                day: r.get::<_, i64>(0)? as u64,
+                verdict: PoolVerdict::parse(&verdict).unwrap_or(PoolVerdict::Pending),
+                code: r.get(2)?,
+                target: r.get(3)?,
+                count: r.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Open an outage; returns its id.
+    pub fn open_outage(&mut self, start_ms: u64, reason: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO upstream_outages (start_ms, reason) VALUES (?1, ?2)",
+            params![ms_i64(start_ms), reason],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The outage reached its federation routing phase at `routed_ms`.
+    pub fn set_outage_routed(&mut self, id: i64, routed_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE upstream_outages SET routed_ms = ?2 WHERE id = ?1",
+            params![id, ms_i64(routed_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// Close one outage, or (`id = None`) every open one, as of `end_ms`.
+    pub fn close_outage(&mut self, id: Option<i64>, end_ms: u64) -> Result<usize> {
+        Ok(match id {
+            Some(id) => self.conn.execute(
+                "UPDATE upstream_outages SET end_ms = ?2 WHERE id = ?1 AND end_ms IS NULL",
+                params![id, ms_i64(end_ms)],
+            )?,
+            None => self.conn.execute(
+                "UPDATE upstream_outages SET end_ms = ?1 WHERE end_ms IS NULL",
+                params![ms_i64(end_ms)],
+            )?,
+        })
+    }
+
+    /// Outages that overlap `[from_ms, to_ms)`, oldest first.
+    pub fn outages(&self, from_ms: u64, to_ms: u64) -> Result<Vec<OutageRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, start_ms, end_ms, routed_ms, reason FROM upstream_outages
+             WHERE start_ms < ?2 AND (end_ms IS NULL OR end_ms >= ?1) ORDER BY start_ms, id",
+        )?;
+        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms)], |r| {
+            Ok(OutageRow {
+                id: r.get(0)?,
+                start_ms: r.get::<_, i64>(1)? as u64,
+                end_ms: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                routed_ms: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                reason: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- split=auto (TDR 06 §5.4, schema 7) ----
+
+    /// Store a day's `split=auto` value; a day is computed once.
+    pub fn put_split_auto(&mut self, r: &AutoDayRow) -> Result<()> {
+        let a = &r.auto;
+        self.conn.execute(
+            "INSERT INTO split_auto (day, from_day, terms_seq, share_interval_s,
+               target_blocks_per_month, floor_bps, lo_height, hi_height, shares, first_height,
+               first_time, last_height, last_time, mean_q64, expected_milli, f_bps, computed_ms,
+               left_out)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                day_i64(a.day),
+                day_i64(a.from_day),
+                r.terms_seq,
+                a.params.share_interval_s,
+                a.params.target_blocks_per_month,
+                a.params.floor_bps,
+                a.lo,
+                a.hi,
+                a.shares,
+                a.first.map(|f| f.height),
+                a.first.map(|f| f.time),
+                a.last.map(|f| f.height),
+                a.last.map(|f| f.time),
+                a.mean_q64,
+                a.expected_milli.map(|e| e.to_string()),
+                a.f_bps,
+                ms_i64(r.computed_ms),
+                a.left_out,
+            ],
+        )?;
+        Ok(())
+    }
+
+    const AUTO_COLUMNS: &'static str = "day, from_day, terms_seq, share_interval_s,
+        target_blocks_per_month, floor_bps, lo_height, hi_height, shares, first_height,
+        first_time, last_height, last_time, mean_q64, expected_milli, f_bps, computed_ms,
+        left_out";
+
+    fn auto_row(r: &rusqlite::Row) -> rusqlite::Result<AutoDayRow> {
+        use hubledger::split_auto::{AutoDay, AutoParams, ShareRef, ALL_BPS};
+        let at = |h: Option<u32>, t: Option<u32>| match (h, t) {
+            (Some(height), Some(time)) => Some(ShareRef { height, time }),
+            _ => None,
+        };
+        let f_bps: u16 = r.get(15)?;
+        let expected: Option<String> = r.get(14)?;
+        Ok(AutoDayRow {
+            auto: AutoDay {
+                day: r.get::<_, i64>(0)? as u64,
+                from_day: r.get::<_, i64>(1)? as u64,
+                params: AutoParams {
+                    share_interval_s: r.get(3)?,
+                    target_blocks_per_month: r.get(4)?,
+                    floor_bps: r.get(5)?,
+                },
+                lo: r.get(6)?,
+                hi: r.get(7)?,
+                shares: r.get(8)?,
+                left_out: r.get(17)?,
+                first: at(r.get(9)?, r.get(10)?),
+                last: at(r.get(11)?, r.get(12)?),
+                mean_q64: r.get(13)?,
+                expected_milli: expected.and_then(|e| e.parse().ok()),
+                f_bps,
+                upstream_bps: ALL_BPS - f_bps.min(ALL_BPS),
+            },
+            terms_seq: r.get(2)?,
+            computed_ms: r.get::<_, i64>(16)? as u64,
+        })
+    }
+
+    /// The `split=auto` days in `[from_day, to_day]`, oldest first.
+    pub fn split_auto_days(&self, from_day: u64, to_day: u64) -> Result<Vec<AutoDayRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM split_auto WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+            Self::AUTO_COLUMNS
+        ))?;
+        let rows = st.query_map(params![day_i64(from_day), day_i64(to_day)], Self::auto_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest `split=auto` day.
+    pub fn split_auto_latest(&self) -> Result<Option<AutoDayRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM split_auto ORDER BY day DESC LIMIT 1",
+                    Self::AUTO_COLUMNS
+                ),
+                [],
+                Self::auto_row,
+            )
+            .optional()?)
+    }
+
+    // ---- the upstream path's FPPS accounting (TDR 06 §5.5 to §5.7, schema 6) ----
+
+    /// Add a terms version (its kind-1383 event) to the chain.
+    pub fn put_terms(&mut self, seq: u32, effective_from: u64, ev: &Event) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO upstream_terms (seq, event_id, created_at, effective_from, raw_event)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                seq,
+                ev.id,
+                ev.created_at as i64,
+                effective_from as i64,
+                serde_json::to_string(ev)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The terms chain's events, oldest first.
+    pub fn terms(&self) -> Result<Vec<Event>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT raw_event FROM upstream_terms ORDER BY seq")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?).context("upstream_terms.raw_event")?);
+        }
+        Ok(out)
+    }
+
+    /// Every upstream receipt signed in `[from_ms, to_ms)`: `(miner,
+    /// unix_ms, local_target)`, in issue order.
+    pub fn upstream_receipts(&self, from_ms: u64, to_ms: u64) -> Result<Vec<(Key32, u64, u32)>> {
+        let mut st = self.conn.prepare(
+            "SELECT npub, unix_ms, local_target FROM receipts
+             WHERE path = 'upstream' AND unix_ms >= ?1 AND unix_ms < ?2 ORDER BY seq",
+        )?;
+        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms)], |r| {
+            Ok((key(r.get(0)?)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The upstream work signed in `[from_ms, to_ms)`, summed for a
+    /// settlement: `(miner, local_target, receipts)`. On the partial index
+    /// `receipts_upstream_time`, so the engine lock is held for the day's
+    /// rows only.
+    pub fn upstream_work(&self, from_ms: u64, to_ms: u64) -> Result<Vec<(Key32, u32, u64)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT npub, local_target, COUNT(*) FROM receipts
+             WHERE path = 'upstream' AND unix_ms >= ?1 AND unix_ms < ?2
+             GROUP BY npub, local_target ORDER BY npub, local_target",
+        )?;
+        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms)], |r| {
+            Ok((key(r.get(0)?)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest snapshot on `path` taken before `before_ms`: on the
+    /// upstream path, the one current at a day's close.
+    pub fn snapshot_before(&self, path: Path, before_ms: u64) -> Result<Option<u32>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(snapshot_seq) FROM snapshots WHERE path = ?1 AND taken_at_ms < ?2",
+            params![path.as_str(), ms_i64(before_ms)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Settle a UTC day: its rate, the miners' obligations, the ledger entries
+    /// that credit them and the payout scripts they commit, in one transaction.
+    pub fn settle_upstream_day(
+        &mut self,
+        rate: &DayRate,
+        rows: &[UpstreamDayRow],
+        entries: &[LedgerEntry],
+        scripts: &[(Key32, Vec<u8>)],
+        settled_ms: u64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO upstream_rates (day, source, from_day, blocks, first_height, last_height,
+               subsidy_sats, fees_sats, reward_sats, bits, settled_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                rate.day as i64,
+                rate_source_str(rate.source),
+                rate.from_day as i64,
+                rate.blocks,
+                rate.first_height,
+                rate.last_height,
+                sats_i64(rate.subsidy_sats),
+                sats_i64(rate.fees_sats),
+                sats_i64(rate.reward_sats),
+                rate.bits,
+                ms_i64(settled_ms),
+            ],
+        )?;
+        for r in rows {
+            tx.execute(
+                "INSERT INTO upstream_days (day, npub, terms_seq, work, receipts, snapshot_seq,
+                   donation_bps, value_sats, gross_sats, donation_sats, fee_sats, net_sats,
+                   settled_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    r.day as i64,
+                    blob(&r.npub),
+                    r.terms_seq,
+                    r.work.to_string(),
+                    r.receipts,
+                    r.snapshot_seq,
+                    r.donation_bps,
+                    sats_i64(r.value_sats),
+                    sats_i64(r.gross_sats),
+                    sats_i64(r.donation_sats),
+                    sats_i64(r.fee_sats),
+                    sats_i64(r.net_sats),
+                    ms_i64(r.settled_ms),
+                ],
+            )?;
+        }
+        Self::write_entries(&tx, entries)?;
+        for (npub, script) in scripts {
+            tx.execute(
+                "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
+                 ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
+                params![blob(npub), script],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The settled days' rates in `[from_day, to_day]`, oldest first, each
+    /// with when it was settled.
+    pub fn upstream_rates(&self, from_day: u64, to_day: u64) -> Result<Vec<(DayRate, u64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT day, source, from_day, blocks, first_height, last_height, subsidy_sats,
+               fees_sats, reward_sats, bits, settled_ms
+             FROM upstream_rates WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+        )?;
+        let rows = st.query_map(params![day_i64(from_day), day_i64(to_day)], |r| {
+            Ok((
+                DayRate {
+                    day: r.get::<_, i64>(0)? as u64,
+                    source: rate_source_of(&r.get::<_, String>(1)?)?,
+                    from_day: r.get::<_, i64>(2)? as u64,
+                    blocks: r.get(3)?,
+                    first_height: r.get(4)?,
+                    last_height: r.get(5)?,
+                    subsidy_sats: r.get::<_, i64>(6)? as u64,
+                    fees_sats: r.get::<_, i64>(7)? as u64,
+                    reward_sats: r.get::<_, i64>(8)? as u64,
+                    bits: r.get(9)?,
+                },
+                r.get::<_, i64>(10)? as u64,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest settled day.
+    pub fn last_settled_day(&self) -> Result<Option<u64>> {
+        let d: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(day) FROM upstream_rates", [], |r| r.get(0))?;
+        Ok(d.map(|d| d as u64))
+    }
+
+    /// `upstream_days` rows in `[from_day, to_day]`, of one miner or all,
+    /// ordered by day, miner and terms version.
+    pub fn upstream_days(
+        &self,
+        npub: Option<&Key32>,
+        from_day: u64,
+        to_day: u64,
+    ) -> Result<Vec<UpstreamDayRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT day, npub, terms_seq, work, receipts, snapshot_seq, donation_bps, value_sats,
+               gross_sats, donation_sats, fee_sats, net_sats, settled_ms
+             FROM upstream_days WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR npub = ?3)
+             ORDER BY day, npub, terms_seq",
+        )?;
+        let rows = st.query_map(
+            params![
+                day_i64(from_day),
+                day_i64(to_day),
+                npub.map(|k| k.0.to_vec())
+            ],
+            |r| {
+                Ok(UpstreamDayRow {
+                    day: r.get::<_, i64>(0)? as u64,
+                    npub: key(r.get(1)?)?,
+                    terms_seq: r.get(2)?,
+                    work: u128_of(r.get(3)?)?,
+                    receipts: r.get(4)?,
+                    snapshot_seq: r.get(5)?,
+                    donation_bps: r.get(6)?,
+                    value_sats: r.get::<_, i64>(7)? as u64,
+                    gross_sats: r.get::<_, i64>(8)? as u64,
+                    donation_sats: r.get::<_, i64>(9)? as u64,
+                    fee_sats: r.get::<_, i64>(10)? as u64,
+                    net_sats: r.get::<_, i64>(11)? as u64,
+                    settled_ms: r.get::<_, i64>(12)? as u64,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The chain scan for the pool's payments: the next height to scan and
+    /// the hash of the block below it. `None` before the first scan.
+    pub fn upstream_scan(&self) -> Result<Option<(u32, Option<Key32>)>> {
+        let Some(h) = self.meta_u64("upstream_scan_height")? else {
+            return Ok(None);
+        };
+        let hash = match self.meta_get("upstream_scan_hash")? {
+            Some(x) if !x.is_empty() => Some(Key32::from_hex(&x).context("upstream_scan_hash")?),
+            _ => None,
+        };
+        Ok(Some((h as u32, hash)))
+    }
+
+    /// Record the payments found in scanned blocks, and the scan's new
+    /// position, in one transaction.
+    pub fn put_upstream_payments(
+        &mut self,
+        rows: &[UpstreamPaymentRow],
+        next_height: u32,
+        last_hash: Option<&Key32>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for p in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO upstream_payments (txid, vout, sats, height, block_hash,
+                   block_time, day, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    blob(&p.txid),
+                    p.vout,
+                    sats_i64(p.sats),
+                    p.height,
+                    blob(&p.block_hash),
+                    p.block_time,
+                    day_i64(p.day),
+                    ms_i64(p.seen_ms),
+                ],
+            )?;
+        }
+        Self::put_meta_tx(&tx, "upstream_scan_height", next_height.to_string())?;
+        Self::put_meta_tx(
+            &tx,
+            "upstream_scan_hash",
+            last_hash.map(|h| h.hex()).unwrap_or_default(),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A reorg: forget the payments at `from_height` and above, and scan
+    /// again from there.
+    pub fn rewind_upstream_payments(&mut self, from_height: u32) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM upstream_payments WHERE height >= ?1",
+            [from_height],
+        )?;
+        Self::put_meta_tx(&tx, "upstream_scan_height", from_height.to_string())?;
+        Self::put_meta_tx(&tx, "upstream_scan_hash", String::new())?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// The pool's payments in blocks of UTC days `[from_day, to_day]`.
+    pub fn upstream_payments(&self, from_day: u64, to_day: u64) -> Result<Vec<UpstreamPaymentRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT txid, vout, sats, height, block_hash, block_time, day, seen_ms
+             FROM upstream_payments WHERE day >= ?1 AND day <= ?2 ORDER BY height, txid, vout",
+        )?;
+        let rows = st.query_map(params![day_i64(from_day), day_i64(to_day)], |r| {
+            Ok(UpstreamPaymentRow {
+                txid: key(r.get(0)?)?,
+                vout: r.get(1)?,
+                sats: r.get::<_, i64>(2)? as u64,
+                height: r.get(3)?,
+                block_hash: key(r.get(4)?)?,
+                block_time: r.get(5)?,
+                day: r.get::<_, i64>(6)? as u64,
+                seen_ms: r.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete up to `batch` upstream receipts signed before `before_ms`.
+    /// The engine passes a settled day's start, `receipts_days_after_maturity`
+    /// days after the day was settled.
+    pub fn prune_upstream_receipts(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM receipts WHERE seq IN (
+               SELECT seq FROM receipts WHERE path = 'upstream' AND unix_ms < ?1
+               ORDER BY seq LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
     }
 
     pub fn put_hub_share(&mut self, r: &HubShareRow) -> Result<()> {
@@ -834,22 +1658,24 @@ impl Store {
 
     pub fn put_standalone_block(&mut self, b: &StandaloneBlock) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO standalone_blocks (block_hash, height, value, snapshot_seq, paid)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO standalone_blocks (block_hash, height, value, snapshot_seq, paid, path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (block_hash) DO UPDATE SET paid = excluded.paid",
             params![
                 blob(&b.block_hash),
                 b.height,
                 b.value as i64,
                 b.snapshot_seq,
-                b.paid
+                b.paid,
+                b.path.as_str()
             ],
         )?;
         Ok(())
     }
 
     /// A window payout, its per-share split, the ledger entries it credits and the
-    /// payout scripts it commits, in one transaction.
+    /// payout scripts it commits, in one transaction. Window payouts pay
+    /// federation snapshots (blocks the federation path found).
     pub fn put_window_payout(
         &mut self,
         w: &WindowPayoutRow,
@@ -862,7 +1688,7 @@ impl Store {
                received_ms, matured_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             params![
                 blob(&w.block_hash),
-                PATH,
+                Path::Federation.as_str(),
                 w.height,
                 w.total_sats as i64,
                 w.donation_sats as i64,
@@ -896,18 +1722,19 @@ impl Store {
     fn write_entries(tx: &Transaction<'_>, entries: &[LedgerEntry]) -> rusqlite::Result<()> {
         let mut st = tx.prepare_cached(
             "INSERT INTO ledger_entries (npub, path, kind, sats, block_hash, snapshot_seq, txid,
-               created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               created_ms, period_day) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for e in entries {
             st.execute(params![
                 blob(&e.npub),
-                PATH,
+                e.path.as_str(),
                 kind_str(e.kind),
                 e.sats,
                 e.block_hash.map(|k| k.0.to_vec()),
                 e.snapshot_seq,
                 e.txid.map(|k| k.0.to_vec()),
-                e.created_ms as i64
+                e.created_ms as i64,
+                e.period_day.map(|d| d as i64),
             ])?;
         }
         Ok(())
@@ -1011,7 +1838,7 @@ impl Store {
             seq: r.get::<_, i64>(0)? as u64,
             receipt: Receipt {
                 hub_npub: hub,
-                path: Path::parse(&path).unwrap_or(Path::Federation),
+                path: path_of(&path)?,
                 miner_npub: key(r.get(2)?)?,
                 share_hash: key(r.get(1)?)?,
                 local_target: r.get(6)?,
@@ -1029,33 +1856,46 @@ impl Store {
     const RECEIPT_COLS: &'static str = "seq, share_hash, npub, path, snapshot_seq, scale_gen, \
         local_target, d_fp_after, stored_score_after, total_stored_after, unix_ms, sig";
 
-    /// Receipts for `npub` with `seq > since`, oldest first, up to `limit`.
+    /// Receipts for `npub` on `path` with `seq > since`, oldest first, up to
+    /// `limit`. Receipt sequence numbers are shared by the paths.
     pub fn receipts_after(
         &self,
+        path: Path,
         npub: &Key32,
         since: u64,
         limit: usize,
     ) -> Result<Vec<StoredReceipt>> {
         let hub = self.hub;
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {} FROM receipts WHERE npub = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            "SELECT {} FROM receipts WHERE npub = ?1 AND path = ?2 AND seq > ?3
+             ORDER BY seq LIMIT ?4",
             Self::RECEIPT_COLS
         ))?;
         let rows = st.query_map(
-            params![blob(npub), since.min(i64::MAX as u64) as i64, limit as i64],
+            params![
+                blob(npub),
+                path.as_str(),
+                since.min(i64::MAX as u64) as i64,
+                limit as i64
+            ],
             |r| Self::receipt_row(hub, r),
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The newest `limit` receipts for `npub`, newest first.
-    pub fn receipts_recent(&self, npub: &Key32, limit: usize) -> Result<Vec<StoredReceipt>> {
+    /// The newest `limit` receipts for `npub` on `path`, newest first.
+    pub fn receipts_recent(
+        &self,
+        path: Path,
+        npub: &Key32,
+        limit: usize,
+    ) -> Result<Vec<StoredReceipt>> {
         let hub = self.hub;
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {} FROM receipts WHERE npub = ?1 ORDER BY seq DESC LIMIT ?2",
+            "SELECT {} FROM receipts WHERE npub = ?1 AND path = ?2 ORDER BY seq DESC LIMIT ?3",
             Self::RECEIPT_COLS
         ))?;
-        let rows = st.query_map(params![blob(npub), limit as i64], |r| {
+        let rows = st.query_map(params![blob(npub), path.as_str(), limit as i64], |r| {
             Self::receipt_row(hub, r)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1070,18 +1910,29 @@ impl Store {
 
     // ---- retention (Reference schemas, "Retention jobs") ----
 
-    /// The `accepted_ms` of the share `n` places from the newest, or `None` when
-    /// fewer than `n` shares are stored. Used for "keep two windows".
-    pub fn share_time_at_depth(&self, n: u64) -> Result<Option<u64>> {
+    /// The `accepted_ms` of the share on `path` `n` places from that path's
+    /// newest, or `None` when the path has fewer than `n` shares. Used for
+    /// "keep two windows", which each path's ledger needs of its own shares.
+    pub fn share_time_at_depth(&self, path: Path, n: u64) -> Result<Option<u64>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT accepted_ms FROM shares ORDER BY id DESC LIMIT 1 OFFSET ?1",
-                [n.min(i64::MAX as u64) as i64],
+                "SELECT accepted_ms FROM shares WHERE path = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
+                params![path.as_str(), n.min(i64::MAX as u64) as i64],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
             .map(|v| v as u64))
+    }
+
+    /// The `accepted_ms` of `path`'s oldest stored share, `None` when it has none.
+    pub fn oldest_share_ms(&self, path: Path) -> Result<Option<u64>> {
+        let t: Option<i64> = self.conn.query_row(
+            "SELECT MIN(accepted_ms) FROM shares WHERE path = ?1",
+            [path.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(t.map(|v| v as u64))
     }
 
     /// Delete up to `batch` shares accepted before `cutoff_ms` that no hub-share
@@ -1105,20 +1956,48 @@ impl Store {
         Ok(n)
     }
 
-    /// Delete unreferenced snapshots whose job set is stale (template older than
-    /// `min_live_template`), never `keep_seq` (the newest). Referenced snapshots stay.
-    pub fn prune_snapshots(&mut self, min_live_template: u64, keep_seq: u32) -> Result<usize> {
-        Ok(self.conn.execute(
-            "DELETE FROM snapshots WHERE referenced_by IS NULL AND template_id < ?1
-               AND snapshot_seq <> ?2",
-            params![min_live_template as i64, keep_seq],
-        )?)
+    /// Delete `path`'s unreferenced snapshots whose job set is stale (template
+    /// older than `min_live_template`), never `keep_seq` (the path's newest).
+    /// Referenced snapshots stay. On the upstream path, which no hub-share
+    /// references, the last snapshot of each UTC day also stays: it is the one
+    /// current at that day's close, which the hub publishes (TDR 06 §5.1).
+    pub fn prune_snapshots(
+        &mut self,
+        path: Path,
+        min_live_template: u64,
+        keep_seq: u32,
+    ) -> Result<usize> {
+        let day_close = match path {
+            Path::Federation => "",
+            Path::Upstream => {
+                "AND EXISTS (SELECT 1 FROM snapshots later WHERE later.path = snapshots.path
+                   AND later.snapshot_seq > snapshots.snapshot_seq
+                   AND later.taken_at_ms / ?4 = snapshots.taken_at_ms / ?4)"
+            }
+        };
+        let sql = format!(
+            "DELETE FROM snapshots WHERE path = ?1 AND referenced_by IS NULL
+               AND template_id < ?2 AND snapshot_seq <> ?3 {day_close}"
+        );
+        let n = match path {
+            Path::Federation => self.conn.execute(
+                &sql,
+                params![path.as_str(), min_live_template as i64, keep_seq],
+            )?,
+            Path::Upstream => self.conn.execute(
+                &sql,
+                params![path.as_str(), min_live_template as i64, keep_seq, DAY_MS],
+            )?,
+        };
+        Ok(n)
     }
 
     /// The receipt cutoff for `days` of retention at `now_ms`: receipts whose credit
     /// a matured paying block committed (snapshot_seq below the newest snapshot paid
     /// by a block that matured at least `days` ago) and that are themselves that old.
-    /// `None` when no block has matured that long ago.
+    /// `None` when no block has matured that long ago. Federation receipts only:
+    /// upstream receipts are kept until step 5 settles the days they earn in
+    /// (TDR 06 §5.7).
     pub fn receipt_cutoff(&self, now_ms: u64, days: u32) -> Result<Option<(u32, u64)>> {
         let cut = now_ms.saturating_sub(days as u64 * 86_400_000);
         let seq: Option<u32> = self.conn.query_row(
@@ -1131,26 +2010,29 @@ impl Store {
         Ok(seq.map(|s| (s, cut)))
     }
 
-    /// Delete up to `batch` receipts below the cutoff from `receipt_cutoff`. Receipts
-    /// are issued in seq order with non-decreasing snapshot_seq and time, so the
-    /// deletable rows are a prefix.
+    /// Delete up to `batch` federation receipts below the cutoff from
+    /// `receipt_cutoff`. A path's receipts are issued in seq order with
+    /// non-decreasing snapshot_seq and time, so the deletable rows are a prefix
+    /// of that path's.
     pub fn prune_receipts(
         &mut self,
         below_snapshot: u32,
         cut_ms: u64,
         batch: usize,
     ) -> Result<usize> {
+        let fed = Path::Federation.as_str();
         let boundary: i64 = self.conn.query_row(
             "SELECT COALESCE(
-               (SELECT seq FROM receipts WHERE snapshot_seq >= ?1 OR unix_ms > ?2 ORDER BY seq LIMIT 1),
+               (SELECT seq FROM receipts WHERE path = ?3 AND (snapshot_seq >= ?1 OR unix_ms > ?2)
+                  ORDER BY seq LIMIT 1),
                (SELECT IFNULL(MAX(seq), 0) + 1 FROM receipts))",
-            params![below_snapshot, cut_ms as i64],
+            params![below_snapshot, cut_ms as i64, fed],
             |r| r.get(0),
         )?;
         Ok(self.conn.execute(
             "DELETE FROM receipts WHERE seq IN (
-               SELECT seq FROM receipts WHERE seq < ?1 ORDER BY seq LIMIT ?2)",
-            params![boundary, batch as i64],
+               SELECT seq FROM receipts WHERE path = ?3 AND seq < ?1 ORDER BY seq LIMIT ?2)",
+            params![boundary, batch as i64, fed],
         )?)
     }
 
@@ -1207,36 +2089,68 @@ impl Store {
                 },
             ));
         }
-        let c = &self.conn;
-        if let Some(a) = self.meta_get("alpha_fp")? {
-            st.ledger.alpha_fp = a.parse().context("hub_meta alpha_fp")?;
-        }
-        if let Some(t) = self.meta_u64("rescale_log2_threshold")? {
-            st.ledger.rescale_log2_threshold = t as u32;
-        }
-        let (d, gen, total, next_seq) = c.query_row(
-            "SELECT d_fp, scale_gen, total_stored, next_snapshot_seq FROM ledger_state WHERE path = ?1",
-            [PATH],
-            |r| {
-                Ok((
-                    u128_of(r.get(0)?)?,
-                    r.get::<_, u16>(1)?,
-                    u128_of(r.get(2)?)?,
-                    r.get::<_, u32>(3)?,
-                ))
-            },
-        )?;
-        st.ledger.d_fp = d;
-        st.ledger.scale_gen = gen;
-        st.ledger.total_stored = total;
-        st.next_snapshot_seq = next_seq;
-        {
-            let mut q = c.prepare("SELECT npub, stored_score FROM scores WHERE path = ?1")?;
-            for row in q.query_map([PATH], |r| Ok((key(r.get(0)?)?, u128_of(r.get(1)?)?)))? {
+        let alpha: Option<u128> = match self.meta_get("alpha_fp")? {
+            Some(a) => Some(a.parse().context("hub_meta alpha_fp")?),
+            None => None,
+        };
+        let threshold = self.meta_u64("rescale_log2_threshold")?;
+        // A database from before schema 4 has only the federation row: its
+        // upstream ledger starts empty, and gets its row here.
+        let mut missing = Vec::new();
+        for path in PATHS {
+            let pl = st.path_mut(path);
+            if let Some(a) = alpha {
+                pl.ledger.alpha_fp = a;
+            }
+            if let Some(t) = threshold {
+                pl.ledger.rescale_log2_threshold = t as u32;
+            }
+            let row = self
+                .conn
+                .query_row(
+                    "SELECT d_fp, scale_gen, total_stored, next_snapshot_seq FROM ledger_state
+                     WHERE path = ?1",
+                    [path.as_str()],
+                    |r| {
+                        Ok((
+                            u128_of(r.get(0)?)?,
+                            r.get::<_, u16>(1)?,
+                            u128_of(r.get(2)?)?,
+                            r.get::<_, u32>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((d, gen, total, next_seq)) = row else {
+                missing.push(path);
+                continue;
+            };
+            pl.ledger.d_fp = d;
+            pl.ledger.scale_gen = gen;
+            pl.ledger.total_stored = total;
+            pl.next_snapshot_seq = next_seq;
+            let mut q = self
+                .conn
+                .prepare("SELECT npub, stored_score FROM scores WHERE path = ?1")?;
+            for row in q.query_map([path.as_str()], |r| {
+                Ok((key(r.get(0)?)?, u128_of(r.get(1)?)?))
+            })? {
                 let (k, v) = row?;
-                st.ledger.scores.insert(k, StoredScore(v));
+                pl.ledger.scores.insert(k, StoredScore(v));
             }
         }
+        if missing.contains(&Path::Federation) {
+            bail!("the database has ledgers but none for the federation path");
+        }
+        if !missing.is_empty() {
+            let tx = self.conn.transaction()?;
+            for path in &missing {
+                let pl = st.path(*path);
+                Self::write_ledger_state(&tx, *path, &pl.ledger, pl.next_snapshot_seq)?;
+            }
+            tx.commit()?;
+        }
+        let c = &self.conn;
         {
             let mut q = c.prepare("SELECT npub, alias, first_seen_ms, last_seen_ms FROM miners")?;
             for row in q.query_map([], |r| {
@@ -1316,38 +2230,43 @@ impl Store {
         }
         {
             let mut q = c.prepare(
-                "SELECT npub, name, last_share_ms, accepted, stale, rejected, best_share_diff
-                 FROM workers WHERE path = ?1",
+                "SELECT npub, name, path, last_share_ms, accepted, stale, rejected,
+                   best_share_diff
+                 FROM workers",
             )?;
-            let rows = q.query_map([PATH], |r| {
+            let rows = q.query_map([], |r| {
                 Ok((
-                    key(r.get(0)?)?,
-                    r.get::<_, String>(1)?,
+                    WorkerId {
+                        npub: key(r.get(0)?)?,
+                        name: r.get(1)?,
+                        path: path_of(&r.get::<_, String>(2)?)?,
+                    },
                     WorkerStats {
-                        last_share_ms: r.get::<_, Option<i64>>(2)?.unwrap_or(0) as u64,
-                        accepted: r.get::<_, i64>(3)? as u64,
-                        stale: r.get::<_, i64>(4)? as u64,
-                        rejected: r.get::<_, i64>(5)? as u64,
-                        best_share_diff: r.get(6)?,
+                        last_share_ms: r.get::<_, Option<i64>>(3)?.unwrap_or(0) as u64,
+                        accepted: r.get::<_, i64>(4)? as u64,
+                        stale: r.get::<_, i64>(5)? as u64,
+                        rejected: r.get::<_, i64>(6)? as u64,
+                        best_share_diff: r.get(7)?,
                         recent: Default::default(),
+                        today: Default::default(),
                     },
                 ))
             })?;
             for row in rows {
-                let (npub, name, w) = row?;
-                st.workers.insert(format!("{}.{}", npub.hex(), name), w);
+                let (id, w) = row?;
+                st.workers.insert(id, w);
             }
         }
-        {
+        for path in PATHS {
             let hub = self.hub;
             let mut q = c.prepare(
                 "SELECT scale_gen_old, scale_gen_new, factor_fp, at_snapshot_seq, sig
                  FROM rescales WHERE path = ?1 ORDER BY scale_gen_new",
             )?;
-            for row in q.query_map([PATH], |r| {
+            for row in q.query_map([path.as_str()], |r| {
                 Ok(Rescale {
                     hub_npub: hub,
-                    path: Path::Federation,
+                    path,
                     scale_gen_old: r.get(0)?,
                     scale_gen_new: r.get(1)?,
                     factor_fp: u128_of(r.get(2)?)?,
@@ -1355,7 +2274,7 @@ impl Store {
                     sig: sig64(r.get(4)?)?,
                 })
             })? {
-                st.rescales.push(row?);
+                st.path_mut(path).rescales.push(row?);
             }
         }
         {
@@ -1417,18 +2336,21 @@ impl Store {
         }
         {
             let mut q = c.prepare(
-                "SELECT npub, kind, sats, block_hash, snapshot_seq, txid, created_ms
+                "SELECT npub, kind, sats, block_hash, snapshot_seq, txid, created_ms, path,
+                   period_day
                  FROM ledger_entries ORDER BY id",
             )?;
             for row in q.query_map([], |r| {
                 Ok(LedgerEntry {
                     npub: key(r.get(0)?)?,
+                    path: path_of(&r.get::<_, String>(7)?)?,
                     kind: kind_of(&r.get::<_, String>(1)?)?,
                     sats: r.get(2)?,
                     block_hash: r.get::<_, Option<Vec<u8>>>(3)?.map(key).transpose()?,
                     snapshot_seq: r.get(4)?,
                     txid: r.get::<_, Option<Vec<u8>>>(5)?.map(key).transpose()?,
                     created_ms: r.get::<_, i64>(6)? as u64,
+                    period_day: r.get::<_, Option<i64>>(8)?.map(|d| d as u64),
                 })
             })? {
                 st.push_entries([row?]);
@@ -1469,7 +2391,7 @@ impl Store {
         }
         {
             let mut q = c.prepare(
-                "SELECT block_hash, height, value, snapshot_seq, paid FROM standalone_blocks
+                "SELECT block_hash, height, value, snapshot_seq, paid, path FROM standalone_blocks
                  ORDER BY height, rowid",
             )?;
             for row in q.query_map([], |r| {
@@ -1479,6 +2401,7 @@ impl Store {
                     value: r.get::<_, i64>(2)? as u64,
                     snapshot_seq: r.get(3)?,
                     paid: r.get(4)?,
+                    path: path_of(&r.get::<_, String>(5)?)?,
                 })
             })? {
                 st.standalone_blocks.push(row?);
@@ -1528,15 +2451,32 @@ mod tests {
     }
 
     fn share(s: &mut Store, i: u64, ms: u64) -> Key32 {
-        let mut h = [0u8; 32];
-        h[..8].copy_from_slice(&i.to_le_bytes());
-        let hash = Key32(h);
         let mut ledger = ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
         ledger.credit(Key32([1; 32]), 1);
-        let w = ShareWrite {
-            worker_key: &format!("{}.w", Key32([1; 32]).hex()),
+        share_on(s, Path::Federation, i, ms, &ledger, 1)
+    }
+
+    /// Share `i` by miner `[1; 32]` on `path`, with its receipt, crediting
+    /// `ledger` (that path's).
+    fn share_on(
+        s: &mut Store,
+        path: Path,
+        i: u64,
+        ms: u64,
+        ledger: &ScoreLedger,
+        next_snapshot_seq: u32,
+    ) -> Key32 {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&i.to_le_bytes());
+        h[31] = path.byte();
+        let hash = Key32(h);
+        let wid = WorkerId {
             npub: Key32([1; 32]),
-            worker: "w",
+            name: "w".into(),
+            path,
+        };
+        let w = ShareWrite {
+            worker: &wid,
             job_id: 1,
             template_id: 1,
             version: 0x2000_0000,
@@ -1555,7 +2495,7 @@ mod tests {
             seq: i + 1,
             receipt: Receipt {
                 hub_npub: Key32([7; 32]),
-                path: Path::Federation,
+                path,
                 miner_npub: Key32([1; 32]),
                 share_hash: hash,
                 local_target: 0x1d00_ffff,
@@ -1568,7 +2508,7 @@ mod tests {
                 sig: [0; 64],
             },
         };
-        s.record_share(&w, &ledger, 1, None, Some(&r), None)
+        s.record_share(&w, ledger, next_snapshot_seq, None, Some(&r), None)
             .unwrap();
         hash
     }
@@ -1611,9 +2551,15 @@ mod tests {
             100,
             "receipts are not pruned with shares"
         );
-        assert_eq!(s.share_time_at_depth(0).unwrap(), Some(1_990));
-        assert_eq!(s.share_time_at_depth(49).unwrap(), Some(1_500));
-        assert_eq!(s.share_time_at_depth(51).unwrap(), None);
+        assert_eq!(
+            s.share_time_at_depth(Path::Federation, 0).unwrap(),
+            Some(1_990)
+        );
+        assert_eq!(
+            s.share_time_at_depth(Path::Federation, 49).unwrap(),
+            Some(1_500)
+        );
+        assert_eq!(s.share_time_at_depth(Path::Federation, 51).unwrap(), None);
     }
 
     #[test]
@@ -1657,13 +2603,15 @@ mod tests {
         let n = s.prune_receipts(below, cut, 1000).unwrap();
         assert_eq!(n, 50);
         assert_eq!(s.count("receipts").unwrap(), 50);
-        let left = s.receipts_after(&Key32([1; 32]), 0, 1).unwrap();
+        let left = s
+            .receipts_after(Path::Federation, &Key32([1; 32]), 0, 1)
+            .unwrap();
         assert_eq!(left[0].receipt.snapshot_seq, 5);
         assert_eq!(s.count("window_payouts").unwrap(), 1);
     }
 
     /// An address miner's binding has no event and reloads as public; a
-    /// version-1 database opens as version 2 and a newer one is refused.
+    /// version-1 database opens as version 5 and a newer one is refused.
     #[test]
     fn address_binding_round_trips_and_v1_upgrades() {
         let p = std::env::temp_dir().join(format!(
@@ -1678,14 +2626,16 @@ mod tests {
             let mut s = Store::open(Some(&path), "full", hub).unwrap();
             s.load(fresh()).unwrap();
             s.conn
-                .execute(
-                    "UPDATE hub_meta SET value = '1' WHERE key = 'schema_version'",
-                    [],
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '1' WHERE key = 'schema_version';
+                     ALTER TABLE snapshots DROP COLUMN version;
+                     ALTER TABLE standalone_blocks DROP COLUMN path;
+                     DELETE FROM ledger_state WHERE path = 'upstream';",
                 )
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("2"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -1725,13 +2675,111 @@ mod tests {
         assert!(state.miners.contains_key(&miner));
         s.conn
             .execute(
-                "UPDATE hub_meta SET value = '3' WHERE key = 'schema_version'",
+                "UPDATE hub_meta SET value = '8' WHERE key = 'schema_version'",
                 [],
             )
             .unwrap();
         drop(s);
         let err = Store::open(Some(&path), "full", hub).err().unwrap();
-        assert!(err.to_string().contains("schema version 3"), "{err}");
+        assert!(err.to_string().contains("schema version 8"), "{err}");
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    fn snapshot(seq: u32, rates: Option<[u16; 2]>) -> StoredSnapshot {
+        let mut leaves: Vec<hubledger::LedgerLeaf> = (0..2u8)
+            .map(|i| hubledger::LedgerLeaf {
+                miner_npub: Key32([i + 1; 32]),
+                payout_script: vec![0x00, 0x14, i, 2, 3],
+                stored_score: 1_000 * (i as u128 + 1),
+                donation_bps: rates.map(|r| r[i as usize]),
+            })
+            .collect();
+        let (_, root) = hubledger::merkle::build(&mut leaves);
+        StoredSnapshot {
+            header: SnapshotHeader {
+                hub_npub: Key32([7; 32]),
+                path: Path::Federation,
+                snapshot_seq: seq,
+                scale_gen: 0,
+                d_at_snapshot: 1 << 64,
+                total_stored: 3_000,
+                leaf_count: 2,
+                tree_root: Key32(root),
+                donation_bps_committed: 100,
+                taken_at_ms: seq as u64,
+                version: if rates.is_some() {
+                    hubledger::SNAPSHOT_V2
+                } else {
+                    hubledger::SNAPSHOT_V1
+                },
+            },
+            leaves,
+            template_id: seq as u64,
+            referenced_by: Some(Key32([seq as u8; 32])),
+        }
+    }
+
+    /// Amendment 15: a version-2 database (no `snapshots.version`) upgrades to
+    /// version 5 with its snapshots read as version 1: same header bytes, so
+    /// the same `hub_ledger_root` as the one stored and committed, and leaves
+    /// with no rate. Version-2 snapshots stored after the upgrade keep theirs.
+    #[test]
+    fn version_1_snapshots_survive_the_upgrade() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v2-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let ledger = ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let old = snapshot(1, None);
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(ledger.clone()).unwrap();
+            s.put_snapshot(&old, &ledger, 2, Meta::default()).unwrap();
+            // What a schema-2 database holds: no version column, version-1 leaves.
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '2' WHERE key = 'schema_version';
+                     ALTER TABLE snapshots DROP COLUMN version;
+                     ALTER TABLE standalone_blocks DROP COLUMN path;",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
+        assert_eq!(got.header, old.header);
+        assert_eq!(got.leaves, old.leaves);
+        assert_eq!(got.header.version, hubledger::SNAPSHOT_V1);
+        assert!(got.leaves.iter().all(|l| l.donation_bps.is_none()));
+        let stored_root: Vec<u8> = s
+            .conn
+            .query_row(
+                "SELECT hub_ledger_root FROM snapshots WHERE snapshot_seq = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_root, got.header.hub_ledger_root().to_vec());
+        let hashes: Vec<_> = got.leaves.iter().map(|l| l.hash()).collect();
+        assert_eq!(hubledger::merkle::root(&hashes), got.header.tree_root.0);
+
+        let new = snapshot(2, Some([250, 0]));
+        s.put_snapshot(&new, &ledger, 3, Meta::default()).unwrap();
+        drop(s);
+        let s = Store::open(Some(&path), "full", hub).unwrap();
+        let got = s.snapshot(Path::Federation, 2).unwrap().unwrap();
+        assert_eq!(got.header, new.header);
+        assert_eq!(got.leaves, new.leaves);
+        assert_eq!(
+            s.snapshot(Path::Federation, 1).unwrap().unwrap().header,
+            old.header
+        );
+        drop(s);
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));
         }
@@ -1755,6 +2803,7 @@ mod tests {
                     tree_root: Key32([0; 32]),
                     donation_bps_committed: 0,
                     taken_at_ms: seq as u64,
+                    version: hubledger::SNAPSHOT_V2,
                 },
                 leaves: vec![],
                 template_id: seq as u64,
@@ -1763,16 +2812,898 @@ mod tests {
             s.put_snapshot(&snap, &ledger, seq + 1, Meta::default())
                 .unwrap();
         }
-        s.set_snapshot_referenced(2, &Key32([3; 32])).unwrap();
+        s.set_snapshot_referenced(Path::Federation, 2, &Key32([3; 32]))
+            .unwrap();
         // templates 8.. are live; snapshot 10 is newest
-        let n = s.prune_snapshots(8, 10).unwrap();
+        let n = s.prune_snapshots(Path::Federation, 8, 10).unwrap();
         assert_eq!(n, 6); // 1,3,4,5,6,7
-        assert!(s.snapshot(2).unwrap().unwrap().referenced_by.is_some());
-        assert!(s.snapshot(3).unwrap().is_none());
-        assert!(s.snapshot(8).unwrap().is_some());
-        let n = s.prune_snapshots(100, 10).unwrap();
+        assert!(s
+            .snapshot(Path::Federation, 2)
+            .unwrap()
+            .unwrap()
+            .referenced_by
+            .is_some());
+        assert!(s.snapshot(Path::Federation, 3).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 8).unwrap().is_some());
+        let n = s.prune_snapshots(Path::Federation, 100, 10).unwrap();
         assert_eq!(n, 2); // 8, 9
-        assert!(s.snapshot(10).unwrap().is_some());
-        assert!(s.snapshot(2).unwrap().is_some());
+        assert!(s.snapshot(Path::Federation, 10).unwrap().is_some());
+        assert!(s.snapshot(Path::Federation, 2).unwrap().is_some());
+    }
+
+    /// An empty snapshot of `path` with sequence `seq`, taken at `taken_at_ms`.
+    fn bare_snapshot(path: Path, seq: u32, taken_at_ms: u64) -> StoredSnapshot {
+        StoredSnapshot {
+            header: SnapshotHeader {
+                hub_npub: Key32([7; 32]),
+                path,
+                snapshot_seq: seq,
+                scale_gen: 0,
+                d_at_snapshot: 1,
+                total_stored: 0,
+                leaf_count: 0,
+                tree_root: Key32([0; 32]),
+                donation_bps_committed: 0,
+                taken_at_ms,
+                version: hubledger::SNAPSHOT_V2,
+            },
+            leaves: vec![],
+            template_id: seq as u64,
+            referenced_by: None,
+        }
+    }
+
+    /// TDR 06 §5.1: each path's ledger, snapshot sequence, rescales,
+    /// receipts, workers, entries and blocks are stored apart and reload apart,
+    /// the same snapshot number naming two snapshots.
+    #[test]
+    fn per_path_ledgers_round_trip() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-paths-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let miner = Key32([1; 32]);
+        let mut fed = fresh();
+        let mut up = fresh();
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            let (st, _) = s.load(fresh()).unwrap();
+            assert_eq!(st.upstream.next_snapshot_seq, 1);
+            fed.credit(miner, 10);
+            share_on(&mut s, Path::Federation, 1, 1_000, &fed, 2);
+            up.credit(miner, 3);
+            up.credit(Key32([2; 32]), 5);
+            share_on(&mut s, Path::Upstream, 2, 1_001, &up, 4);
+            // Snapshot 1 on each path: two rows, two headers.
+            s.put_snapshot(
+                &bare_snapshot(Path::Federation, 1, 10),
+                &fed,
+                2,
+                Meta::default(),
+            )
+            .unwrap();
+            s.put_snapshot(
+                &bare_snapshot(Path::Upstream, 1, 20),
+                &up,
+                4,
+                Meta::default(),
+            )
+            .unwrap();
+            // An upstream rescale, written with a share as the engine does.
+            let ev = Rescale {
+                hub_npub: hub,
+                path: Path::Upstream,
+                scale_gen_old: 0,
+                scale_gen_new: 1,
+                factor_fp: 1 << 60,
+                at_snapshot_seq: 4,
+                sig: [0; 64],
+            };
+            let wid = WorkerId {
+                npub: miner,
+                name: "w".into(),
+                path: Path::Upstream,
+            };
+            let w = ShareWrite {
+                worker: &wid,
+                job_id: 2,
+                template_id: 2,
+                version: 0x2000_0000,
+                ntime: 0,
+                nonce: 99,
+                extranonce: &[1; 8],
+                share_hash: Key32([9; 32]),
+                local_target: 0x1d00_ffff,
+                weight: 1,
+                snapshot_seq: 3,
+                meets_federation: false,
+                meets_bitcoin: false,
+                accepted_ms: 1_002,
+            };
+            s.record_share(&w, &up, 4, Some(&ev), None, None).unwrap();
+            let entry = |path, sats| LedgerEntry {
+                npub: miner,
+                path,
+                kind: EntryKind::Credit,
+                sats,
+                block_hash: None,
+                snapshot_seq: None,
+                txid: None,
+                created_ms: 5,
+                period_day: None,
+            };
+            let d = Distribution {
+                txid: Key32([4; 32]),
+                created_ms: 6,
+                outputs: vec![],
+            };
+            s.put_distribution(
+                &d,
+                &[entry(Path::Federation, 700), entry(Path::Upstream, 300)],
+                Meta::default(),
+            )
+            .unwrap();
+            s.put_standalone_block(&StandaloneBlock {
+                block_hash: Key32([5; 32]),
+                height: 9,
+                value: 1_000,
+                snapshot_seq: 1,
+                paid: false,
+                path: Path::Upstream,
+            })
+            .unwrap();
+            s.set_snapshot_referenced(Path::Upstream, 1, &Key32([5; 32]))
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.federation.next_snapshot_seq, 2);
+        assert_eq!(st.upstream.next_snapshot_seq, 4);
+        assert_eq!(st.federation.ledger.stored(&miner), fed.stored(&miner));
+        assert_eq!(st.federation.ledger.total_stored, fed.total_stored);
+        assert_eq!(st.upstream.ledger.stored(&miner), up.stored(&miner));
+        assert_eq!(
+            st.upstream.ledger.stored(&Key32([2; 32])),
+            up.stored(&Key32([2; 32]))
+        );
+        assert_eq!(st.federation.ledger.stored(&Key32([2; 32])), 0);
+        assert_eq!(st.upstream.ledger.total_stored, up.total_stored);
+        assert!(st.federation.rescales.is_empty());
+        assert_eq!(st.upstream.rescales.len(), 1);
+        assert_eq!(st.upstream.rescales[0].path, Path::Upstream);
+        let f1 = s.snapshot(Path::Federation, 1).unwrap().unwrap();
+        let u1 = s.snapshot(Path::Upstream, 1).unwrap().unwrap();
+        assert_eq!(
+            (f1.header.path, f1.header.taken_at_ms),
+            (Path::Federation, 10)
+        );
+        assert_eq!(
+            (u1.header.path, u1.header.taken_at_ms),
+            (Path::Upstream, 20)
+        );
+        assert_eq!(u1.referenced_by, Some(Key32([5; 32])));
+        assert!(f1.referenced_by.is_none());
+        let heads = s.snapshot_headers(Path::Upstream, 0, 10).unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].0, u1.header);
+        let fr = s.receipts_after(Path::Federation, &miner, 0, 10).unwrap();
+        let ur = s.receipts_after(Path::Upstream, &miner, 0, 10).unwrap();
+        assert_eq!(fr.len(), 1);
+        assert_eq!(ur.len(), 1);
+        assert_eq!(fr[0].receipt.path, Path::Federation);
+        assert_eq!(ur[0].receipt.path, Path::Upstream);
+        assert_eq!(
+            s.receipts_recent(Path::Upstream, &miner, 10).unwrap().len(),
+            1
+        );
+        let paths: Vec<Path> = st.workers.keys().map(|w| w.path).collect();
+        assert_eq!(paths, vec![Path::Federation, Path::Upstream]);
+        assert_eq!(st.path_balance(&miner, Path::Federation), 700);
+        assert_eq!(st.path_balance(&miner, Path::Upstream), 300);
+        assert_eq!(st.balance(&miner), 1_000);
+        assert_eq!(st.standalone_blocks[0].path, Path::Upstream);
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// Schema 5: a pool share's row follows its verdicts, the day counts
+    /// group them, and an outage is opened, routed, closed and found by any
+    /// window it overlaps. A schema-4 database gains both tables on open.
+    #[test]
+    fn pool_shares_and_outages() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v4-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '4' WHERE key = 'schema_version';
+                     DROP TABLE pool_shares; DROP TABLE upstream_outages;
+                     ALTER TABLE ledger_entries DROP COLUMN period_day;",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        let day = 20_000u64 * DAY_MS as u64;
+        let mut row = PoolShareRow {
+            share_hash: Key32([1; 32]),
+            job_id: 9,
+            pool_job_id: 3,
+            channel_id: 1,
+            target: 0x1e00_ffff,
+            seq: None,
+            verdict: PoolVerdict::Pending,
+            code: None,
+            ack_seq: None,
+            block: false,
+            created_ms: day + 5,
+            updated_ms: day + 5,
+        };
+        s.put_pool_share(&row).unwrap();
+        row.seq = Some(4);
+        row.verdict = PoolVerdict::Submitted;
+        s.put_pool_share(&row).unwrap();
+        row.verdict = PoolVerdict::Accepted;
+        row.ack_seq = Some(6);
+        row.updated_ms = day + 9;
+        s.put_pool_share(&row).unwrap();
+        let rejected = PoolShareRow {
+            share_hash: Key32([2; 32]),
+            seq: Some(5),
+            verdict: PoolVerdict::Rejected,
+            code: Some("stale-share".into()),
+            created_ms: day + DAY_MS as u64 + 1,
+            ..row.clone()
+        };
+        s.put_pool_share(&rejected).unwrap();
+        assert_eq!(
+            s.pool_shares(day, day + 2 * DAY_MS as u64, 10).unwrap(),
+            vec![row.clone(), rejected.clone()]
+        );
+        assert_eq!(s.pool_shares(day, day + 1, 10).unwrap(), vec![]);
+        let counts = s.pool_share_counts(0, u64::MAX).unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                PoolShareCount {
+                    day: 20_000,
+                    verdict: PoolVerdict::Accepted,
+                    code: None,
+                    target: 0x1e00_ffff,
+                    count: 1
+                },
+                PoolShareCount {
+                    day: 20_001,
+                    verdict: PoolVerdict::Rejected,
+                    code: Some("stale-share".into()),
+                    target: 0x1e00_ffff,
+                    count: 1
+                },
+            ]
+        );
+        let id = s
+            .open_outage(day + 100, "pool connection: refused")
+            .unwrap();
+        s.set_outage_routed(id, day + 700).unwrap();
+        let open = s.outages(day + 800, day + 900).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!((open[0].routed_ms, open[0].end_ms), (Some(day + 700), None));
+        assert_eq!(s.close_outage(Some(id), day + 1000).unwrap(), 1);
+        assert_eq!(s.close_outage(Some(id), day + 2000).unwrap(), 0);
+        let id2 = s.open_outage(day + 5000, "declare: timeout").unwrap();
+        assert_eq!(s.close_outage(None, day + 6000).unwrap(), 1);
+        assert!(s.outages(day + 1001, day + 4999).unwrap().is_empty());
+        let all = s.outages(0, u64::MAX).unwrap();
+        assert_eq!(all.iter().map(|o| o.id).collect::<Vec<_>>(), vec![id, id2]);
+        assert_eq!(all[1].end_ms, Some(day + 6000));
+        assert_eq!(all[0].reason, "pool connection: refused");
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// A schema-3 database (no `standalone_blocks.path`, no upstream ledger
+    /// row, receipts indexed without the path) opens as version 5: its blocks
+    /// are federation, and it gains an empty upstream ledger that takes shares.
+    #[test]
+    fn schema_3_upgrades_with_an_empty_upstream_ledger() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v3-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            share(&mut s, 1, 1_000);
+            s.put_standalone_block(&StandaloneBlock {
+                block_hash: Key32([5; 32]),
+                height: 9,
+                value: 1_000,
+                snapshot_seq: 1,
+                paid: false,
+                path: Path::Federation,
+            })
+            .unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '3' WHERE key = 'schema_version';
+                     ALTER TABLE standalone_blocks DROP COLUMN path;
+                     DELETE FROM ledger_state WHERE path = 'upstream';
+                     DROP INDEX receipts_npub_path_seq;
+                     CREATE INDEX receipts_npub_seq ON receipts (npub, seq);",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        let index = |name: &str| -> bool {
+            s.conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!index("receipts_npub_seq") && index("receipts_npub_path_seq"));
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.standalone_blocks[0].path, Path::Federation);
+        assert_eq!(st.upstream.next_snapshot_seq, 1);
+        assert_eq!(st.upstream.ledger.total_stored, 0);
+        assert!(st.federation.ledger.total_stored > 0);
+        // The upstream row exists now, so an upstream share is persisted.
+        let mut up = fresh();
+        up.credit(Key32([1; 32]), 1);
+        share_on(&mut s, Path::Upstream, 2, 1_001, &up, 1);
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.upstream.ledger.total_stored, up.total_stored);
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// TDR 06 §5.1: on the upstream path retention keeps the snapshot that
+    /// closed each UTC day, besides live, referenced and newest ones; each
+    /// path's prune leaves the other's snapshots alone.
+    #[test]
+    fn upstream_pruning_keeps_each_days_close() {
+        let mut s = store();
+        let ledger = ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        s.init(&HubState::new(ledger.clone())).unwrap();
+        let day = DAY_MS as u64;
+        // Upstream 1..=3 on day 10, 4..=5 on day 11, 6..=8 on day 12;
+        // federation 1..=8 alongside, same numbers.
+        let days = [10, 10, 10, 11, 11, 12, 12, 12];
+        for (i, d) in days.iter().enumerate() {
+            let seq = i as u32 + 1;
+            let at = d * day + seq as u64;
+            for path in [Path::Federation, Path::Upstream] {
+                s.put_snapshot(
+                    &bare_snapshot(path, seq, at),
+                    &ledger,
+                    seq + 1,
+                    Meta::default(),
+                )
+                .unwrap();
+            }
+        }
+        s.set_snapshot_referenced(Path::Upstream, 1, &Key32([3; 32]))
+            .unwrap();
+        // Templates 8.. are live; snapshot 8 is newest.
+        let n = s.prune_snapshots(Path::Upstream, 8, 8).unwrap();
+        // 2 and 4 are not their day's last (3 and 5 are); 6 and 7 are not
+        // day 12's, which so far is 8, the newest.
+        assert_eq!(n, 4);
+        let kept = |s: &Store, path| -> Vec<u32> {
+            (1..=8)
+                .filter(|q| s.snapshot(path, *q).unwrap().is_some())
+                .collect()
+        };
+        assert_eq!(kept(&s, Path::Upstream), vec![1, 3, 5, 8]);
+        assert_eq!(kept(&s, Path::Federation), (1..=8).collect::<Vec<_>>());
+        // The federation path keeps no day's close, only its live, referenced
+        // and newest snapshots, and its prune leaves the upstream path's alone.
+        let n = s.prune_snapshots(Path::Federation, 8, 8).unwrap();
+        assert_eq!(n, 7);
+        assert_eq!(kept(&s, Path::Federation), vec![8]);
+        assert_eq!(kept(&s, Path::Upstream), vec![1, 3, 5, 8]);
+    }
+
+    /// Receipt retention follows federation payouts, so it never deletes an
+    /// upstream receipt, whatever its snapshot number.
+    #[test]
+    fn receipt_pruning_leaves_upstream_receipts() {
+        let mut s = store();
+        let ledger = ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        s.init(&HubState::new(ledger.clone())).unwrap();
+        for i in 0..40 {
+            let path = if i % 2 == 0 {
+                Path::Federation
+            } else {
+                Path::Upstream
+            };
+            share_on(&mut s, path, i, 1_000 + i, &ledger, 1);
+        }
+        let n = s.prune_receipts(10, u64::MAX / 2, 1000).unwrap();
+        // All 20 federation receipts commit snapshots below 10.
+        assert_eq!(n, 20);
+        let miner = Key32([1; 32]);
+        assert!(s
+            .receipts_after(Path::Federation, &miner, 0, 100)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            s.receipts_after(Path::Upstream, &miner, 0, 100)
+                .unwrap()
+                .len(),
+            20
+        );
+    }
+
+    /// Schema 6 (TDR 06 step 5): a schema-5 database gains the FPPS tables
+    /// and `ledger_entries.period_day`; the terms chain, a settled day (rate,
+    /// obligations, entries by day, payout scripts), the pool's payments and
+    /// the chain scan's position round-trip; a rewind forgets payments above
+    /// a height; upstream receipts are pruned by time, federation ones never.
+    #[test]
+    fn schema_6_upstream_accounting_round_trips() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v5-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let old_entry = LedgerEntry {
+            npub: Key32([1; 32]),
+            path: Path::Federation,
+            kind: EntryKind::Credit,
+            sats: 10,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms: 1,
+            period_day: None,
+        };
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '5' WHERE key = 'schema_version';
+                     DROP TABLE upstream_terms; DROP TABLE upstream_rates;
+                     DROP TABLE upstream_days; DROP TABLE upstream_payments;
+                     ALTER TABLE ledger_entries DROP COLUMN period_day;",
+                )
+                .unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO ledger_entries (npub, path, kind, sats, created_ms)
+                     VALUES (?1, 'federation', 'credit', 10, 1)",
+                    [&[1u8; 32][..]],
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.ledger_entries.len(), 1);
+        assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
+
+        // The terms chain.
+        let key = hubledger::SigningKey::from_seed("store-terms");
+        let ev = hubledger::nostr::Event::new_signed(&key, 1383, vec![], "{}".into(), 100);
+        s.put_terms(1, 100, &ev).unwrap();
+        assert!(s.put_terms(1, 200, &ev).is_err(), "one row per version");
+        assert_eq!(s.terms().unwrap(), vec![ev]);
+
+        // Upstream receipts by time, and the snapshot that closed a day.
+        let ledger = fresh();
+        let day = 20_000u64;
+        let at = day * DAY_MS as u64;
+        for i in 0..6 {
+            let path = if i % 2 == 0 {
+                Path::Upstream
+            } else {
+                Path::Federation
+            };
+            share_on(&mut s, path, i, at + i * 1_000, &ledger, 1);
+        }
+        let ups = s.upstream_receipts(at, at + DAY_MS as u64).unwrap();
+        assert_eq!(
+            ups.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![at, at + 2_000, at + 4_000]
+        );
+        assert_eq!(ups[0].2, 0x1d00_ffff);
+        assert_eq!(
+            s.upstream_work(at, at + DAY_MS as u64).unwrap(),
+            vec![(Key32([1; 32]), 0x1d00_ffff, 3)]
+        );
+        assert!(s
+            .upstream_work(at + 4_001, at + DAY_MS as u64)
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .upstream_receipts(at + 4_001, at + DAY_MS as u64)
+            .unwrap()
+            .is_empty());
+        for (seq, ms) in [(1, at - 5), (2, at + 10), (3, at + DAY_MS as u64 + 1)] {
+            s.put_snapshot(
+                &bare_snapshot(Path::Upstream, seq, ms),
+                &ledger,
+                seq + 1,
+                Meta::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.snapshot_before(Path::Upstream, at + DAY_MS as u64)
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(s.snapshot_before(Path::Upstream, at).unwrap(), Some(1));
+        assert_eq!(s.snapshot_before(Path::Federation, at).unwrap(), None);
+
+        // A settled day.
+        let rate = DayRate {
+            day,
+            source: RateSource::Previous,
+            from_day: day - 1,
+            blocks: 0,
+            first_height: None,
+            last_height: Some(9),
+            subsidy_sats: 0,
+            fees_sats: 0,
+            reward_sats: 312_500_123,
+            bits: 0x1d00_ffff,
+        };
+        let row = UpstreamDayRow {
+            day,
+            npub: Key32([1; 32]),
+            terms_seq: 1,
+            work: u128::MAX - 5,
+            receipts: 3,
+            snapshot_seq: Some(2),
+            donation_bps: 100,
+            value_sats: 1_000,
+            gross_sats: 990,
+            donation_sats: 10,
+            fee_sats: 9,
+            net_sats: 981,
+            settled_ms: at + 2 * DAY_MS as u64,
+        };
+        let entry = LedgerEntry {
+            path: Path::Upstream,
+            sats: 1_000,
+            snapshot_seq: Some(2),
+            period_day: Some(day),
+            ..old_entry.clone()
+        };
+        s.settle_upstream_day(
+            &rate,
+            std::slice::from_ref(&row),
+            &[entry],
+            &[(Key32([1; 32]), vec![0x51])],
+            row.settled_ms,
+        )
+        .unwrap();
+        assert!(
+            s.settle_upstream_day(&rate, &[], &[], &[], 0).is_err(),
+            "a day is settled once"
+        );
+        assert_eq!(s.last_settled_day().unwrap(), Some(day));
+        assert_eq!(
+            s.upstream_rates(0, u64::MAX).unwrap(),
+            vec![(rate, row.settled_ms)]
+        );
+        assert_eq!(
+            s.upstream_days(Some(&row.npub), day, day).unwrap(),
+            vec![row.clone()]
+        );
+        assert!(s
+            .upstream_days(Some(&Key32([2; 32])), 0, u64::MAX)
+            .unwrap()
+            .is_empty());
+        assert_eq!(s.upstream_days(None, day + 1, u64::MAX).unwrap(), vec![]);
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.ledger_entries[1].period_day, Some(day));
+        assert_eq!(st.path_balance(&Key32([1; 32]), Path::Upstream), 1_000);
+        assert_eq!(st.pay_scripts[&Key32([1; 32])].0, vec![0x51]);
+
+        // The pool's payments and the scan's position.
+        assert_eq!(s.upstream_scan().unwrap(), None);
+        let pay = |h: u32, vout: u32| UpstreamPaymentRow {
+            txid: Key32([h as u8; 32]),
+            vout,
+            sats: 50_000,
+            height: h,
+            block_hash: Key32([0xb0 + h as u8; 32]),
+            block_time: (at / 1000) as u32 + h,
+            day,
+            seen_ms: at,
+        };
+        s.put_upstream_payments(&[pay(5, 0), pay(5, 1)], 6, Some(&Key32([0xb5; 32])))
+            .unwrap();
+        s.put_upstream_payments(&[pay(7, 0)], 8, Some(&Key32([0xb7; 32])))
+            .unwrap();
+        assert_eq!(
+            s.upstream_scan().unwrap(),
+            Some((8, Some(Key32([0xb7; 32]))))
+        );
+        assert_eq!(s.upstream_payments(day, day).unwrap().len(), 3);
+        assert_eq!(s.rewind_upstream_payments(6).unwrap(), 1);
+        assert_eq!(s.upstream_scan().unwrap(), Some((6, None)));
+        assert_eq!(
+            s.upstream_payments(0, u64::MAX).unwrap(),
+            vec![pay(5, 0), pay(5, 1)]
+        );
+
+        // Upstream receipts are pruned by time; federation receipts stay.
+        assert_eq!(s.prune_upstream_receipts(at + 2_001, 1).unwrap(), 1);
+        assert_eq!(s.prune_upstream_receipts(at + 2_001, 10).unwrap(), 1);
+        assert_eq!(s.upstream_receipts(0, u64::MAX).unwrap().len(), 1);
+        assert_eq!(
+            s.receipts_after(Path::Federation, &Key32([1; 32]), 0, 100)
+                .unwrap()
+                .len(),
+            3
+        );
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// Schema 7 (TDR 06 step 6): a schema-6 database gains `split_auto` on
+    /// open; a day's value round-trips (with and without shares, a mean past
+    /// 128 bits), is stored once, and the newest and a range read back.
+    #[test]
+    fn schema_7_split_auto_round_trips() {
+        use hubledger::split_auto::{AutoDay, AutoParams, ShareRef};
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v6-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '6' WHERE key = 'schema_version';
+                     DROP TABLE split_auto;",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.split_auto_latest().unwrap(), None);
+        let params = AutoParams {
+            share_interval_s: 10,
+            target_blocks_per_month: 10,
+            floor_bps: 1_000,
+        };
+        let empty = AutoDayRow {
+            auto: AutoDay {
+                day: 20_001,
+                from_day: 20_000,
+                params,
+                lo: 0,
+                hi: 0,
+                shares: 0,
+                left_out: 0,
+                first: None,
+                last: None,
+                mean_q64: None,
+                expected_milli: None,
+                f_bps: 1_000,
+                upstream_bps: 9_000,
+            },
+            terms_seq: 1,
+            computed_ms: 1_728_000_100_000,
+        };
+        let big = (primitive_types::U512::one() << 300).to_string();
+        let full = AutoDayRow {
+            auto: AutoDay {
+                day: 20_002,
+                from_day: 20_001,
+                params: AutoParams {
+                    target_blocks_per_month: 4_000,
+                    ..params
+                },
+                lo: 8_000,
+                hi: 17_000,
+                shares: 8_639,
+                left_out: 1,
+                first: Some(ShareRef {
+                    height: 8_100,
+                    time: 1_728_086_405,
+                }),
+                last: Some(ShareRef {
+                    height: 16_990,
+                    time: 1_728_172_795,
+                }),
+                mean_q64: Some(big),
+                expected_milli: Some(u64::MAX),
+                f_bps: 10_000,
+                upstream_bps: 0,
+            },
+            terms_seq: 2,
+            computed_ms: 1_728_172_900_000,
+        };
+        s.put_split_auto(&empty).unwrap();
+        s.put_split_auto(&full).unwrap();
+        assert!(s.put_split_auto(&full).is_err(), "a day is stored once");
+        assert_eq!(s.split_auto_latest().unwrap(), Some(full.clone()));
+        assert_eq!(
+            s.split_auto_days(0, u64::MAX / 2).unwrap(),
+            vec![empty.clone(), full.clone()]
+        );
+        assert_eq!(s.split_auto_days(20_002, 20_002).unwrap(), vec![full]);
+        assert!(s.split_auto_days(20_003, 20_009).unwrap().is_empty());
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// The engine-lock work a large day's settlement does (TDR 06 step 5):
+    /// summing a day of a million upstream receipts among two days of both
+    /// paths', and the settlement transaction. A timing, run by hand:
+    /// `scripts/cargo.sh test -p hub-api --lib -- --ignored --nocapture upstream_day_timing`.
+    #[test]
+    #[ignore]
+    fn upstream_day_timing() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-timing-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let mut s = Store::open(Some(&path), "normal", Key32([7; 32])).unwrap();
+        s.load(ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32))
+            .unwrap();
+        let day = 20_000u64;
+        let at = day * DAY_MS as u64;
+        let (miners, per_day, days) = (1_000u64, 1_000_000u64, 2u64);
+        let t = std::time::Instant::now();
+        {
+            let tx = s.conn.transaction().unwrap();
+            {
+                let mut st = tx
+                    .prepare(
+                        "INSERT INTO receipts (seq, share_hash, npub, path, snapshot_seq, scale_gen,
+                           local_target, d_fp_after, stored_score_after, total_stored_after,
+                           unix_ms, sig) VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, '1', '1', '1', ?6, ?7)",
+                    )
+                    .unwrap();
+                let mut seq = 0u64;
+                for d in 0..days {
+                    // A million receipts a day on each path.
+                    for path in ["federation", "upstream"] {
+                        for i in 0..per_day {
+                            seq += 1;
+                            let mut h = [0u8; 32];
+                            h[..8].copy_from_slice(&seq.to_le_bytes());
+                            let mut m = [0u8; 32];
+                            m[..8].copy_from_slice(&(i % miners).to_le_bytes());
+                            let ms = at - (days - 1 - d) * DAY_MS as u64 + i * 80;
+                            st.execute(params![
+                                seq as i64,
+                                &h[..],
+                                &m[..],
+                                path,
+                                [0x1d00_ffffu32, 0x1c7f_ffff][((i / miners) % 2) as usize],
+                                ms as i64,
+                                &[0u8; 64][..]
+                            ])
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+            tx.commit().unwrap();
+        }
+        eprintln!(
+            "inserted {} receipts in {:?}",
+            s.count("receipts").unwrap(),
+            t.elapsed()
+        );
+        let t = std::time::Instant::now();
+        let work = s.upstream_work(at, at + DAY_MS as u64).unwrap();
+        let summed = t.elapsed();
+        assert_eq!(work.len() as u64, miners * 2);
+        assert_eq!(work.iter().map(|w| w.2).sum::<u64>(), per_day);
+        let rate = DayRate {
+            day,
+            source: RateSource::Day,
+            from_day: day,
+            blocks: 144,
+            first_height: Some(1),
+            last_height: Some(144),
+            subsidy_sats: 1,
+            fees_sats: 1,
+            reward_sats: 1,
+            bits: 0x1d00_ffff,
+        };
+        let rows: Vec<UpstreamDayRow> = (0..miners)
+            .map(|i| {
+                let mut m = [0u8; 32];
+                m[..8].copy_from_slice(&i.to_le_bytes());
+                UpstreamDayRow {
+                    day,
+                    npub: Key32(m),
+                    terms_seq: 1,
+                    work: 1,
+                    receipts: 1,
+                    snapshot_seq: Some(1),
+                    donation_bps: 100,
+                    value_sats: 1_000,
+                    gross_sats: 990,
+                    donation_sats: 10,
+                    fee_sats: 9,
+                    net_sats: 981,
+                    settled_ms: 0,
+                }
+            })
+            .collect();
+        let entries: Vec<LedgerEntry> = rows
+            .iter()
+            .flat_map(|r| {
+                [EntryKind::Credit, EntryKind::Donation, EntryKind::HubFee].map(|kind| {
+                    LedgerEntry {
+                        npub: r.npub,
+                        path: Path::Upstream,
+                        kind,
+                        sats: 1,
+                        block_hash: None,
+                        snapshot_seq: Some(1),
+                        txid: None,
+                        created_ms: 0,
+                        period_day: Some(day),
+                    }
+                })
+            })
+            .collect();
+        let scripts: Vec<(Key32, Vec<u8>)> = rows.iter().map(|r| (r.npub, vec![0x51])).collect();
+        let t = std::time::Instant::now();
+        s.settle_upstream_day(&rate, &rows, &entries, &scripts, 0)
+            .unwrap();
+        eprintln!(
+            "one day of {per_day} upstream receipts of {miners} miners among {} receipts: \
+             summed in {summed:?}, settled ({} rows, {} entries) in {:?}",
+            s.count("receipts").unwrap(),
+            rows.len(),
+            entries.len(),
+            t.elapsed()
+        );
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
     }
 }

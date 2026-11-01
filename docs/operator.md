@@ -9,9 +9,32 @@ written yet.
 
 The hub keeps its state in one SQLite file (`[storage] db_path`), in WAL mode.
 The schema is the hub DDL from `03 - Reference Schemas.md` ("Database schema"),
-created on first start; `hub_meta.schema_version` is `2`. Version 2 lets a
-binding have no event (a miner that mines as its address, ADR-006 §6); a
-version-1 database is upgraded in place when the hub opens it.
+created on first start; `hub_meta.schema_version` is `7`. Version 2 lets a
+binding have no event (a miner that mines as its address, ADR-006 §6).
+Version 3 adds `snapshots.version`, the snapshot format (version 2 commits
+each miner's donation rate in its leaf; `implementation-status.md` amendment
+15). Version 4 keeps a ledger per path (amendment 16): `ledger_state`,
+`scores`, `snapshots`, `rescales`, `receipts`, `shares`, `workers` and
+`ledger_entries` hold rows for the upstream path too, `standalone_blocks`
+gains `path`, and receipts are indexed by `(npub, path, seq)`. An older
+database is upgraded in place when the hub opens it: the snapshots it holds
+stay version 1, with the same roots, everything in it is federation, and it
+gains an empty upstream ledger. Version 5 adds the SV2 upstream link's tables
+(amendment 18): `pool_shares`, each share sent (or meant to be sent) to the
+upstream pool with the pool's verdict, and `upstream_outages`, each interval
+the pool or its JDS was unreachable or refused custom jobs; an older database
+gains both, empty. An outage still open when the hub stopped is closed at its
+next start. Version 6 adds the upstream path's FPPS accounting (amendment 19):
+`upstream_terms` (the hub's kind-1383 terms chain), `upstream_rates` (each
+settled UTC day's rate), `upstream_days` (each miner's obligation per day and
+terms version, as credited), `upstream_payments` (the pool's payments to the
+hub, as the chain shows them) and `ledger_entries.period_day` (the day an
+upstream credit is for), with the partial index `receipts_upstream_time` on
+upstream receipts' time for a day's settlement; an older database gains them
+on open. Version 7 adds `split_auto` (amendment 20): each UTC day's
+`split=auto` federation fraction as the hub computed it from the share chain,
+with its inputs; an older database gains it, empty. An older hub build
+refuses a database of a newer version.
 
 - **Hot path in memory, every share durable.** The score ledger, bindings,
   payouts and the snapshots of the live job sets are held in memory and loaded
@@ -43,8 +66,33 @@ Departures from the reference DDL, all forced by retention or the engine:
 | `shares` | `local_target` is the compact nBits integer, `extranonce2` holds extranonce1‖extranonce2 | matches the receipt; the dedupe key needs both extranonces |
 | `distribution_outputs` | adds `script` | the payout script paid |
 | new | `hub_meta`, `binding_state`, `aliases`, `pay_scripts`, `standalone_blocks` | engine state the reference schema has no table for |
+| new (schema 5) | `pool_shares` (`share_hash`, the hub's `job_id`, the pool's `pool_job_id` and `channel_id`, the compact pool `target`, `seq`, `verdict` = `pending`, `submitted`, `accepted`, `rejected`, `unconfirmed` or `dropped`, `code`, the accepting batch's `ack_seq`, `block`, `created_ms`, `updated_ms`), `upstream_outages` (`start_ms`, `end_ms`, `routed_ms`: when split ports went to the federation, `reason`) | the upstream pool's verdicts and outages (TDR 06 section 5.2), served by `GET /upstream/statements` and `/upstream/outages`; the reference schema's `pool_shares` comes with step 5 |
+| new (schema 7) | `split_auto` (`day`, `from_day`, `terms_seq`, `share_interval_s`, `target_blocks_per_month`, `floor_bps`, `lo_height`, `hi_height`, `shares`, `left_out`, `first_height`, `first_time`, `last_height`, `last_time`, `mean_q64`, `expected_milli`, `f_bps`, `computed_ms`) | `split=auto`'s fraction for each UTC day, computed once from the day before's shares (TDR 06 section 5.4): served by `GET /split/auto`; never pruned (a row a day) |
+| new (schema 6) | `upstream_terms` (`seq`, `event_id`, `created_at`, `effective_from`, `raw_event`), `upstream_rates` (`day`, `source` = `day`, `previous` or `tip`, `from_day`, `blocks`, `first_height`, `last_height`, `subsidy_sats`, `fees_sats`, `reward_sats`, `bits`, `settled_ms`), `upstream_days` (`day`, `npub`, `terms_seq`, `work`, `receipts`, `snapshot_seq`, `donation_bps`, `value_sats`, `gross_sats`, `donation_sats`, `fee_sats`, `net_sats`, `settled_ms`), `upstream_payments` (`txid`, `vout`, `sats`, `height`, `block_hash`, `block_time`, `day`, `seen_ms`); `ledger_entries.period_day` | arrangement 1's FPPS accounting (TDR 06 sections 5.5 to 5.7): served by `GET /upstream/terms`, `/upstream/days/:miner` and `/upstream/statements`; `hub_meta` keeps the payment scan's next height and last hash |
 
 All u128 values (scores, `D`, totals, rescale factors) are decimal strings.
+
+### `split=auto`
+
+A split port offers `split=auto` (and may have `[split] default = "auto"`) only
+on a hub with `[upstream]`, whose terms (kind 1383) publish the parameters, and
+`[sidecar] api_url`, the HashBridge node's read API; without them the hub
+refuses that default at start and `split=auto` at authorize. Each UTC day the
+hub reads the day before's main-chain shares from the node's `/share_headers`
+(each share's own time, which dates it, its share target and its Bitcoin
+target; shares whose Bitcoin target is more than 4x from the day's median are
+left out, `left_out`), once that day is final on the share chain (a few minutes after midnight at 10-second shares),
+and routes auto workers upstream at `1 - f` for the rest of the day; until
+then, and on a day the share chain does not finalise (the federation stalled),
+at the floor. `GET /split/auto?from=&to=` serves each day's value with its
+inputs; `/hub` shows today's (`split.auto.today`), and the metrics are
+`hb_split_auto_upstream_bps` and `hb_split_auto_pending`. The keys are
+`[split] auto_target_blocks_per_month` (default 10), `auto_floor_bps` (1000)
+and `auto_share_interval_secs` (10, the share chain's target spacing); a change
+is a terms change and takes effect 24 h after the hub starts with it, from the
+first UTC day that starts after that. Work credited during an upstream outage
+does not count in the day's routing (audit rule 10 leaves the outage out
+too), so a split worker's day is balanced over the hours the pool was up.
 
 ### Configuration
 
@@ -96,15 +144,18 @@ rows per tick, so a large prune never holds the engine lock for long.
 | Job | When | Deletes | Keeps |
 |---|---|---|---|
 | Shares | hourly | `shares` accepted before the cutoff | rows a `hub_shares` row references |
-| Snapshots | hourly | snapshots with `referenced_by IS NULL` whose job set is stale (template older than every live job), except the newest | every referenced snapshot |
-| Receipts | daily | receipts whose credit is in a snapshot paid by a block that matured at least `receipts_days_after_maturity` days ago, and that are themselves that old | everything else |
+| Snapshots | hourly, per path | snapshots with `referenced_by IS NULL` whose job set is stale (template older than every live job of the path), except the path's newest | every referenced snapshot; on the upstream path also the last snapshot of each UTC day, the one current at its close |
+| Receipts | daily | federation receipts whose credit is in a snapshot paid by a block that matured at least `receipts_days_after_maturity` days ago, and that are themselves that old | everything else, every upstream receipt included (their retention comes with upstream payouts, TDR 06 step 5) |
 
 Never deleted: `ledger_entries`, `distributions`, `distribution_outputs`,
 `window_payouts`, `payout_shares`, `rescales`, `hub_shares`, `bindings` and
-referenced snapshots.
+referenced snapshots. `pool_shares` and `upstream_outages` are not pruned yet
+either: the upstream statements of TDR 06 step 5 read them. `pool_shares`
+grows by one row per share that meets the pool's target, a small fraction of
+all shares unless the pool's difficulty is close to the hub's.
 
 - **Share cutoff.** `"max(2 windows, 24h)"` keeps the longer of 24 h and the
-  time spanned by the newest two decay windows of shares. One window is
+  time spanned by the newest two decay windows of shares, on each path. One window is
   `1/(1 - alpha)` shares: 65,536 at the default `alpha_fp`, about 8 minutes at
   133 shares/s, so 24 h dominates at any realistic share rate. A plain duration
   (`"36h"`, `"2d"`) also works.

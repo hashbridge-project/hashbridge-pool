@@ -30,9 +30,9 @@ struct Cli {
     #[arg(long, default_value_t = 1.0 / 4096.0)]
     local_difficulty: f64,
     /// Make hub N cheat: e.g. `--cheat 1:underpay`. Flags: drop_share, undercount,
-    /// underpay, substitute_script, withhold_receipt, stale_proof, short_list,
-    /// phantom_miner (`tests/upstream.rs` catches the last two, with rules 6
-    /// and 7; payee lists exist only behind a HashBridge node).
+    /// underpay, substitute_script, withhold_receipt, stale_proof, wrong_rate,
+    /// short_list, phantom_miner (`tests/node.rs` catches the last two,
+    /// with rules 6 and 7; payee lists exist only behind a HashBridge node).
     #[arg(long)]
     cheat: Vec<String>,
     /// Seconds between audits of every miner (0 = never).
@@ -57,6 +57,7 @@ fn parse_cheat(s: &str) -> Result<(usize, CheatFlags)> {
         "stale_proof" => c.stale_proof = true,
         "short_list" => c.short_list = true,
         "phantom_miner" => c.phantom_miner = true,
+        "wrong_rate" => c.wrong_rate = true,
         other => anyhow::bail!("unknown cheat {other}"),
     }
     Ok((h.parse()?, c))

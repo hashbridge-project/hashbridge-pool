@@ -359,13 +359,26 @@ impl Federation {
                 "header does not build on the template",
             );
         }
-        // Rules 3-4: the coinbase carries exactly the computed outputs and commitment.
+        // Rules 3-4: the coinbase carries exactly the computed outputs and
+        // commitment, then the template's BIP-141 witness commitment (zero
+        // value) when the template has one, as every template from a segwit
+        // node does.
         let mut expected = t.outputs.clone();
         expected.push(TxOut {
             value: 0,
             script: btc::commitment_script(&t.commitment.0),
         });
-        match btc::parse_outputs(coinbase) {
+        let without_witness_commitment = |mut outs: Vec<TxOut>| {
+            if outs.len() == expected.len() + 1
+                && outs
+                    .last()
+                    .is_some_and(|o| o.value == 0 && btc::is_witness_commitment(&o.script))
+            {
+                outs.pop();
+            }
+            outs
+        };
+        match btc::parse_outputs(coinbase).map(without_witness_commitment) {
             Ok(outs) if outs == expected => {}
             Ok(_) => {
                 return Self::reject(

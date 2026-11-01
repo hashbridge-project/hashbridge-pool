@@ -371,6 +371,11 @@
     return PATHS[b];
   }
 
+  // Snapshot format versions (amendment 15): version 2 ends the header with a
+  // version byte and each leaf with its donation rate; version 1 has neither.
+  const SNAPSHOT_V1 = 1;
+  const SNAPSHOT_V2 = 2;
+
   /** SnapshotHeader::from_bytes. Integers are returned as decimal strings, as the API does. */
   function decodeHeader(b) {
     const r = new Reader(b);
@@ -385,18 +390,26 @@
       tree_root: hex(r.take(32)),
       donation_bps_committed: Number(r.int(2)),
       taken_at_ms: Number(r.int(8)),
+      version: SNAPSHOT_V1,
     };
+    if (r.p < b.length) {
+      h.version = r.u8();
+      if (h.version !== SNAPSHOT_V2) throw new Error('invalid snapshot version');
+    }
     r.finish();
     return h;
   }
 
-  function decodeLeaf(b) {
+  /** LedgerLeaf::from_bytes for a snapshot of format `version` (the header's). */
+  function decodeLeaf(b, version) {
     const r = new Reader(b);
     const l = {
       miner_npub: hex(r.take(32)),
       payout_script: hex(r.varBytes()),
       stored_score: r.int(16).toString(),
     };
+    if (version === SNAPSHOT_V2) l.donation_bps = Number(r.int(2));
+    else if (version !== SNAPSHOT_V1) throw new Error('invalid snapshot version');
     r.finish();
     return l;
   }

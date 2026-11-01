@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use auditor::{audit, AuditConfig, HttpSources, NodeSources, Report, Sources};
 use clap::{Parser, Subcommand};
 use hubledger::keys::{address_miner_id, parse_pubkey};
+use hubledger::types::Path;
 use hubledger::SigningKey;
 use serde::Deserialize;
 
@@ -16,13 +17,20 @@ use serde::Deserialize;
 struct Cli {
     #[arg(long, short, default_value = "auditor.toml")]
     config: String,
+    /// The path to audit, federation or upstream; overrides `[miner] path`.
+    #[arg(long, global = true)]
+    path: Option<String>,
+    /// The split your workers use, `auto` or the upstream percent (rule 10);
+    /// overrides `[miner] split`.
+    #[arg(long, global = true)]
+    split: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the five rules once and print a report.
+    /// Run the rules once and print a report.
     Run {
         /// Shares your miner saw accepted, for the receipt-parity check.
         #[arg(long)]
@@ -66,6 +74,14 @@ struct MinerCfg {
     donation_bps: Option<u16>,
     #[serde(default = "d_chain")]
     chain: String,
+    /// The path whose ledger to audit: federation (default) or upstream. The
+    /// upstream path runs rules 1 to 5, 8 and 9, rule 3 against the hub's
+    /// signed snapshot headers (TDR 06 §5.1).
+    path: Option<String>,
+    /// The split your workers' passwords name (`split=`, TDR 06 §5.3): the
+    /// upstream percent, 0 to 100, or `"auto"`. Set, the federation audit
+    /// runs rule 10 against it.
+    split: Option<hub_api::config::SplitSetting>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +123,10 @@ struct NodeCfg {
 struct RulesCfg {
     credit_tolerance_ppm: u64,
     grace_blocks: u32,
+    /// Where the auditor keeps the hub's upstream terms chain between runs
+    /// (rule 8: a history the hub rewrote fails). Unset, each run starts
+    /// from what the hub serves.
+    terms_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -144,9 +164,54 @@ fn expand(p: &str) -> String {
     p.to_string()
 }
 
-fn load(path: &str) -> Result<(AuditConfig, Box<dyn Sources>, AlertsCfg)> {
+fn parse_path(s: &str) -> Result<Path> {
+    Path::parse(s).with_context(|| format!("path is federation or upstream, not {s}"))
+}
+
+/// What `load` returns: the audit settings, the sources, the alerts and the
+/// terms file.
+type Loaded = (AuditConfig, Box<dyn Sources>, AlertsCfg, Option<String>);
+
+/// The terms chain kept in `file`, if any.
+fn read_terms(file: Option<&str>) -> Result<Vec<hubledger::nostr::Event>> {
+    match file.map(expand) {
+        Some(f) if std::path::Path::new(&f).exists() => Ok(serde_json::from_str(
+            &std::fs::read_to_string(&f).with_context(|| format!("reading {f}"))?,
+        )
+        .with_context(|| format!("{f}: a JSON list of kind-1383 events"))?),
+        _ => Ok(vec![]),
+    }
+}
+
+/// Keep the terms chain the hub served when rule 8 passed on it.
+fn keep_terms(file: Option<&str>, r: &Report) {
+    let Some(f) = file.map(expand) else { return };
+    if r.terms.is_empty() || r.rules.get(&8) != Some(&auditor::Status::Pass) {
+        return;
+    }
+    let json = serde_json::to_string_pretty(&r.terms).unwrap_or_default();
+    if let Err(e) = std::fs::write(&f, json) {
+        eprintln!("keeping the terms in {f}: {e}");
+    }
+}
+
+/// A declared split: `auto` or the upstream percent.
+fn parse_split(s: &hub_api::config::SplitSetting) -> Result<hub_api::split::Split> {
+    s.split()
+        .context("miner.split (or --split) is \"auto\" or an upstream percent, 0 to 100")
+}
+
+fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded> {
     let f: FileCfg =
         toml::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?)?;
+    let split = match split {
+        Some(s) => Some(parse_split(&hub_api::config::SplitSetting::Name(s.into()))?),
+        None => f.miner.split.as_ref().map(parse_split).transpose()?,
+    };
+    let ledger = match ledger.or(f.miner.path.as_deref()) {
+        Some(p) => parse_path(p)?,
+        None => Path::Federation,
+    };
     let key = match &f.miner.nsec_file {
         Some(p) => Some(SigningKey::parse(&std::fs::read_to_string(expand(p))?)?),
         None => None,
@@ -214,30 +279,90 @@ fn load(path: &str) -> Result<(AuditConfig, Box<dyn Sources>, AlertsCfg)> {
             grace_blocks: f.rules.grace_blocks,
             credit_tolerance_ppm: f.rules.credit_tolerance_ppm,
             chain: f.miner.chain,
+            path: ledger,
+            known_terms: read_terms(f.rules.terms_file.as_deref())?,
+            split,
         },
         sources,
         f.alerts,
+        f.rules.terms_file,
     ))
 }
 
 fn print(r: &Report) {
     println!("hub    {}", r.hub_npub);
     println!("miner  {}", r.miner_npub);
+    println!("path   {}", r.path.as_str());
     println!(
         "receipts {}  snapshots {}  blocks {}",
         r.receipts, r.snapshots_checked, r.blocks_checked
     );
-    if r.blocks_checked > 0 {
+    if r.blocks_checked > 0 || r.upstream_due_sats > 0 {
         println!(
-            "due {} sats, received {} sats",
-            r.expected_sats, r.received_sats
+            "due {} sats ({} upstream), received {} sats",
+            r.expected_sats, r.upstream_due_sats, r.received_sats
         );
+    }
+    if r.upstream_days_checked > 0 {
+        println!("upstream days recomputed {}", r.upstream_days_checked);
     }
     for (rule, st) in &r.rules {
         println!(
             "rule {rule}: {}",
             serde_json::to_string(st).unwrap().trim_matches('"')
         );
+    }
+    if let Some(sp) = &r.split {
+        println!("split {} (rule 10)", sp.declared);
+        for d in &sp.days {
+            let pct =
+                |b: Option<u16>| b.map_or("-".to_string(), |b| format!("{:.2}%", b as f64 / 100.0));
+            println!(
+                "  {}  {} receipts{}  upstream {}  target {}{}",
+                hub_api::sv2_upstream::day_label(d.day),
+                d.receipts,
+                if d.left_out > 0 {
+                    format!(" ({} in outages left out)", d.left_out)
+                } else {
+                    String::new()
+                },
+                pct(d.upstream_bps),
+                pct(d.target_bps),
+                match d.fails {
+                    Some(true) => "  FAIL",
+                    Some(false) => "  ok",
+                    None => "  not judged",
+                }
+            );
+        }
+        if let Some(p) = &sp.period {
+            println!(
+                "  {} to {}: {} receipts, upstream {}, target {}{}",
+                hub_api::sv2_upstream::day_label(p.first_day),
+                hub_api::sv2_upstream::day_label(p.last_day),
+                p.receipts,
+                p.upstream_bps
+                    .map_or("-".to_string(), |b| format!("{:.2}%", b as f64 / 100.0)),
+                p.target_bps
+                    .map_or("-".to_string(), |b| format!("{:.2}%", b as f64 / 100.0)),
+                match p.fails {
+                    Some(true) => "  FAIL",
+                    Some(false) => "  ok",
+                    None => "  not judged (under 15,000 receipts)",
+                }
+            );
+        }
+        for o in &sp.outages {
+            println!(
+                "  outage {} .. {} left out: {}",
+                o.start_ms,
+                o.end_ms.map_or("open".to_string(), |e| e.to_string()),
+                o.reason
+            );
+        }
+        for n in &sp.notes {
+            println!("  note: {n}");
+        }
     }
     for f in &r.failures {
         println!("  FAIL rule {} {:?}: {}", f.rule, f.snapshot_seq, f.detail);
@@ -258,11 +383,14 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let (mut cfg, src, alerts) = load(&cli.config)?;
+    let (mut cfg, src, alerts, terms_file) =
+        load(&cli.config, cli.path.as_deref(), cli.split.as_deref())?;
+    let terms_file = terms_file.as_deref();
     match cli.cmd {
         Cmd::Run { accepted, json } => {
             cfg.accepted_shares = accepted;
             let r = audit(&cfg, src.as_ref())?;
+            keep_terms(terms_file, &r);
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -275,6 +403,7 @@ fn main() -> Result<()> {
         }
         Cmd::Evidence => {
             let r = audit(&cfg, src.as_ref())?;
+            keep_terms(terms_file, &r);
             for e in &r.evidence {
                 println!("{}", serde_json::to_string(e)?);
             }
@@ -285,6 +414,10 @@ fn main() -> Result<()> {
         Cmd::Watch { interval } => loop {
             match audit(&cfg, src.as_ref()) {
                 Ok(r) => {
+                    keep_terms(terms_file, &r);
+                    if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
+                        cfg.known_terms = r.terms.clone();
+                    }
                     if r.ok() {
                         eprintln!(
                             "ok: {} receipts, {} snapshots, {} blocks",

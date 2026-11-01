@@ -1,22 +1,50 @@
 //! The hub share engine (spec §4, §5 "What the sidecar does per hub-share", §6).
 //!
+//! Two pipelines feed the hub's miners, one per path (TDR 06 §5.1). The
+//! federation pipeline serves the HashBridge node's work, or standalone jobs
+//! while the link is down. The upstream pipeline builds its own job sets from
+//! the hub's template, each on a fresh snapshot of the upstream ledger: with
+//! `[upstream]`, custom jobs the SV2 pool takes ([`crate::sv2_upstream`]),
+//! with solo jobs paying the hub during an outage; without it, solo jobs
+//! (TDR 06 step 1). Each path
+//! has its own ledger, snapshot sequence and rescales, and a share is credited
+//! to the ledger of its job's path. A `split` port serves both feeds and
+//! routes each worker between them by its split (TDR 06 §5.3,
+//! [`crate::split`]); the engine keeps each worker's work per path per UTC
+//! day, which the routing reads.
+//!
 //! Ordering guarantees the spec requires:
 //! - a snapshot is frozen and its root is in the coinbase *before* the job is issued;
 //! - a share that clears Bitcoin's target goes to bitcoind first, then the sidecar;
 //! - a share that clears the federation target goes to the sidecar *before* local
-//!   accounting runs;
+//!   accounting runs; on the upstream path, a share that clears its custom
+//!   job's pool target is queued for the pool before local accounting, and a
+//!   block goes to bitcoind, then the JDS (`PushSolution`), then the pool;
 //! - payouts split each `V_s` by the snapshot that hub-share committed.
 //!
 //! Every accepted share and its receipt are committed to the SQLite store before
 //! `submit` returns; if a write fails the hub stops accepting shares and issuing
 //! jobs (fail-stop) rather than hand out receipts it did not persist.
+//!
+//! With `[upstream]` the hub owes its miners FPPS for their upstream work
+//! (arrangement 1, TDR 06 §5.5 to §5.7): it publishes its upstream terms,
+//! settles each UTC day's obligations into the ledger and records the pool's
+//! payments (`engine::fpps`, whose loop reads the chain outside the engine
+//! lock). A share on an upstream job whose tip the path has left is refused
+//! as stale: no pool pays for it, so none is owed.
+//!
+//! `split=auto` routes each UTC day at `1 − f_t`, the federation fraction
+//! the hub computes once a day from the node's share chain (TDR 06 §5.4,
+//! `engine::split_auto`, whose loop also reads outside the lock).
 
 use crate::api::ApiError;
 use crate::chain::{ChainBackend, Template};
 use crate::config::HubConfig;
 use crate::sidecar::SidecarLink;
+use crate::split::{DayWork, Split};
 use crate::state::*;
 use crate::store::{Meta, ShareWrite, Store};
+use crate::sv2_upstream::{self, Declaring, LinkState, OnFailure, Outgoing, MINER_EXTRANONCE};
 use fed_sidecar::ipc::{Msg, PaidShare};
 use fed_sidecar::payee;
 use hubledger::btc::{self, Header, TxOut};
@@ -28,12 +56,16 @@ use hubledger::scoring::{mul_q64, ScoreLedger};
 use hubledger::target::{
     difficulty_from_target, from_compact, meets, normalize, share_weight, to_compact, U256,
 };
-use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
-use hubledger::util::{now_ms, Key32};
+use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader, SNAPSHOT_V2};
+use hubledger::util::{Clock, Key32};
 use hubledger::{Hash32, SigningKey};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use sv2_link::client::{ChannelInfo, Event as Sv2Event, JobRequest, JobStage};
+
+pub mod fpps;
+pub mod split_auto;
 
 pub const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
 const JOBS_KEPT: usize = 8;
@@ -46,8 +78,11 @@ const DAY_MS: u64 = 86_400_000;
 #[derive(Debug, Clone)]
 pub struct Job {
     pub job_id: u64,
+    /// The ledger a share on this job is credited to.
+    pub path: Path,
     pub template_id: u64,
     pub template: Template,
+    /// The snapshot of `path`'s ledger whose root this job's coinbase commits.
     pub snapshot_seq: u32,
     pub coinb1: Vec<u8>,
     pub coinb2: Vec<u8>,
@@ -56,14 +91,37 @@ pub struct Job {
     pub federated: bool,
     pub clean: bool,
     /// Set when the job came from the hub's HashBridge node (ADR-006).
-    pub upstream: Option<UpstreamJob>,
+    pub node: Option<NodeJob>,
+    /// Set when the job is a custom job the upstream pool took (TDR 06
+    /// §5.2); `None` on the upstream path means a solo job paying the hub.
+    pub sv2: Option<Sv2Job>,
 }
 
-/// Where an upstream job came from: the node's job id and the extranonce1 it gave
+/// An upstream job set the pool took (`SetCustomMiningJob.Success`): what a
+/// share on it needs to go to the pool.
+#[derive(Debug, Clone)]
+pub struct Sv2Job {
+    /// The SV2 session that set it; shares go only to that session.
+    pub session: u64,
+    /// The session's id for the job set.
+    pub sv2_job: u64,
+    pub pool_job_id: u32,
+    pub channel_id: u32,
+    /// The target the pool bound to the job: a share that meets it goes to
+    /// the pool, and none is credited above its difficulty.
+    pub pool_target: U256,
+    /// `pool_target`, compact.
+    pub pool_bits: u32,
+    /// The extranonce bytes the hub fixes after the pool's prefix.
+    pub fixed: Vec<u8>,
+    pub min_ntime: u32,
+}
+
+/// Where a node job came from: the node's job id and the extranonce1 it gave
 /// the hub's link. The hub's miners fill the node's 8-byte extranonce2 with the
 /// hub's extranonce1 (4) and their own extranonce2 (4).
 #[derive(Debug, Clone)]
-pub struct UpstreamJob {
+pub struct NodeJob {
     pub job_id: String,
     pub extranonce1: Vec<u8>,
 }
@@ -91,7 +149,7 @@ pub struct Username {
 
 /// The node's `Work`, in its `mining.notify` encodings.
 #[derive(Debug, Clone, PartialEq)]
-pub struct UpstreamNotify {
+pub struct NodeNotify {
     pub job_id: String,
     pub prevhash: String,
     pub coinb1: String,
@@ -107,7 +165,7 @@ pub struct UpstreamNotify {
 
 /// A hub-share to forward to the node as `Submit`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct UpstreamSubmit {
+pub struct NodeSubmit {
     pub share_hash: Key32,
     pub job_id: String,
     /// The node's extranonce2: hub extranonce1 then miner extranonce2.
@@ -169,6 +227,9 @@ pub struct SubmitParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitError {
     JobNotFound,
+    /// An upstream share on a tip the path has left (TDR 06 step 5): neither
+    /// sent to the pool nor credited.
+    Stale,
     Duplicate,
     LowDifficulty,
     Invalid(String),
@@ -179,6 +240,10 @@ impl SubmitError {
     pub fn stratum(&self) -> (i64, String) {
         match self {
             SubmitError::JobNotFound => (21, "Job not found".into()),
+            SubmitError::Stale => (
+                21,
+                "Stale job: the upstream path moved to a new block".into(),
+            ),
             SubmitError::Duplicate => (22, "Duplicate share".into()),
             SubmitError::LowDifficulty => (23, "Low difficulty share".into()),
             SubmitError::Invalid(m) => (20, m.clone()),
@@ -212,10 +277,26 @@ struct Retention {
     shares_before: Option<u64>,
     /// A receipt prune in progress: `(below_snapshot_seq, before_ms)`.
     receipts_below: Option<(u32, u64)>,
+    /// An upstream receipt prune in progress: delete those signed before this.
+    upstream_receipts_before: Option<u64>,
 }
+
+/// Per-path counters, indexed by [`Path::byte`].
+pub type PerPath = [u64; 2];
 
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
+    /// Job sets built per path.
+    pub path_jobs: PerPath,
+    pub path_receipts: PerPath,
+    pub path_snapshots: PerPath,
+    pub path_blocks: PerPath,
+    /// When each path's newest snapshot was taken.
+    pub path_snapshot_ms: PerPath,
+    /// Work accepted per path since 00:00 UTC (`share_weight` units).
+    pub path_today: [DayWork; 2],
+    /// Times a split port's session moved to the other path (TDR 06 §5.3).
+    pub split_switches: u64,
     pub shares_accepted: u64,
     pub shares_rejected: u64,
     pub receipts_issued: u64,
@@ -226,14 +307,55 @@ pub struct Metrics {
     pub snapshots_taken: u64,
     pub proof_requests: u64,
     pub sidecar_failures: u64,
-    pub upstream_jobs: u64,
+    pub node_jobs: u64,
     /// Federated blocks paid out from the node's window (ADR-005 step 3).
-    pub upstream_window_payouts: u64,
+    pub node_window_payouts: u64,
     /// Sats paid to the hub for window shares it has no accepted hub-share for.
-    pub upstream_unattributed_sats: u64,
+    pub node_unattributed_sats: u64,
     pub shares_pruned: u64,
     pub receipts_pruned: u64,
     pub snapshots_pruned: u64,
+    /// The SV2 upstream link (TDR 06 §5.2): sessions opened, job sets
+    /// declared, taken by the pool and failed, re-declarations (a changed
+    /// channel, a retry on a newer tip), `ProvideMissingTransactions` rounds.
+    pub upstream_sessions: u64,
+    pub upstream_declared: u64,
+    pub upstream_jobs_active: u64,
+    pub upstream_job_failures: u64,
+    pub upstream_redeclares: u64,
+    pub upstream_missing_tx_rounds: u64,
+    /// Pool shares by the verdict they reached, indexed as [`PoolVerdict::ALL`].
+    pub upstream_pool_shares: [u64; 6],
+    /// Rejected pool shares by the pool's code.
+    pub upstream_rejections: BTreeMap<String, u64>,
+    /// The batches' `new_shares_sum` (whole difficulty units, as the pool sends).
+    pub upstream_shares_sum: u64,
+    pub upstream_outages: u64,
+    pub upstream_solutions_pushed: u64,
+    pub upstream_solutions_not_pushed: u64,
+    /// `UpdateChannel`s sent to re-target the pool's channel.
+    pub upstream_retargets: u64,
+    /// Upstream shares refused because their job's tip was left.
+    pub upstream_stale_shares: u64,
+    /// UTC days settled, and what they credited (`V`, all miners) and the
+    /// pool's payments seen (TDR 06 §5.5).
+    pub upstream_days_settled: u64,
+    pub upstream_obligation_sats: u64,
+    pub upstream_payments_sats: u64,
+}
+
+/// A connected worker's routing on a split port (TDR 06 §5.3), as its
+/// session reports it; `/miner` shows it.
+#[derive(Debug, Clone)]
+pub struct WorkerRoute {
+    /// The session's extranonce1, so a closing session forgets only its own.
+    pub session: u32,
+    pub split: Split,
+    /// The upstream fraction it routes to now, in basis points.
+    pub bps: u16,
+    /// The path its session mines now.
+    pub path: Path,
+    pub switches: u64,
 }
 
 pub struct Engine {
@@ -253,6 +375,9 @@ pub struct Engine {
     next_job_id: u64,
     missed_refreshes: u32,
     pub standalone_fallback: bool,
+    /// The upstream pipeline's tip and last refresh.
+    upstream_tip: Option<Hash32>,
+    upstream_refresh_ms: u64,
     pub alerts: Vec<String>,
     /// Snapshots a payout named but the hub no longer has, alerted once each:
     /// a P2Poolv2 window pays the same shares block after block.
@@ -268,16 +393,33 @@ pub struct Engine {
     federation_id: Option<String>,
     started_ms: u64,
     /// Share chain target of the node's latest work.
-    upstream_target: Option<U256>,
+    node_target: Option<U256>,
     /// True while the node link is up.
-    pub upstream_live: bool,
-    upstream_outbox: Vec<UpstreamSubmit>,
-    /// Hub-shares sent upstream, awaiting the node's answer.
-    upstream_pending: BTreeMap<Key32, HubShareRow>,
+    pub node_live: bool,
+    node_outbox: Vec<NodeSubmit>,
+    /// Hub-shares sent to the node, awaiting its answer.
+    node_pending: BTreeMap<Key32, HubShareRow>,
     /// Roots sent to the node, newest last: `(root, template_id, snapshot_seq)`.
-    upstream_roots: std::collections::VecDeque<(Key32, u64, u32)>,
-    upstream_root_ms: u64,
-    upstream_root_tip: Option<Hash32>,
+    node_roots: std::collections::VecDeque<(Key32, u64, u32)>,
+    node_root_ms: u64,
+    node_root_tip: Option<Hash32>,
+    /// Connected workers' routing, by miner and worker name.
+    routes: HashMap<(Key32, String), WorkerRoute>,
+    /// The SV2 upstream link's state (`[upstream]`, TDR 06 §5.2).
+    pub sv2: LinkState,
+    /// Woken when a job brings a new Bitcoin tip, so the upstream link
+    /// declares for it at once rather than on its next poll: a federation job
+    /// usually learns the tip first, and a split session takes the first job
+    /// on a new tip.
+    pub tip_wake: std::sync::Arc<tokio::sync::Notify>,
+    /// The engine's time: the system clock, which tests move across UTC days.
+    pub clock: Clock,
+    /// The upstream terms chain (kind 1383), oldest first.
+    terms: Vec<hubledger::fpps::TermsVersion>,
+    /// FPPS settlement and the scan for the pool's payments.
+    fpps: fpps::FppsState,
+    /// `split=auto`'s daily federation fraction (TDR 06 §5.4).
+    auto: split_auto::AutoState,
 }
 
 /// Ledger account of the project donation. All zeros is not a valid x-only key,
@@ -299,6 +441,25 @@ impl Engine {
         sidecar: Option<Arc<dyn SidecarLink>>,
         federation_params: Option<Msg>,
     ) -> anyhow::Result<Self> {
+        Self::with_clock(
+            cfg,
+            key,
+            chain,
+            sidecar,
+            federation_params,
+            Clock::default(),
+        )
+    }
+
+    /// [`Engine::new`] on `clock`.
+    pub fn with_clock(
+        cfg: HubConfig,
+        key: SigningKey,
+        chain: Arc<dyn ChainBackend>,
+        sidecar: Option<Arc<dyn SidecarLink>>,
+        federation_params: Option<Msg>,
+        clock: Clock,
+    ) -> anyhow::Result<Self> {
         cfg.validate()?;
         let payout_script = cfg.payout_script()?;
         let mut store = Store::open(
@@ -314,14 +475,15 @@ impl Engine {
             tracing::info!(
                 db = %db,
                 miners = state.miners.len(),
-                next_snapshot_seq = state.next_snapshot_seq,
+                next_snapshot_seq = state.federation.next_snapshot_seq,
+                next_upstream_snapshot_seq = state.upstream.next_snapshot_seq,
                 next_receipt_seq = state.next_receipt_seq,
                 "opened hub database"
             );
         }
-        if state.ledger.alpha_fp != cfg.alpha_fp()? {
+        if state.federation.ledger.alpha_fp != cfg.alpha_fp()? {
             tracing::warn!(
-                stored = %state.ledger.alpha_fp,
+                stored = %state.federation.ledger.alpha_fp,
                 "ledger.alpha_fp differs from the database; keeping the stored value"
             );
         }
@@ -360,7 +522,16 @@ impl Engine {
         if cfg.cheats.any() {
             tracing::warn!(cheats = ?cfg.cheats, "CHEAT FLAGS ENABLED: this hub misbehaves on purpose");
         }
-        Ok(Self {
+        // An upstream outage the hub was in when it stopped ends here: the
+        // link starts over.
+        let closed = store.close_outage(None, clock.now_ms())?;
+        if closed > 0 {
+            tracing::info!(
+                closed,
+                "closed the upstream outage open when the hub stopped"
+            );
+        }
+        let mut engine = Self {
             hub: key.pubkey(),
             key,
             payout_script,
@@ -375,6 +546,8 @@ impl Engine {
             next_job_id: meta.next_job_id,
             missed_refreshes: 0,
             standalone_fallback: false,
+            upstream_tip: None,
+            upstream_refresh_ms: 0,
             alerts: Vec::new(),
             missing_snapshots: HashSet::new(),
             last_tip: None,
@@ -386,16 +559,31 @@ impl Engine {
             metrics: Metrics::default(),
             project_script,
             federation_id,
-            started_ms: now_ms(),
-            upstream_target: None,
-            upstream_live: false,
-            upstream_outbox: Vec::new(),
-            upstream_pending: BTreeMap::new(),
-            upstream_roots: std::collections::VecDeque::new(),
-            upstream_root_ms: 0,
-            upstream_root_tip: None,
+            started_ms: clock.now_ms(),
+            node_target: None,
+            node_live: false,
+            node_outbox: Vec::new(),
+            node_pending: BTreeMap::new(),
+            node_roots: std::collections::VecDeque::new(),
+            node_root_ms: 0,
+            node_root_tip: None,
+            routes: HashMap::new(),
+            sv2: LinkState::default(),
+            tip_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+            clock,
+            terms: Vec::new(),
+            fpps: fpps::FppsState::default(),
+            auto: split_auto::AutoState::default(),
             cfg,
-        })
+        };
+        engine.load_upstream_accounting()?;
+        engine.auto.latest = engine.store.split_auto_latest()?;
+        Ok(engine)
+    }
+
+    /// The engine's clock, in milliseconds since the epoch.
+    pub fn now(&self) -> u64 {
+        self.clock.now_ms()
     }
 
     pub fn hub_npub(&self) -> Key32 {
@@ -410,8 +598,92 @@ impl Engine {
         &self.payout_script
     }
 
+    /// The newest federation job.
     pub fn current_job(&self) -> Option<&Job> {
-        self.jobs.values().next_back()
+        self.current_job_on(Path::Federation)
+    }
+
+    /// The newest job on `path`.
+    pub fn current_job_on(&self, path: Path) -> Option<&Job> {
+        self.jobs.values().rev().find(|j| j.path == path)
+    }
+
+    /// Whether the hub serves the upstream path: a `[[stratum]]` listener has
+    /// `path = "upstream"` (TDR 06 step 1) or `"split"` (step 2).
+    pub fn upstream_enabled(&self) -> bool {
+        self.cfg
+            .stratum
+            .iter()
+            .any(|s| HubConfig::serves(s).has(Path::Upstream))
+    }
+
+    /// Today's accepted work per path, indexed by [`Path::byte`], of a
+    /// session's workers: what a split port routes by (TDR 06 §5.3).
+    pub fn route_work<'a>(
+        &self,
+        workers: impl IntoIterator<Item = &'a (Key32, String)>,
+    ) -> [u128; 2] {
+        let now = self.now();
+        let mut work = [0u128; 2];
+        for (npub, name) in workers {
+            for p in [Path::Federation, Path::Upstream] {
+                if let Some(w) = self.state.workers.get(&Self::worker_id(npub, name, p)) {
+                    work[p.byte() as usize] += w.today.today(now);
+                }
+            }
+        }
+        work
+    }
+
+    /// A split port's session (extranonce1 `session`) mines `path` for its
+    /// workers, at `split` (`bps` upstream); `switched` when it moved there
+    /// from the other path.
+    pub fn note_route(
+        &mut self,
+        session: u32,
+        workers: &[(Key32, String)],
+        split: Split,
+        bps: u16,
+        path: Path,
+        switched: bool,
+    ) {
+        if switched {
+            self.metrics.split_switches += 1;
+        }
+        for (npub, name) in workers {
+            let r = self
+                .routes
+                .entry((*npub, name.clone()))
+                .or_insert(WorkerRoute {
+                    session,
+                    split,
+                    bps,
+                    path,
+                    switches: 0,
+                });
+            r.session = session;
+            r.split = split;
+            r.bps = bps;
+            r.path = path;
+            r.switches += switched as u64;
+        }
+    }
+
+    /// The session closed: forget its workers' routing, unless another
+    /// session of the same worker took it over.
+    pub fn end_route(&mut self, session: u32, workers: &[(Key32, String)]) {
+        for w in workers {
+            let key = (w.0, w.1.clone());
+            if self.routes.get(&key).is_some_and(|r| r.session == session) {
+                self.routes.remove(&key);
+            }
+        }
+    }
+
+    /// Whether the API answers for the upstream path: the hub serves it, or
+    /// holds an upstream ledger from when it did.
+    pub fn upstream_served(&self) -> bool {
+        self.upstream_enabled() || self.state.upstream.next_snapshot_seq > 1
     }
 
     pub fn job(&self, id: u64) -> Option<&Job> {
@@ -475,10 +747,13 @@ impl Engine {
     /// audit check F1): each bound miner's part net of its donation and the hub
     /// fee, the project's donations as one payee, the largest `max_payees`
     /// kept. A leaf without a standard payout script stays with the hub's
-    /// fallback output, and the hub pays it from its ledger.
+    /// fallback output, and the hub pays it from its ledger. Each miner's
+    /// donation rate is the one its leaf commits (amendment 15). Federation
+    /// snapshots only: no share chain share commits an upstream one.
     pub fn payee_list(&self, seq: u32) -> anyhow::Result<Vec<payee::Payee>> {
         let snap = self
             .state
+            .federation
             .snapshots
             .get(&seq)
             .ok_or_else(|| anyhow::anyhow!("snapshot {seq} is not held"))?;
@@ -494,7 +769,7 @@ impl Engine {
             .map(|l| payee::Leaf {
                 script: l.payout_script.clone(),
                 score: l.stored_score,
-                donation_bps: self.miner_bps(&l.miner_npub),
+                donation_bps: self.leaf_bps(l),
             })
             .collect();
         let limits = payee::Limits::for_chain(chain);
@@ -517,6 +792,7 @@ impl Engine {
         Ok(list)
     }
 
+    /// The miner's donation rate now: its binding's, else the hub's default.
     fn miner_bps(&self, npub: &Key32) -> u16 {
         self.state
             .bindings
@@ -526,12 +802,22 @@ impl Engine {
             .unwrap_or(self.cfg.identity.donation_bps)
     }
 
-    fn take_snapshot(&mut self, template_id: u64) -> anyhow::Result<SnapshotHeader> {
-        let seq = self.state.next_snapshot_seq;
-        self.state.next_snapshot_seq += 1;
+    /// The donation rate a leaf's payee list and split use: the one it commits
+    /// (snapshot version 2), else, for a version-1 leaf, the miner's rate now.
+    fn leaf_bps(&self, leaf: &LedgerLeaf) -> u16 {
+        leaf.donation_bps
+            .unwrap_or_else(|| self.miner_bps(&leaf.miner_npub))
+    }
+
+    /// Freeze `path`'s ledger as a version-2 snapshot, the next in that path's
+    /// sequence: each leaf commits the miner's payout script and donation rate
+    /// as they are now, and the header the score-weighted average of those
+    /// rates.
+    fn take_snapshot(&mut self, path: Path, template_id: u64) -> anyhow::Result<SnapshotHeader> {
+        let seq = self.state.path(path).next_snapshot_seq;
+        self.state.path_mut(path).next_snapshot_seq += 1;
         let mut leaves = Vec::new();
-        let mut bps = Vec::new();
-        for (npub, s) in &self.state.ledger.scores {
+        for (npub, s) in &self.state.path(path).ledger.scores {
             if s.0 == 0 {
                 continue;
             }
@@ -544,25 +830,34 @@ impl Engine {
             if self.cfg.cheats.substitute_script {
                 script = self.payout_script.clone();
             }
+            let mut bps = self.miner_bps(npub);
+            if self.cfg.cheats.wrong_rate {
+                bps = (bps + 500).min(10_000);
+            }
             leaves.push(LedgerLeaf {
                 miner_npub: *npub,
                 payout_script: script,
                 stored_score: s.0,
+                donation_bps: Some(bps),
             });
-            bps.push((s.0, self.miner_bps(npub)));
         }
         let (_, root) = merkle::build(&mut leaves);
+        let bps = leaves
+            .iter()
+            .map(|l| (l.stored_score, l.donation_bps.unwrap_or_default()));
+        let ledger = &self.state.path(path).ledger;
         let header = SnapshotHeader {
             hub_npub: self.hub,
-            path: Path::Federation,
+            path,
             snapshot_seq: seq,
-            scale_gen: self.state.ledger.scale_gen,
-            d_at_snapshot: self.state.ledger.d_fp,
-            total_stored: self.state.ledger.total_stored,
+            scale_gen: ledger.scale_gen,
+            d_at_snapshot: ledger.d_fp,
+            total_stored: ledger.total_stored,
             leaf_count: leaves.len() as u32,
             tree_root: Key32(root),
             donation_bps_committed: weighted_donation_bps(bps),
-            taken_at_ms: now_ms(),
+            taken_at_ms: self.now(),
+            version: SNAPSHOT_V2,
         };
         let stored = StoredSnapshot {
             header: header.clone(),
@@ -576,29 +871,77 @@ impl Engine {
             next_job_id: self.next_job_id + 1,
             ..self.meta()
         };
-        if let Err(e) = self.store.put_snapshot(
-            &stored,
-            &self.state.ledger,
-            self.state.next_snapshot_seq,
-            meta,
-        ) {
+        let pl = self.state.path(path);
+        if let Err(e) = self
+            .store
+            .put_snapshot(&stored, &pl.ledger, pl.next_snapshot_seq, meta)
+        {
             self.storage_failed("snapshot", e);
-            anyhow::bail!("snapshot {seq} not persisted");
+            anyhow::bail!("{} snapshot {seq} not persisted", path.as_str());
         }
-        self.state.snapshots.insert(seq, stored);
+        self.state.path_mut(path).snapshots.insert(seq, stored);
         self.metrics.snapshots_taken += 1;
+        self.metrics.path_snapshots[path.byte() as usize] += 1;
+        self.metrics.path_snapshot_ms[path.byte() as usize] = header.taken_at_ms;
         self.last_snapshot_ms = header.taken_at_ms;
         Ok(header)
     }
 
-    /// Drop snapshots of evicted job sets from the memory cache. They stay in the
-    /// store until the retention job prunes the unreferenced ones.
-    fn evict_snapshots(&mut self) {
-        let live: HashSet<u64> = self.jobs.values().map(|j| j.template_id).collect();
-        let newest = self.state.next_snapshot_seq.saturating_sub(1);
-        self.state
-            .snapshots
+    /// Drop snapshots of `path`'s evicted job sets from the memory cache. They
+    /// stay in the store until the retention job prunes the unreferenced ones.
+    fn evict_snapshots(&mut self, path: Path) {
+        let live: HashSet<u64> = self
+            .jobs
+            .values()
+            .filter(|j| j.path == path)
+            .map(|j| j.template_id)
+            .collect();
+        let pl = self.state.path_mut(path);
+        let newest = pl.newest_seq();
+        pl.snapshots
             .retain(|seq, s| live.contains(&s.template_id) || *seq == newest);
+    }
+
+    /// Serve a new job: keep the newest [`JOBS_KEPT`] of its path, and forget
+    /// the dedupe sets and cached snapshots of the jobs that go.
+    fn insert_job(&mut self, job: Job) {
+        let path = job.path;
+        self.jobs.insert(job.job_id, job);
+        let on_path: Vec<u64> = self
+            .jobs
+            .values()
+            .filter(|j| j.path == path)
+            .map(|j| j.job_id)
+            .collect();
+        for id in &on_path[..on_path.len().saturating_sub(JOBS_KEPT)] {
+            self.jobs.remove(id);
+        }
+        let jobs = &self.jobs;
+        self.seen.retain(|id, _| jobs.contains_key(id));
+        self.evict_snapshots(path);
+        self.metrics.path_jobs[path.byte() as usize] += 1;
+    }
+
+    /// Coinbase halves and merkle branch of a job on the hub's own template
+    /// that pays `outputs` and commits `root`.
+    fn own_coinbase(
+        template: &Template,
+        outputs: Vec<TxOut>,
+        root: &Key32,
+    ) -> (Vec<u8>, Vec<u8>, Vec<Hash32>) {
+        let mut all_outputs = outputs;
+        all_outputs.push(TxOut {
+            value: 0,
+            script: btc::commitment_script(&root.0),
+        });
+        if let Some(wc) = &template.witness_commitment {
+            all_outputs.push(TxOut {
+                value: 0,
+                script: wc.clone(),
+            });
+        }
+        let (coinb1, coinb2) = btc::coinbase_parts(template.height, &all_outputs);
+        (coinb1, coinb2, btc::merkle_branch(&template.txids))
     }
 
     /// Build a new job set: template, snapshot, coinbase spec. Returns `None` when the
@@ -611,7 +954,7 @@ impl Engine {
         let clean = self.last_tip != Some(template.prev_hash);
         let template_id = self.state.next_template_id;
         self.state.next_template_id += 1;
-        let header = self.take_snapshot(template_id)?;
+        let header = self.take_snapshot(Path::Federation, template_id)?;
         let root = Key32(header.hub_ledger_root());
 
         let mut spec = None;
@@ -648,7 +991,7 @@ impl Engine {
                         Err(e) => e.to_string(),
                     };
                     if self.missed_refreshes <= self.cfg.sidecar.fallback_after_missed_refreshes
-                        && !self.jobs.is_empty()
+                        && self.current_job().is_some()
                     {
                         self.alert(format!(
                             "sidecar missed refresh {}: {why}; keeping last job",
@@ -677,23 +1020,12 @@ impl Engine {
             )
         });
 
-        let mut all_outputs = outputs;
-        all_outputs.push(TxOut {
-            value: 0,
-            script: btc::commitment_script(&commitment.0),
-        });
-        if let Some(wc) = &template.witness_commitment {
-            all_outputs.push(TxOut {
-                value: 0,
-                script: wc.clone(),
-            });
-        }
-        let (coinb1, coinb2) = btc::coinbase_parts(template.height, &all_outputs);
-        let branch = btc::merkle_branch(&template.txids);
+        let (coinb1, coinb2, branch) = Self::own_coinbase(&template, outputs, &commitment);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
         let job = Job {
             job_id,
+            path: Path::Federation,
             template_id,
             snapshot_seq: header.snapshot_seq,
             template,
@@ -703,22 +1035,92 @@ impl Engine {
             fed_bits,
             federated,
             clean,
-            upstream: None,
+            node: None,
+            sv2: None,
         };
+        if self.last_tip != Some(job.template.prev_hash) {
+            self.tip_wake.notify_one();
+        }
         self.last_tip = Some(job.template.prev_hash);
         let notify = Self::notify_for(&job);
-        self.jobs.insert(job_id, job);
-        while self.jobs.len() > JOBS_KEPT {
-            let oldest = *self.jobs.keys().next().unwrap();
-            self.jobs.remove(&oldest);
-        }
-        let first_live = self.jobs.keys().next().copied().unwrap_or(0);
-        self.seen.retain(|id, _| *id >= first_live);
-        self.evict_snapshots();
-        self.last_refresh_ms = now_ms();
+        self.insert_job(job);
+        self.last_refresh_ms = self.now();
         self.force_refresh = false;
         self.persist();
         Ok(Some(notify))
+    }
+
+    /// Build a new solo upstream job set (TDR 06 §5.1): a snapshot of the
+    /// upstream ledger, frozen first, then a job on the hub's own template
+    /// whose coinbase commits its root and pays the whole value to the hub's
+    /// script. A hub without `[upstream]` mines its upstream path this way
+    /// (step 1); with an SV2 pool, solo jobs fill its outages (§5.2). The
+    /// work is credited to the upstream ledger all the same.
+    pub fn refresh_upstream(&mut self) -> anyhow::Result<JobNotify> {
+        if let Some(e) = &self.storage_error {
+            anyhow::bail!("hub stopped: {e}");
+        }
+        let template = self.chain.template()?;
+        let clean = self.upstream_tip != Some(template.prev_hash);
+        let template_id = self.state.next_template_id;
+        self.state.next_template_id += 1;
+        let header = self.take_snapshot(Path::Upstream, template_id)?;
+        let root = Key32(header.hub_ledger_root());
+        let outputs = vec![TxOut {
+            value: template.coinbase_value,
+            script: self.payout_script.clone(),
+        }];
+        let (coinb1, coinb2, branch) = Self::own_coinbase(&template, outputs, &root);
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        let job = Job {
+            job_id,
+            path: Path::Upstream,
+            template_id,
+            snapshot_seq: header.snapshot_seq,
+            fed_bits: template.bits,
+            template,
+            coinb1,
+            coinb2,
+            branch,
+            federated: false,
+            clean,
+            node: None,
+            sv2: None,
+        };
+        self.upstream_tip = Some(job.template.prev_hash);
+        let notify = Self::notify_for(&job);
+        self.insert_job(job);
+        self.upstream_refresh_ms = self.now();
+        self.persist();
+        Ok(notify)
+    }
+
+    /// Refresh the solo upstream jobs if the tip moved or the refresh
+    /// interval passed. `None` when nothing is due or the hub has no upstream
+    /// path. With an SV2 pool (`[upstream]`) the path's jobs are the pool's
+    /// custom jobs ([`crate::sv2_upstream`]), and solo jobs only fill an
+    /// outage; the outage's move to federation routing sends one more, so
+    /// split sessions follow it at once.
+    pub fn maybe_refresh_upstream(&mut self) -> anyhow::Result<Option<JobNotify>> {
+        if !self.upstream_enabled() {
+            return Ok(None);
+        }
+        if self.cfg.upstream.is_some() {
+            if self.upstream_outage_tick() {
+                return self.refresh_upstream().map(Some);
+            }
+            if self.sv2.outage.is_none() {
+                return Ok(None);
+            }
+        }
+        let (_, tip) = self.chain.tip()?;
+        let due = self.now().saturating_sub(self.upstream_refresh_ms)
+            >= self.cfg.bitcoind.template_refresh_secs * 1000;
+        if self.current_job_on(Path::Upstream).is_none() || Some(tip) != self.upstream_tip || due {
+            return self.refresh_upstream().map(Some);
+        }
+        Ok(None)
     }
 
     /// Write the lazily-flushed rows (worker counters, miner last-seen) and counters.
@@ -731,55 +1133,55 @@ impl Engine {
 
     /// Refresh if the tip moved, a peer found a block, or the refresh interval passed.
     pub fn maybe_refresh(&mut self) -> anyhow::Result<Option<JobNotify>> {
-        if self.upstream_live {
+        if self.node_live {
             return Ok(None);
         }
         let (_, tip) = self.chain.tip()?;
-        let due = now_ms().saturating_sub(self.last_refresh_ms)
+        let due = self.now().saturating_sub(self.last_refresh_ms)
             >= self.cfg.bitcoind.template_refresh_secs * 1000;
-        if self.jobs.is_empty() || Some(tip) != self.last_tip || due || self.force_refresh {
+        if self.current_job().is_none() || Some(tip) != self.last_tip || due || self.force_refresh {
             return self.refresh();
         }
         Ok(None)
     }
 
     /// Whether the hub serves its HashBridge node's work (ADR-006).
-    pub fn upstream_configured(&self) -> bool {
+    pub fn node_configured(&self) -> bool {
         self.cfg.sidecar.node_url.is_some()
     }
 
-    pub fn upstream_set_target(&mut self, target: U256) {
-        self.upstream_target = Some(target);
+    pub fn node_set_target(&mut self, target: U256) {
+        self.node_target = Some(target);
     }
 
     /// When a fresh root is due (first job, a new block, or the refresh interval),
     /// freeze a snapshot and return its sequence and root for the node link to
     /// send (`SetRoot`). The node's next work then carries it, and
-    /// [`Self::upstream_job`] binds that job to the snapshot, so its root is in
+    /// [`Self::node_job`] binds that job to the snapshot, so its root is in
     /// the coinbase before the job is issued.
-    pub fn upstream_root_due(&mut self) -> anyhow::Result<Option<(u32, Key32)>> {
-        if !self.upstream_live {
+    pub fn node_root_due(&mut self) -> anyhow::Result<Option<(u32, Key32)>> {
+        if !self.node_live {
             return Ok(None);
         }
-        let now = now_ms();
-        let due = self.upstream_root_ms == 0
-            || self.upstream_root_tip != self.last_tip
-            || now.saturating_sub(self.upstream_root_ms)
+        let now = self.now();
+        let due = self.node_root_ms == 0
+            || self.node_root_tip != self.last_tip
+            || now.saturating_sub(self.node_root_ms)
                 >= self.cfg.bitcoind.template_refresh_secs * 1000;
         if !due {
             return Ok(None);
         }
         let template_id = self.state.next_template_id;
         self.state.next_template_id += 1;
-        let header = self.take_snapshot(template_id)?;
+        let header = self.take_snapshot(Path::Federation, template_id)?;
         let root = Key32(header.hub_ledger_root());
-        self.upstream_roots
+        self.node_roots
             .push_back((root, template_id, header.snapshot_seq));
-        while self.upstream_roots.len() > 32 {
-            self.upstream_roots.pop_front();
+        while self.node_roots.len() > 32 {
+            self.node_roots.pop_front();
         }
-        self.upstream_root_ms = now;
-        self.upstream_root_tip = self.last_tip;
+        self.node_root_ms = now;
+        self.node_root_tip = self.last_tip;
         self.persist();
         Ok(Some((header.snapshot_seq, root)))
     }
@@ -788,19 +1190,15 @@ impl Engine {
     /// snapshot whose root the node put in its coinbase. Work whose coinbase
     /// carries no root the hub sent is refused: a share on it would pay a
     /// snapshot it never committed, which audit rule 3 rightly fails.
-    pub fn upstream_job(
-        &mut self,
-        n: &UpstreamNotify,
-        extranonce1: &[u8],
-    ) -> anyhow::Result<JobNotify> {
+    pub fn node_job(&mut self, n: &NodeNotify, extranonce1: &[u8]) -> anyhow::Result<JobNotify> {
         if let Some(e) = &self.storage_error {
             anyhow::bail!("hub stopped: {e}");
         }
         let target = self
-            .upstream_target
-            .ok_or_else(|| anyhow::anyhow!("upstream sent work before a difficulty"))?;
+            .node_target
+            .ok_or_else(|| anyhow::anyhow!("the node sent work before a difficulty"))?;
         let hexu32 = |s: &str, what: &str| {
-            u32::from_str_radix(s, 16).map_err(|_| anyhow::anyhow!("upstream {what} is not hex"))
+            u32::from_str_radix(s, 16).map_err(|_| anyhow::anyhow!("the node's {what} is not hex"))
         };
         let coinb1_up = hex::decode(&n.coinb1)?;
         let mut coinb1 = coinb1_up.clone();
@@ -815,6 +1213,7 @@ impl Engine {
             mintime: curtime.saturating_sub(3600),
             coinbase_value: 0,
             txids: vec![],
+            wtxids: vec![],
             txs: vec![],
             witness_commitment: None,
         };
@@ -829,7 +1228,7 @@ impl Engine {
         let coinb2 = hex::decode(&n.coinb2)?;
         let (template_id, snapshot_seq) = root_in(&coinb2)
             .and_then(|r| {
-                self.upstream_roots
+                self.node_roots
                     .iter()
                     .find(|(root, _, _)| *root == r)
                     .map(|(_, t, s)| (*t, *s))
@@ -845,6 +1244,7 @@ impl Engine {
         self.next_job_id += 1;
         let job = Job {
             job_id,
+            path: Path::Federation,
             template_id,
             snapshot_seq,
             template,
@@ -854,27 +1254,24 @@ impl Engine {
             fed_bits: to_compact(target),
             federated: true,
             clean,
-            upstream: Some(UpstreamJob {
+            node: Some(NodeJob {
                 job_id: n.job_id.clone(),
                 extranonce1: extranonce1.to_vec(),
             }),
+            sv2: None,
         };
         self.standalone_fallback = false;
-        self.metrics.upstream_jobs += 1;
+        self.metrics.node_jobs += 1;
+        if self.last_tip != Some(job.template.prev_hash) {
+            self.tip_wake.notify_one();
+        }
         self.last_tip = Some(job.template.prev_hash);
         let notify = JobNotify {
-            max_difficulty: self.upstream_target.map(difficulty_from_target),
+            max_difficulty: self.node_target.map(difficulty_from_target),
             ..Self::notify_for(&job)
         };
-        self.jobs.insert(job_id, job);
-        while self.jobs.len() > JOBS_KEPT {
-            let oldest = *self.jobs.keys().next().unwrap();
-            self.jobs.remove(&oldest);
-        }
-        let first_live = self.jobs.keys().next().copied().unwrap_or(0);
-        self.seen.retain(|id, _| *id >= first_live);
-        self.evict_snapshots();
-        self.last_refresh_ms = now_ms();
+        self.insert_job(job);
+        self.last_refresh_ms = self.now();
         self.persist();
         Ok(notify)
     }
@@ -882,38 +1279,36 @@ impl Engine {
     /// A HashBridge node accepted the link (ADR-006 step 3). It sends no work
     /// before it has a root, so the link is live now and the next driver tick
     /// freezes a snapshot and sends its root.
-    pub fn upstream_link_up(&mut self) {
-        self.upstream_live = true;
+    pub fn node_link_up(&mut self) {
+        self.node_live = true;
         tracing::info!("node link up: sending the first ledger root");
     }
 
     /// The node link dropped: serve standalone jobs until it is back.
-    pub fn upstream_down(&mut self, why: &str) {
-        if self.upstream_live {
-            self.alert(format!(
-                "upstream node lost ({why}); falling back to standalone"
-            ));
+    pub fn node_down(&mut self, why: &str) {
+        if self.node_live {
+            self.alert(format!("node lost ({why}); falling back to standalone"));
         }
-        self.upstream_live = false;
+        self.node_live = false;
         self.standalone_fallback = true;
         self.force_refresh = true;
         // A new link sends a root before the node sends work.
-        self.upstream_root_ms = 0;
-        for (_, mut row) in std::mem::take(&mut self.upstream_pending) {
+        self.node_root_ms = 0;
+        for (_, mut row) in std::mem::take(&mut self.node_pending) {
             row.accepted = Some(false);
-            row.reason = Some(format!("upstream lost: {why}"));
+            row.reason = Some(format!("node lost: {why}"));
             self.record_hub_share(row);
         }
     }
 
-    /// Hub-shares queued for the upstream node, oldest first.
-    pub fn take_upstream_submits(&mut self) -> Vec<UpstreamSubmit> {
-        std::mem::take(&mut self.upstream_outbox)
+    /// Hub-shares queued for the node, oldest first.
+    pub fn take_node_submits(&mut self) -> Vec<NodeSubmit> {
+        std::mem::take(&mut self.node_outbox)
     }
 
     /// The node's answer to a forwarded hub-share.
-    pub fn upstream_ack(&mut self, share_hash: &Key32, accepted: bool, reason: Option<String>) {
-        let Some(mut row) = self.upstream_pending.remove(share_hash) else {
+    pub fn node_ack(&mut self, share_hash: &Key32, accepted: bool, reason: Option<String>) {
+        let Some(mut row) = self.node_pending.remove(share_hash) else {
             return;
         };
         row.accepted = Some(accepted);
@@ -922,20 +1317,21 @@ impl Engine {
         // the hub could not serve the root its coinbase committed. That holds for
         // a share the node first refused too, since one can still enter the
         // chain later, as an uncle (lab, 2026-10-31).
-        self.mark_referenced(row.snapshot_seq, share_hash);
+        self.mark_referenced(Path::Federation, row.snapshot_seq, share_hash);
         if !accepted {
             self.metrics.hub_shares_rejected += 1;
-            tracing::warn!(share = %share_hash.short(), ?reason, "upstream rejected hub-share");
+            tracing::warn!(share = %share_hash.short(), ?reason, "node rejected hub-share");
         }
         row.reason = reason;
         self.record_hub_share(row);
     }
 
-    fn mark_referenced(&mut self, snapshot_seq: u32, share_hash: &Key32) {
-        if let Some(s) = self.state.snapshots.get_mut(&snapshot_seq) {
-            s.referenced_by = Some(*share_hash);
+    /// A hub-share or block references the snapshot: retention keeps it.
+    fn mark_referenced(&mut self, path: Path, snapshot_seq: u32, by: &Key32) {
+        if let Some(s) = self.state.path_mut(path).snapshots.get_mut(&snapshot_seq) {
+            s.referenced_by = Some(*by);
         }
-        let r = self.store.set_snapshot_referenced(snapshot_seq, share_hash);
+        let r = self.store.set_snapshot_referenced(path, snapshot_seq, by);
         self.check_store("snapshot reference", r);
     }
 
@@ -1004,7 +1400,7 @@ impl Engine {
         if self.storage_error.is_some() {
             return Err("hub storage unavailable".into());
         }
-        let now = now_ms();
+        let now = self.now();
         let b = Binding {
             event_id: miner.hex(),
             payout_script: script,
@@ -1036,15 +1432,21 @@ impl Engine {
         Ok(())
     }
 
-    fn worker_key(npub: &Key32, worker: &str) -> String {
-        format!("{}.{}", npub.hex(), worker)
+    fn worker_id(npub: &Key32, worker: &str, path: Path) -> WorkerId {
+        WorkerId {
+            npub: *npub,
+            name: worker.to_string(),
+            path,
+        }
     }
 
-    pub fn note_rejected(&mut self, npub: &Key32, worker: &str, stale: bool) {
+    /// Count a rejected share against the worker on `path` (the path of the
+    /// job it named, or of the port it came in on).
+    pub fn note_rejected(&mut self, npub: &Key32, worker: &str, path: Path, stale: bool) {
         self.metrics.shares_rejected += 1;
-        let wkey = Self::worker_key(npub, worker);
-        self.store.note_worker(&wkey);
-        let w = self.state.workers.entry(wkey).or_default();
+        let id = Self::worker_id(npub, worker, path);
+        self.store.note_worker(&id);
+        let w = self.state.workers.entry(id).or_default();
         if stale {
             w.stale += 1;
         } else {
@@ -1060,7 +1462,9 @@ impl Engine {
     ) -> Result<Accepted, SubmitError> {
         let r = self.submit_inner(npub, worker, p);
         if let Err(e) = &r {
-            self.note_rejected(&npub, worker, *e == SubmitError::JobNotFound);
+            let path = self.job(p.job_id).map_or(Path::Federation, |j| j.path);
+            let stale = matches!(e, SubmitError::JobNotFound | SubmitError::Stale);
+            self.note_rejected(&npub, worker, path, stale);
         }
         r
     }
@@ -1084,7 +1488,7 @@ impl Engine {
         {
             return Err(SubmitError::Invalid("bad extranonce size".into()));
         }
-        let now_s = (now_ms() / 1000) as u32;
+        let now_s = (self.now() / 1000) as u32;
         if p.ntime < job.template.mintime || p.ntime > now_s + 7200 {
             return Err(SubmitError::Invalid("ntime out of range".into()));
         }
@@ -1123,17 +1527,42 @@ impl Engine {
             .map(|t| normalize(*t))
             .find(|t| meets(&hash, *t))
             .ok_or(SubmitError::LowDifficulty)?;
+        // A share is credited at no more than its job's ceiling, the share
+        // chain difficulty for work from the node (amendment 14), the pool's
+        // for an upstream custom job (TDR 06 §5.2): on a split port a share
+        // for an earlier job can arrive after the session's difficulty
+        // followed the other path's (TDR 06 §5.3).
+        // A session held at its port's floor above the pool's difficulty
+        // mines shares the pool credits at its own: count them for a
+        // re-target (`upstream_retarget_due`).
+        let credited = match (&job.node, &job.sv2) {
+            (Some(_), _) => credited.max(from_compact(job.fed_bits)),
+            (None, Some(s)) => {
+                let pool = from_compact(s.pool_bits);
+                if credited < pool {
+                    let now = self.now();
+                    self.upstream_prune_capped(now);
+                    self.sv2
+                        .capped
+                        .push_back((now, difficulty_from_target(credited)));
+                }
+                credited.max(pool)
+            }
+            (None, None) => credited,
+        };
         if self.seen.values().any(|s| s.hashes.contains(&share_hash)) {
             return Err(SubmitError::Duplicate);
         }
         let credited_compact = to_compact(credited);
         let meets_bitcoin = meets(&hash, from_compact(job.template.bits));
-        let meets_federation = meets(&hash, from_compact(job.fed_bits));
+        // Only a federation job has a share chain to send hub-shares to.
+        let meets_federation =
+            job.path == Path::Federation && meets(&hash, from_compact(job.fed_bits));
 
-        // 1. A block goes to bitcoind first. Upstream jobs carry no transactions:
+        // 1. A block goes to bitcoind first. Node jobs carry no transactions:
         // the node submits the block when the hub-share reaches it.
         let mut block_result = None;
-        if meets_bitcoin && job.upstream.is_some() {
+        if meets_bitcoin && job.node.is_some() {
             tracing::info!(hash = %btc::display_hex(&hash), height = job.template.height, "block-level share forwarded to the node");
         } else if meets_bitcoin {
             let segwit = job.template.witness_commitment.is_some();
@@ -1156,33 +1585,77 @@ impl Engine {
             }
             block_result = Some(res);
         }
+        if job.path == Path::Upstream && matches!(block_result, Some(None)) {
+            self.upstream_block(&job, share_hash);
+        }
+        // A block-level share on a federation job can reach the chain whatever
+        // the node answers (the node submits it, or bitcoind already took it),
+        // so its snapshot is kept from now on, not only once the node replies
+        // (lab, 2026-10-31: blocks the node had no share for lost theirs).
+        if meets_bitcoin && job.path == Path::Federation {
+            self.mark_referenced(Path::Federation, job.snapshot_seq, &share_hash);
+        }
+        // An upstream share on a tip the path has left is stale: the pool
+        // would not pay for it (it stales the channel's older jobs when it
+        // takes a job set on a new tip), so it earns no receipt and no
+        // credit, and the obligation (U2) covers only work a pool could pay.
+        // A block the hub's node took is no stale share.
+        if job.path == Path::Upstream
+            && !matches!(block_result, Some(None))
+            && self.upstream_stale(&job)
+        {
+            self.metrics.upstream_stale_shares += 1;
+            return Err(SubmitError::Stale);
+        }
+        // On a custom job the hub's node is the only one that propagates the
+        // block: then `PushSolution` to the JDS, then the share to the pool,
+        // before local accounting (TDR 06 §5.1, TDR 06a §0 item 4).
+        if let Some(s) = &job.sv2 {
+            let share = sv2_upstream::share(
+                &s.fixed,
+                &p.extranonce1,
+                &p.extranonce2,
+                p.ntime,
+                p.nonce,
+                p.version,
+            );
+            if meets_bitcoin && s.session == self.sv2.session && self.sv2.channel.is_some() {
+                self.sv2.outbox.push(Outgoing::Solution {
+                    sv2_job: s.sv2_job,
+                    share: share.clone(),
+                });
+            }
+            if meets(&hash, s.pool_target) {
+                self.queue_pool_share(&job, s, share_hash, share, meets_bitcoin);
+            }
+        }
 
         // 2. A hub-share goes to the federation before local accounting.
         if meets_federation {
-            self.last_hub_share_ms = now_ms();
+            self.last_hub_share_ms = self.now();
             let mut row = HubShareRow {
                 share_hash,
                 snapshot_seq: job.snapshot_seq,
                 height: job.template.height,
-                sent_ms: now_ms(),
+                sent_ms: self.now(),
                 accepted: None,
                 reason: None,
                 block: meets_bitcoin && matches!(block_result, Some(None)),
             };
-            if let Some(up) = &job.upstream {
+            if let Some(node) = &job.node {
                 self.metrics.hub_shares_sent += 1;
                 row.block = meets_bitcoin;
                 let mut extranonce2 = p.extranonce1.clone();
                 extranonce2.extend_from_slice(&p.extranonce2);
-                self.upstream_outbox.push(UpstreamSubmit {
+                self.node_outbox.push(NodeSubmit {
                     share_hash,
-                    job_id: up.job_id.clone(),
+                    job_id: node.job_id.clone(),
                     extranonce2,
                     ntime: p.ntime,
                     nonce: p.nonce,
                     version: p.version,
                 });
-                self.upstream_pending.insert(share_hash, row.clone());
+                self.node_pending.insert(share_hash, row.clone());
                 // The node's API shows the share's header but not its coinbase:
                 // keep both so auditors can read the committed root (/hubshare).
                 let r = self.store.put_hub_share_proof(
@@ -1226,25 +1699,20 @@ impl Engine {
             } else if row.block {
                 // Standalone: the block is the hub-share; it pays this snapshot at maturity.
                 row.accepted = Some(true);
-                if let Some(s) = self.state.snapshots.get_mut(&job.snapshot_seq) {
-                    s.referenced_by = Some(share_hash);
-                }
-                let r = self
-                    .store
-                    .set_snapshot_referenced(job.snapshot_seq, &share_hash);
-                self.check_store("snapshot reference", r);
+                self.mark_referenced(Path::Federation, job.snapshot_seq, &share_hash);
                 let b = StandaloneBlock {
                     block_hash: share_hash,
                     height: job.template.height,
                     value: job.template.coinbase_value,
                     snapshot_seq: job.snapshot_seq,
                     paid: false,
+                    path: Path::Federation,
                 };
                 let r = self.store.put_standalone_block(&b);
                 self.check_store("standalone block", r);
                 self.state.standalone_blocks.push(b);
             }
-            if job.upstream.is_none() && (job.federated || row.block) {
+            if job.node.is_none() && (job.federated || row.block) {
                 self.record_hub_share(row);
             }
         }
@@ -1264,7 +1732,7 @@ impl Engine {
         let w = self
             .state
             .workers
-            .entry(Self::worker_key(&npub, worker))
+            .entry(Self::worker_id(&npub, worker, job.path))
             .or_default();
         let diff = difficulty_from_target(hubledger::target::hash_value(&hash));
         if diff > w.best_share_diff {
@@ -1277,6 +1745,36 @@ impl Engine {
             meets_bitcoin,
             block_result,
         })
+    }
+
+    /// A block found on an upstream job, accepted by bitcoind; its snapshot
+    /// is kept for the root it commits. On a solo job it paid the hub's
+    /// script, and nothing is split from it: what the hub owes for upstream
+    /// work follows from the work (U2, TDR 06 step 5). It is kept so the
+    /// hub's chain reads can tell it from a federation block (`/window` names
+    /// its path). On a custom job it paid the pool, which keeps it.
+    fn upstream_block(&mut self, job: &Job, block_hash: Key32) {
+        self.metrics.path_blocks[Path::Upstream.byte() as usize] += 1;
+        self.mark_referenced(Path::Upstream, job.snapshot_seq, &block_hash);
+        if let Some(s) = &job.sv2 {
+            // The pool's block: its coinbase pays the pool. Its snapshot is
+            // kept for the root it commits; its `pool_shares` row says it
+            // was a block.
+            tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, pool_job = s.pool_job_id, "block found on an upstream custom job");
+            return;
+        }
+        tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, "block found on a solo upstream job");
+        let b = StandaloneBlock {
+            block_hash,
+            height: job.template.height,
+            value: job.template.coinbase_value,
+            snapshot_seq: job.snapshot_seq,
+            paid: false,
+            path: Path::Upstream,
+        };
+        let r = self.store.put_standalone_block(&b);
+        self.check_store("upstream block", r);
+        self.state.standalone_blocks.push(b);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1293,50 +1791,59 @@ impl Engine {
         dedupe: String,
     ) -> Result<(), SubmitError> {
         self.share_counter += 1;
-        let now = now_ms();
+        let now = self.now();
+        // The share is credited on its job's path: that path's ledger, rescale
+        // and snapshot sequence.
+        let path = job.path;
         let mut weight = share_weight(compact);
         if self.cfg.cheats.undercount {
             weight = (weight / 2).max(1);
         }
         let drop = self.cfg.cheats.drop_share && self.share_counter % 4 == 0;
+        let phantom = self.cfg.cheats.phantom_miner && !drop;
+        let pl = self.state.path_mut(path);
         // Before the real credit, so the miner's receipt is unchanged. At most
         // one of the two credits rescales: a rescale resets D.
-        let phantom_rescale = if self.cfg.cheats.phantom_miner && !drop {
-            self.state
-                .ledger
+        let phantom_rescale = if phantom {
+            pl.ledger
                 .credit(PHANTOM_MINER, weight.saturating_mul(3))
                 .rescale
         } else {
             None
         };
         let outcome = if drop {
-            self.state.ledger.preview(npub, weight)
+            pl.ledger.preview(npub, weight)
         } else {
-            self.state.ledger.credit(npub, weight)
+            pl.ledger.credit(npub, weight)
         };
+        let next_snapshot_seq = pl.next_snapshot_seq;
         let mut rescale = None;
         if let (Some(r), false) = (phantom_rescale.or(outcome.rescale), drop) {
             let mut ev = Rescale {
                 hub_npub: self.hub,
-                path: Path::Federation,
+                path,
                 scale_gen_old: r.scale_gen_old,
                 scale_gen_new: r.scale_gen_new,
                 factor_fp: r.factor_fp,
-                at_snapshot_seq: self.state.next_snapshot_seq,
+                at_snapshot_seq: next_snapshot_seq,
                 sig: [0; 64],
             };
             ev.sign(&self.key);
-            tracing::info!(scale_gen = r.scale_gen_new, "ledger rescaled");
-            self.state.rescales.push(ev.clone());
+            tracing::info!(
+                path = path.as_str(),
+                scale_gen = r.scale_gen_new,
+                "ledger rescaled"
+            );
+            self.state.path_mut(path).rescales.push(ev.clone());
             rescale = Some(ev);
         }
         let mut receipt = Receipt {
             hub_npub: self.hub,
-            path: Path::Federation,
+            path,
             miner_npub: npub,
             share_hash,
             local_target: compact,
-            snapshot_seq: self.state.next_snapshot_seq.saturating_sub(1),
+            snapshot_seq: next_snapshot_seq.saturating_sub(1),
             scale_gen: outcome.scale_gen,
             d_fp_after: outcome.d_fp_after,
             stored_score_after: outcome.stored_after,
@@ -1360,13 +1867,11 @@ impl Engine {
                 last_seen_ms: now,
             })
         };
-        let wkey = Self::worker_key(&npub, worker);
+        let wid = Self::worker_id(&npub, worker, path);
         let mut extranonce = p.extranonce1.clone();
         extranonce.extend_from_slice(&p.extranonce2);
         let write = ShareWrite {
-            worker_key: &wkey,
-            npub,
-            worker,
+            worker: &wid,
             job_id: job.job_id,
             template_id: job.template_id,
             version: p.version,
@@ -1376,15 +1881,15 @@ impl Engine {
             share_hash,
             local_target: compact,
             weight,
-            snapshot_seq: self.state.next_snapshot_seq.saturating_sub(1),
+            snapshot_seq: next_snapshot_seq.saturating_sub(1),
             meets_federation,
             meets_bitcoin,
             accepted_ms: now,
         };
         if let Err(e) = self.store.record_share(
             &write,
-            &self.state.ledger,
-            self.state.next_snapshot_seq,
+            &self.state.path(path).ledger,
+            next_snapshot_seq,
             rescale.as_ref(),
             stored_receipt.as_ref(),
             new_miner.as_ref(),
@@ -1394,6 +1899,7 @@ impl Engine {
         }
         if stored_receipt.is_some() {
             self.metrics.receipts_issued += 1;
+            self.metrics.path_receipts[path.byte() as usize] += 1;
         }
         self.metrics.shares_accepted += 1;
         let seen = self.seen.entry(job.job_id).or_default();
@@ -1405,13 +1911,23 @@ impl Engine {
             last_seen_ms: now,
         });
         m.last_seen_ms = now;
-        let w = self.state.workers.entry(wkey).or_default();
+        let w = self.state.workers.entry(wid).or_default();
         w.accepted += 1;
         w.last_share_ms = now;
         w.recent.push_back((now, share_weight(compact)));
         while w.recent.front().is_some_and(|(t, _)| now - t > 86_400_000) {
             w.recent.pop_front();
         }
+        // The day's work by path, which a split port routes by: the credited
+        // difficulty, whatever the ledger did with it. Work credited during
+        // an upstream outage is left out, as audit rule 10 leaves out the
+        // outages the hub's statements list (TDR 06 §5.8): the routing does
+        // not make up afterwards for what the outage sent to the federation.
+        let work = share_weight(compact) as u128;
+        if self.sv2.outage.is_none() {
+            w.today.add(now, work);
+        }
+        self.metrics.path_today[path.byte() as usize].add(now, work);
         Ok(())
     }
 
@@ -1423,7 +1939,7 @@ impl Engine {
                     Msg::SnapshotReferenced {
                         snapshot_seq,
                         share_hash,
-                    } => self.mark_referenced(snapshot_seq, &share_hash),
+                    } => self.mark_referenced(Path::Federation, snapshot_seq, &share_hash),
                     Msg::WindowPayout {
                         block_hash,
                         height,
@@ -1464,7 +1980,8 @@ impl Engine {
             .state
             .standalone_blocks
             .iter()
-            .filter(|b| !b.paid && tip_height >= b.height + maturity)
+            // An upstream block is the hub's own: nothing to split (U2, step 5).
+            .filter(|b| b.path == Path::Federation && !b.paid && tip_height >= b.height + maturity)
             .cloned()
             .collect();
         for b in ready {
@@ -1491,16 +2008,19 @@ impl Engine {
             }
         }
         self.distribute();
-        self.run_retention(now_ms());
+        self.run_retention(self.now());
     }
 
     /// One step of the retention jobs (Reference schemas, "Retention jobs"). Hourly:
     /// shares past `retention_shares` that no hub-share references, and unreferenced
-    /// snapshots of stale job sets. Daily: receipts `receipts_days_after_maturity`
-    /// past the maturity of the block that paid them. Deletes are batched, one batch
-    /// per tick, so the engine lock is never held for a long delete. `ledger_entries`,
-    /// `distributions`, `window_payouts`, `rescales` and referenced snapshots are
-    /// never deleted.
+    /// snapshots of stale job sets, per path (an upstream snapshot that closed a
+    /// UTC day stays, TDR 06 §5.1). Daily: federation receipts
+    /// `receipts_days_after_maturity` past the maturity of the block that paid
+    /// them, and upstream receipts of settled days that much older than now
+    /// (TDR 06 §5.7: the auditor recomputes a day from them). Deletes are
+    /// batched, one batch per tick, so the engine lock is never held for a long
+    /// delete. `ledger_entries`, `distributions`, `window_payouts`, `rescales`
+    /// and referenced snapshots are never deleted.
     pub fn run_retention(&mut self, now: u64) {
         if self.storage_error.is_some() {
             return;
@@ -1517,25 +2037,40 @@ impl Engine {
                 });
             let mut cutoff = now.saturating_sub(ret.min_ms);
             if ret.windows > 0 {
-                // One decay window is 1/(1-alpha) shares; keep `windows` of them.
+                // One decay window is 1/(1-alpha) shares; keep `windows` of
+                // them on each path, whose ledgers decay apart. A path with
+                // fewer keeps all of its shares.
                 let one = 1u128 << 64;
-                let window = one / (one - self.state.ledger.alpha_fp).max(1);
+                let window = one / (one - self.state.federation.ledger.alpha_fp).max(1);
                 let depth = (window * ret.windows as u128).min(u64::MAX as u128) as u64;
-                match self.store.share_time_at_depth(depth) {
-                    Ok(Some(t)) => cutoff = cutoff.min(t),
-                    Ok(None) => cutoff = 0,
-                    Err(e) => tracing::warn!("retention: {e:#}"),
+                for path in [Path::Federation, Path::Upstream] {
+                    let at = match self.store.share_time_at_depth(path, depth) {
+                        Ok(None) => self.store.oldest_share_ms(path),
+                        other => other,
+                    };
+                    match at {
+                        Ok(Some(t)) => cutoff = cutoff.min(t),
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("retention: {e:#}"),
+                    }
                 }
             }
             if cutoff > 0 {
                 self.retention.shares_before = Some(cutoff);
             }
-            let min_live = self.jobs.values().map(|j| j.template_id).min();
-            let newest = self.state.next_snapshot_seq.saturating_sub(1);
-            if let Some(min_live) = min_live {
-                match self.store.prune_snapshots(min_live, newest) {
-                    Ok(n) => self.metrics.snapshots_pruned += n as u64,
-                    Err(e) => tracing::warn!("retention (snapshots): {e:#}"),
+            for path in [Path::Federation, Path::Upstream] {
+                let min_live = self
+                    .jobs
+                    .values()
+                    .filter(|j| j.path == path)
+                    .map(|j| j.template_id)
+                    .min();
+                let newest = self.state.path(path).newest_seq();
+                if let Some(min_live) = min_live {
+                    match self.store.prune_snapshots(path, min_live, newest) {
+                        Ok(n) => self.metrics.snapshots_pruned += n as u64,
+                        Err(e) => tracing::warn!("retention ({} snapshots): {e:#}", path.as_str()),
+                    }
                 }
             }
         }
@@ -1547,6 +2082,21 @@ impl Engine {
             {
                 Ok(c) => self.retention.receipts_below = c,
                 Err(e) => tracing::warn!("retention (receipts): {e:#}"),
+            }
+            self.retention.upstream_receipts_before = self.upstream_receipt_cutoff(now);
+        }
+        if let Some(before) = self.retention.upstream_receipts_before {
+            match self.store.prune_upstream_receipts(before, PRUNE_BATCH) {
+                Ok(n) => {
+                    self.metrics.receipts_pruned += n as u64;
+                    if n < PRUNE_BATCH {
+                        self.retention.upstream_receipts_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (upstream receipts): {e:#}");
+                    self.retention.upstream_receipts_before = None;
+                }
             }
         }
         if let Some(before) = self.retention.shares_before {
@@ -1595,7 +2145,7 @@ impl Engine {
         {
             return;
         }
-        let now = now_ms();
+        let now = self.now();
         let fee_bps = self.cfg.identity.fee_bps;
         let rows: Vec<PaidShareRow> = paid
             .iter()
@@ -1630,7 +2180,7 @@ impl Engine {
                 .project_script
                 .as_ref()
                 .is_some_and(|s| on_chain.contains(s));
-            let Some(snap) = self.load_snapshot(p.snapshot_seq) else {
+            let Some(snap) = self.load_snapshot(Path::Federation, p.snapshot_seq) else {
                 if self.missing_snapshots.insert(p.snapshot_seq) {
                     self.alert(format!(
                         "WindowPayout references snapshot {} which is not retained; its part stays unpaid",
@@ -1643,13 +2193,14 @@ impl Engine {
                 // ADR-004: the coinbase took no donation, so the miner's proportional
                 // share is `base`; its own donation rate and then the hub fee come
                 // off it here, and the donation is credited to the project account.
+                // The rate is the one the leaf commits, as in the share's payee list.
                 let total = snap.header.total_stored;
                 let base = miner_due(p.sats, leaf.stored_score, total, 0, 0, 0).gross;
                 let due = miner_due(
                     p.sats,
                     leaf.stored_score,
                     total,
-                    self.miner_bps(&leaf.miner_npub),
+                    self.leaf_bps(leaf),
                     0,
                     fee_bps,
                 );
@@ -1659,12 +2210,14 @@ impl Engine {
                 let donation = base - due.gross;
                 let entry = |npub, kind, sats: i64| LedgerEntry {
                     npub,
+                    path: Path::Federation,
                     kind,
                     sats,
                     block_hash: Some(block_hash),
                     snapshot_seq: Some(p.snapshot_seq),
                     txid: None,
                     created_ms: now,
+                    period_day: None,
                 };
                 if donation > 0 && !project_paid {
                     entries.push(entry(PROJECT_ACCOUNT, EntryKind::Donation, donation as i64));
@@ -1682,15 +2235,7 @@ impl Engine {
                     ));
                 }
                 if due.fee > 0 {
-                    entries.push(LedgerEntry {
-                        npub: leaf.miner_npub,
-                        kind: EntryKind::HubFee,
-                        sats: -(due.fee as i64),
-                        block_hash: Some(block_hash),
-                        snapshot_seq: Some(p.snapshot_seq),
-                        txid: None,
-                        created_ms: now,
-                    });
+                    entries.push(entry(leaf.miner_npub, EntryKind::HubFee, -(due.fee as i64)));
                 }
                 scripts.push((leaf.miner_npub, leaf.payout_script.clone()));
             }
@@ -1717,7 +2262,7 @@ impl Engine {
     /// split across the hub's shares in its window. Each part pays the snapshot
     /// its hub-share committed. Parts for shares the hub has no accepted hub-share
     /// for stay in the hub's wallet and are reported.
-    pub fn apply_upstream_payout(
+    pub fn apply_node_payout(
         &mut self,
         block_hash: Key32,
         height: u32,
@@ -1749,15 +2294,24 @@ impl Engine {
             }
         }
         if unattributed > 0 {
-            self.metrics.upstream_unattributed_sats += unattributed;
+            self.metrics.node_unattributed_sats += unattributed;
             self.alert(format!(
                 "block {} paid {unattributed} of {} sats for shares with no accepted hub-share",
                 block_hash.short(),
                 att.hub_sats
             ));
         }
-        self.metrics.upstream_window_payouts += 1;
+        self.metrics.node_window_payouts += 1;
         self.apply_window_payout(block_hash, height, &paid, 0, att.hub_sats);
+    }
+
+    /// Whether the hub found `block_hash` on its own template (a standalone
+    /// block, or one on an upstream job), rather than through its node.
+    pub fn own_block(&self, block_hash: &Key32) -> bool {
+        self.state
+            .standalone_blocks
+            .iter()
+            .any(|b| &b.block_hash == block_hash)
     }
 
     /// Whether a payout for `block_hash` is already recorded.
@@ -1774,9 +2328,12 @@ impl Engine {
     }
 
     /// Mode A: pay every miner whose balance crossed the published minimum, or every
-    /// balance above dust when the distribution interval has elapsed.
+    /// balance above dust when the distribution interval has elapsed. A miner's
+    /// balance is the sum of what each path earned it, paid in one output
+    /// (TDR 06 §5.1); the payout is one entry per path, each clearing that
+    /// path's part, so no path's part is paid twice.
     pub fn distribute(&mut self) {
-        let now = now_ms();
+        let now = self.now();
         let interval_ms = (self.cfg.wallet.distribution_interval_days * 86_400_000.0) as u64;
         let interval_due = now.saturating_sub(self.state.last_distribution_ms) >= interval_ms;
         let mut outs = Vec::new();
@@ -1813,15 +2370,25 @@ impl Engine {
                 let mut d_outs = Vec::new();
                 let mut entries = Vec::new();
                 for (i, ((npub, script, bal), o)) in outs.iter().zip(&txouts).enumerate() {
-                    entries.push(LedgerEntry {
-                        npub: *npub,
-                        kind: EntryKind::Payout,
-                        sats: -(*bal as i64),
-                        block_hash: None,
-                        snapshot_seq: None,
-                        txid: Some(txid),
-                        created_ms: now,
-                    });
+                    let parts: Vec<(Path, i64)> = [Path::Federation, Path::Upstream]
+                        .into_iter()
+                        .map(|p| (p, self.state.path_balance(npub, p)))
+                        .filter(|(_, s)| *s != 0)
+                        .collect();
+                    debug_assert_eq!(parts.iter().map(|(_, s)| *s).sum::<i64>(), *bal as i64);
+                    for (path, sats) in parts {
+                        entries.push(LedgerEntry {
+                            npub: *npub,
+                            path,
+                            kind: EntryKind::Payout,
+                            sats: -sats,
+                            block_hash: None,
+                            snapshot_seq: None,
+                            txid: Some(txid),
+                            created_ms: now,
+                            period_day: None,
+                        });
+                    }
                     d_outs.push(DistributionOutput {
                         vout: i as u32,
                         npub: *npub,
@@ -1942,7 +2509,7 @@ impl Engine {
             self.state.aliases.retain(|k, v| !(*v == npub && k != a));
             self.state.aliases.insert(a.clone(), npub);
         }
-        let now = now_ms();
+        let now = self.now();
         let m = self.state.miners.entry(npub).or_insert(MinerRow {
             alias: None,
             first_seen_ms: now,
@@ -1971,12 +2538,24 @@ impl Engine {
     // ---- API bodies (spec §9, Reference schemas "API schemas") ----
 
     pub fn hub_body(&self) -> Value {
-        let stratum_fed = self
-            .cfg
-            .stratum
-            .iter()
-            .find(|s| s.path == "federation")
-            .map(|s| s.listen.clone());
+        let listen = |path: &str| {
+            self.cfg
+                .stratum
+                .iter()
+                .find(|s| s.path == path)
+                .map(|s| s.listen.clone())
+        };
+        let mut paths = vec!["federation"];
+        if self.upstream_served() {
+            paths.push("upstream");
+        }
+        // The upstream path mines for the pool `[upstream]` names (TDR 06
+        // §5.2), else solo to the hub (step 1).
+        let upstream = self.upstream_enabled().then(|| {
+            let mut u = self.upstream_body();
+            u["listen"] = json!(listen("upstream"));
+            u
+        });
         json!({
             "npub": npub_encode(&self.hub),
             "pubkey": self.hub.hex(),
@@ -2002,14 +2581,17 @@ impl Engine {
             "payout_change_delay_blocks": self.cfg.identity.payout_change_delay_blocks,
             "template_source": "gbt",
             "template_policy": { "node": "core", "options": {} },
-            "stratum": { "federation": stratum_fed, "upstream": null },
-            "upstream_pool": null,
+            "stratum": { "federation": listen("federation"), "upstream": listen("upstream"), "split": listen("split") },
+            "split": listen("split").map(|_| self.split_hub_body()),
+            "paths": paths,
+            "upstream": upstream,
+            "upstream_pool": self.cfg.upstream.as_ref().map(|u| u.pool.clone()),
             "relays": self.cfg.identity.relays,
             "seeds": [],
             "mint_url": null,
             "receipts_retention_days": self.cfg.storage.receipts_days_after_maturity,
-            "alpha_fp": self.state.ledger.alpha_fp.to_string(),
-            "rescale_log2_threshold": self.state.ledger.rescale_log2_threshold,
+            "alpha_fp": self.state.federation.ledger.alpha_fp.to_string(),
+            "rescale_log2_threshold": self.state.federation.ledger.rescale_log2_threshold,
         })
     }
 
@@ -2032,11 +2614,12 @@ impl Engine {
         })
     }
 
-    pub fn receipts_body(&self, npub: &Key32, since: u64, limit: usize) -> Value {
+    /// The miner's receipts on `path` after `since`.
+    pub fn receipts_body(&self, path: Path, npub: &Key32, since: u64, limit: usize) -> Value {
         let limit = limit.clamp(1, 1000);
         let mut page = self
             .store
-            .receipts_after(npub, since, limit + 1)
+            .receipts_after(path, npub, since, limit + 1)
             .unwrap_or_else(|e| {
                 tracing::error!("reading receipts: {e:#}");
                 vec![]
@@ -2044,6 +2627,7 @@ impl Engine {
         let more = page.len() > limit;
         page.truncate(limit);
         json!({
+            "path": path,
             "receipts": page.iter().map(Self::receipt_json).collect::<Vec<_>>(),
             "next": if more { page.last().map(|r| r.seq) } else { None },
         })
@@ -2057,8 +2641,8 @@ impl Engine {
         h
     }
 
-    pub fn ledger_body(&self, seq: u32) -> Result<Value, ApiError> {
-        let s = self.snapshot(seq)?;
+    pub fn ledger_body(&self, path: Path, seq: u32) -> Result<Value, ApiError> {
+        let s = self.snapshot(path, seq)?;
         let h = self.served_header(&s);
         Ok(json!({
             "header": h,
@@ -2069,32 +2653,98 @@ impl Engine {
         }))
     }
 
-    /// A snapshot from the memory cache or the store.
-    fn load_snapshot(&self, seq: u32) -> Option<StoredSnapshot> {
-        if let Some(s) = self.state.snapshots.get(&seq) {
+    /// A snapshot of `path` from the memory cache or the store.
+    fn load_snapshot(&self, path: Path, seq: u32) -> Option<StoredSnapshot> {
+        if let Some(s) = self.state.path(path).snapshots.get(&seq) {
             return Some(s.clone());
         }
-        self.store.snapshot(seq).unwrap_or_else(|e| {
-            tracing::error!("reading snapshot {seq}: {e:#}");
+        self.store.snapshot(path, seq).unwrap_or_else(|e| {
+            tracing::error!("reading {} snapshot {seq}: {e:#}", path.as_str());
             None
         })
     }
 
-    fn snapshot(&self, seq: u32) -> Result<StoredSnapshot, ApiError> {
-        match self.load_snapshot(seq) {
+    fn snapshot(&self, path: Path, seq: u32) -> Result<StoredSnapshot, ApiError> {
+        match self.load_snapshot(path, seq) {
             Some(s) => Ok(s),
-            None if seq > 0 && seq < self.state.next_snapshot_seq => {
-                Err(ApiError::Gone(format!("snapshot {seq} was pruned")))
-            }
+            None if seq > 0 && seq < self.state.path(path).next_snapshot_seq => Err(
+                ApiError::Gone(format!("{} snapshot {seq} was pruned", path.as_str())),
+            ),
             None => Err(ApiError::NotFound(format!(
-                "no snapshot {seq} on path federation"
+                "no snapshot {seq} on path {}",
+                path.as_str()
             ))),
         }
     }
 
-    pub fn proof_body(&mut self, seq: u32, npub: &Key32) -> Result<Value, ApiError> {
+    /// The kind-38381 event for a snapshot header (Reference schemas): signed
+    /// by the hub, `d = <path>:<seq>`, the header's bytes as its content. An
+    /// upstream snapshot has no share chain coinbase to commit its root, so
+    /// this signature is its commitment (spec §8, audit rule 3 on that path).
+    /// It is built from the stored header with a fixed `created_at` and
+    /// deterministic signatures, so the same snapshot always gives the same
+    /// event and the hub need not store it.
+    pub fn snapshot_event(&self, h: &SnapshotHeader, referenced_by: Option<Key32>) -> Event {
+        use hubledger::nostr::tag;
+        let mut tags = vec![
+            tag("d", format!("{}:{}", h.path.as_str(), h.snapshot_seq)),
+            tag("path", h.path.as_str()),
+            tag("seq", h.snapshot_seq.to_string()),
+            tag("scale_gen", h.scale_gen.to_string()),
+            tag("root", hex::encode(h.hub_ledger_root())),
+            tag("tree_root", h.tree_root.hex()),
+            tag("total_stored", h.total_stored.to_string()),
+            tag("leaf_count", h.leaf_count.to_string()),
+            tag("chain", self.cfg.network.chain.clone()),
+        ];
+        if let Some(s) = referenced_by {
+            tags.push(tag("share", s.hex()));
+        }
+        Event::new_signed(
+            &self.key,
+            kinds::SNAPSHOT_HEADER,
+            tags,
+            hex::encode(h.to_bytes()),
+            h.taken_at_ms / 1000,
+        )
+    }
+
+    /// The snapshots the hub keeps on `path` after `after`, oldest first, each
+    /// with its kind-38381 event: on the upstream path, the auditor's list of
+    /// what to check (rules 1, 3 and 4; TDR 06 §5.9).
+    pub fn snapshots_body(&self, path: Path, after: u32, limit: usize) -> Value {
+        let limit = limit.clamp(1, 1000);
+        let mut rows = self
+            .store
+            .snapshot_headers(path, after, limit + 1)
+            .unwrap_or_else(|e| {
+                tracing::error!("reading {} snapshots: {e:#}", path.as_str());
+                vec![]
+            });
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let list: Vec<Value> = rows
+            .iter()
+            .map(|(h, by)| {
+                json!({
+                    "snapshot_seq": h.snapshot_seq,
+                    "taken_at_ms": h.taken_at_ms,
+                    "hub_ledger_root": hex::encode(h.hub_ledger_root()),
+                    "referenced_by": by,
+                    "event": self.snapshot_event(h, *by),
+                })
+            })
+            .collect();
+        json!({
+            "path": path,
+            "snapshots": list,
+            "next": if more { rows.last().map(|(h, _)| h.snapshot_seq) } else { None },
+        })
+    }
+
+    pub fn proof_body(&mut self, path: Path, seq: u32, npub: &Key32) -> Result<Value, ApiError> {
         self.metrics.proof_requests += 1;
-        let s = self.snapshot(seq)?;
+        let s = self.snapshot(path, seq)?;
         let idx = s
             .leaves
             .iter()
@@ -2107,6 +2757,7 @@ impl Engine {
         let leaf = &s.leaves[idx];
         let h = self.served_header(&s);
         Ok(json!({
+            "path": path,
             "snapshot_seq": seq,
             "leaf": leaf,
             "leaf_hex": hex::encode(leaf.to_bytes()),
@@ -2116,9 +2767,10 @@ impl Engine {
         }))
     }
 
-    pub fn rescales_body(&self) -> Value {
+    pub fn rescales_body(&self, path: Path) -> Value {
         json!({
-            "rescales": self.state.rescales.iter().map(|r| json!({
+            "path": path,
+            "rescales": self.state.path(path).rescales.iter().map(|r| json!({
                 "scale_gen_old": r.scale_gen_old,
                 "scale_gen_new": r.scale_gen_new,
                 "factor_fp": r.factor_fp.to_string(),
@@ -2138,6 +2790,7 @@ impl Engine {
         {
             return Ok(json!({
                 "block_hash": w.block_hash,
+                "path": Path::Federation,
                 "height": w.height,
                 "total_sats": w.total_sats,
                 "donation_sats": w.donation_sats,
@@ -2147,6 +2800,9 @@ impl Engine {
         }
         // A standalone block before maturity: the block is the hub-share and names
         // the snapshot its coinbase committed, so auditors can check it right away.
+        // A block found on an upstream job names its upstream snapshot: no
+        // federation snapshot is paid from it, and an auditor of the
+        // federation path leaves it out.
         let b = self
             .state
             .standalone_blocks
@@ -2155,6 +2811,7 @@ impl Engine {
             .ok_or_else(|| ApiError::NotFound("no payout for that block".into()))?;
         Ok(json!({
             "block_hash": b.block_hash,
+            "path": b.path,
             "height": b.height,
             "total_sats": b.value,
             "donation_sats": 0,
@@ -2200,7 +2857,7 @@ impl Engine {
             .hub_shares
             .iter()
             .find(|r| &r.share_hash == share)
-            .or_else(|| self.upstream_pending.get(share))
+            .or_else(|| self.node_pending.get(share))
             .ok_or_else(|| ApiError::NotFound("no hub-share with that hash".into()))?;
         let (header, coinbase, branch) = self
             .store
@@ -2225,8 +2882,10 @@ impl Engine {
             .is_some_and(|b| b.public)
     }
 
-    pub fn miner_body(&self, npub: &Key32) -> Value {
-        let now = now_ms();
+    /// The miner's page. Both ledgers, every worker and the balance by path;
+    /// `receipts_recent` are on `path`.
+    pub fn miner_body(&self, path: Path, npub: &Key32) -> Value {
+        let now = self.now();
         let binding = self.state.bindings.get(npub).cloned().unwrap_or_default();
         let bview = |b: &Binding| {
             // An address miner's binding has no event; its address is its script's.
@@ -2242,46 +2901,95 @@ impl Engine {
                 "effective_block": b.effective_block,
             })
         };
-        let stored = self.state.ledger.stored(npub);
-        let total = self.state.ledger.total_stored;
-        let workers: Vec<Value> = self
-            .state
-            .workers
+        let ledger_view = |p: Path| {
+            let pl = self.state.path(p);
+            let stored = pl.ledger.stored(npub);
+            let total = pl.ledger.total_stored;
+            json!({
+                "stored_score": stored.to_string(),
+                "real_score": mul_q64(stored, pl.ledger.d_fp).to_string(),
+                "share_of_hub_ppm": if total == 0 { 0 } else { (U256::from(stored) * U256::from(1_000_000u64) / U256::from(total)).low_u64() },
+                "snapshot_seq": pl.newest_seq(),
+                "scale_gen": pl.ledger.scale_gen,
+            })
+        };
+        // One entry per worker. A worker on a split port has a row per path
+        // (TDR 06 §5.3): its counters and hashrates add up, `by_path` and
+        // `work_today` keep the paths apart, and `split` and `path` are its
+        // session's while it is connected.
+        let mut named: BTreeMap<&str, [Option<&WorkerStats>; 2]> = BTreeMap::new();
+        for (k, w) in self.state.workers.iter().filter(|(k, _)| &k.npub == npub) {
+            named.entry(k.name.as_str()).or_default()[k.path.byte() as usize] = Some(w);
+        }
+        let rate = |w: &WorkerStats, secs: u64| {
+            let cutoff = now.saturating_sub(secs * 1000);
+            let work: f64 = w
+                .recent
+                .iter()
+                .filter(|(t, _)| *t >= cutoff)
+                .map(|(_, wt)| *wt as f64 / 65536.0)
+                .sum();
+            work * 4_294_967_296.0 / secs as f64
+        };
+        let expected = (2 * self.cfg.stratum[0].vardiff_target_secs * 1000).min(600_000);
+        let paths = [Path::Federation, Path::Upstream];
+        let workers: Vec<Value> = named
             .iter()
-            .filter(|(k, _)| k.starts_with(&npub.hex()))
-            .map(|(k, w)| {
-                let name = k.split_once('.').map(|x| x.1).unwrap_or("");
-                let rate = |secs: u64| {
-                    let cutoff = now.saturating_sub(secs * 1000);
-                    let work: f64 = w
-                        .recent
+            .map(|(name, rows)| {
+                let all = || rows.iter().flatten();
+                let sum = |f: &dyn Fn(&WorkerStats) -> u64| all().map(|w| f(w)).sum::<u64>();
+                let hashrate = |secs| all().map(|w| rate(w, secs)).sum::<f64>();
+                let last_share_ms = all().map(|w| w.last_share_ms).max().unwrap_or(0);
+                let route = self.routes.get(&(*npub, name.to_string()));
+                // Its session's path, else the path of its newest share.
+                let path = route.map(|r| r.path).or_else(|| {
+                    paths
                         .iter()
-                        .filter(|(t, _)| *t >= cutoff)
-                        .map(|(_, wt)| *wt as f64 / 65536.0)
-                        .sum();
-                    work * 4_294_967_296.0 / secs as f64
+                        .filter_map(|p| rows[p.byte() as usize].map(|w| (w.last_share_ms, *p)))
+                        .max_by_key(|(t, p)| (*t, std::cmp::Reverse(p.byte())))
+                        .map(|(_, p)| p)
+                });
+                let by_path = |p: Path| {
+                    rows[p.byte() as usize].map(|w| {
+                        json!({
+                            "accepted": w.accepted,
+                            "stale": w.stale,
+                            "rejected": w.rejected,
+                            "last_share_ms": w.last_share_ms,
+                            "hashrate_1h": rate(w, 3600),
+                        })
+                    })
                 };
-                let expected = (2 * self.cfg.stratum[0].vardiff_target_secs * 1000).min(600_000);
+                let today = |p: Path| {
+                    rows[p.byte() as usize]
+                        .map_or(0, |w| w.today.today(now))
+                        .to_string()
+                };
                 json!({
                     "name": name,
-                    "path": "federation",
-                    "online": now.saturating_sub(w.last_share_ms) <= expected.max(60_000),
-                    "last_share_ms": w.last_share_ms,
-                    "hashrate_5m": rate(300),
-                    "hashrate_1h": rate(3600),
-                    "hashrate_24h": rate(86_400),
+                    "path": path,
+                    "split": route.map(|r| r.split.label()),
+                    "split_upstream_bps": route.map(|r| r.bps),
+                    "switches": route.map(|r| r.switches),
+                    "online": now.saturating_sub(last_share_ms) <= expected.max(60_000),
+                    "last_share_ms": last_share_ms,
+                    "hashrate_5m": hashrate(300),
+                    "hashrate_1h": hashrate(3600),
+                    "hashrate_24h": hashrate(86_400),
                     "hashrate_is_estimate": true,
-                    "accepted": w.accepted,
-                    "stale": w.stale,
-                    "rejected": w.rejected,
-                    "best_share_diff": w.best_share_diff,
+                    "accepted": sum(&|w| w.accepted),
+                    "stale": sum(&|w| w.stale),
+                    "rejected": sum(&|w| w.rejected),
+                    "best_share_diff": all().map(|w| w.best_share_diff).fold(0.0, f64::max),
+                    "work_today": { "federation": today(Path::Federation), "upstream": today(Path::Upstream) },
+                    "by_path": { "federation": by_path(Path::Federation), "upstream": by_path(Path::Upstream) },
                 })
             })
             .collect();
-        let mut by_block: BTreeMap<String, i64> = BTreeMap::new();
+        let mut by_block: BTreeMap<(String, Path), i64> = BTreeMap::new();
         for e in self.state.ledger_entries.iter().filter(|e| &e.npub == npub) {
             if let Some(b) = e.block_hash {
-                *by_block.entry(b.hex()).or_default() += e.sats;
+                *by_block.entry((b.hex(), e.path)).or_default() += e.sats;
             }
         }
         let payouts: Vec<Value> = self
@@ -2292,7 +3000,7 @@ impl Engine {
             .collect();
         let recent: Vec<Value> = self
             .store
-            .receipts_recent(npub, RECEIPTS_IN_MINER_VIEW)
+            .receipts_recent(path, npub, RECEIPTS_IN_MINER_VIEW)
             .unwrap_or_else(|e| {
                 tracing::error!("reading receipts: {e:#}");
                 vec![]
@@ -2310,21 +3018,20 @@ impl Engine {
             }),
             "warning": if binding.active.is_none() { Some("no payout binding: shares are credited but nothing is paid until you bind a payout script") } else { None },
             "ledgers": {
-                "federation": {
-                    "stored_score": stored.to_string(),
-                    "real_score": mul_q64(stored, self.state.ledger.d_fp).to_string(),
-                    "share_of_hub_ppm": if total == 0 { 0 } else { (U256::from(stored) * U256::from(1_000_000u64) / U256::from(total)).low_u64() },
-                    "snapshot_seq": self.state.next_snapshot_seq.saturating_sub(1),
-                    "scale_gen": self.state.ledger.scale_gen,
-                },
-                "upstream": null,
+                "federation": ledger_view(Path::Federation),
+                "upstream": if self.upstream_served() { ledger_view(Path::Upstream) } else { Value::Null },
             },
             "workers": workers,
             "balance": {
                 "pending_sats": self.state.balance(npub),
-                "by_block": by_block.into_iter().map(|(b, s)| json!({"block_hash": b, "path": "federation", "sats": s, "matured": true})).collect::<Vec<_>>(),
+                "by_path": {
+                    "federation": self.state.path_balance(npub, Path::Federation),
+                    "upstream": self.state.path_balance(npub, Path::Upstream),
+                },
+                "by_block": by_block.into_iter().map(|((b, p), s)| json!({"block_hash": b, "path": p, "sats": s, "matured": true})).collect::<Vec<_>>(),
             },
             "payouts": payouts,
+            "receipts_path": path,
             "receipts_recent": recent,
             "audit": { "last_run_ms": null, "rules": {} },
         })
@@ -2338,14 +3045,66 @@ impl Engine {
             "sidecar": { "configured": self.sidecar.is_some(), "standalone_fallback": self.standalone_fallback, "missed_refreshes": self.missed_refreshes },
             "last_snapshot_ms": self.last_snapshot_ms,
             "last_hub_share_ms": self.last_hub_share_ms,
-            "uptime_ms": now_ms() - self.started_ms,
+            "uptime_ms": self.now() - self.started_ms,
+            "upstream": self.cfg.upstream.as_ref().map(|_| json!({
+                "link": if self.sv2.channel.is_some() { "up" } else { "down" },
+                "outage": self.sv2.outage.as_ref().map(|o| json!({ "since_ms": o.start_ms, "reason": o.reason, "routed_ms": o.routed_ms })),
+            })),
             "alerts": self.alerts.iter().rev().take(10).collect::<Vec<_>>(),
         })
     }
 
     pub fn metrics_text(&self) -> String {
         let m = &self.metrics;
-        let lag = now_ms().saturating_sub(self.last_snapshot_ms) as f64 / 1000.0;
+        let now = self.now();
+        let lag = now.saturating_sub(self.last_snapshot_ms) as f64 / 1000.0;
+        // Per-path series (TDR 06 step 1), labelled by path.
+        let mut by_path = String::new();
+        for (name, kind, values) in [
+            ("hb_path_jobs_total", "counter", m.path_jobs),
+            ("hb_path_receipts_total", "counter", m.path_receipts),
+            ("hb_path_snapshots_total", "counter", m.path_snapshots),
+            ("hb_path_blocks_total", "counter", m.path_blocks),
+        ] {
+            by_path.push_str(&format!("# TYPE {name} {kind}\n"));
+            for p in [Path::Federation, Path::Upstream] {
+                by_path.push_str(&format!(
+                    "{name}{{path=\"{}\"}} {}\n",
+                    p.as_str(),
+                    values[p.byte() as usize]
+                ));
+            }
+        }
+        // Work accepted per path since 00:00 UTC, in share-weight units
+        // (difficulty × 65536), and the split ports' path switches (TDR 06
+        // §5.3).
+        by_path.push_str("# TYPE hb_path_accepted_work_today gauge\n");
+        for p in [Path::Federation, Path::Upstream] {
+            by_path.push_str(&format!(
+                "hb_path_accepted_work_today{{path=\"{}\"}} {}\n",
+                p.as_str(),
+                m.path_today[p.byte() as usize].today(now)
+            ));
+        }
+        by_path.push_str(&format!(
+            "# TYPE hb_split_switches_total counter\nhb_split_switches_total {}\n",
+            m.split_switches
+        ));
+        by_path.push_str(&self.auto_metrics());
+        if self.cfg.upstream.is_some() {
+            by_path.push_str(&self.upstream_metrics());
+        }
+        by_path.push_str("# TYPE hb_path_snapshot_age_seconds gauge\n");
+        for p in [Path::Federation, Path::Upstream] {
+            let at = m.path_snapshot_ms[p.byte() as usize];
+            if at > 0 {
+                by_path.push_str(&format!(
+                    "hb_path_snapshot_age_seconds{{path=\"{}\"}} {}\n",
+                    p.as_str(),
+                    now.saturating_sub(at) as f64 / 1000.0
+                ));
+            }
+        }
         format!(
             "# TYPE hb_shares_accepted_total counter\nhb_shares_accepted_total {}\n\
              # TYPE hb_shares_rejected_total counter\nhb_shares_rejected_total {}\n\
@@ -2356,14 +3115,14 @@ impl Engine {
              # TYPE hb_snapshots_taken_total counter\nhb_snapshots_taken_total {}\n\
              # TYPE hb_proof_requests_total counter\nhb_proof_requests_total {}\n\
              # TYPE hb_sidecar_failures_total counter\nhb_sidecar_failures_total {}\n\
-             # TYPE hb_upstream_jobs_total counter\nhb_upstream_jobs_total {}\n\
-             # TYPE hb_upstream_live gauge\nhb_upstream_live {}\n\
-             # TYPE hb_upstream_window_payouts_total counter\nhb_upstream_window_payouts_total {}\n\
-             # TYPE hb_upstream_unattributed_sats_total counter\nhb_upstream_unattributed_sats_total {}\n\
+             # TYPE hb_node_jobs_total counter\nhb_node_jobs_total {}\n\
+             # TYPE hb_node_live gauge\nhb_node_live {}\n\
+             # TYPE hb_node_window_payouts_total counter\nhb_node_window_payouts_total {}\n\
+             # TYPE hb_node_unattributed_sats_total counter\nhb_node_unattributed_sats_total {}\n\
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
              # TYPE hb_snapshot_age_seconds gauge\nhb_snapshot_age_seconds {lag}\n\
              # TYPE hb_standalone_fallback gauge\nhb_standalone_fallback {}\n\
-             # TYPE hb_miners gauge\nhb_miners {}\n",
+             # TYPE hb_miners gauge\nhb_miners {}\n{by_path}",
             m.shares_accepted,
             m.shares_rejected,
             m.receipts_issued,
@@ -2373,13 +3132,909 @@ impl Engine {
             m.snapshots_taken,
             m.proof_requests,
             m.sidecar_failures,
-            m.upstream_jobs,
-            self.upstream_live as u8,
-            m.upstream_window_payouts,
-            m.upstream_unattributed_sats,
+            m.node_jobs,
+            self.node_live as u8,
+            m.node_window_payouts,
+            m.node_unattributed_sats,
             m.stale_blocks,
             self.standalone_fallback as u8,
             self.state.miners.len(),
         )
     }
+}
+
+// ---- the SV2 upstream link (TDR 06 §5.2, steps 3 and 4; `crate::sv2_upstream`) ----
+
+impl Engine {
+    /// The easiest target the hub takes for its pool channel
+    /// (`OpenExtendedMiningChannel.max_target`, little-endian): that of the
+    /// lowest `min_difficulty` among its upstream ports. The pool clamps its
+    /// target to it; with no nominal hashrate it is the pool's first target.
+    /// A port with a higher floor can still find the pool's difficulty below
+    /// it: its sessions stay at the floor and the hub asks for a re-target
+    /// ([`Self::upstream_retarget_due`]).
+    pub fn upstream_max_target(&self) -> Hash32 {
+        let d = self
+            .cfg
+            .stratum
+            .iter()
+            .filter(|s| HubConfig::serves(s).has(Path::Upstream))
+            .map(|s| s.min_difficulty)
+            .fold(f64::INFINITY, f64::min);
+        let d = if d.is_finite() && d > 0.0 {
+            d
+        } else {
+            1.0 / 65536.0
+        };
+        sv2_upstream::target_le(hubledger::target::target_from_difficulty(d))
+    }
+
+    fn upstream_prune_capped(&mut self, now: u64) {
+        while self
+            .sv2
+            .capped
+            .front()
+            .is_some_and(|(ms, _)| now.saturating_sub(*ms) > sv2_upstream::RETARGET_WINDOW_MS)
+        {
+            self.sv2.capped.pop_front();
+        }
+    }
+
+    /// `UpdateChannel`'s nominal hashrate and max target when the pool's
+    /// channel needs a new target, at most once per
+    /// [`sv2_upstream::RETARGET_WINDOW_MS`]: when at least
+    /// [`sv2_upstream::RETARGET_MIN_SHARES`] upstream shares in that window
+    /// were mined above their job's pool difficulty. A pool's vardiff lowers
+    /// an idle channel's target, down to the max target, and a session held
+    /// at its port's floor above it is credited at the pool's difficulty (lab,
+    /// 2026-10-31: an hour without upstream work took the pool's difficulty
+    /// to 1/65536, the lowest port floor, under the S21's port floor of 16).
+    /// The hashrate asked for is the larger of `nominal_hashrate` and the
+    /// window's work; the pool sets the target from it, and the job set after
+    /// the pool's answer is declared at once.
+    pub fn upstream_retarget_due(&mut self) -> Option<(f32, Hash32)> {
+        let nominal = self.cfg.upstream.as_ref()?.nominal_hashrate;
+        self.sv2.channel.as_ref()?;
+        let now = self.now();
+        self.upstream_prune_capped(now);
+        if self.sv2.capped.len() < sv2_upstream::RETARGET_MIN_SHARES
+            || now.saturating_sub(self.sv2.retarget_ms) < sv2_upstream::RETARGET_WINDOW_MS
+        {
+            return None;
+        }
+        let work: f64 = self.sv2.capped.iter().map(|(_, d)| d).sum();
+        let measured = work * 4_294_967_296.0 / (sv2_upstream::RETARGET_WINDOW_MS as f64 / 1000.0);
+        let hashrate = measured.max(nominal);
+        self.sv2.retarget_ms = now;
+        self.sv2.retarget_pending = true;
+        self.metrics.upstream_retargets += 1;
+        tracing::info!(
+            shares = self.sv2.capped.len(),
+            hashrate,
+            "upstream shares mined above the pool's difficulty: asking the pool to re-target the channel"
+        );
+        Some((hashrate as f32, self.upstream_max_target()))
+    }
+
+    /// A session is up with this channel: declare a job set at once.
+    /// Returns the session's number, which its jobs and shares carry.
+    pub fn upstream_link_up(&mut self, info: ChannelInfo) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            info.extranonce_size >= MINER_EXTRANONCE,
+            "the pool lets the hub roll {} extranonce bytes; it needs {MINER_EXTRANONCE}",
+            info.extranonce_size
+        );
+        anyhow::ensure!(
+            !info.pool_outputs.is_empty(),
+            "the JDS gave no coinbase outputs"
+        );
+        self.sv2.session += 1;
+        self.sv2.declaring = None;
+        self.sv2.redeclare = true;
+        self.sv2.stale_retries = 0;
+        self.metrics.upstream_sessions += 1;
+        tracing::info!(
+            channel = info.channel_id,
+            prefix = %hex::encode(&info.extranonce_prefix),
+            extranonce_size = info.extranonce_size,
+            difficulty = sv2_link::coinbase::target_to_difficulty(&info.target),
+            "upstream SV2 link up"
+        );
+        self.sv2.channel = Some(info);
+        Ok(self.sv2.session)
+    }
+
+    /// The session ended (or never started): the job set in flight died
+    /// with it, shares it never sent are dropped, sent ones without a verdict
+    /// are unconfirmed, and the upstream path is in an outage until a custom
+    /// job is active again.
+    pub fn upstream_link_down(&mut self, why: &str) {
+        let was_up = self.sv2.channel.take().is_some();
+        self.sv2.declaring = None;
+        for o in std::mem::take(&mut self.sv2.outbox) {
+            if let Outgoing::Share { tag, .. } = o {
+                self.pool_share_final(tag, PoolVerdict::Dropped, Some("link-down".into()), None);
+            }
+        }
+        let tags: Vec<u64> = self.sv2.pending.keys().copied().collect();
+        for tag in tags {
+            let verdict = match self.sv2.pending[&tag].seq {
+                Some(_) => PoolVerdict::Unconfirmed,
+                None => PoolVerdict::Dropped,
+            };
+            self.pool_share_final(tag, verdict, Some("link-down".into()), None);
+        }
+        let reason = match was_up {
+            true => format!("link lost: {why}"),
+            false => format!("no link: {why}"),
+        };
+        self.upstream_outage_begin(&reason);
+    }
+
+    /// The upstream path's job set is due when a session is up and none is
+    /// in flight, and the tip moved, the channel changed, a retry is due, or
+    /// the refresh interval (after a failure, `retry_secs`) passed. Then
+    /// freeze an upstream snapshot, take the node's template and build the
+    /// job set on the channel (TDR 06 §5.1: the snapshot is frozen and its
+    /// root in the coinbase before the job goes out). Returns the job set's
+    /// template id and what the session declares; the job is issued when the
+    /// pool takes it ([`Self::upstream_event`]).
+    pub fn upstream_job_due(&mut self) -> anyhow::Result<Option<(u64, JobRequest)>> {
+        if let Some(e) = &self.storage_error {
+            anyhow::bail!("hub stopped: {e}");
+        }
+        let Some(ch) = self.sv2.channel.clone() else {
+            return Ok(None);
+        };
+        if self.sv2.declaring.is_some() {
+            return Ok(None);
+        }
+        let now = self.now();
+        let (_, tip) = self.chain.tip()?;
+        if self.sv2.declared_tip == Some(tip) && !self.sv2.redeclare && now < self.sv2.next_ms {
+            return Ok(None);
+        }
+        let mut template = self.chain.template()?;
+        let template_id = self.state.next_template_id;
+        self.state.next_template_id += 1;
+        let header = self.take_snapshot(Path::Upstream, template_id)?;
+        let root = Key32(header.hub_ledger_root());
+        let min_ntime =
+            sv2_upstream::min_ntime(self.sv2.min_ntime, &template.prev_hash, template.curtime);
+        let commit_root = self.cfg.upstream.as_ref().is_some_and(|u| u.commit_root);
+        self.sv2.declared_tip = Some(template.prev_hash);
+        self.sv2.redeclare = false;
+        let set = match sv2_upstream::build_job_set(
+            &template,
+            &ch,
+            commit_root.then_some(&root.0),
+            min_ntime,
+        ) {
+            Ok(set) => set,
+            Err(e) => {
+                let prev = template.prev_hash;
+                self.upstream_set_failed(
+                    prev,
+                    JobStage::Declare,
+                    &format!("invalid-request: {e:#}"),
+                );
+                return Err(e);
+            }
+        };
+        self.sv2.min_ntime = Some((template.prev_hash, min_ntime));
+        self.sv2.next_ms = now + self.cfg.bitcoind.template_refresh_secs * 1000;
+        // The pool takes no share with an ntime before the job set's
+        // `min_ntime`: neither does the hub.
+        template.mintime = min_ntime;
+        template.curtime = template.curtime.max(min_ntime);
+        let request = set.request.clone();
+        self.sv2.declaring = Some(Declaring {
+            session: self.sv2.session,
+            template_id,
+            snapshot_seq: header.snapshot_seq,
+            template,
+            set,
+            sv2_job: None,
+        });
+        self.metrics.upstream_declared += 1;
+        Ok(Some((template_id, request)))
+    }
+
+    /// The session took the job set as `sv2_job`, or refused it locally.
+    pub fn upstream_declared(&mut self, template_id: u64, r: Result<u64, String>) {
+        let Some(d) = self
+            .sv2
+            .declaring
+            .as_mut()
+            .filter(|d| d.template_id == template_id)
+        else {
+            return;
+        };
+        match r {
+            Ok(id) => d.sv2_job = Some(id),
+            Err(e) => {
+                let prev = d.template.prev_hash;
+                self.sv2.declaring = None;
+                self.upstream_set_failed(prev, JobStage::Declare, &format!("invalid-request: {e}"));
+            }
+        }
+    }
+
+    /// An event of session `session` (with its channel as of the event).
+    /// Returns the job to publish when the pool took a custom job.
+    pub fn upstream_event(
+        &mut self,
+        session: u64,
+        ev: Sv2Event,
+        info: ChannelInfo,
+    ) -> Option<JobNotify> {
+        if session != self.sv2.session || self.sv2.channel.is_none() {
+            return None;
+        }
+        self.upstream_channel(info);
+        match ev {
+            Sv2Event::JobDeclared {
+                missing_tx_rounds, ..
+            } => self.metrics.upstream_missing_tx_rounds += missing_tx_rounds as u64,
+            Sv2Event::JobActive {
+                job,
+                pool_job_id,
+                target,
+            } => return self.upstream_job_active(job, pool_job_id, target),
+            Sv2Event::JobFailed { job, stage, code } => {
+                let d = self
+                    .sv2
+                    .declaring
+                    .as_ref()
+                    .filter(|d| d.sv2_job == Some(job))?;
+                let prev = d.template.prev_hash;
+                self.sv2.declaring = None;
+                self.upstream_set_failed(prev, stage, &code);
+            }
+            Sv2Event::ShareSubmitted { tag, seq, .. } => {
+                let now = self.now();
+                if let Some(row) = self.sv2.pending.get_mut(&tag) {
+                    row.seq = Some(seq);
+                    row.verdict = PoolVerdict::Submitted;
+                    row.updated_ms = now;
+                    let row = row.clone();
+                    self.metrics.upstream_pool_shares[1] += 1;
+                    let r = self.store.put_pool_share(&row);
+                    self.check_store("pool share", r);
+                }
+            }
+            Sv2Event::ShareRejected { tag, code, .. } => {
+                self.pool_share_final(tag, PoolVerdict::Rejected, Some(code), None)
+            }
+            Sv2Event::SharesAccepted {
+                shares,
+                last_seq,
+                shares_sum,
+                ..
+            } => {
+                self.metrics.upstream_shares_sum += shares_sum;
+                for (tag, _) in shares {
+                    self.pool_share_final(tag, PoolVerdict::Accepted, None, Some(last_seq));
+                }
+            }
+            Sv2Event::SharesUnconfirmed { shares } => {
+                for (tag, _) in shares {
+                    self.pool_share_final(
+                        tag,
+                        PoolVerdict::Unconfirmed,
+                        Some("no-verdict".into()),
+                        None,
+                    );
+                }
+            }
+            Sv2Event::ShareDropped { tag, reason, .. } => {
+                self.pool_share_final(tag, PoolVerdict::Dropped, Some(reason), None)
+            }
+            Sv2Event::ChannelError { code } => {
+                self.alert(format!("the upstream pool refused UpdateChannel: {code}"))
+            }
+            Sv2Event::SolutionPushed { job } => {
+                self.metrics.upstream_solutions_pushed += 1;
+                tracing::info!(job, "PushSolution sent to the JDS");
+            }
+            Sv2Event::SolutionNotPushed { job, reason } => {
+                self.metrics.upstream_solutions_not_pushed += 1;
+                tracing::warn!(job, "PushSolution not sent: {reason}");
+            }
+            // The channel's changes are read from `info`; the session's end
+            // ends the task's session loop.
+            Sv2Event::TargetChanged { .. }
+            | Sv2Event::ExtranoncePrefixChanged { .. }
+            | Sv2Event::PoolOutputsChanged { .. }
+            | Sv2Event::Disconnected { .. } => {}
+        }
+        None
+    }
+
+    /// The channel as the session sees it now. A new extranonce prefix (or
+    /// length) or new pool outputs make a job set due at once; a new target
+    /// binds the job sets the pool takes from now on.
+    fn upstream_channel(&mut self, info: ChannelInfo) {
+        let Some(old) = &self.sv2.channel else {
+            return;
+        };
+        if old.extranonce_prefix != info.extranonce_prefix
+            || old.extranonce_size != info.extranonce_size
+            || old.pool_outputs != info.pool_outputs
+        {
+            tracing::info!(prefix = %hex::encode(&info.extranonce_prefix), "the pool changed the channel's extranonce prefix or outputs: declaring a new job set");
+            self.sv2.redeclare = true;
+        }
+        if old.target != info.target {
+            tracing::info!(
+                difficulty = sv2_link::coinbase::target_to_difficulty(&info.target),
+                "the pool set a new channel target: later job sets take it"
+            );
+            if std::mem::take(&mut self.sv2.retarget_pending) {
+                self.sv2.redeclare = true;
+            }
+        }
+        self.sv2.channel = Some(info);
+    }
+
+    /// The pool took the job set: issue its job, ceiling the difficulty of
+    /// the target the pool bound to it, and end any outage.
+    fn upstream_job_active(
+        &mut self,
+        sv2_job: u64,
+        pool_job_id: u32,
+        target: Hash32,
+    ) -> Option<JobNotify> {
+        if self
+            .sv2
+            .declaring
+            .as_ref()
+            .is_none_or(|d| d.sv2_job != Some(sv2_job))
+        {
+            tracing::debug!(
+                sv2_job,
+                "the pool took a job set the hub no longer waits for"
+            );
+            return None;
+        }
+        let d = self.sv2.declaring.take()?;
+        if self.storage_error.is_some() {
+            return None;
+        }
+        // The hub's node left the job set's tip while it was in flight: its
+        // work is stale, and the next job set is on the new tip.
+        if self.chain.tip().is_ok_and(|t| t.1 != d.template.prev_hash) {
+            tracing::debug!(
+                sv2_job,
+                "the pool took a job set on a tip the hub's node has left"
+            );
+            self.sv2.redeclare = true;
+            return None;
+        }
+        let channel_id = self.sv2.channel.as_ref()?.channel_id;
+        let pool_target = U256::from_little_endian(&target);
+        let clean = self.upstream_tip != Some(d.template.prev_hash);
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        let job = Job {
+            job_id,
+            path: Path::Upstream,
+            template_id: d.template_id,
+            snapshot_seq: d.snapshot_seq,
+            fed_bits: d.template.bits,
+            branch: btc::merkle_branch(&d.template.txids),
+            coinb1: d.set.coinb1,
+            coinb2: d.set.coinb2,
+            template: d.template,
+            federated: false,
+            clean,
+            node: None,
+            sv2: Some(Sv2Job {
+                session: d.session,
+                sv2_job,
+                pool_job_id,
+                channel_id,
+                pool_target,
+                pool_bits: to_compact(pool_target),
+                fixed: d.set.fixed,
+                min_ntime: d.set.request.min_ntime,
+            }),
+        };
+        tracing::debug!(
+            job_id,
+            pool_job_id,
+            snapshot = job.snapshot_seq,
+            "upstream custom job active"
+        );
+        self.upstream_tip = Some(job.template.prev_hash);
+        let notify = JobNotify {
+            max_difficulty: Some(difficulty_from_target(pool_target)),
+            ..Self::notify_for(&job)
+        };
+        self.insert_job(job);
+        self.upstream_refresh_ms = self.now();
+        self.sv2.stale_retries = 0;
+        self.metrics.upstream_jobs_active += 1;
+        self.upstream_outage_end();
+        self.persist();
+        Some(notify)
+    }
+
+    /// A job set on `prev` failed with `code` ([`sv2_upstream::on_failure`]).
+    fn upstream_set_failed(&mut self, prev: Hash32, stage: JobStage, code: &str) {
+        let tip_moved = self.chain.tip().is_ok_and(|t| t.1 != prev);
+        match sv2_upstream::on_failure(code, tip_moved, self.sv2.stale_retries) {
+            OnFailure::Redeclare => {
+                tracing::info!(code, "upstream job set out of date: declaring a new one");
+                self.metrics.upstream_redeclares += 1;
+                self.sv2.redeclare = true;
+            }
+            OnFailure::RetryNewTip => {
+                tracing::info!(
+                    code,
+                    "upstream job set on an old tip: declaring on the new one"
+                );
+                self.metrics.upstream_redeclares += 1;
+                self.sv2.stale_retries += 1;
+                self.sv2.redeclare = true;
+            }
+            OnFailure::Outage => {
+                self.metrics.upstream_job_failures += 1;
+                self.sv2.stale_retries = 0;
+                let retry = self.cfg.upstream.as_ref().map_or(5, |u| u.retry_secs);
+                self.sv2.next_ms = self.now() + retry * 1000;
+                let what = match stage {
+                    JobStage::Declare => "declaration",
+                    JobStage::CustomJob => "custom job",
+                };
+                tracing::warn!(code, "upstream {what} failed");
+                self.upstream_outage_begin(&format!("{what} failed: {code}"));
+            }
+        }
+    }
+
+    /// Open an outage, unless one is open: upstream jobs become solo jobs
+    /// at once (the driver's next tick).
+    fn upstream_outage_begin(&mut self, reason: &str) {
+        if self.sv2.outage.is_some() {
+            tracing::debug!("upstream outage continues: {reason}");
+            return;
+        }
+        let now = self.now();
+        let id = match self.store.open_outage(now, reason) {
+            Ok(id) => id,
+            Err(e) => {
+                self.storage_failed("upstream outage", e);
+                0
+            }
+        };
+        self.sv2.outage = Some(OutageRow {
+            id,
+            start_ms: now,
+            end_ms: None,
+            routed_ms: None,
+            reason: reason.to_string(),
+        });
+        self.metrics.upstream_outages += 1;
+        self.upstream_refresh_ms = 0;
+        let solo = self.cfg.upstream.as_ref().map_or(0, |u| u.outage_solo_secs);
+        self.alert(format!(
+            "upstream outage ({reason}): solo jobs for {solo} s, then split ports mine the federation"
+        ));
+    }
+
+    fn upstream_outage_end(&mut self) {
+        let Some(o) = self.sv2.outage.take() else {
+            return;
+        };
+        let now = self.now();
+        let r = self.store.close_outage(Some(o.id), now).map(|_| ());
+        self.check_store("upstream outage", r);
+        tracing::info!(
+            secs = now.saturating_sub(o.start_ms) / 1000,
+            reason = %o.reason,
+            "upstream outage over: the pool takes custom jobs again"
+        );
+    }
+
+    /// Move an outage past `outage_solo_secs` to federation routing; true
+    /// when this call did.
+    pub fn upstream_outage_tick(&mut self) -> bool {
+        let Some(solo_ms) = self
+            .cfg
+            .upstream
+            .as_ref()
+            .map(|u| u.outage_solo_secs * 1000)
+        else {
+            return false;
+        };
+        let now = self.now();
+        let Some(o) = self.sv2.outage.as_mut() else {
+            return false;
+        };
+        if o.routed_ms.is_some() || now < o.start_ms + solo_ms {
+            return false;
+        }
+        o.routed_ms = Some(now);
+        let id = o.id;
+        let r = self.store.set_outage_routed(id, now);
+        self.check_store("upstream outage", r);
+        self.alert(format!(
+            "upstream outage past {} s: split ports route all work to the federation until the link is back",
+            solo_ms / 1000
+        ));
+        true
+    }
+
+    /// Whether split ports route all work to the federation: an upstream
+    /// outage is past its solo window (TDR 06 §5.2).
+    pub fn upstream_routes_federation(&self) -> bool {
+        self.sv2
+            .outage
+            .as_ref()
+            .is_some_and(|o| o.routed_ms.is_some())
+    }
+
+    /// What the session sends next, in order.
+    pub fn take_upstream_out(&mut self) -> Vec<Outgoing> {
+        std::mem::take(&mut self.sv2.outbox)
+    }
+
+    /// Queue a share that met its custom job's pool target, and record it.
+    /// A share for a session that ended, or on a tip the hub's node has left
+    /// (the pool would still take it until the next custom job, but the
+    /// work is stale, TDR 06a §5.4), is recorded as dropped.
+    fn queue_pool_share(
+        &mut self,
+        job: &Job,
+        s: &Sv2Job,
+        share_hash: Key32,
+        share: sv2_link::client::Share,
+        block: bool,
+    ) {
+        let now = self.now();
+        let tag = self.sv2.next_tag;
+        self.sv2.next_tag += 1;
+        let mut row = PoolShareRow {
+            share_hash,
+            job_id: job.job_id,
+            pool_job_id: s.pool_job_id,
+            channel_id: s.channel_id,
+            target: s.pool_bits,
+            seq: None,
+            verdict: PoolVerdict::Pending,
+            code: None,
+            ack_seq: None,
+            block,
+            created_ms: now,
+            updated_ms: now,
+        };
+        let skip = if s.session != self.sv2.session || self.sv2.channel.is_none() {
+            Some("link-down")
+        } else if self
+            .sv2
+            .declared_tip
+            .is_some_and(|t| t != job.template.prev_hash)
+        {
+            Some("stale-tip")
+        } else {
+            None
+        };
+        match skip {
+            Some(why) => {
+                row.verdict = PoolVerdict::Dropped;
+                row.code = Some(why.into());
+                self.metrics.upstream_pool_shares[5] += 1;
+            }
+            None => {
+                self.sv2.outbox.push(Outgoing::Share {
+                    sv2_job: s.sv2_job,
+                    tag,
+                    share,
+                });
+                self.sv2.pending.insert(tag, row.clone());
+                self.metrics.upstream_pool_shares[0] += 1;
+            }
+        }
+        let r = self.store.put_pool_share(&row);
+        self.check_store("pool share", r);
+    }
+
+    /// A pool share's last verdict.
+    fn pool_share_final(
+        &mut self,
+        tag: u64,
+        verdict: PoolVerdict,
+        code: Option<String>,
+        ack_seq: Option<u32>,
+    ) {
+        let Some(mut row) = self.sv2.pending.remove(&tag) else {
+            return;
+        };
+        row.verdict = verdict;
+        row.code = code;
+        row.ack_seq = ack_seq;
+        row.updated_ms = self.now();
+        if let Some(i) = PoolVerdict::ALL.iter().position(|v| *v == verdict) {
+            self.metrics.upstream_pool_shares[i] += 1;
+        }
+        match verdict {
+            PoolVerdict::Accepted => self.note_pool_verdict(true),
+            PoolVerdict::Rejected => {
+                let code = row.code.clone().unwrap_or_default();
+                tracing::debug!(share = %row.share_hash.short(), seq = ?row.seq, %code, "the pool rejected a share");
+                *self.metrics.upstream_rejections.entry(code).or_default() += 1;
+                self.note_pool_verdict(false);
+            }
+            _ => {}
+        }
+        let r = self.store.put_pool_share(&row);
+        self.check_store("pool share", r);
+    }
+
+    /// Alert when 10% or more of the last 100 verdicts (at least 20) are
+    /// rejections; re-arm below 5%.
+    fn note_pool_verdict(&mut self, accepted: bool) {
+        let v = &mut self.sv2.verdicts;
+        v.push_back(accepted);
+        while v.len() > 100 {
+            v.pop_front();
+        }
+        let (n, rejected) = (v.len(), v.iter().filter(|a| !**a).count());
+        if !self.sv2.rejection_alerted && n >= 20 && rejected * 10 >= n {
+            self.sv2.rejection_alerted = true;
+            self.alert(format!(
+                "the upstream pool rejected {rejected} of the last {n} shares: {:?}",
+                self.metrics.upstream_rejections
+            ));
+        } else if self.sv2.rejection_alerted && rejected * 20 < n {
+            self.sv2.rejection_alerted = false;
+        }
+    }
+
+    /// `/hub`'s `upstream`: the pool the upstream path mines for (public
+    /// config, no secrets) and the link's state, or solo jobs (step 1).
+    pub fn upstream_body(&self) -> Value {
+        let Some(u) = &self.cfg.upstream else {
+            return json!({ "pool": null, "jobs": "solo" });
+        };
+        let ch = self.sv2.channel.as_ref();
+        let jobs = if self.sv2.outage.is_some() {
+            "solo"
+        } else if self
+            .current_job_on(Path::Upstream)
+            .is_some_and(|j| j.sv2.is_some())
+        {
+            "sv2"
+        } else {
+            "none"
+        };
+        let now = self.now();
+        let in_force = hubledger::fpps::in_force(&self.terms, now);
+        json!({
+            "pool": u.pool,
+            "jds": u.jds,
+            "authority_pubkey": u.authority_pubkey,
+            "user_identity": u.user_identity,
+            "mode": u.mode,
+            "commit_root": u.commit_root,
+            "outage_solo_secs": u.outage_solo_secs,
+            "nominal_hashrate": u.nominal_hashrate,
+            "scheme": u.scheme,
+            "arrangements": [1],
+            "fpps_method": hubledger::fpps::METHOD,
+            "terms_seq": in_force.map(|v| v.terms.seq),
+            "terms_pending": self.terms.last().filter(|v| v.effective_ms() > now).map(|v| json!({ "seq": v.terms.seq, "effective_from": v.terms.effective_from })),
+            "pool_fee_bps": in_force.map(|v| v.terms.pool_fee_bps()),
+            "settle_days": in_force.map(|v| v.terms.settle_days),
+            "payout_address": in_force.map(|v| v.terms.payout_address.clone()),
+            "settled_through": self.fpps.last_settled.map(sv2_upstream::day_label),
+            "link": if ch.is_some() { "up" } else { "down" },
+            "jobs": jobs,
+            "channel": ch.map(|c| json!({
+                "channel_id": c.channel_id,
+                "extranonce_prefix": hex::encode(&c.extranonce_prefix),
+                "extranonce_size": c.extranonce_size,
+                "difficulty": sv2_link::coinbase::target_to_difficulty(&c.target),
+            })),
+            "outage": self.sv2.outage.as_ref().map(|o| json!({
+                "since_ms": o.start_ms,
+                "reason": o.reason,
+                "routing": if o.routed_ms.is_some() { "federation" } else { "solo" },
+            })),
+        })
+    }
+
+    fn no_sv2(&self) -> Result<(), ApiError> {
+        match self.cfg.upstream {
+            Some(_) => Ok(()),
+            None => Err(ApiError::NotFound(
+                "this hub has no upstream pool ([upstream])".into(),
+            )),
+        }
+    }
+
+    /// `/upstream/outages`: the outages that overlap `[from_ms, to_ms)`.
+    pub fn upstream_outages_body(&self, from_ms: u64, to_ms: u64) -> Result<Value, ApiError> {
+        self.no_sv2()?;
+        let rows = self
+            .store
+            .outages(from_ms, to_ms)
+            .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+        Ok(
+            json!({ "from_ms": from_ms, "to_ms": to_ms, "outages": rows.iter().map(outage_json).collect::<Vec<_>>() }),
+        )
+    }
+
+    /// `/upstream/statements` (TDR 06 §5.11): per UTC day, the pool shares
+    /// the hub sent and their verdicts (rejections by the pool's code), the
+    /// work the pool accepted in share-weight units (count × `share_weight` of
+    /// each job's pool target, not the pool's truncated `new_shares_sum`), the
+    /// outages, and from the first terms day on the FPPS accounting
+    /// ([`Self::statement_fpps`]): the rate once settled, the obligation, what
+    /// the pool owes for the work it accepted, its payments, and the running
+    /// totals. Importing a pool's own statement is not built.
+    pub fn upstream_statements_body(&self, from_ms: u64, to_ms: u64) -> Result<Value, ApiError> {
+        self.no_sv2()?;
+        let internal = |e: anyhow::Error| ApiError::Internal(format!("{e:#}"));
+        let empty = || {
+            json!({
+                "pool_shares": PoolVerdict::ALL.iter().map(|v| (v.as_str(), 0)).collect::<BTreeMap<_, _>>(),
+                "rejected_by_code": {},
+                "dropped_by_reason": {},
+            })
+        };
+        let counts = self
+            .store
+            .pool_share_counts(from_ms, to_ms)
+            .map_err(internal)?;
+        let outages = self.store.outages(from_ms, to_ms).map_err(internal)?;
+        let mut days: BTreeMap<u64, Value> = BTreeMap::new();
+        let mut work: BTreeMap<u64, u128> = BTreeMap::new();
+        for c in &counts {
+            let d = days.entry(c.day).or_insert_with(empty);
+            let n = d["pool_shares"][c.verdict.as_str()].as_u64().unwrap_or(0) + c.count;
+            d["pool_shares"][c.verdict.as_str()] = json!(n);
+            let by = match c.verdict {
+                PoolVerdict::Rejected => Some("rejected_by_code"),
+                PoolVerdict::Dropped => Some("dropped_by_reason"),
+                _ => None,
+            };
+            if let Some(by) = by {
+                let code = c.code.clone().unwrap_or_default();
+                let n = d[by][&code].as_u64().unwrap_or(0) + c.count;
+                d[by][&code] = json!(n);
+            }
+            if c.verdict == PoolVerdict::Accepted {
+                *work.entry(c.day).or_default() += c.count as u128 * share_weight(c.target) as u128;
+            }
+        }
+        for o in &outages {
+            let first = o.start_ms.max(from_ms) / DAY_MS;
+            let last = o.end_ms.unwrap_or(self.now()).min(to_ms.saturating_sub(1)) / DAY_MS;
+            for day in first..=last.max(first) {
+                days.entry(day).or_insert_with(empty);
+            }
+        }
+        // The FPPS accounting, with running totals from the first terms day:
+        // the pool's accepted work of every day up to the window's end.
+        let (from_day, to_day) = (from_ms / DAY_MS, to_ms.saturating_sub(1) / DAY_MS);
+        let mut all_work: BTreeMap<u64, u128> = BTreeMap::new();
+        for c in self.store.pool_share_counts(0, to_ms).map_err(internal)? {
+            if c.verdict == PoolVerdict::Accepted {
+                *all_work.entry(c.day).or_default() +=
+                    c.count as u128 * share_weight(c.target) as u128;
+            }
+        }
+        let fpps = self
+            .statement_fpps(from_day, to_day, &all_work)
+            .map_err(internal)?;
+        for day in fpps.keys() {
+            days.entry(*day).or_insert_with(empty);
+        }
+        let u = self.cfg.upstream.as_ref().expect("checked");
+        let list: Vec<Value> = days
+            .into_iter()
+            .map(|(day, mut d)| {
+                let (start, end) = (day * DAY_MS, (day + 1) * DAY_MS);
+                d["day"] = json!(sv2_upstream::day_label(day));
+                d["accepted_work"] = json!(work.get(&day).copied().unwrap_or(0).to_string());
+                d["outages"] = json!(outages
+                    .iter()
+                    .filter(|o| o.start_ms < end && o.end_ms.is_none_or(|e| e >= start))
+                    .map(outage_json)
+                    .collect::<Vec<_>>());
+                if let Some(Value::Object(f)) = fpps.get(&day) {
+                    for (k, v) in f {
+                        d[k] = v.clone();
+                    }
+                }
+                d
+            })
+            .collect();
+        let now = self.now();
+        Ok(json!({
+            "pool": u.pool,
+            "user_identity": u.user_identity,
+            "method": hubledger::fpps::METHOD,
+            "terms_seq": hubledger::fpps::in_force(&self.terms, now).map(|v| v.terms.seq),
+            "payout_address": hubledger::fpps::in_force(&self.terms, now).map(|v| v.terms.payout_address.clone()),
+            "settled_through": self.fpps.last_settled.map(sv2_upstream::day_label),
+            "from_ms": from_ms,
+            "to_ms": to_ms,
+            "days": list,
+        }))
+    }
+
+    /// The upstream link's metrics (TDR 06 §5.2).
+    fn upstream_metrics(&self) -> String {
+        let m = &self.metrics;
+        let phase = match &self.sv2.outage {
+            None => 0,
+            Some(o) if o.routed_ms.is_none() => 1,
+            Some(_) => 2,
+        };
+        let mut out = format!(
+            "# TYPE hb_upstream_link_up gauge\nhb_upstream_link_up {}\n\
+             # TYPE hb_upstream_outage gauge\nhb_upstream_outage {phase}\n\
+             # TYPE hb_upstream_outages_total counter\nhb_upstream_outages_total {}\n\
+             # TYPE hb_upstream_sessions_total counter\nhb_upstream_sessions_total {}\n\
+             # TYPE hb_upstream_declares_total counter\n\
+             hb_upstream_declares_total{{result=\"declared\"}} {}\n\
+             hb_upstream_declares_total{{result=\"active\"}} {}\n\
+             hb_upstream_declares_total{{result=\"failed\"}} {}\n\
+             hb_upstream_declares_total{{result=\"redeclared\"}} {}\n\
+             # TYPE hb_upstream_missing_tx_rounds_total counter\nhb_upstream_missing_tx_rounds_total {}\n\
+             # TYPE hb_upstream_shares_sum_total counter\nhb_upstream_shares_sum_total {}\n\
+             # TYPE hb_upstream_solutions_total counter\n\
+             hb_upstream_solutions_total{{result=\"pushed\"}} {}\n\
+             hb_upstream_solutions_total{{result=\"not_pushed\"}} {}\n",
+            self.sv2.channel.is_some() as u8,
+            m.upstream_outages,
+            m.upstream_sessions,
+            m.upstream_declared,
+            m.upstream_jobs_active,
+            m.upstream_job_failures,
+            m.upstream_redeclares,
+            m.upstream_missing_tx_rounds,
+            m.upstream_shares_sum,
+            m.upstream_solutions_pushed,
+            m.upstream_solutions_not_pushed,
+        );
+        out.push_str("# TYPE hb_upstream_pool_shares_total counter\n");
+        for (v, n) in PoolVerdict::ALL.iter().zip(m.upstream_pool_shares) {
+            out.push_str(&format!(
+                "hb_upstream_pool_shares_total{{verdict=\"{}\"}} {n}\n",
+                v.as_str()
+            ));
+        }
+        out.push_str("# TYPE hb_upstream_rejections_total counter\n");
+        for (code, n) in &m.upstream_rejections {
+            out.push_str(&format!(
+                "hb_upstream_rejections_total{{code=\"{}\"}} {n}\n",
+                code.replace(['"', '\\', '\n'], "_")
+            ));
+        }
+        if let Some(c) = &self.sv2.channel {
+            out.push_str(&format!(
+                "# TYPE hb_upstream_pool_difficulty gauge\nhb_upstream_pool_difficulty {}\n",
+                sv2_link::coinbase::target_to_difficulty(&c.target)
+            ));
+        }
+        out.push_str(&format!(
+            "# TYPE hb_upstream_retargets_total counter\nhb_upstream_retargets_total {}\n",
+            m.upstream_retargets
+        ));
+        out.push_str(&self.fpps_metrics());
+        out
+    }
+}
+
+fn outage_json(o: &OutageRow) -> Value {
+    json!({
+        "start_ms": o.start_ms,
+        "end_ms": o.end_ms,
+        "routed_ms": o.routed_ms,
+        "reason": o.reason,
+    })
 }

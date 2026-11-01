@@ -359,6 +359,12 @@ pub fn parse_commitment(script: &[u8]) -> Option<Hash32> {
     script[6..].try_into().ok()
 }
 
+/// Whether `script` is a BIP-141 witness commitment output
+/// (`OP_RETURN PUSH36 aa21a9ed || commitment`, possibly followed by more bytes).
+pub fn is_witness_commitment(script: &[u8]) -> bool {
+    script.len() >= 38 && script[..6] == [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
+}
+
 /// Serialize a coinbase with the BIP-141 witness (reserved value of 32 zero bytes),
 /// required in blocks whose template includes a witness commitment.
 pub fn coinbase_with_witness(cb: &[u8]) -> Vec<u8> {
