@@ -213,8 +213,10 @@ async fn run(cheat: Cheat, ident: Ident) {
         // retention run below has their snapshots to prune if nothing references them.
         let paid = engine.lock().unwrap().metrics.node_window_payouts;
         // Rule 7 judges only once the credited work implies enough hub-shares
-        // (its bound must be positive), so the phantom run waits for more.
-        let want_acked = if cheat == Cheat::PhantomMiner { 40 } else { 5 };
+        // (its bound must be positive), so the phantom run waits for more: at
+        // 60 its fourfold credit is some 10 σ past the bound, where at 40 a
+        // run in a few hundred could count enough to pass.
+        let want_acked = if cheat == Cheat::PhantomMiner { 60 } else { 5 };
         if acc >= 5 && blocks >= 6 && acked >= want_acked && paid >= 4 {
             break;
         }

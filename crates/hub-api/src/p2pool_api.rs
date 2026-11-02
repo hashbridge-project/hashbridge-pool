@@ -274,10 +274,17 @@ impl NodeApi {
         let Some(tip) = self.tip()? else {
             return Ok(None);
         };
-        let mut h = synced.map_or(from, |s| s.saturating_sub(REORG_DEPTH).max(from));
-        while h <= tip {
-            let to = (h + PAGE - 1).min(tip);
-            let page = self.confirmed(to, to - h + 1)?;
+        let h = synced.map_or(from, |s| s.saturating_sub(REORG_DEPTH).max(from));
+        self.index_range(index, h, tip)?;
+        Ok(Some(tip))
+    }
+
+    /// Index confirmed shares at heights `from..=to`, and every uncle they name.
+    pub fn index_range(&mut self, index: &mut ShareIndex, from: u32, to: u32) -> Result<()> {
+        let mut h = from;
+        while h <= to {
+            let end = (h + PAGE - 1).min(to);
+            let page = self.confirmed(end, end - h + 1)?;
             let uncles: Vec<Key32> = page.iter().flat_map(|s| s.uncles.clone()).collect();
             for s in page {
                 index.insert(s);
@@ -290,9 +297,9 @@ impl NodeApi {
                     }
                 }
             }
-            h = to + 1;
+            h = end + 1;
         }
-        Ok(Some(tip))
+        Ok(())
     }
 }
 

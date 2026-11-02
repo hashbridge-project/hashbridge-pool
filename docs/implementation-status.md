@@ -121,7 +121,11 @@ engineering (3.5).
    and meets the span's easiest share target; the mean weight comes from
    the on-chain shares only. The `phantom_miner` cheat (credits a miner who
    does not exist) is caught by it alone, `short_list` by rule 6 alone
-   (`tests/node.rs`).
+   (`tests/node.rs`). The auditor indexes the share chain down to the
+   window of the oldest block it attributes: indexing only one window below
+   the tip (until 2026-11-01) attributed just a block at the tip, so a
+   one-shot audit left older windows' hub-shares uncounted and rule 7
+   unjudged in about one `phantom_miner` run in fifteen.
 12. **Address miners** (ADR-006 section 6, build order step 5). A Stratum
    username `<address>[.worker]`, where the address is a segwit address on
    the hub's chain paying a standard script a payee list can carry (P2WPKH,
@@ -162,7 +166,9 @@ engineering (3.5).
    miner whose vardiff rose above it was credited more than its work
    earned, diluting everyone else. Jobs from the node carry
    `max_difficulty` (the share chain's), and a session's difficulty never
-   exceeds it, even below `min_difficulty`. Audit rule 7 found this on the
+   exceeds it, though not below the port's `min_difficulty` (amendment 18):
+   a share above the share chain difficulty is credited at it, what the
+   hub-share earns. Audit rule 7 found this on the
    lab (2026-10-31), where the share chain difficulty is tiny. Also, a
    hub-share the node first refused still marks its snapshot referenced and
    is still attributed if a window pays it: one can enter the chain later as
@@ -344,7 +350,14 @@ engineering (3.5).
    issued only when the pool takes the custom job, with the difficulty of
    the target the pool bound to it as its ceiling (`max_difficulty`, as for
    node work, amendment 14; `SetTarget` binds later job sets only), and a
-   share is credited at no more than that difficulty.
+   share is credited at no more than that difficulty. The port's
+   `min_difficulty` is a floor under the ceiling (lab, 2026-10-31: after an
+   idle hour the pool's vardiff sent 1/65536 and an S21 stopped hashing). A
+   session held there mines shares the pool credits at its own difficulty,
+   and 16 of those within 60 s send `UpdateChannel` with the larger of
+   `nominal_hashrate` and the measured rate, at most once a minute; the job
+   set after the pool's `SetTarget` is declared at once
+   (`hb_upstream_retargets_total`).
    `SetCustomMiningJob.min_ntime` is constant per tip (SRI stales every
    earlier job of the channel when it changes) and moves to the template's
    time only when it is 6,600 s old (a share's ntime must be at most
@@ -409,7 +422,8 @@ engineering (3.5).
    schema version 5: `pool_shares` and `upstream_outages`; a version 1 to 4
    database gains both, empty, on open. No audit format changes:
    `fixtures/v1` and pyledger are unchanged. Not yet: coinbase-only mode,
-   `UpdateChannel` following the upstream hashrate, backup pools,
+   `UpdateChannel` following the upstream hashrate beyond that re-target,
+   backup pools,
    arrangement 2, pruning `pool_shares`, and step 5's terms and FPPS. Tests:
    the coinbase the engine builds, rebuilt by SRI's pool-side
    `ExtendedChannel` (the same bytes and txid as the miners' Stratum V1

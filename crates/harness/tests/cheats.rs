@@ -3,6 +3,7 @@
 
 use harness::{Devnet, DevnetConfig};
 use hub_api::config::CheatFlags;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 fn test_cfg(cheat: Option<CheatFlags>) -> DevnetConfig {
@@ -26,10 +27,31 @@ async fn run(cheat: Option<CheatFlags>) -> (Devnet, Vec<auditor::Report>) {
     let net = Devnet::start(test_cfg(cheat)).await.expect("devnet starts");
     net.start_mining();
     let hub0 = net.hubs[0].key.pubkey();
+    // Every audited miner in the ledger first, then a paid block found after
+    // that, whose snapshots hold them all: a miner whose first share came
+    // after the last paid window has no leaf to check (rules 4 and 5 not
+    // applicable), which eight devnets on one machine made happen.
+    let mined = net
+        .wait_for(Duration::from_secs(120), |n| {
+            n.miners
+                .iter()
+                .filter(|m| m.hub == 0)
+                .all(|m| m.stats.accepted.load(Ordering::Relaxed) >= 3)
+        })
+        .await;
+    assert!(mined, "a miner of hub 0 had no shares accepted");
+    let from = net.chain.height();
     let paid = net
         .wait_for(Duration::from_secs(240), |n| {
             let e = n.hubs[0].engine.lock().unwrap();
-            !e.state.window_payouts.is_empty() && !e.state.distributions.is_empty()
+            let paid_ms = e
+                .state
+                .window_payouts
+                .iter()
+                .filter(|w| w.height > from)
+                .map(|w| w.received_ms)
+                .min();
+            paid_ms.is_some_and(|t| e.state.distributions.iter().any(|d| d.created_ms >= t))
         })
         .await;
     assert!(paid, "hub 0 was never paid by a matured federation block");

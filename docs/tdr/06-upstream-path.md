@@ -966,7 +966,11 @@ coinbase-only, so the hub declares its whole template.
     hub whose terms predate step 6 has no auto parameters until its new
     version is in force. *A value is stored once:* a share chain
     reorganisation deeper than 10 shares after a day was computed makes the
-    hub's value and the auditor's recomputation differ. Also, a day whose
+    hub's value and the auditor's recomputation differ (seen in the lab on
+    2026-11-01: a share chain restarted from genesis after the hub had
+    computed the day, so the auditor found no shares for the day before and
+    recomputed the floor, and rule 10 failed a hub routing correctly by its
+    stored value). Also, a day whose
     Bitcoin target moves more than 4× from its median loses its extreme
     shares from the mean.
 

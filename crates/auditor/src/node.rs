@@ -129,12 +129,24 @@ struct Scanned {
     listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
 }
 
+/// A block whose coinbase pays the hub through a P2Poolv2 window: it pays the
+/// hub's script and carries no standalone commitment.
+fn pays_by_window(b: &Scanned, script: &[u8]) -> bool {
+    b.coinbase.iter().any(|o| o.script == script && o.value > 0)
+        && !b
+            .coinbase
+            .iter()
+            .any(|o| btc::parse_commitment(&o.script).is_some())
+}
+
 /// The sharechain side of a federated audit.
 struct Fed {
     api: NodeApi,
     params: WindowParams,
     index: ShareIndex,
     synced: Option<u32>,
+    /// The lowest share height indexed.
+    indexed_from: u32,
     /// Hub shares checked so far: the snapshot the hub names and the root the
     /// coinbase commits (zero when the proof fails).
     proven: HashMap<Key32, (u32, Key32)>,
@@ -198,6 +210,7 @@ impl NodeSources {
             params,
             index: ShareIndex::default(),
             synced: None,
+            indexed_from: 0,
             proven: HashMap::new(),
         }));
         self
@@ -268,16 +281,49 @@ impl NodeSources {
             .sync(&mut fed.index, fed.synced, from)
             .map_err(other)?
         {
+            if fed.synced.is_none() {
+                fed.indexed_from = from;
+            }
             fed.synced = Some(t);
+        }
+        // Reach down to the blocks to attribute: each one's paying share and
+        // the window below it. The first sync indexes one window below the
+        // node's tip, which alone attributed only a block at the tip (found by
+        // a flaky rule 7 test, 2026-11-01). A block whose share is missing but
+        // newer than one found (not yet confirmed, say) is left as it was; one
+        // older than every share found is looked for a window lower at a time.
+        let span = fed.params.maturity_skip + fed.params.window_shares;
+        let todo: Vec<(u32, Key32)> = scan
+            .blocks
+            .iter()
+            .filter(|b| b.parts.is_none() && pays_by_window(b, &script))
+            .map(|b| (b.height, b.hash))
+            .collect();
+        while fed.synced.is_some() && fed.indexed_from > 0 {
+            let found: Vec<(u32, u32)> = todo
+                .iter()
+                .filter_map(|(h, k)| fed.index.by_btc_hash(k).map(|s| (*h, s.height)))
+                .collect();
+            let oldest_found = found.iter().map(|f| f.0).min();
+            let older_missing = todo.iter().any(|(h, k)| {
+                fed.index.by_btc_hash(k).is_none() && oldest_found.is_none_or(|o| *h < o)
+            });
+            let want = match found.iter().map(|f| f.1).min() {
+                _ if older_missing => fed.indexed_from.saturating_sub(span),
+                Some(lowest) => lowest.saturating_sub(span),
+                None => break,
+            };
+            if want >= fed.indexed_from {
+                break;
+            }
+            fed.api
+                .index_range(&mut fed.index, want, fed.indexed_from - 1)
+                .map_err(other)?;
+            fed.indexed_from = want;
         }
         let chain = fed.api.chain().to_string();
         for b in scan.blocks.iter_mut() {
-            let pays = b.coinbase.iter().any(|o| o.script == script && o.value > 0);
-            let standalone = b
-                .coinbase
-                .iter()
-                .any(|o| btc::parse_commitment(&o.script).is_some());
-            if b.parts.is_some() || !pays || standalone {
+            if b.parts.is_some() || !pays_by_window(b, &script) {
                 continue;
             }
             let Some(paying) = fed.index.by_btc_hash(&b.hash) else {

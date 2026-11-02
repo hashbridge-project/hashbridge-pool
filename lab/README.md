@@ -139,11 +139,14 @@ This builds the HashBridge node, the P2Poolv2 v0.16.2 fork (ADR-006), from
 and starts two nodes (profile `fed`) on the same signet node. Node B dials
 node A by name, and each keeps its peer ID across restarts
 (`fed/node-*.toml`, `node_key_file`). The fork runs its own sharechain in the
-`node-a-4` and `node-b-4` volumes. Each share format change (4.1, then the
+`node-a-5` and `node-b-5` volumes. Each share format change (4.1, then the
 payee lists of TDR 05) started a new genesis; the older chains stay in
 `node-a`/`node-b` and `node-a-2`/`node-b-2`, and `node-a-3`/`node-b-3` hold
 the payee-list chain from before the hub capped session difficulty at the
-share chain's (audit rule 7 flags that history). Stock P2Poolv2's chain from
+share chain's (audit rule 7 flags that history). `node-a-4`/`node-b-4` hold
+the chain the hub mined with its earlier database files, whose shares the
+step 6 database cannot account for; the chain restarted from the same
+genesis on 2026-11-01 with that database. Stock P2Poolv2's chain from
 lab 0.2 stays in the `p2pool-a` and `p2pool-b` volumes, unused.
 
 | Node | JSON API |
@@ -364,3 +367,14 @@ below the 4,320 blocks of 30 days, about 4,320 times the federation's share of
 the network, which the default target of 10 is sized for. Here it is in the
 millions only while the signet's difficulty trails the S21 by orders of
 magnitude.
+
+To confirm that the earlier database files alone failed rules 3 and 5, the
+share chain then restarted from genesis (`node-a-5`) at Bitcoin height 29,637,
+with the hub keeping its database. From that height the S21's federation
+audit passed rules 1 to 7 over 12 matured blocks. Its rule 10 failed instead:
+the restarted chain has no shares for Oct 31, so the auditor recomputed Nov
+1's `f` at the floor (a 90% target) while the hub routed by the 29.99% it had
+stored from the old chain, TDR 06 §8 item 13's stored-once limitation. The CPU
+test miner (`cpu-test`, `split=50`), which first mined after the restart,
+passed rules 1 to 7 and 10 in one audit (80 blocks, 657 receipts, 50.09%
+upstream), and rules 1 to 4 and 8 on the upstream path.
