@@ -139,14 +139,15 @@ This builds the HashBridge node, the P2Poolv2 v0.16.2 fork (ADR-006), from
 and starts two nodes (profile `fed`) on the same signet node. Node B dials
 node A by name, and each keeps its peer ID across restarts
 (`fed/node-*.toml`, `node_key_file`). The fork runs its own sharechain in the
-`node-a-5` and `node-b-5` volumes. Each share format change (4.1, then the
+`node-a-6` and `node-b-6` volumes. Each share format change (4.1, then the
 payee lists of TDR 05) started a new genesis; the older chains stay in
 `node-a`/`node-b` and `node-a-2`/`node-b-2`, and `node-a-3`/`node-b-3` hold
 the payee-list chain from before the hub capped session difficulty at the
 share chain's (audit rule 7 flags that history). `node-a-4`/`node-b-4` hold
 the chain the hub mined with its earlier database files, whose shares the
 step 6 database cannot account for; the chain restarted from the same
-genesis on 2026-11-01 with that database. Stock P2Poolv2's chain from
+genesis on 2026-11-01 with that database (`node-a-5`), and again with a
+fresh hub database on 2026-11-02 (`node-a-6`). Stock P2Poolv2's chain from
 lab 0.2 stays in the `p2pool-a` and `p2pool-b` volumes, unused.
 
 | Node | JSON API |
@@ -388,4 +389,9 @@ container out of local ports, one connection per RPC, and the hub, the node
 client and the auditor now share one keep-alive HTTP agent. `cpu-donor`, mining
 from Nov 2 at `split=auto`, passed rules 1 to 7 and 10 (84 blocks, 7,399
 receipts, 89.51% upstream against the 90.00% target), and 1 to 4 and 8
-upstream.
+upstream. `cpu-test`'s upstream audit passed rule 9 for Nov 1 as well. Last,
+the hub moved to a fresh database file (`hub-auto2.sqlite`) with the share
+chain restarted at the same moment (`node-a-6`, Bitcoin height 30,051), so the
+S21's own `split=auto` days are all computed from one chain: it passed rules 1
+to 7 and 10 in one federation audit (5 blocks, 6,241 receipts, 89.96% upstream
+against the 90.00% target), and rules 1 to 4 and 8 upstream.

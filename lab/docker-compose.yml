@@ -41,7 +41,7 @@ services:
       - "46884:46884"   # read API (hubs and auditors); hubs mine over [hub_ipc]
     volumes:
       - ./fed/node-a.toml:/etc/p2poolv2/config.toml:ro
-      - node-a-5:/p2poolv2
+      - node-a-6:/p2poolv2
     restart: unless-stopped
 
   p2pool-b:
@@ -54,7 +54,7 @@ services:
       - "46885:46884"
     volumes:
       - ./fed/node-b.toml:/etc/p2poolv2/config.toml:ro
-      - node-b-5:/p2poolv2
+      - node-b-6:/p2poolv2
     restart: unless-stopped
 
   # Stratum V2 upstream pool (TDR 06 §6), profile "sv2", brought up by
@@ -136,5 +136,7 @@ volumes:
   node-b-4:
   node-a-5:   # the same genesis, restarted with the hub's step 6 database, so every
   node-b-5:   # share a window pays is one that database accounts for
+  node-a-6:   # restarted again with a fresh hub database on 2026-11-02, so the
+  node-b-6:   # S21's split=auto days are all computed from this chain
   pool-bitcoin:   # pool-bitcoind's datadir (profile sv2)
   sv2-ipc:        # pool-bitcoind's node.sock, shared with sv2-pool
