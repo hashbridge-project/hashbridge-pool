@@ -377,4 +377,15 @@ the restarted chain has no shares for Oct 31, so the auditor recomputed Nov
 stored from the old chain, TDR 06 §8 item 13's stored-once limitation. The CPU
 test miner (`cpu-test`, `split=50`), which first mined after the restart,
 passed rules 1 to 7 and 10 in one audit (80 blocks, 657 receipts, 50.09%
-upstream), and rules 1 to 4 and 8 on the upstream path.
+upstream), and rules 1 to 4 and 8 on the upstream path. Pointed at a copy of
+the old chain (`node-a-4`) instead, the S21's audit recomputed Nov 1's target
+at 70.01% and passed rule 10 (70.02% of 27,898 receipts, the 30-day check
+too), so the restart alone failed it. On Nov 2 the hub settled Nov 1
+(`upstream day settled`) and computed Nov 2's `f` from the restarted chain at
+the floor. The S21's upstream audit passed rules 1 to 5, 8 and 9, Nov 1's FPPS
+due recomputed from its 11,700 or so blocks; reading them first ran the auditor's
+container out of local ports, one connection per RPC, and the hub, the node
+client and the auditor now share one keep-alive HTTP agent. `cpu-donor`, mining
+from Nov 2 at `split=auto`, passed rules 1 to 7 and 10 (84 blocks, 7,399
+receipts, 89.51% upstream against the 90.00% target), and 1 to 4 and 8
+upstream.

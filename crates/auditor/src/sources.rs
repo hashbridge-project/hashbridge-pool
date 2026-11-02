@@ -111,7 +111,9 @@ fn get_json<T: serde::de::DeserializeOwned>(
     auth: Option<String>,
 ) -> Result<T, SourceError> {
     let call = || {
-        let mut req = ureq::get(url).timeout(std::time::Duration::from_secs(20));
+        let mut req = hub_api::http()
+            .get(url)
+            .timeout(std::time::Duration::from_secs(20));
         if let Some(a) = &auth {
             req = req.set("Authorization", a);
         }

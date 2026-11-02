@@ -63,7 +63,8 @@ impl BitcoindRpc {
             _ => self.url.clone(),
         };
         let body = json!({ "jsonrpc": "1.0", "id": "hb", "method": method, "params": params });
-        let resp = ureq::post(&url)
+        let resp = crate::http()
+            .post(&url)
             .set("Authorization", &self.auth)
             .send_json(body);
         let v: Value = match resp {
