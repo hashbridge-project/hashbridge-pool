@@ -394,4 +394,10 @@ the hub moved to a fresh database file (`hub-auto2.sqlite`) with the share
 chain restarted at the same moment (`node-a-6`, Bitcoin height 30,051), so the
 S21's own `split=auto` days are all computed from one chain: it passed rules 1
 to 7 and 10 in one federation audit (5 blocks, 6,241 receipts, 89.96% upstream
-against the 90.00% target), and rules 1 to 4 and 8 upstream.
+against the 90.00% target), and rules 1 to 4 and 8 upstream. Mining again
+from 23:50 UTC, the S21 carried the signet's median time past midnight: at
+00:01 on Nov 3 the hub settled Nov 2 (one miner, 687,934,934,650 sats owed)
+and computed Nov 3's `f` at the floor. The S21's upstream audit on the new
+file then passed rules 1 to 4, 8 and 9, Nov 2's due recomputed, and its
+federation audit passed rules 1 to 7 and 10 (8 blocks, 7,059 of Nov 2's
+receipts at 90.00% upstream against the 90.00% target).

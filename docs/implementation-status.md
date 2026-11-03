@@ -1,4 +1,4 @@
-# Implementation status (v0.1, 2026-10-28)
+# Implementation status (v0.1, 2026-10-28; tables updated 2026-11-02)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
@@ -20,34 +20,46 @@ What is built, what is simulated, and what is not started, against the spec
 | Hub HTTP API with signed envelope, NIP-98 miner pages, rate limit (§9, Reference schemas) | `hub_api::api` | `tests/hub.rs` |
 | Payout bindings (kind 38380): validation, alias first-come, change delay (Phase 1.5) | `hub_api::engine::apply_binding` | `tests/hub.rs` |
 | Mode A distribution with dust carry-forward (§7) | `hub_api::engine::distribute` | devnet: due == received |
-| Auditor: rules 1–5, receipt parity, evidence events (§6, Phase 1.6) | `auditor` | `tests/cheats.rs`, `scripts/devnet-smoke.sh` |
-| Cheating-hub harness, all six flags (Phase 1.8) | `harness`, `hub_api::config::CheatFlags` | `tests/cheats.rs`: each caught; honest hub clean |
+| Auditor: rules 1–10 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U3) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `scripts/devnet-smoke.sh` |
+| Cheating-hub harness, twelve flags (Phase 1.8) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs` |
+| SQLite storage (WAL): crash recovery, retention jobs, load test (Phase 1.10) | `hub_api::store` | `tests/storage.rs` (a hub killed without shutdown reloads exactly what it committed); `tests/load.rs` and `hb-loadtest` (results in `docs/operator.md`) |
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
 | bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
 | Auditor against a standalone hub on a real node: hub blocks found by their coinbase, commitments checked against signed headers, payouts read from raw blocks (rules 1–5) | `auditor::node`, `hubledger::btc::parse_block` | `scripts/regtest-smoke.sh` (honest run passes; `CHEAT=underpay`/`substitute_script` caught by rule 5, `stale_proof` by rule 3); `lab/audit.sh` on the signet lab |
+| The HashBridge node (P2Poolv2 fork, ADR-006): node IPC version 3, the hub serving the node's work, a payee list committed in each hub-share (TDR 05), federated blocks paid from the window (ADR-005 step 3) | `fed_sidecar::node_ipc`, `hub_api::{node_link, fedwatch, p2pool_api}`; the node in `hashbridge-node` | `tests/node.rs` against `harness::pool_sim`; two nodes and the hub on the private signet (`lab/fed-up.sh`) |
+| Auditor for the federation path on a real node: rules 6 (payee lists) and 7 (work conservation, two-sided) from the node's read API and raw blocks | `auditor::node` (`NodeSources`) | `tests/node.rs` (`short_list`, `phantom_miner` caught); `lab/audit.sh` against the signet federation |
+| Address miners: `<address>[.worker]` binds the address at authorize (ADR-006 §6) | `hub_api::engine` | `tests/onboarding.rs`; `tests/storage.rs` |
+| One ledger per path; each worker's split between the paths on one port (TDR 06 steps 0 to 2) | `hub_api::{split, engine}` | `tests/upstream.rs` |
 | SV2 upstream link: Job Declaration client (full-template), custom jobs, pool share verdicts, outage fallback (TDR 06 steps 3-4) | `sv2-link`, `hub_api::sv2_upstream` | `tests/sv2.rs` against the mock pool and JDS (`harness::sv2_sim`, SRI's channel code); `sv2-link` against `pool_sv2:v0.8.0` in the lab |
 | Upstream FPPS accounting, arrangement 1: terms chain (kind 1383), daily obligations by work, pool payments and statements; audit rules 8 and 9, rule 5 with upstream dues (TDR 06 step 5) | `hubledger::fpps`, `hub_api::engine::fpps`, `auditor::upstream` | `fixtures/v1/upstream-fpps.json` reproduced by pyledger; unit tests; `tests/fpps.rs` over simulated UTC days (honest hub clean, `fpps_short` and `late_terms` caught) |
 | `split=auto` from the share chain, `GET /split/auto`; audit rule 10 (the split) and rule 7 two-sided (TDR 06 step 6) | `hubledger::split_auto`, `hub_api::engine::split_auto`, `auditor::split` | `fixtures/v1/split-auto.json` reproduced by pyledger; unit tests; `tests/split_auto.rs` across a simulated UTC midnight (honest hub passes rules 1 to 10 for `split=50` and `split=auto` miners, `skew_split` caught by rule 10 alone) |
+| Both paths end to end on ASIC hardware: an Antminer S21 on the private signet through the hub, the HashBridge node and SRI's SV2 pool, at `split=auto` | `lab/` | on a fresh hub database and share chain, rules 1 to 7 and 10 (federation) and 1 to 4, 8 and 9 (upstream) pass, rule 9 for the FPPS day of 2026-11-02 (`lab/README.md`) |
 
-## Simulated (stand-ins until the integrate work lands)
+## Simulated (stand-ins)
+
+The devnet and the tests keep fast stand-ins for parts that now run for real
+in the miner lab: `fed_sidecar::federation` (in-process and linear) and
+`harness::pool_sim` for the HashBridge node, `harness::chain::SimChain` for
+bitcoind, `harness::sv2_sim` for the SV2 pool and JDS. Still without a real
+counterpart:
 
 | Real component | Stand-in | Gap |
 | --- | --- | --- |
-| P2Poolv2 sharechain + P2P (§5) | `fed_sidecar::federation`, in-process | Linear chain: no uncles, no retarget, no P2P, no peer validation by proposal mode. Phase 2.1/2.3. |
-| bitcoind for federated hubs | `harness::chain::SimChain` | Federated hubs run only in the devnet; `hb-hub` runs standalone against a real node. |
-| Esplora / sidecar read API for auditors | devnet `/fed/*`, `/chain/*` | Production auditors need the sidecar's read API and an Esplora adapter. |
-| Nostr relays | devnet `/relay/events`; `POST /binding` | No websocket relay client yet; bindings arrive over HTTP. |
+| An SV2 pool that pays FPPS | SRI's `pool_sv2:v0.8.0`, which has no payout accounting, and `lab/fpps-sim.py`, which pays `hb-fpps-1` from a wallet | Not run against a production pool's payments and statements. |
+| Esplora for auditors | the auditor's own bitcoind (`NodeSources` reads raw blocks) | A miner needs a node to audit; no Esplora adapter. |
+| Nostr relays | devnet `/relay/events`; the auditor reads the hub's events from its API; `POST /binding` | No websocket relay client yet; bindings arrive over HTTP. |
 
 ## Not started
 
-Hydrapool integration (Phase 0.5 / 1.3), P2Poolv2 share-format extension and
-upstream RFC (0.6 / 2.1), the SV2 translator (3.3; the Job Declaration
-upstream path is built, amendment 18),
+The upstream RFC (0.6 / 2.1: the share-format extension runs in the HashBridge
+node fork; `docs/tdr/rfc-hub-ledger-root.md` is drafted, not posted), the SV2
+translator (3.3; the Job Declaration upstream path is built, amendment 18),
 Cashu mode B (3.4), BDK wallet (1.7; `sendmany` on a bitcoind wallet stands in),
-miner web UI (1.13), Grafana dashboards (1.9), SQL storage and the load test
-(1.10; state is one JSON file today), key rotation (kind 1382), release
-engineering (3.5).
+miner web UI (1.13), Grafana dashboards (1.9; `GET /metrics` is built), key
+rotation (kind 1382: the number only), release engineering (3.5). Hydrapool
+integration (0.5 / 1.3) is dropped: ADR-006 cuts Hydrapool accounting from the
+node.
 
 ## Spec amendments this build makes (to fold into `01` and `03`)
 
