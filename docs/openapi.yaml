@@ -1,0 +1,243 @@
+openapi: 3.0.3
+info:
+  title: HashBridge hub API
+  version: "1"
+  description: |
+    What a hub serves to miners and auditors (`crates/hub-api/src/api.rs`). Every JSON answer
+    except `/health` and errors is a signed `Envelope`: check `sig` against the hub's key before
+    believing `body`. The body fields are in `03 - Reference Schemas.md`, "API schemas".
+
+    `{miner}` is an npub, a hex x-only key, or a bitcoin address (ADR-006 §6). `path` is
+    `federation` (the default) or `upstream`.
+servers:
+  - url: https://hub.example
+paths:
+  /hub:
+    get:
+      summary: The hub's identity, fees, ports and policies
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /key/rotations:
+    get:
+      summary: The hub's key rotations (kind 1382), oldest first
+      description: |
+        `body.rotations` is a list of `{rotation, confirmation}` events. The chain proves itself,
+        so follow it from a key you already trust, then check this answer's signature against where
+        it ends.
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /miner/{miner}:
+    get:
+      summary: Workers, balance, payouts and audit status of one miner
+      description: Needs NIP-98 unless the miner is public or mines as its address.
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - { $ref: "#/components/parameters/path" }
+      security: [{ nip98: [] }, {}]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "401": { $ref: "#/components/responses/Error" }
+  /ledger/{seq}:
+    get:
+      summary: A snapshot's header and totals
+      parameters:
+        - { name: seq, in: path, required: true, schema: { type: integer } }
+        - { $ref: "#/components/parameters/path" }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+  /snapshots:
+    get:
+      summary: The snapshots kept on a path after a sequence, oldest first, each with its kind-38381 event
+      parameters:
+        - { $ref: "#/components/parameters/path" }
+        - { name: after, in: query, schema: { type: integer, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, default: 1000, maximum: 1000 } }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /proof/{seq}/{miner}:
+    get:
+      summary: A miner's leaf in a snapshot and its Merkle path
+      parameters:
+        - { name: seq, in: path, required: true, schema: { type: integer } }
+        - { $ref: "#/components/parameters/miner" }
+        - { $ref: "#/components/parameters/path" }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+  /receipts/{miner}:
+    get:
+      summary: A miner's signed receipts after a sequence, oldest first
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - { $ref: "#/components/parameters/path" }
+        - { name: since, in: query, schema: { type: integer, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, default: 1000 } }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /rescales:
+    get:
+      summary: The rescales on a path
+      parameters:
+        - { $ref: "#/components/parameters/path" }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /window/{block}:
+    get:
+      summary: What the hub says a block paid and which snapshots it split by
+      parameters:
+        - { name: block, in: path, required: true, description: Internal byte order, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
+  /hubshare/{share}:
+    get:
+      summary: A hub-share's snapshot, header, coinbase and merkle branch
+      parameters:
+        - { name: share, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
+  /hubshares:
+    get:
+      summary: Every hub-share committing a range of snapshots (audit rule 7)
+      description: 20,000 at most per answer; `truncated` says there is more, at the next `offset`.
+      parameters:
+        - { name: from_seq, in: query, required: true, schema: { type: integer } }
+        - { name: to_seq, in: query, required: true, schema: { type: integer } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /upstream/terms:
+    get:
+      summary: The hub's upstream terms chain (kind 1383)
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
+  /upstream/days/{miner}:
+    get:
+      summary: What the hub owes a miner for upstream work, by UTC day (audit rule 9)
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /upstream/statements:
+    get:
+      summary: The pool's payments and the hub's obligations by day
+      parameters:
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /upstream/outages:
+    get:
+      summary: Outages of the upstream path (audit rule 10 leaves their work out)
+      parameters:
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /split/auto:
+    get:
+      summary: Each UTC day's federation fraction for split=auto, with its inputs
+      parameters:
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /binding:
+    post:
+      summary: Publish a payout binding (kind 38380)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Event" }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "400": { $ref: "#/components/responses/Error" }
+  /ehash/{miner}:
+    get:
+      summary: Not implemented. Mode B needs a mint (phase plan 3.4)
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+      responses: { "501": { $ref: "#/components/responses/Error" } }
+  /ehash/blind:
+    post:
+      summary: Not implemented. Mode B needs a mint (phase plan 3.4)
+      responses: { "501": { $ref: "#/components/responses/Error" } }
+  /health:
+    get:
+      summary: Liveness and what the hub is connected to. Not signed
+      responses:
+        "200":
+          description: Health
+          content: { application/json: { schema: { type: object } } }
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      responses:
+        "200":
+          description: Metrics
+          content: { text/plain: { schema: { type: string } } }
+  /ui/:
+    get:
+      summary: The miner web UI
+      responses:
+        "200":
+          description: The page
+          content: { text/html: { schema: { type: string } } }
+components:
+  securitySchemes:
+    nip98:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 'NIP-98: `Nostr <base64 of a signed kind-27235 event>`, with `u` and `method` tags.'
+  parameters:
+    miner: { name: miner, in: path, required: true, schema: { type: string } }
+    path:
+      name: path
+      in: query
+      schema: { type: string, enum: [federation, upstream], default: federation }
+    from: { name: from, in: query, description: Milliseconds since the epoch, schema: { type: integer, default: 0 } }
+    to: { name: to, in: query, description: Milliseconds since the epoch, exclusive; defaults to now, schema: { type: integer } }
+  responses:
+    Signed:
+      description: A signed answer
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    Error:
+      description: "An error. `code`: bad_request, unauthorized, not_found, gone (pruned by retention), rate_limited, mode_disabled, internal"
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+  schemas:
+    Envelope:
+      type: object
+      required: [hub_npub, api_version, signed_at_ms, body, sig]
+      description: |
+        `sig` is BIP-340 over TaggedHash("hubledger/api", canonical_json(body) || signed_at_ms as LE64),
+        by `hub_npub`. Canonical JSON sorts keys and keeps scalars as written (`hubledger::canon`).
+      properties:
+        hub_npub: { type: string, description: Hex x-only key }
+        api_version: { type: integer }
+        signed_at_ms: { type: integer }
+        body: { type: object }
+        sig: { type: string }
+    Event:
+      type: object
+      description: A NIP-01 event. See docs/nip-draft.md.
+      required: [id, pubkey, created_at, kind, tags, content, sig]
+      properties:
+        id: { type: string }
+        pubkey: { type: string }
+        created_at: { type: integer }
+        kind: { type: integer }
+        tags: { type: array, items: { type: array, items: { type: string } } }
+        content: { type: string }
+        sig: { type: string }

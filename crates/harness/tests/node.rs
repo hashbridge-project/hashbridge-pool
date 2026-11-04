@@ -195,7 +195,8 @@ async fn run(cheat: Cheat, ident: Ident) {
 
     // The node accepted forwarded hub-shares and found blocks paying the pool.
     // Four of these runs share the machine, each with its own CPU miner.
-    let deadline = std::time::Instant::now() + Duration::from_secs(240);
+    // Long enough for CPU miners on a machine running every test: only a failure waits.
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
     loop {
         let (acc, blocks) = {
             let s = stats.lock().unwrap();
@@ -474,7 +475,8 @@ async fn run(cheat: Cheat, ident: Ident) {
     // The node gone: the hub falls back to standalone jobs and keeps serving.
     pool.abort();
     let before = engine.lock().unwrap().metrics.blocks_found;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // Long enough for CPU miners to find a block on a machine running every test.
+    let deadline = std::time::Instant::now() + Duration::from_secs(240);
     loop {
         let (live, fallback, found) = {
             let e = engine.lock().unwrap();

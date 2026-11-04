@@ -1,77 +1,82 @@
 # HashBridge Pool
 
-A federated, self-hosted Bitcoin mining pool. Hubs build their own templates on
-their own node, share one sharechain for variance, and keep accounting that
-every miner can audit cryptographically. The design is in [`docs/`](docs/README.md).
+A federated, self-hosted Bitcoin mining pool. Hubs build their own templates on their own node,
+share one sharechain for variance, and keep accounting that every miner can audit
+cryptographically. The design is in [`docs/`](docs/README.md).
 
-This repository is **v0.1**: everything the spec marks as new code ("write"),
-running end to end against a simulated chain and an in-process federation.
-The integrate-side components (Hydrapool's device-tested stratum, the P2Poolv2
-sharechain node, Cashu mint, BDK wallet) are not wired in yet. See
-[docs/implementation-status.md](docs/implementation-status.md) for the exact line.
+**Not for real funds yet.** Everything here runs on signet, a private signet or Testnet4, and no
+release has had the external security review the plan requires before mainnet.
+[docs/implementation-status.md](docs/implementation-status.md) has the exact line: what is built,
+what still stands in for something, and what is not started.
 
-## What works today
+## What it does
 
-- **`hubledger`**: canonical serialization, BIP-340 tagged hashes and Schnorr
-  receipts, ledger snapshots with Merkle proofs, integer Q64.64 score-based
-  PPLNS with rescales, and the per-miner payout split. A pure-stdlib Python
-  implementation (`tools/pyledger`) reproduces every fixture bit for bit.
-- **Hub (`hb-hub`)**: Stratum V1 server (vardiff, version rolling, and
-  `address.worker`, `npub.worker` and alias usernames), share engine with signed receipts, a snapshot on every
-  job refresh committed in the coinbase, a signed HTTP API (NIP-98 for miner
-  pages), payout bindings, mode A distribution, Prometheus metrics, and
-  standalone fallback when the sidecar is down. Talks to Bitcoin Core over RPC.
-- **Federation (`fed-sidecar`)**: the ADR-003 consensus payout rule, the
-  engine↔sidecar IPC (length-prefixed CBOR), and a sharechain simulator that
-  validates every hub-share's coinbase and commitment.
-- **Auditor (`auditor`)**: all five audit rules, with evidence events (kind 1381).
-- **Miner tools (`hb-miner`)**: `init` (key, alias, payout binding, stratum
-  line) and a multi-threaded CPU miner.
-- **Harness**: `hb-devnet` runs a whole federation with CPU miners on one
-  machine. The cheating-hub tests show every cheat in the threat model being
-  caught.
+A miner points any Stratum V1 ASIC at a hub, with its bitcoin address as the username. Each share
+gets a signed receipt. Each job commits a snapshot of the hub's ledger in its coinbase, so the hub
+cannot change what it owes after the fact. A block pays miners directly in its coinbase, by the share
+chain's window. The miner's auditor recomputes all of it from the chain and the hub's signed answers,
+under ten rules, and a rule that fails produces evidence anyone can re-check.
 
-## Quick start (Docker only, no local Rust)
+A hub can also send part of each worker's work to an ordinary Stratum V2 pool, declaring its own
+templates and owing its miners FPPS on what that pool pays. A worker's password says how its work
+divides: `split=50`, or `split=auto` to follow how much the federation can pay out.
+
+## Run it
+
+Everything runs in Docker. To run a hub on signet ([operator guide](docs/operator.md)):
+
+```bash
+scripts/hub-up.sh --chain signet --host hub.example --peer /dns4/seed.example/tcp/6884
+```
+
+To mine on one and audit it, see the [miner guide](docs/miner-guide.md): the username is your address.
+
+To see it all on one machine, with no node and no hardware (3 hubs, 6 CPU miners, audits every 20 s):
 
 ```bash
 docker build -t hashbridge-dev:1.88 -f docker/dev.Dockerfile docker
 ```
 
 ```bash
+DOCKER_ARGS="-p 3330-3360:3330-3360" scripts/cargo.sh run -p harness --bin hb-devnet -- --bind 0.0.0.0
+```
+
+Add `--cheat 1:underpay` to watch the auditor catch hub 1.
+
+## Develop
+
+```bash
 scripts/cargo.sh test --workspace
 ```
 
 ```bash
-python3 tools/pyledger/pyledger.py fixtures/v1
+python -I tools/pyledger/pyledger.py fixtures/v1
 ```
 
-Run a local federation (3 hubs, 6 CPU miners, audits every 20 s):
-
-```bash
-DOCKER_ARGS="-p 3330-3360:3330-3360" scripts/cargo.sh run -p harness --bin hb-devnet -- --bind 0.0.0.0
-```
-
-Add `--cheat 1:underpay` (or `drop_share`, `undercount`, `substitute_script`,
-`withhold_receipt`, `stale_proof`) to see the auditor flag hub 1.
-
-Binary-level smoke test: `scripts/devnet-smoke.sh` (devnet → `hb-miner init`
-→ mine → `auditor run`). Against a real Bitcoin Core regtest node:
-`scripts/regtest-smoke.sh`.
+[`docs/README.md`](docs/README.md) has the architecture, [`RELEASING.md`](RELEASING.md) the test commands, and [`lab/README.md`](lab/README.md)
+the miner lab: a private signet with a real ASIC, a real SV2 pool and two real hubs.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `crates/hubledger` | Audit-critical formats and arithmetic (no I/O) |
-| `crates/fed-sidecar` | Payout rule, IPC, sharechain simulator |
-| `crates/hub-api` | Hub engine, Stratum, HTTP API, bitcoind backend; `hb-hub` binary |
-| `crates/auditor` | Five audit rules; `auditor` binary |
-| `crates/hb-miner` | Onboarding + CPU miner; `hb-miner` binary |
-| `crates/harness` | Simulated chain, devnet, cheat tests; `hb-devnet`, `gen-fixtures` |
+| `crates/hubledger` | Audit-critical formats and arithmetic, with no I/O |
+| `crates/fed-sidecar` | Consensus payout rule, node IPC, in-process sharechain for the devnet |
+| `crates/hub-api` | Hub engine, Stratum, HTTP API, node link, relay client; `hb-hub` binary |
+| `crates/auditor` | Audit rules 1 to 12; `auditor` binary |
+| `crates/sv2-link` | Stratum V2 Job Declaration client |
+| `crates/hb-miner` | Onboarding and a CPU miner; `hb-miner` binary |
+| `crates/harness` | Simulated chain, pool and relay, the cheat tests; `hb-devnet`, `gen-fixtures` |
+| `web/` | Miner web UI, compiled into the hub |
 | `fixtures/v1` | Cross-implementation test vectors |
 | `tools/pyledger` | Second implementation (Python, stdlib only) |
-| `examples/` | `hub.toml`, `auditor.toml` |
-| `docs/` | Spec, phase plan, reference schemas, ADRs |
+| `examples/` | `hub.toml`, `auditor.toml`: every key, explained |
+| `docker/`, `docker-compose.yml` | Images, Compose profiles, Prometheus rules, Grafana board |
+| `lab/` | The miner lab, and `two-hubs`, a federation of two |
+| `docs/` | Spec, phase plan, schemas, ADRs, guides, API reference, NIP draft |
+
+The federation node, a fork of P2Poolv2, is a separate repository under MIT or Apache-2.0
+(`hashbridge-node`, ADR-006).
 
 ## Licence
 

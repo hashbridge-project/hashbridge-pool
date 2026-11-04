@@ -558,6 +558,8 @@ pub struct CheatFlags {
     /// Route every split worker (strictly between 0 and 100%, `auto`
     /// included) 300 bps more to the federation than its split (U3).
     pub skew_split: bool,
+    /// Publish to relays a snapshot header other than the one the API serves.
+    pub equivocate_header: bool,
 }
 
 impl CheatFlags {

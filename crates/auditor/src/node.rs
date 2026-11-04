@@ -26,7 +26,7 @@
 use crate::sources::{hub_get, Payment, SourceError, Sources};
 use fed_sidecar::federation::{BlockRecord, HubPaid, ShareBlock};
 use fed_sidecar::ipc::PaidShare;
-use fed_sidecar::p2pool::{attribute, ShareIndex, WindowParams};
+use fed_sidecar::p2pool::{attribute, attribute_by_tip, ShareIndex, WindowParams};
 use hub_api::bitcoind::BitcoindRpc;
 use hub_api::p2pool_api::NodeApi;
 use hubledger::btc::{self, TxOut};
@@ -127,6 +127,8 @@ struct Scanned {
     parts: Option<Vec<(Key32, u64)>>,
     /// For each of those shares, the listed scripts the coinbase paid.
     listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
+    /// It pays the hub, and neither the hub nor this node's chain explains it.
+    unexplained: bool,
 }
 
 /// A block whose coinbase pays the hub through a P2Poolv2 window: it pays the
@@ -180,6 +182,8 @@ pub struct NodeSources {
     from_height: u32,
     scan: Mutex<Scan>,
     fed: Option<Mutex<Fed>>,
+    relays: Vec<String>,
+    publish: bool,
 }
 
 fn other(e: impl std::fmt::Display) -> SourceError {
@@ -200,7 +204,29 @@ impl NodeSources {
             from_height,
             scan: Mutex::new(Scan::default()),
             fed: None,
+            relays: Vec::new(),
+            publish: false,
         }
+    }
+
+    fn relay_query(&self, filter: &serde_json::Value) -> Vec<Event> {
+        let mut out = Vec::new();
+        for url in &self.relays {
+            let found = hub_api::relay::RelayConn::connect(url).and_then(|mut c| c.query(filter));
+            match found {
+                Ok(events) => out.extend(events),
+                Err(e) => tracing::warn!(relay = %url, "reading events: {e:#}"),
+            }
+        }
+        out
+    }
+
+    /// Compare the hub's snapshot headers against these relays (rule 3), and
+    /// publish evidence to them if `publish`.
+    pub fn with_relays(mut self, relays: Vec<String>, publish: bool) -> Self {
+        self.relays = relays;
+        self.publish = publish;
+        self
     }
 
     /// Also audit P2Poolv2 blocks, reading the sharechain from the node's API.
@@ -327,8 +353,33 @@ impl NodeSources {
                 continue;
             }
             let Some(paying) = fed.index.by_btc_hash(&b.hash) else {
-                // Not a share this node knows: reported as unaccounted (rule 3).
-                b.parts = Some(vec![(b.hash, 0)]);
+                // Not a share: it may still be the federation's block, this hub's
+                // or another's, if its coinbase pays the window of a tip around it.
+                let time = self.rpc.header_facts(b.height).map_err(other)?.time;
+                match attribute_by_tip(&fed.index, time, &b.coinbase, &script, &chain, fed.params) {
+                    Some(a) => {
+                        b.listed_paid = a.listed_paid;
+                        let mut parts = a.parts;
+                        // A block the hub found itself still commits its root.
+                        if self.prove(hub, &b.hash)?.0 != UNLISTED_SEQ {
+                            parts.push((b.hash, 0));
+                        }
+                        b.parts = Some(parts);
+                    }
+                    // A block the hub knows commits a root it must answer for. One it
+                    // does not know, whose tip this node's chain has not got (it lost
+                    // a partition, say), is reported, not failed: a hub that wanted to
+                    // keep a block would pay another script, which no scan finds, and
+                    // every hub in that block's window would be accused of it.
+                    None => {
+                        if self.prove(hub, &b.hash)?.0 != UNLISTED_SEQ {
+                            b.parts = Some(vec![(b.hash, 0)]);
+                        } else {
+                            b.parts = Some(vec![]);
+                            b.unexplained = true;
+                        }
+                    }
+                }
                 continue;
             };
             match attribute(&fed.index, paying, &b.coinbase, &script, &chain, fed.params) {
@@ -417,6 +468,7 @@ impl NodeSources {
                 upstream: false,
                 parts: None,
                 listed_paid: BTreeMap::new(),
+                unexplained: false,
             });
         }
         Ok(scan)
@@ -652,9 +704,66 @@ impl Sources for NodeSources {
         fed.index.by_btc_hash(share).map(|s| s.bits)
     }
 
-    fn publish_evidence(&self, _ev: &Event) -> Result<(), SourceError> {
-        // No Nostr relay client yet; `auditor evidence` prints the events instead.
-        Ok(())
+    fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError> {
+        if !self.publish || self.relays.is_empty() {
+            return Ok(());
+        }
+        match hub_api::relay::publish_all(&self.relays, ev) {
+            0 => Err(SourceError::Other(format!(
+                "no relay took evidence event {}",
+                ev.id
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn relay_headers(&self, authors: &[Key32], d_tags: &[String]) -> Vec<Event> {
+        self.relay_query(&json!({
+            "kinds": [hubledger::nostr::kinds::SNAPSHOT_HEADER],
+            "authors": authors.iter().map(Key32::hex).collect::<Vec<_>>(),
+            "#d": d_tags,
+            "limit": d_tags.len(),
+        }))
+    }
+
+    fn unexplained_blocks(&self) -> Vec<(Key32, u64)> {
+        let scan = self.scan.lock().unwrap();
+        let script = scan.hub_script.clone().unwrap_or_default();
+        scan.blocks
+            .iter()
+            .filter(|b| b.unexplained)
+            .map(|b| {
+                let sats = b
+                    .coinbase
+                    .iter()
+                    .filter(|o| o.script == script)
+                    .map(|o| o.value)
+                    .sum();
+                (b.hash, sats)
+            })
+            .collect()
+    }
+
+    fn relay_rotations(&self, authors: &[Key32]) -> Vec<Event> {
+        if self.relays.is_empty() {
+            return Vec::new();
+        }
+        let rotation = hubledger::nostr::kinds::KEY_ROTATION;
+        let mut events = self.relay_query(&json!({
+            "kinds": [rotation],
+            "authors": authors.iter().map(Key32::hex).collect::<Vec<_>>(),
+        }));
+        // A confirmation is by the new key, which the auditor may not know yet.
+        let ids: Vec<&str> = events
+            .iter()
+            .filter(|e| e.tag("new_pubkey").is_some())
+            .map(|e| e.id.as_str())
+            .collect();
+        if !ids.is_empty() {
+            let confirmations = self.relay_query(&json!({ "kinds": [rotation], "#e": ids }));
+            events.extend(confirmations);
+        }
+        events
     }
 
     fn chain_header(&self, height: u32) -> Result<BlockFacts, SourceError> {

@@ -60,15 +60,17 @@
 //! upstream audit counts the upstream dues alone, which is all a miner that
 //! mines only upstream is owed.
 
+pub mod esplora;
 pub mod node;
 pub mod sources;
 pub mod split;
 mod upstream;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use fed_sidecar::federation::{BlockRecord, ShareBlock};
 use hubledger::canon::Envelope;
 use hubledger::due::miner_due;
+use hubledger::keyrot::{self, HubKeys};
 use hubledger::merkle::{self, ProofStep};
 use hubledger::nostr::{kinds, tag, Event};
 use hubledger::scoring::{apply_rescale, credit_for};
@@ -78,8 +80,9 @@ use hubledger::util::now_ms;
 use hubledger::{Key32, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub use esplora::EsploraReader;
 pub use node::NodeSources;
 pub use sources::{HttpSources, Payment, SourceError, Sources};
 
@@ -143,6 +146,15 @@ pub struct Report {
     /// Upstream days the hub settled that rule 9 recomputed.
     #[serde(default)]
     pub upstream_days_checked: usize,
+    /// Snapshot headers found on relays and compared with what the hub serves.
+    #[serde(default)]
+    pub relay_headers_checked: usize,
+    /// Blocks paying the hub that nothing here can explain, and what they paid it.
+    /// No rule fails on them: see `NodeSources`.
+    #[serde(default)]
+    pub unexplained_blocks: usize,
+    #[serde(default)]
+    pub unexplained_sats: u64,
     /// The hub's upstream terms chain as served, to keep for the next run.
     #[serde(default)]
     pub terms: Vec<Event>,
@@ -195,6 +207,43 @@ impl Ctx {
     }
 }
 
+/// The hub's key chain (kind 1382) from the key the miner knows. The chain proves
+/// itself, each link signed by the key it replaces and the key it names, so the
+/// answer's own signature is checked last, against where the chain ends.
+pub(crate) fn hub_keys(known: &Key32, src: &dyn Sources) -> Result<HubKeys> {
+    let env = src.hub_get("/key/rotations", None)?;
+    let mut pairs = Vec::new();
+    for link in env.body["rotations"].as_array().into_iter().flatten() {
+        pairs.push((
+            serde_json::from_value(link["rotation"].clone())?,
+            serde_json::from_value(link["confirmation"].clone())?,
+        ));
+    }
+    let keys = HubKeys::from_pairs(known, &pairs).map_err(|e| anyhow!("hub key rotation: {e}"))?;
+    verified(env, &keys.current())?;
+    // A rotation the hub does not admit to: its old key may be in someone else's
+    // hands, serving this API. Both signatures must hold, so a relay can't invent one.
+    let served: HashSet<String> = pairs.iter().map(|(r, _)| r.id.clone()).collect();
+    let on_relays = src.relay_rotations(&keys.all());
+    for rotation in on_relays.iter().filter(|e| e.tag("new_pubkey").is_some()) {
+        if served.contains(&rotation.id) {
+            continue;
+        }
+        let confirmed = on_relays
+            .iter()
+            .any(|c| keyrot::parse_rotation(rotation, c).is_ok());
+        if confirmed {
+            bail!(
+                "relays hold a key rotation the hub does not serve: {} to {}; this may not \
+                 be the hub you think it is",
+                rotation.pubkey,
+                rotation.tag("new_pubkey").unwrap_or("?")
+            );
+        }
+    }
+    Ok(keys)
+}
+
 fn verified(env: Envelope, hub: &Key32) -> Result<Value> {
     if &env.hub_npub != hub {
         return Err(anyhow!(
@@ -223,6 +272,12 @@ struct SnapView {
 /// Run the rules once for one path: 1 to 7 and 10 on the federation path; 1
 /// to 5, 8 and 9 on the upstream path.
 pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
+    // `hub_npub` is the key the miner knows; from here on, the one it signs with.
+    let keys = hub_keys(&cfg.hub_npub, src)?;
+    let cfg = &AuditConfig {
+        hub_npub: keys.current(),
+        ..cfg.clone()
+    };
     let path = cfg.path;
     let fed = path == Path::Federation;
     let pq = format!("path={}", path.as_str());
@@ -244,6 +299,9 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             received_sats: 0,
             upstream_due_sats: 0,
             upstream_days_checked: 0,
+            relay_headers_checked: 0,
+            unexplained_blocks: 0,
+            unexplained_sats: 0,
             terms: vec![],
             split: None,
             evidence: vec![],
@@ -287,7 +345,11 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                         path.as_str()
                     ),
                 ),
-                Ok(rc) if rc.verify() && &rc.hub_npub == hub && rc.miner_npub == cfg.miner_npub => {
+                Ok(rc)
+                    if rc.verify()
+                        && rc.hub_npub == keys.key_at(path, rc.snapshot_seq)
+                        && rc.miner_npub == cfg.miner_npub =>
+                {
                     receipts.push((seq, rc))
                 }
                 Ok(_) => cx.fail(
@@ -315,7 +377,11 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     {
         let bytes = hex::decode(r["hex"].as_str().unwrap_or("")).unwrap_or_default();
         match Rescale::from_bytes(&bytes) {
-            Ok(rs) if rs.verify() && &rs.hub_npub == hub && rs.path == path => {
+            Ok(rs)
+                if rs.verify()
+                    && rs.hub_npub == keys.key_at(path, rs.at_snapshot_seq)
+                    && rs.path == path =>
+            {
                 factors.insert(rs.scale_gen_new, rs.factor_fp);
             }
             _ => cx.fail(2, None, "rescale event with a bad signature"),
@@ -464,7 +530,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     let hub_shares: Vec<ShareBlock> = if fed {
         src.fed_hub_shares(hub)?
     } else {
-        upstream_commitments(hub, src, &mut cx)?
+        upstream_commitments(&keys, src, &mut cx)?
     };
     // seq -> every (root, share) that committed it; a P2Poolv2 window pays many
     // shares of one snapshot, and each must carry its root.
@@ -478,7 +544,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     let mut snaps: HashMap<u32, SnapView> = HashMap::new();
     for (&seq, commits) in &committed {
         let (_, share) = commits[0];
-        let view = match load_snapshot(src, hub, path, seq, &npub_hex) {
+        let view = match load_snapshot(src, &keys, path, seq, &npub_hex) {
             Ok(v) => v,
             Err(_) if seq == node::UNLISTED_SEQ => {
                 cx.fail(
@@ -659,6 +725,17 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             }
         }
         snaps.insert(seq, view.0);
+    }
+
+    compare_relay_headers(cfg, &keys, src, &snaps, &mut cx);
+
+    if fed {
+        let unexplained = src.unexplained_blocks();
+        cx.report.unexplained_blocks = unexplained.len();
+        cx.report.unexplained_sats = unexplained.iter().map(|b| b.1).sum();
+        for (block, sats) in &unexplained {
+            tracing::warn!(block = %block.short(), sats, "a block pays the hub, and nothing here explains its coinbase");
+        }
     }
 
     // ---- rule 6: listed as committed (F1) ----
@@ -888,7 +965,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                     None => late
                         .entry(ps.snapshot_seq)
                         .or_insert_with(|| {
-                            load_snapshot(src, hub, path, ps.snapshot_seq, &npub_hex)
+                            load_snapshot(src, &keys, path, ps.snapshot_seq, &npub_hex)
                                 .ok()
                                 .map(|v| v.0)
                         })
@@ -1009,7 +1086,13 @@ fn fetch_receipts(cfg: &AuditConfig, src: &dyn Sources, path: Path) -> Result<(V
 /// there, each committed by its kind-38381 event, and the blocks found on
 /// upstream jobs, each committed by its coinbase. An event that does not
 /// verify, or names another snapshot, fails rule 3.
-fn upstream_commitments(hub: &Key32, src: &dyn Sources, cx: &mut Ctx) -> Result<Vec<ShareBlock>> {
+fn upstream_commitments(
+    keys: &HubKeys,
+    src: &dyn Sources,
+    cx: &mut Ctx,
+) -> Result<Vec<ShareBlock>> {
+    let current = keys.current();
+    let hub = &current;
     let commit = |seq: u32, root: Key32, by: Key32, is_block: bool| ShareBlock {
         index: 0,
         share_hash: by,
@@ -1039,7 +1122,7 @@ fn upstream_commitments(hub: &Key32, src: &dyn Sources, cx: &mut Ctx) -> Result<
             let seq = s["snapshot_seq"].as_u64().unwrap_or(0) as u32;
             let checked = serde_json::from_value::<Event>(s["event"].clone())
                 .map_err(|e| format!("does not parse: {e}"))
-                .and_then(|ev| snapshot_event_root(hub, seq, &ev).map(|root| (ev, root)));
+                .and_then(|ev| snapshot_event_root(keys, seq, &ev).map(|root| (ev, root)));
             match checked {
                 Ok((ev, root)) => {
                     let id = Key32::from_hex(&ev.id).unwrap_or_default();
@@ -1071,11 +1154,11 @@ fn upstream_commitments(hub: &Key32, src: &dyn Sources, cx: &mut Ctx) -> Result<
 /// The root a kind-38381 event commits for upstream snapshot `seq`: signed
 /// by the hub, `d = upstream:<seq>`, its content that snapshot's header, and
 /// its `root` tag that header's root.
-fn snapshot_event_root(hub: &Key32, seq: u32, ev: &Event) -> Result<Key32, String> {
+fn snapshot_event_root(keys: &HubKeys, seq: u32, ev: &Event) -> Result<Key32, String> {
     if !ev.verify() {
         return Err("does not verify".into());
     }
-    if ev.pubkey != hub.hex() {
+    if !keys.signed(ev) {
         return Err("is signed by another key".into());
     }
     if ev.kind != kinds::SNAPSHOT_HEADER {
@@ -1088,7 +1171,10 @@ fn snapshot_event_root(hub: &Key32, seq: u32, ev: &Event) -> Result<Key32, Strin
         .map_err(|e| e.to_string())
         .and_then(|b| SnapshotHeader::from_bytes(&b).map_err(|e| format!("{e:?}")))
         .map_err(|e| format!("holds no snapshot header: {e}"))?;
-    if header.path != Path::Upstream || header.snapshot_seq != seq || &header.hub_npub != hub {
+    if header.path != Path::Upstream
+        || header.snapshot_seq != seq
+        || header.hub_npub != keys.key_at(Path::Upstream, seq)
+    {
         return Err("holds another snapshot's header".into());
     }
     let root = header.hub_ledger_root();
@@ -1096,6 +1182,67 @@ fn snapshot_event_root(hub: &Key32, seq: u32, ev: &Event) -> Result<Key32, Strin
         return Err("has a root tag its header does not hash to".into());
     }
     Ok(Key32(root))
+}
+
+/// Rule 3 against the relays: the hub signed one header per snapshot, so a header
+/// it signed for a relay that differs from the one its API serves is a ledger it
+/// told two ways. Only the hub's own signature counts, so a relay cannot frame it,
+/// and a relay that has nothing proves nothing: relays may drop events.
+fn compare_relay_headers(
+    cfg: &AuditConfig,
+    keys: &HubKeys,
+    src: &dyn Sources,
+    snaps: &HashMap<u32, SnapView>,
+    cx: &mut Ctx,
+) {
+    let path = cfg.path;
+    let authors = keys.all();
+    let mut seqs: Vec<u32> = snaps.keys().copied().collect();
+    seqs.sort_unstable();
+    let mut reported = HashSet::new();
+    for chunk in seqs.chunks(100) {
+        let tags: Vec<String> = chunk
+            .iter()
+            .map(|s| format!("{}:{s}", path.as_str()))
+            .collect();
+        for ev in src.relay_headers(&authors, &tags) {
+            if ev.kind != kinds::SNAPSHOT_HEADER || !keys.signed(&ev) || !ev.verify() {
+                continue;
+            }
+            let Ok(header) = hex::decode(&ev.content)
+                .map_err(|e| e.to_string())
+                .and_then(|b| SnapshotHeader::from_bytes(&b).map_err(|e| format!("{e:?}")))
+            else {
+                continue;
+            };
+            let Some(view) = snaps.get(&header.snapshot_seq) else {
+                continue;
+            };
+            if header.path != path || header.hub_npub != keys.key_at(path, header.snapshot_seq) {
+                continue;
+            }
+            cx.report.relay_headers_checked += 1;
+            if header.to_bytes() != view.header.to_bytes() {
+                let seq = header.snapshot_seq;
+                if reported.insert(seq) {
+                    cx.fail(
+                        3,
+                        Some(seq),
+                        format!("snapshot {seq}: the hub signed another header for relays"),
+                    );
+                    emit_evidence(
+                        cfg,
+                        cx,
+                        3,
+                        seq,
+                        None,
+                        json!({ "header": view.header_hex, "relay_event": ev }),
+                        src,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Rule 7 (ADR-006 F2). Within one scale generation, `D` only falls, so the
@@ -1273,51 +1420,93 @@ fn off_chain_proven(
     snaps: &HashMap<u32, SnapView>,
     src: &dyn Sources,
 ) -> u64 {
-    let Ok(env) = src.hub_get(
-        &format!("/hubshares?from_seq={a}&to_seq={}", b.saturating_sub(1)),
-        None,
-    ) else {
-        return 0;
-    };
-    let Ok(body) = verified(env, hub) else {
-        return 0;
-    };
+    let to = b.saturating_sub(1);
     let mut n = 0;
-    for r in body["hub_shares"].as_array().into_iter().flatten() {
-        let Ok(share) = Key32::from_hex(r["share_hash"].as_str().unwrap_or("")) else {
-            continue;
+    // Each snapshot's root. When hashrate far outruns the share chain most hub-shares
+    // are refused, and a snapshot all of whose shares were refused is in no chain
+    // record, so `snaps` has not got it: its header is asked for here, once. Skipping
+    // those undercounted proven work (lab, 2026-11-03).
+    let mut roots: HashMap<u32, Option<Key32>> = HashMap::new();
+    // The hub answers a page at a time. Its list only grows at the end, so an offset
+    // holds; `seen` is for a hub that serves a share twice, which must count once.
+    let mut seen: HashSet<Key32> = HashSet::new();
+    let mut offset = 0usize;
+    loop {
+        let Ok(env) = src.hub_get(
+            &format!("/hubshares?from_seq={a}&to_seq={to}&offset={offset}"),
+            None,
+        ) else {
+            return n;
         };
-        if on_chain.contains(&share) {
-            continue;
-        }
-        let seq = r["snapshot_seq"].as_u64().unwrap_or(u64::MAX);
-        let Some(view) = u32::try_from(seq).ok().and_then(|s| snaps.get(&s)) else {
-            continue;
+        let Ok(body) = verified(env, hub) else {
+            return n;
         };
-        let holds = src.prove_hub_share(hub, &share).is_some_and(|(s, root)| {
-            u64::from(s) == seq && root == Key32(view.header.hub_ledger_root())
-        });
-        if holds && meets(&share.0, easiest) {
-            n += 1;
+        let page = body["hub_shares"].as_array().cloned().unwrap_or_default();
+        for r in &page {
+            let Ok(share) = Key32::from_hex(r["share_hash"].as_str().unwrap_or("")) else {
+                continue;
+            };
+            let seq = r["snapshot_seq"].as_u64().unwrap_or(u64::MAX);
+            let Ok(seq32) = u32::try_from(seq) else {
+                continue;
+            };
+            if !seen.insert(share) || on_chain.contains(&share) {
+                continue;
+            }
+            let root = *roots
+                .entry(seq32)
+                .or_insert_with(|| match snaps.get(&seq32) {
+                    Some(view) => Some(Key32(view.header.hub_ledger_root())),
+                    None => served_root(hub, seq32, src),
+                });
+            let Some(root) = root else {
+                continue;
+            };
+            let holds = src
+                .prove_hub_share(hub, &share)
+                .is_some_and(|(s, proved)| u64::from(s) == seq && proved == root);
+            if holds && meets(&share.0, easiest) {
+                n += 1;
+            }
         }
+        if body["truncated"] != json!(true) || page.is_empty() {
+            return n;
+        }
+        offset += page.len();
     }
-    n
+}
+
+/// The root of the federation snapshot `seq`, by the header the hub serves.
+fn served_root(hub: &Key32, seq: u32, src: &dyn Sources) -> Option<Key32> {
+    let env = src
+        .hub_get(&format!("/ledger/{seq}?path=federation"), None)
+        .ok()?;
+    let body = verified(env, hub).ok()?;
+    let bytes = hex::decode(body["header_hex"].as_str()?).ok()?;
+    let header = SnapshotHeader::from_bytes(&bytes).ok()?;
+    (header.snapshot_seq == seq && header.path == Path::Federation)
+        .then(|| Key32(header.hub_ledger_root()))
 }
 
 /// Fetch header + proof of snapshot `seq` on `path`; returns the view and
 /// whether the Merkle path verified.
 fn load_snapshot(
     src: &dyn Sources,
-    hub: &Key32,
+    keys: &HubKeys,
     path: Path,
     seq: u32,
     npub_hex: &str,
 ) -> Result<(SnapView, bool)> {
+    let current = keys.current();
+    let hub = &current;
     let pq = format!("path={}", path.as_str());
     let lb = verified(src.hub_get(&format!("/ledger/{seq}?{pq}"), None)?, hub)?;
     let header_hex = lb["header_hex"].as_str().unwrap_or("").to_string();
     let header = SnapshotHeader::from_bytes(&hex::decode(&header_hex)?)?;
-    if header.snapshot_seq != seq || &header.hub_npub != hub || header.path != path {
+    if header.snapshot_seq != seq
+        || header.hub_npub != keys.key_at(path, seq)
+        || header.path != path
+    {
         return Err(anyhow!("header is for another snapshot, path or hub"));
     }
     match src.hub_get(&format!("/proof/{seq}/{npub_hex}?{pq}"), None) {
@@ -1414,6 +1603,105 @@ mod tests {
             taken_at_ms: seq as u64,
             version: hubledger::SNAPSHOT_V2,
         }
+    }
+
+    #[test]
+    fn rule_7_reads_every_page_of_hub_shares_once() {
+        /// A hub with `rows` hub-shares `(share, seq)`, answering `PAGE` at a time.
+        struct PagedHub {
+            key: SigningKey,
+            rows: Vec<(Key32, u32)>,
+        }
+        const PAGE: usize = 4;
+        impl PagedHub {
+            fn header(&self, seq: u32) -> SnapshotHeader {
+                let mut h = header(seq, 1 << 64, 1000);
+                h.hub_npub = self.key.pubkey();
+                h
+            }
+        }
+        impl Sources for PagedHub {
+            fn hub_get(
+                &self,
+                path: &str,
+                _auth: Option<&SigningKey>,
+            ) -> Result<Envelope, SourceError> {
+                let body = if let Some(q) = path.strip_prefix("/hubshares?from_seq=") {
+                    let (from, rest) = q.split_once("&to_seq=").unwrap();
+                    let (to, offset) = rest.split_once("&offset=").unwrap();
+                    let (from, to): (u32, u32) = (from.parse().unwrap(), to.parse().unwrap());
+                    let rows: Vec<&(Key32, u32)> = self
+                        .rows
+                        .iter()
+                        .filter(|r| (from..=to).contains(&r.1))
+                        .skip(offset.parse().unwrap())
+                        .take(PAGE)
+                        .collect();
+                    json!({
+                        "truncated": rows.len() == PAGE,
+                        "hub_shares": rows.iter().map(|r| json!({
+                            "share_hash": r.0.hex(),
+                            "snapshot_seq": r.1,
+                        })).collect::<Vec<_>>(),
+                    })
+                } else {
+                    let seq: u32 = path
+                        .strip_prefix("/ledger/")
+                        .and_then(|p| p.split('?').next())
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    json!({ "header_hex": hex::encode(self.header(seq).to_bytes()) })
+                };
+                Ok(Envelope::sign(&self.key, body, 1))
+            }
+            fn prove_hub_share(&self, _hub: &Key32, share: &Key32) -> Option<(u32, Key32)> {
+                let seq = self.rows.iter().find(|r| &r.0 == share)?.1;
+                Some((seq, Key32(self.header(seq).hub_ledger_root())))
+            }
+            fn fed_hub_shares(&self, _hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
+                Ok(vec![])
+            }
+            fn fed_blocks(&self) -> Result<Vec<BlockRecord>, SourceError> {
+                Ok(vec![])
+            }
+            fn chain_tip(&self) -> Result<u32, SourceError> {
+                Ok(0)
+            }
+            fn chain_payments(&self, _script: &[u8]) -> Result<Vec<Payment>, SourceError> {
+                Ok(vec![])
+            }
+            fn publish_evidence(&self, _ev: &Event) -> Result<(), SourceError> {
+                Ok(())
+            }
+        }
+        // Pages end inside snapshots 2 and 4; snapshot 5 alone fills more than a page.
+        let seqs = [1, 1, 2, 2, 2, 3, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 7];
+        let key = SigningKey::from_seed("paged hub");
+        let rows: Vec<(Key32, u32)> = seqs
+            .iter()
+            .enumerate()
+            .map(|(i, seq)| (Key32([i as u8 + 1; 32]), *seq))
+            .collect();
+        let hub = PagedHub {
+            key: key.clone(),
+            rows: rows.clone(),
+        };
+        let on_chain: HashSet<Key32> = [rows[0].0].into_iter().collect();
+        let n = off_chain_proven(
+            &key.pubkey(),
+            1,
+            8,
+            U256::MAX,
+            &on_chain,
+            &HashMap::new(),
+            &hub,
+        );
+        assert_eq!(
+            n,
+            seqs.len() as u64 - 1,
+            "one is on the chain, the rest proven once"
+        );
     }
 
     #[test]

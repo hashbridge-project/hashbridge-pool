@@ -9,6 +9,12 @@
 //! names the snapshot it commits; the share chain target arrives as compact
 //! bits with the work; and each `SubmitResult` says whether the share went onto
 //! the share chain. While the link is down the engine serves standalone jobs.
+//!
+//! A TCP connection can die with no word to either end, and the kernel takes up to half
+//! an hour to say so. A node has always something to say: `Work` for each root, sent
+//! every template refresh, and a verdict for each share. So a node with nothing to say
+//! is treated as gone, rather than leaving miners earning receipts for shares that
+//! reach nobody (lab, 2026-11-03).
 
 use crate::engine::{JobNotify, NodeNotify, NodeSubmit};
 use crate::SharedEngine;
@@ -38,16 +44,34 @@ const HELLO_ID: u64 = 1;
 const FIRST_REQUEST_ID: u64 = 100;
 const AGENT: &str = concat!("hashbridge-hub/", env!("CARGO_PKG_VERSION"));
 
-/// Keep the link up for as long as the hub runs.
+/// Keep the link up for as long as the hub runs, giving up on a silent node after
+/// three template refreshes, and no sooner than its 30 s for a share's verdict allows.
 pub async fn run(
     engine: SharedEngine,
     jobs: watch::Sender<Option<Arc<JobNotify>>>,
     cfg: NodeLinkCfg,
 ) {
+    let refresh = engine.lock().unwrap().cfg.bitcoind.template_refresh_secs;
+    run_with_limit(
+        engine,
+        jobs,
+        cfg,
+        Duration::from_secs((3 * refresh).max(90)),
+    )
+    .await
+}
+
+/// [`run`], with the silence it allows a node.
+pub async fn run_with_limit(
+    engine: SharedEngine,
+    jobs: watch::Sender<Option<Arc<JobNotify>>>,
+    cfg: NodeLinkCfg,
+    silence_limit: Duration,
+) {
     let mut backoff = 1u64;
     loop {
         let started = std::time::Instant::now();
-        let why = match session(&engine, &jobs, &cfg).await {
+        let why = match session(&engine, &jobs, &cfg, silence_limit).await {
             Ok(()) => "connection closed".to_string(),
             Err(e) => format!("{e:#}"),
         };
@@ -68,6 +92,15 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, id: u64, msg: Msg) -> Result<()>
 }
 
 /// The next frame, or `None` when the node closed between frames.
+/// Ends the task when its session ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn recv<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<node_ipc::Envelope>> {
     let mut header = [0u8; 4];
     match r.read_exact(&mut header).await {
@@ -84,6 +117,7 @@ async fn session(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
     cfg: &NodeLinkCfg,
+    silence_limit: Duration,
 ) -> Result<()> {
     let sock = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&cfg.url))
         .await
@@ -127,13 +161,33 @@ async fn session(
     let e = engine.clone();
     tokio::task::spawn_blocking(move || e.lock().unwrap().node_link_up()).await?;
 
+    // Reading a frame takes several reads, and a `select!` drops whichever branch did
+    // not finish: with the tick below, a frame split across packets would lose the bytes
+    // read so far and the stream its place. So frames are read on their own task.
+    let (frame_tx, mut frames) = tokio::sync::mpsc::channel(64);
+    let reader = tokio::spawn(async move {
+        loop {
+            let frame = recv(&mut r).await;
+            let more = matches!(frame, Ok(Some(_)));
+            if frame_tx.send(frame).await.is_err() || !more {
+                return;
+            }
+        }
+    });
+    let _reader = AbortOnDrop(reader);
+
     let mut next_id = FIRST_REQUEST_ID;
     let mut in_flight: HashMap<u64, Key32> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut last_heard = std::time::Instant::now();
+    let mut has_work = false;
     loop {
         tokio::select! {
-            frame = recv(&mut r) => {
+            frame = frames.recv() => {
+                let Some(frame) = frame else { return Ok(()) };
                 let Some(env) = frame? else { return Ok(()) };
+                last_heard = std::time::Instant::now();
+                has_work |= matches!(env.msg, Msg::Work { .. });
                 match env.msg {
                     Msg::Work { job_id, prevhash, coinb1, coinb2, merkle_branch, version, nbits, ntime, clean, share_bits, snapshot_seq } => {
                         tracing::debug!(%job_id, snapshot_seq, "work from the node");
@@ -156,6 +210,11 @@ async fn session(
                 }
             }
             _ = tick.tick() => {
+                // A node holding work back while it syncs says nothing, and has
+                // none of our shares to answer.
+                if (has_work || !in_flight.is_empty()) && last_heard.elapsed() > silence_limit {
+                    bail!("the node has said nothing for {} s", silence_limit.as_secs());
+                }
                 let e = engine.clone();
                 let root = tokio::task::spawn_blocking(move || {
                     let mut e = e.lock().unwrap();

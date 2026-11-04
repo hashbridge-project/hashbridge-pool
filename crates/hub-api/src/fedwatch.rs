@@ -14,7 +14,9 @@
 use crate::p2pool_api::NodeApi;
 use crate::SharedEngine;
 use anyhow::Result;
-use fed_sidecar::p2pool::{attribute, Attribution, AttributionError, ShareIndex, WindowParams};
+use fed_sidecar::p2pool::{
+    attribute, attribute_by_tip, Attribution, AttributionError, ShareIndex, WindowParams,
+};
 use hubledger::btc::TxOut;
 use hubledger::Key32;
 use std::collections::{BTreeMap, HashSet};
@@ -36,7 +38,14 @@ struct Pending {
     hash: Key32,
     coinbase: Vec<TxOut>,
     attribution: Option<Attribution>,
+    /// With no share for it, when to look for its tip again.
+    retry_at: u32,
 }
+
+/// A block no window explains is tried again this often, as the index grows, and given
+/// up on this long after maturity: its tip lost a partition and will not come back.
+const TIP_RETRY_BLOCKS: u32 = 6;
+const TIP_GIVE_UP_BLOCKS: u32 = 144;
 
 pub struct Watch {
     cfg: FedWatchCfg,
@@ -139,6 +148,7 @@ impl Watch {
                         hash,
                         coinbase: outs,
                         attribution: None,
+                        retry_at: 0,
                     },
                 );
             }
@@ -167,15 +177,50 @@ impl Watch {
                 None => {
                     let matured = tip >= height + maturity;
                     let Some(paying) = self.index.by_btc_hash(&p.hash) else {
-                        if matured {
-                            self.warn(
-                                engine,
-                                p.hash,
-                                format!(
-                                    "block {} at {height} pays the hub, but the node has no share for it",
-                                    p.hash.short()
-                                ),
-                            );
+                        // No share: found below the share target, by this hub or
+                        // another, or orphaned. Wait for the tips around it to be
+                        // indexed, and let the coinbase name the one it paid.
+                        if !matured || tip < p.retry_at {
+                            continue;
+                        }
+                        let time = chain.header_at(height)?.map(|h| h.facts.time);
+                        let found = time.and_then(|t| {
+                            attribute_by_tip(
+                                &self.index,
+                                t,
+                                &p.coinbase,
+                                &hub_script,
+                                &chain_name,
+                                self.cfg.params,
+                            )
+                        });
+                        match (found, chain.coinbase_at(height)?) {
+                            (Some(a), Some((hash, _))) if Key32(hash) == p.hash => {
+                                engine.lock().unwrap().apply_node_payout(p.hash, height, &a);
+                                self.pending.remove(&height);
+                            }
+                            _ if tip >= height + maturity + TIP_GIVE_UP_BLOCKS => {
+                                let sats: u64 = p
+                                    .coinbase
+                                    .iter()
+                                    .filter(|o| o.script == hub_script)
+                                    .map(|o| o.value)
+                                    .sum();
+                                engine.lock().unwrap().metrics.node_unattributed_sats += sats;
+                                self.pending.remove(&height);
+                            }
+                            _ => {
+                                self.pending.get_mut(&height).unwrap().retry_at =
+                                    tip + TIP_RETRY_BLOCKS;
+                                self.warn(
+                                    engine,
+                                    p.hash,
+                                    format!(
+                                        "block {} at {height} pays the hub, but no window on this node's chain explains its coinbase: its tip may have lost a partition",
+                                        p.hash.short()
+                                    ),
+                                );
+                            }
                         }
                         continue;
                     };

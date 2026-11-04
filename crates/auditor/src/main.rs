@@ -1,7 +1,7 @@
 //! `auditor run | watch | evidence` (Phase plan 1.6). Exit code 2 when a rule fails.
 
 use anyhow::{bail, Context, Result};
-use auditor::{audit, AuditConfig, HttpSources, NodeSources, Report, Sources};
+use auditor::{audit, AuditConfig, EsploraReader, HttpSources, NodeSources, Report, Sources};
 use clap::{Parser, Subcommand};
 use hubledger::keys::{address_miner_id, parse_pubkey};
 use hubledger::types::Path;
@@ -91,7 +91,7 @@ struct HubCfg {
     hub_npub: String,
 }
 
-/// Set one of `network` (a federated hub) or `bitcoind` (a standalone hub).
+/// Set one of `network` (the devnet's read API), `bitcoind` or `esplora`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourcesCfg {
@@ -99,6 +99,25 @@ struct SourcesCfg {
     network: Option<String>,
     /// The miner's own node; the hub's blocks and payouts are read from the chain.
     bitcoind: Option<NodeCfg>,
+    /// An Esplora API in place of a node (spec §8's community hub miner).
+    esplora: Option<EsploraCfg>,
+    /// NIP-01 relays: rule 3 compares the hub's headers against what it published
+    /// there, and evidence goes there if `[evidence] publish`.
+    #[serde(default)]
+    relays: Vec<String>,
+}
+
+/// The chain from an Esplora API; see `auditor::esplora` for what it can't vouch for.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EsploraCfg {
+    url: String,
+    /// First height to scan. Every later block is read in full, so keep it recent.
+    #[serde(default)]
+    from_height: u32,
+    p2pool_api: Option<String>,
+    p2pool_user: Option<String>,
+    p2pool_password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -234,13 +253,26 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
         (None, Some(script)) => address_miner_id(script),
         (None, None) => bail!("set miner.npub, or miner.payout_address for an address miner"),
     };
-    let sources: Box<dyn Sources> = match (f.sources.network, f.sources.bitcoind) {
-        (Some(network), None) => Box::new(HttpSources {
+    let chain = f.miner.chain.clone();
+    let (relays, publish) = (f.sources.relays, f.evidence.publish);
+    let with_node_api = |src: NodeSources,
+                         api: Option<String>,
+                         user: Option<String>,
+                         password: Option<String>| match api {
+        Some(api) => src.with_p2pool(
+            hub_api::p2pool_api::NodeApi::new(&api, user.as_deref(), password.as_deref(), &chain),
+            Default::default(),
+        ),
+        None => src,
+    };
+    let sources: Box<dyn Sources> = match (f.sources.network, f.sources.bitcoind, f.sources.esplora)
+    {
+        (Some(network), None, None) => Box::new(HttpSources {
             hub_api: f.hub.api_base,
             network_api: network,
-            publish: f.evidence.publish,
+            publish,
         }),
-        (None, Some(n)) => {
+        (None, Some(n), None) => {
             let rpc = hub_api::bitcoind::BitcoindRpc::new(
                 &hub_api::config::BitcoindCfg {
                     rpc_url: n.rpc_url,
@@ -251,22 +283,32 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
                 },
                 &f.miner.chain,
             )?;
-            let mut src =
-                NodeSources::new(f.hub.api_base, rpc, expected_script.clone(), n.from_height);
-            if let Some(api) = &n.p2pool_api {
-                src = src.with_p2pool(
-                    hub_api::p2pool_api::NodeApi::new(
-                        api,
-                        n.p2pool_user.as_deref(),
-                        n.p2pool_password.as_deref(),
-                        &f.miner.chain,
-                    ),
-                    Default::default(),
-                );
-            }
-            Box::new(src)
+            let src = NodeSources::new(f.hub.api_base, rpc, expected_script.clone(), n.from_height)
+                .with_relays(relays, publish);
+            Box::new(with_node_api(
+                src,
+                n.p2pool_api,
+                n.p2pool_user,
+                n.p2pool_password,
+            ))
         }
-        _ => bail!("set exactly one of sources.network or sources.bitcoind"),
+        (None, None, Some(e)) => {
+            let reader = EsploraReader::new(&e.url, &f.miner.chain);
+            let src = NodeSources::new(
+                f.hub.api_base,
+                reader,
+                expected_script.clone(),
+                e.from_height,
+            )
+            .with_relays(relays, publish);
+            Box::new(with_node_api(
+                src,
+                e.p2pool_api,
+                e.p2pool_user,
+                e.p2pool_password,
+            ))
+        }
+        _ => bail!("set exactly one of sources.network, sources.bitcoind or sources.esplora"),
     };
     Ok((
         AuditConfig {
@@ -305,6 +347,15 @@ fn print(r: &Report) {
     }
     if r.upstream_days_checked > 0 {
         println!("upstream days recomputed {}", r.upstream_days_checked);
+    }
+    if r.relay_headers_checked > 0 {
+        println!("relay headers compared {}", r.relay_headers_checked);
+    }
+    if r.unexplained_blocks > 0 {
+        println!(
+            "unexplained blocks {} ({} sats to the hub): this node's share chain has no window for them",
+            r.unexplained_blocks, r.unexplained_sats
+        );
     }
     for (rule, st) in &r.rules {
         println!(

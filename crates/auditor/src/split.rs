@@ -236,7 +236,8 @@ fn terms(cfg: &AuditConfig, src: &dyn Sources) -> Result<Option<Vec<TermsVersion
         .flatten()
         .filter_map(|t| serde_json::from_value(t["event"].clone()).ok())
         .collect();
-    Ok(Some(hf::check_terms_chain(&cfg.hub_npub, &events).0))
+    let keys = crate::hub_keys(&cfg.hub_npub, src)?;
+    Ok(Some(hf::check_terms_chain_by(&keys.all(), &events).0))
 }
 
 /// The outages the hub lists; none for a hub without an SV2 pool.

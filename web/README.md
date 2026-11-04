@@ -13,11 +13,11 @@ It is plain HTML and JavaScript with no build step and no third-party code. The 
 ## Trust model
 
 - **Every response is verified before it is shown.** The page checks BIP-340 over `TaggedHash("hubledger/api", canonical_json(body) || signed_at_ms LE64)` (`canon.rs`) and requires the signer to be the key from `/hub`. Canonical JSON is rebuilt from the wire text with each scalar's exact lexeme kept, because `JSON.parse` would change floats such as `0.0` and round integers above 2^53, and the signature would then fail. The header badge counts verified and failed envelopes.
-- **Trust on first use for the hub key.** The first `/hub` key seen for an origin is pinned in `localStorage`. If it later changes, a red banner appears.
+- **Trust on first use for the hub key.** The first `/hub` key seen for an origin is pinned in `localStorage`. If it later changes, the page follows it only through a signed rotation (kind 1382), and says so. Anything else gets a red banner.
 - **Login.** NIP-98 (`kind 27235`, with `u` and `method` tags, as `crates/hub-api/src/nip98.rs` expects) is signed for each `/miner/{npub}` load. There are three ways to sign in:
   - with a NIP-07 extension (`window.nostr`);
   - with a pasted `nsec` or hex secret, which stays in a closure for that tab only. It is never written to storage, and logging out zeroes it;
-  - with an npub only, which works for miners who opted in to a public page.
+  - with an address or npub only, which needs no signature for a miner that mines as its address, or one that opted in to a public page. The page checks the answer's id against the address. `#/miner/<address or npub>` links straight to it.
 
 ## Pages
 

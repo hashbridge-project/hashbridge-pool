@@ -1,0 +1,99 @@
+# Alert rules for a hub (phase plan 1.9, and "where a failure is silent, an alert rule").
+# Each names what is wrong and what a miner would see. Series a hub without that feature
+# never exports simply never fire: a standalone hub has no upstream link to lose.
+groups:
+  - name: hashbridge-hub
+    rules:
+      - alert: HubDown
+        expr: up{job="hub"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "The hub's API is not answering"
+          description: "Miners cannot read receipts or proofs. Stratum may be down with it."
+
+      - alert: ReceiptsBehindShares
+        expr: hb_shares_accepted_total - hb_receipts_issued_total != 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Accepted shares and receipts disagree"
+          description: "Every accepted share is owed a receipt. Audit rule 2 fails on this."
+
+      - alert: SnapshotStale
+        expr: hb_snapshot_age_seconds > 120
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "No ledger snapshot for two template refreshes"
+          description: "New jobs commit a snapshot, so the hub has stopped issuing fresh work."
+
+      - alert: StandaloneFallback
+        expr: hb_standalone_fallback == 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The hub is mining standalone, not on the federation"
+          description: "Its node is down or still syncing its share chain. Miners are paid from solo blocks only."
+
+      - alert: HubSharesRejected
+        expr: >
+          rate(hb_hub_shares_rejected_total[30m])
+          / clamp_min(rate(hb_hub_shares_sent_total[30m]), 1e-9) > 0.1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Over 10% of hub-shares are refused by the node"
+          description: "Stale work or a share chain problem: the hub's window weight suffers."
+
+      - alert: WindowPayoutUnattributed
+        expr: increase(hb_node_unattributed_sats_total[1d]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A federated block paid the hub for shares it cannot attribute"
+          description: "Often a share orphaned in a race (ADR-005). Repeats mean the hub's database and the share chain disagree."
+
+      - alert: UpstreamLinkDown
+        expr: hb_upstream_link_up == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "The Stratum V2 link to the upstream pool is down"
+          description: "Upstream work falls back to solo jobs, then to the federation, per the hub's terms."
+
+      - alert: UpstreamOutage
+        expr: hb_upstream_outage == 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "The upstream path has been in an outage for 10 minutes"
+          description: "The outage is published, and rule 10 leaves its work out."
+
+      - alert: UpstreamRejections
+        expr: increase(hb_upstream_rejections_total[1h]) > 10
+        labels: { severity: warning }
+        annotations:
+          summary: "The upstream pool is rejecting shares"
+
+      - alert: SplitAutoPending
+        expr: hb_split_auto_pending == 1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "split=auto has no federation fraction for today"
+          description: "Auto workers route at the floor until the node's API answers. Rule 10 then judges the day by the recomputed value."
+
+      - alert: RelayDisconnected
+        expr: hb_relays_connected < hb_relays_configured
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "A relay in [identity] relays is unreachable"
+          description: "Its cursor catches up on reconnect, but proofs are not reaching it now."
+
+      - alert: RelayRejecting
+        expr: increase(hb_relay_events_rejected_total[1h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A relay refused the hub's events"
+          description: "Those events are skipped on that relay. See the hub's log for its reason."

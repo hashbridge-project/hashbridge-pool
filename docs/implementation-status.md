@@ -24,6 +24,7 @@ What is built, what is simulated, and what is not started, against the spec
 | Cheating-hub harness, twelve flags (Phase 1.8) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs` |
 | SQLite storage (WAL): crash recovery, retention jobs, load test (Phase 1.10) | `hub_api::store` | `tests/storage.rs` (a hub killed without shutdown reloads exactly what it committed); `tests/load.rs` and `hb-loadtest` (results in `docs/operator.md`) |
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
+| Miner web UI: Workers, Earnings, Audit and Payouts, compiled into the hub; every response verified in the browser (Phase 1.13) | `web/`, `hub_api::api` (`/ui/`) | `web/hb.test.js` against the BIP-340 vector and `fixtures/v1` |
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
 | bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
 | Auditor against a standalone hub on a real node: hub blocks found by their coinbase, commitments checked against signed headers, payouts read from raw blocks (rules 1–5) | `auditor::node`, `hubledger::btc::parse_block` | `scripts/regtest-smoke.sh` (honest run passes; `CHEAT=underpay`/`substitute_script` caught by rule 5, `stale_proof` by rule 3); `lab/audit.sh` on the signet lab |
@@ -34,7 +35,16 @@ What is built, what is simulated, and what is not started, against the spec
 | SV2 upstream link: Job Declaration client (full-template), custom jobs, pool share verdicts, outage fallback (TDR 06 steps 3-4) | `sv2-link`, `hub_api::sv2_upstream` | `tests/sv2.rs` against the mock pool and JDS (`harness::sv2_sim`, SRI's channel code); `sv2-link` against `pool_sv2:v0.8.0` in the lab |
 | Upstream FPPS accounting, arrangement 1: terms chain (kind 1383), daily obligations by work, pool payments and statements; audit rules 8 and 9, rule 5 with upstream dues (TDR 06 step 5) | `hubledger::fpps`, `hub_api::engine::fpps`, `auditor::upstream` | `fixtures/v1/upstream-fpps.json` reproduced by pyledger; unit tests; `tests/fpps.rs` over simulated UTC days (honest hub clean, `fpps_short` and `late_terms` caught) |
 | `split=auto` from the share chain, `GET /split/auto`; audit rule 10 (the split) and rule 7 two-sided (TDR 06 step 6) | `hubledger::split_auto`, `hub_api::engine::split_auto`, `auditor::split` | `fixtures/v1/split-auto.json` reproduced by pyledger; unit tests; `tests/split_auto.rs` across a simulated UTC midnight (honest hub passes rules 1 to 10 for `split=50` and `split=auto` miners, `skew_split` caught by rule 10 alone) |
-| Both paths end to end on ASIC hardware: an Antminer S21 on the private signet through the hub, the HashBridge node and SRI's SV2 pool, at `split=auto` | `lab/` | on a fresh hub database and share chain, rules 1 to 7 and 10 (federation) and 1 to 4, 8 and 9 (upstream) pass, rule 9 for the FPPS day of 2026-11-02 (`lab/README.md`) |
+| Both paths end to end on ASIC hardware: an Antminer S21 on the private signet through the hub, the HashBridge node and SRI's SV2 pool, at `split=auto` | `lab/` | on the final build, rules 1 to 7 and 10 (federation, 60,412 receipts) and 1 to 5, 8 and 9 (upstream) pass, rule 9 for the FPPS day of 2026-11-02 (`lab/README.md`) |
+
+| Nostr relays: a hub publishes its announcement, headers, rescales, terms and rotations and takes bindings; rule 3 compares headers against relays; evidence and bindings go to them (Phase 1.4, amendment 21) | `hub_api::relay`, `hub_api::engine::relay`, `auditor` | `tests/relay.rs` against `harness::relay_sim`; `equivocate_header` caught by rule 3 alone; a real `nostr-rs-relay` in `lab/two-hubs` |
+| Hub key rotation, kind 1382: `hb-hub rotate-key`, audits across it, a hidden rotation caught from relays (Phase 2.8, amendment 22) | `hubledger::keyrot`, `hub_api::store`, `auditor` | `fixtures/v1/key-rotation.json` reproduced by pyledger and `web/hb.test.js`; `tests/rotation.rs` |
+| Esplora for auditors: each block checked against its hash, proof of work and merkle root (amendment 23) | `auditor::esplora` | unit tests with forged blocks; field names and `mediantime` checked against a public instance; a full audit through `lab/two-hubs/esplora-shim.py` |
+| A hub joining a federation mines standalone until its node has work; blocks below the share target reach the node (amendment 24) | `hub_api::engine` | `tests/node.rs`; `lab/two-hubs` |
+| Decoders survive random and damaged bytes (Phase 2.8, without cargo-fuzz) | every decoder of outside input | `tests/hostile_bytes.rs` |
+| Running a hub: one script, Compose profiles, alert rules and a Grafana board, operator and miner guides, OpenAPI, NIP draft (Phase 1.4, 1.9, 1.11, 3.6) | `scripts/hub-up.sh`, `docker-compose.yml`, `docker/monitoring`, `docs/` | run on the server in a fresh directory (`docs/operator.md`) |
+| Faults against that federation: a node, a hub and a Bitcoin node killed, a partition, a silently dead link, latency and loss (Phase 2.6's list, in minutes rather than 72 h) | `lab/two-hubs/chaos.sh` | all ten miners pass rules 1 to 7 afterwards, across a live key rotation (`lab/README.md`) |
+| The federation itself, on real software: two hubs, each with its own Bitcoin Core and HashBridge node, peered over P2P, ten CPU miners (`HASHBRIDGE_SHARE_FLOOR_BITS` for the hashrate) | `lab/two-hubs` | every miner audited on its own hub (`lab/README.md`) |
 
 ## Simulated (stand-ins)
 
@@ -47,18 +57,35 @@ counterpart:
 | Real component | Stand-in | Gap |
 | --- | --- | --- |
 | An SV2 pool that pays FPPS | SRI's `pool_sv2:v0.8.0`, which has no payout accounting, and `lab/fpps-sim.py`, which pays `hb-fpps-1` from a wallet | Not run against a production pool's payments and statements. |
-| Esplora for auditors | the auditor's own bitcoind (`NodeSources` reads raw blocks) | A miner needs a node to audit; no Esplora adapter. |
-| Nostr relays | devnet `/relay/events`; the auditor reads the hub's events from its API; `POST /binding` | No websocket relay client yet; bindings arrive over HTTP. |
+| A BDK wallet | `sendmany` on a `bitcoind` wallet | Works, and pays real transactions in the lab. Not separate from `bitcoind`'s wallet, no PSBT or cold sweep. The plan lets this land after Phase 1, since no mainnet funds move before Phase 4. |
 
 ## Not started
 
-The upstream RFC (0.6 / 2.1: the share-format extension runs in the HashBridge
-node fork; `docs/tdr/rfc-hub-ledger-root.md` is drafted, not posted), the SV2
-translator (3.3; the Job Declaration upstream path is built, amendment 18),
-Cashu mode B (3.4), BDK wallet (1.7; `sendmany` on a bitcoind wallet stands in),
-miner web UI (1.13), Grafana dashboards (1.9; `GET /metrics` is built), key
-rotation (kind 1382: the number only), release engineering (3.5). Hydrapool
-integration (0.5 / 1.3) is dropped: ADR-006 cuts Hydrapool accounting from the
+Software that could be written and is not:
+
+- Cashu mode B (3.4). Its plan item depends on the legal opinion in 3.8.
+- SV2 ingress for miners (spec §4, "optional"): the hub's stratum port is V1. The
+  plan's 3.3 is the Job Declaration path, which is built (amendment 18).
+- `cargo-fuzz` targets (2.8): `tests/hostile_bytes.rs` covers the same decoders
+  with fixed seeds, not coverage-guided.
+- Published artifacts (3.5): `RELEASING.md` has the policy, and nothing is signed or
+  published until the project has a key and a registry. Config migration tooling.
+- `join.sh`'s public seed list and status page (3.1), and `params.toml` governance (2.5):
+  these need a public network to exist first.
+
+Not software, and not something a build can finish. Each needs people, money or a decision:
+
+- The upstream RFC (0.6): drafted (`docs/tdr/rfc-hub-ledger-root.md`), not posted.
+- Testnet4 with five outside operators (3.1, 3.2), external security review (3.7),
+  legal opinion (3.8), a block drill on a public chain (3.9), and everything in Phase 4:
+  mainnet, and verifying a production SV2 pool (Braiins, DMND).
+
+Gates in the plan not yet run at their stated length: the load test at 24 h (1.10), ASICs
+other than the S21 for 48 h (Phase 1's gate 3), three hubs for 72 h under injected faults (2.6).
+Phase 1's gate 5, a coinbase distributed to ten miners with rule 5 passing for all ten, is met across
+two hubs of five rather than one hub of ten.
+
+Hydrapool integration (0.5 / 1.3) is dropped: ADR-006 cuts Hydrapool accounting from the
 node.
 
 ## Spec amendments this build makes (to fold into `01` and `03`)
@@ -724,6 +751,80 @@ node.
    day was computed makes the hub's value and the auditor's recomputation
    differ. Not yet: an hourly cadence (TDR 06 section 8 item 7: daily,
    decided).
+
+21. **Relays** (Phase plan 1.4). `hub_api::relay` is a NIP-01 client over one blocking
+   websocket, used by the hub, the auditor and `hb-miner`. `[identity] relays` gets its own
+   thread per relay: it publishes what `Engine::relay_batch` says that relay has not taken,
+   with a cursor per relay in `hub_meta`, and applies the kind-38380 events it finds. The
+   spec's `sources.relays` is `[sources] relays` in `auditor.toml`. **Rule 3 grows a check:**
+   the header a relay holds for a snapshot, signed by the hub, must equal the one the API
+   serves. A relay having nothing proves nothing, so the check can only fail on a header
+   the hub really signed. Federation headers are published once a hub-share references
+   them; one unreferenced after 10 minutes is passed over. Kind 1380's `at_seq` tag names
+   `at_snapshot_seq`. `CheatFlags::equivocate_header` is caught by rule 3.
+
+22. **Key rotation** (Phase plan 2.8). Kind 1382 as the schema has it, with one tag added:
+   each path has its own snapshot sequence, so `effective_seq` is the federation path's and
+   `effective_seq_upstream` the upstream's. `GET /key/rotations` is new, and so is database
+   schema 8 (`key_rotations`). `hub_meta.hub_npub` moves to the new key, and a store resolves
+   each row's key by its sequence, since it keeps no key per row (`HubKeys::key_at`). An auditor
+   anchors on any key in the chain; older events stay valid because each link was signed by the
+   key it replaced. It stops when its relays hold a confirmed rotation the hub's API does not
+   serve. `snapshot_event` signs with the current key, so an upstream header from before a
+   rotation is served under the new key's event signature with the old key in its header: the
+   copy on relays, under the old key, is what binds it, and rule 3's comparison covers it. The
+   devnet's in-process federation keys hubs by `hub_npub` and does not follow a rotation.
+
+23. **Esplora** (the schema's "bitcoind RPC, or an Esplora base URL"). `[sources.esplora]`, with
+   the same `from_height` and `p2pool_api` as `[sources.bitcoind]`. `reward` reads the coinbase,
+   so a block that claims less than its fees differs from `getblockstats` there; rule 9 reports
+   that day against this reader, and a node settles it.
+
+24. **Node link states.** `node_live` means the link is up. The hub mines standalone until the
+   node's first work on that link (`hb_standalone_fallback` is 1 until then, and `GET /hub`'s
+   `mode` says so), rather than leaving miners on its last job. A hash meeting the Bitcoin target
+   but not the share chain's now goes to the node, which submits the block and refuses the share.
+   Only chains whose difficulty trails the share floor see these, but a share-block orphaned with
+   no later share taking it as an uncle looks the same, on any chain. A node that says nothing for
+   three template refreshes (at least 90 s), while it has work or shares to answer, is treated as
+   gone: a dead TCP path tells neither end for up to half an hour.
+
+   **Attributing a block that is no share** (`fed_sidecar::p2pool::attribute_by_tip`, found by
+   the first two-hub run). Such a block pays the federation's window, whichever hub found it, so
+   every hub in that window is paid by a block its node has no share for. Rule 3 called this
+   "the hub does not account for it", which is wrong for every hub but the finder, and the hub
+   could not credit those sats (ADR-005's unattributed sats). Now hub and auditor try the shares
+   within 600 s before and 60 s after the block's time, newest first, for the tip whose window
+   the coinbase pays exactly, and treat the block like any other on that window. A block the hub
+   itself found still has its root checked. Uncles are tried too, since their tips are often why.
+
+   If no tip explains the coinbase, as when its tip lost a partition and this node never held it,
+   the auditor reports it ("unexplained blocks") and no rule fails. Failing would accuse every hub
+   in that window, and would catch little: a hub keeping a block for itself would pay another script,
+   which no scan can find. A hub's own standalone block, and a block the hub says it found, still
+   answer to rule 3. The hub retries for 144 blocks past maturity, then counts what it was paid as
+   `hb_node_unattributed_sats_total`. Those sats stay with the hub and are not owed by any rule, which
+   is a real gap, small because lists pay miners directly and only dust and fee reach the hub's output.
+
+   Hub-share rows are written before the share leaves, so a hub killed before the node answers still
+   knows a share that enters the chain and is paid.
+
+   A hub's share index heals from a reorg of any depth: a sync goes on down until the chain joins
+   what it has. It stopped at 10 shares, so a partition left holes, and each later window failed
+   with "share is not indexed" until the hub restarted.
+
+   Rule 7 counts a refused hub-share whatever snapshot it names, and reads every page of
+   `/hubshares`, which gains `offset`. It read only snapshots the chain shows a share for and ignored `truncated`, so when
+   hashrate far outran the share chain, proven work went uncounted and an honest hub failed (an S21
+   at 100% on the share floor, nine hub-shares in ten refused).
+
+   `node_link` reads frames on their own task. Reading inside a `select!` with a timer lost the bytes
+   of a frame split across packets, and the stream its place: it first showed under 100 ms of latency.
+
+25. **A test network's share floor.** `HASHBRIDGE_SHARE_FLOOR_BITS`, set when building the node,
+   replaces `MAX_POOL_TARGET`, ASERT's ceiling and the genesis's anchor, so the network gets its own
+   genesis hash and its nodes refuse every other network. Unset, nothing changes. A chain's first
+   share is at the genesis's target, since ASERT measures from the parent's time.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

@@ -65,7 +65,10 @@ use std::sync::Arc;
 use sv2_link::client::{ChannelInfo, Event as Sv2Event, JobRequest, JobStage};
 
 pub mod fpps;
+pub mod relay;
 pub mod split_auto;
+
+pub use relay::{RelayBatch, RelayCursor};
 
 pub const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
 const JOBS_KEPT: usize = 8;
@@ -396,7 +399,12 @@ pub struct Engine {
     node_target: Option<U256>,
     /// True while the node link is up.
     pub node_live: bool,
+    /// The node has sent work on this link. A node still syncing its share chain
+    /// holds work back; until it sends some the hub mines standalone jobs, since
+    /// its last job would go stale under its miners.
+    node_has_work: bool,
     node_outbox: Vec<NodeSubmit>,
+    relay_stats: relay::RelayStats,
     /// Hub-shares sent to the node, awaiting its answer.
     node_pending: BTreeMap<Key32, HubShareRow>,
     /// Roots sent to the node, newest last: `(root, template_id, snapshot_seq)`.
@@ -562,7 +570,9 @@ impl Engine {
             started_ms: clock.now_ms(),
             node_target: None,
             node_live: false,
+            node_has_work: false,
             node_outbox: Vec::new(),
+            relay_stats: Default::default(),
             node_pending: BTreeMap::new(),
             node_roots: std::collections::VecDeque::new(),
             node_root_ms: 0,
@@ -1133,7 +1143,7 @@ impl Engine {
 
     /// Refresh if the tip moved, a peer found a block, or the refresh interval passed.
     pub fn maybe_refresh(&mut self) -> anyhow::Result<Option<JobNotify>> {
-        if self.node_live {
+        if self.node_live && self.node_has_work {
             return Ok(None);
         }
         let (_, tip) = self.chain.tip()?;
@@ -1261,6 +1271,7 @@ impl Engine {
             sv2: None,
         };
         self.standalone_fallback = false;
+        self.node_has_work = true;
         self.metrics.node_jobs += 1;
         if self.last_tip != Some(job.template.prev_hash) {
             self.tip_wake.notify_one();
@@ -1278,9 +1289,12 @@ impl Engine {
 
     /// A HashBridge node accepted the link (ADR-006 step 3). It sends no work
     /// before it has a root, so the link is live now and the next driver tick
-    /// freezes a snapshot and sends its root.
+    /// freezes a snapshot and sends its root. The hub stays standalone until the
+    /// work comes, which for a node joining a federation can be a long while.
     pub fn node_link_up(&mut self) {
         self.node_live = true;
+        self.node_has_work = false;
+        self.standalone_fallback = true;
         tracing::info!("node link up: sending the first ledger root");
     }
 
@@ -1290,6 +1304,7 @@ impl Engine {
             self.alert(format!("node lost ({why}); falling back to standalone"));
         }
         self.node_live = false;
+        self.node_has_work = false;
         self.standalone_fallback = true;
         self.force_refresh = true;
         // A new link sends a root before the node sends work.
@@ -1563,6 +1578,8 @@ impl Engine {
         // the node submits the block when the hub-share reaches it.
         let mut block_result = None;
         if meets_bitcoin && job.node.is_some() {
+            self.metrics.blocks_found += 1;
+            self.metrics.path_blocks[Path::Federation.byte() as usize] += 1;
             tracing::info!(hash = %btc::display_hex(&hash), height = job.template.height, "block-level share forwarded to the node");
         } else if meets_bitcoin {
             let segwit = job.template.witness_commitment.is_some();
@@ -1574,6 +1591,9 @@ impl Engine {
             match &res {
                 None => {
                     self.metrics.blocks_found += 1;
+                    if job.path == Path::Federation {
+                        self.metrics.path_blocks[Path::Federation.byte() as usize] += 1;
+                    }
                     tracing::info!(hash = %btc::display_hex(&hash), height = job.template.height, "BLOCK FOUND");
                 }
                 // A valid block that lost a race to another on the same parent: stale, not an error.
@@ -1630,8 +1650,10 @@ impl Engine {
             }
         }
 
-        // 2. A hub-share goes to the federation before local accounting.
-        if meets_federation {
+        // 2. A hub-share goes to the federation before local accounting. So does
+        // a block below the share chain's target (a chain whose difficulty trails
+        // the share floor): only the node has the transactions to submit it.
+        if meets_federation || (meets_bitcoin && job.node.is_some()) {
             self.last_hub_share_ms = self.now();
             let mut row = HubShareRow {
                 share_hash,
@@ -1665,6 +1687,16 @@ impl Engine {
                     &job.branch,
                 );
                 self.check_store("hub-share proof", r);
+                // On disk before it leaves: if the hub dies before the node answers,
+                // the share may still enter the chain and be paid, and the hub must
+                // know it after a restart. The answer overwrites this.
+                let unanswered = HubShareRow {
+                    accepted: Some(false),
+                    reason: Some("no answer from the node before a restart".into()),
+                    ..row.clone()
+                };
+                let r = self.store.put_hub_share(&unanswered);
+                self.check_store("hub-share", r);
             } else if job.federated {
                 if let Some(sc) = self.sidecar.clone() {
                     self.metrics.hub_shares_sent += 1;
@@ -2424,7 +2456,8 @@ impl Engine {
         let npub = parse_pubkey(&ev.pubkey).map_err(|e| e.to_string())?;
         match ev.tag("d") {
             Some("any") => {}
-            Some(d) if parse_pubkey(d).ok() == Some(self.hub) => {}
+            // A binding made before a key rotation names the key it knew.
+            Some(d) if parse_pubkey(d).is_ok_and(|k| self.store.keys().contains(&k)) => {}
             _ => return Err("d tag must be this hub's pubkey or \"any\"".into()),
         }
         if let Some(c) = ev.tag("chain") {
@@ -2560,7 +2593,7 @@ impl Engine {
             "npub": npub_encode(&self.hub),
             "pubkey": self.hub.hex(),
             "chain": self.cfg.network.chain,
-            "mode": if self.sidecar.is_some() && !self.standalone_fallback { "federated" } else { "standalone" },
+            "mode": if (self.sidecar.is_some() || self.node_has_work) && !self.standalone_fallback { "federated" } else { "standalone" },
             "federation_id": self.federation_id,
             "params_hash": self.federation_id,
             "api_version": hubledger::canon::API_VERSION,
@@ -2767,6 +2800,21 @@ impl Engine {
         }))
     }
 
+    /// The hub's key rotations (kind 1382), oldest first: how an auditor who knows
+    /// any of its keys reaches the current one.
+    pub fn key_rotations_body(&self) -> Result<Value, ApiError> {
+        let pairs = self
+            .store
+            .key_rotations()
+            .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+        Ok(json!({
+            "rotations": pairs
+                .iter()
+                .map(|(r, c)| json!({ "rotation": r, "confirmation": c }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
     pub fn rescales_body(&self, path: Path) -> Value {
         json!({
             "path": path,
@@ -2827,12 +2875,13 @@ impl Engine {
     /// `/hubshare`: audit rule 7 counts the proven work of those the sharechain
     /// does not show, since a share the node refused (past median time in a
     /// burst) or the chain orphaned was still mined, and still credited.
-    pub fn hub_shares_body(&self, from: u32, to: u32, limit: usize) -> Value {
+    pub fn hub_shares_body(&self, from: u32, to: u32, offset: usize, limit: usize) -> Value {
         let rows: Vec<Value> = self
             .state
             .hub_shares
             .iter()
             .filter(|r| (from..=to).contains(&r.snapshot_seq))
+            .skip(offset)
             .take(limit)
             .map(|r| {
                 json!({
@@ -3139,7 +3188,7 @@ impl Engine {
             m.stale_blocks,
             self.standalone_fallback as u8,
             self.state.miners.len(),
-        )
+        ) + &self.relay_metrics()
     }
 }
 

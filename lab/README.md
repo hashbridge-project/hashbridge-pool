@@ -10,8 +10,9 @@ Bitaxe, Antminer, Whatsminer, or `hb-miner` on a CPU. Everything runs in Docker:
   committed in the coinbase (`OP_RETURN "HBR1"...`), API, miner web UI, and mode A
   payouts from the node's `hub` wallet.
 
-There is no federation sidecar yet, so every block pays the hub, which splits it by
-the committed snapshot once it is 100 blocks deep.
+On its own, every block pays the hub, which splits it by the committed snapshot once
+it is 100 blocks deep. With the HashBridge nodes below, the hub mines on a share chain
+and coinbases pay miners directly. `two-hubs/` runs a federation of two hubs.
 
 ## Bring it up
 
@@ -195,6 +196,70 @@ commits a root, but the hub does not account for it") and rule 5 ("paying
 snapshot 4294967295 not served") until those shares leave the window. That is
 the audit seeing what an operator who loses a database would cause; the other
 rules still judge the new file's work.
+
+## Two hubs on one federation
+
+The lab above has two nodes but one hub. `two-hubs/` is the federation itself, on its own
+private signet, separate from everything else here: two hubs, each with its own Bitcoin
+Core and its own HashBridge node, the nodes peered over P2P and the Bitcoin nodes too, one
+real NIP-01 relay (`nostr-rs-relay`), and five CPU miners on each hub, each mining as its own
+address.
+
+```bash
+lab/two-hubs/up.sh
+```
+
+```bash
+lab/two-hubs/audit.sh
+```
+
+```bash
+lab/two-hubs/down.sh --wipe
+```
+
+`audit.sh` audits every miner against its own hub, Bitcoin node and HashBridge node, with
+the relay, and prints a table. `ESPLORA=1` reads the chain through `esplora-shim.py`, which
+serves this private chain over Esplora's API, in place of the Bitcoin node. `chaos.sh` runs
+faults against the running federation: a node, a hub and a Bitcoin node killed, a partition
+between the nodes, a hub's link to its node silently dropped, and latency with loss.
+
+**CPU miners and the share floor.** A real share takes about 5e12 hashes, a month for these
+ten threads, so `up.sh` builds the node with `HASHBRIDGE_SHARE_FLOOR_BITS=1e00f9ff` (difficulty
+0.004, implementation-status amendment 25). That gives this network its own genesis hash.
+ASERT stays at the floor here, since the height is far behind the genesis's schedule, so the
+share rate follows the hashrate.
+
+**What to expect.** Node preflight waits 300 s while a new signet's Bitcoin node says it is
+syncing, so the hubs mine standalone for the first 5 minutes, then hub A moves to its node's
+work. Node B holds work until the chain is current, the way a new operator joins, and hub B
+follows. For the first hours Bitcoin's difficulty trails the share floor, so most blocks are no
+shares, and hubs report them refused as "below the share chain target". They are still blocks,
+paid by the window of the tip they were built on, whichever hub found them (amendment 24).
+
+**Verified on 2026-11-03**, on one run from an empty chain: the federation mined, took every
+fault in `chaos.sh`, and hub A's key was rotated by the commands in `docs/operator.md`. Then, at
+Bitcoin height 1,945, every miner was audited, hub A's anchored on its old key:
+
+| Miners | Rules | Due and received | Relay headers compared | Unexplained blocks |
+| --- | --- | --- | --- | --- |
+| a1 to a5, on hub A | 1 to 7 pass, each | equal to the satoshi, each | 781 to 825 each, none differing | 109 |
+| b1 to b5, on hub B | 1 to 7 pass, each | equal to the satoshi, each | 881 to 934 each, none differing | 0 |
+
+Both nodes agreed on the share chain's tip after each fault, within the few shares a tip moves
+by. Receipts matched accepted shares on both hubs. During the silent-link fault hub B gave up on
+its node and mined standalone, then came back by itself. Hub A's 109 unexplained blocks are blocks
+found on the side that lost the partition: their tips exist on neither node's chain now. They paid hub
+A's address 28,886,486,414 sats, and `hb_node_unattributed_sats_total` says the same number, so hub
+and auditor agree on what neither can place. An earlier run of this federation audited all ten
+miners through Esplora (`ESPLORA=1`): all ten passed, with the same dues as through Bitcoin Core.
+
+The two-hub lab found what one hub could not: a joining hub leaving miners on a stale job, blocks
+wrongly failing rule 3 on hubs that did not find them, a node link that lost its place on split frames
+and did not notice silence, a hub's index left with holes by a deep reorg, and a web page closed to
+miners on their address. `CHANGELOG.md` has each.
+
+Not shown here: three hubs or 72 hours (phase plan 2.6), real hashrate on this path, or ASERT
+adjusting, since these chains stay at their floor.
 
 ## CPU smoke test
 
@@ -401,3 +466,11 @@ and computed Nov 3's `f` at the floor. The S21's upstream audit on the new
 file then passed rules 1 to 4, 8 and 9, Nov 2's due recomputed, and its
 federation audit passed rules 1 to 7 and 10 (8 blocks, 7,059 of Nov 2's
 receipts at 90.00% upstream against the 90.00% target).
+
+Verified again on Nov 3 on the final build, after a database upgrade to schema 8 and a new RPC
+password. The S21's federation audit passed rules 1 to 7 and 10 over 60,412 receipts and 177 blocks,
+Nov 3 at 90.11% upstream against the 90.00% target, and its upstream audit rules 1 to 5, 8 and 9. In
+between, recreating the Bitcoin nodes cost the pool's node its peer (now an `-addnode` on the
+command line), and the S21 mined all 20 minutes on the federation in a declared outage, nine in
+ten hub-shares refused by the share chain's median time rule at some 30 a second. That is what found
+rule 7's undercount (amendment 24). A production build of the node keeps genesis `e8c85565a9e9`.

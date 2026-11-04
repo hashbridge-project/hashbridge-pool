@@ -109,14 +109,26 @@
   async function loadHub() {
     const { body } = await api('/hub');
     if (body.pubkey !== HB.hex(HB.parsePubkey(body.npub))) throw new Error('/hub npub and pubkey disagree');
-    // Trust on first use: warn if this origin's hub key changes.
+    // Trust on first use: a changed hub key is followed only through its signed
+    // rotation chain (kind 1382), and said out loud either way.
     const pinKey = 'pin.' + location.origin;
     const pinned = store.get(pinKey, null);
     if (pinned && pinned !== body.pubkey) {
-      banner(
-        `This hub's signing key changed since your last visit (was ${pinned.slice(0, 12)}…, now ${body.pubkey.slice(0, 12)}…). ` +
-          'Check the operator announced a key rotation (kind 1382) before trusting these pages.',
-      );
+      const { body: chain } = await api('/key/rotations');
+      const was = `was ${pinned.slice(0, 12)}…, now ${body.pubkey.slice(0, 12)}…`;
+      if (HB.keyChainEnd(pinned, chain.rotations) === body.pubkey) {
+        store.set(pinKey, body.pubkey);
+        banner(
+          `This hub rotated its signing key since your last visit (${was}). Each step is signed by the ` +
+            'old key and the new one. Check the operator announced it: a stolen key could do this too.',
+          'warn',
+        );
+      } else {
+        banner(
+          `This hub's signing key changed since your last visit (${was}), with no signed rotation ` +
+            'from the key you knew. Do not trust these pages.',
+        );
+      }
     } else if (!pinned) {
       store.set(pinKey, body.pubkey);
     }
@@ -247,6 +259,23 @@
     else route();
   }
 
+  /** A page anyone can read: a miner that mines as its address, or one that opted in. */
+  async function viewPublic(who) {
+    try {
+      if (HB.looksLikeAddress(who)) {
+        const { hrp, script } = HB.addressToScript(who);
+        const want = hub.chain === 'mainnet' ? 'bc' : hub.chain === 'regtest' ? 'bcrt' : 'tb';
+        if (hrp !== want) throw new Error(`${who.trim()} is not a ${hub.chain} address`);
+        await login({ npub: who.trim(), pk: HB.hex(HB.addressMinerId(script)), signer: 'public', address: true });
+      } else {
+        const pk = HB.hex(HB.parsePubkey(who));
+        await login({ npub: HB.npubEncode(HB.unhex(pk)), pk, signer: 'public' });
+      }
+    } catch (e) {
+      showLogin(e.message);
+    }
+  }
+
   function setupLogin() {
     const status = $('nip07-status');
     const btn = $('login-nip07');
@@ -288,14 +317,9 @@
       const pk = HB.hex(HB.pubFromSecret(sk));
       await login({ npub: HB.npubEncode(HB.unhex(pk)), pk, signer: 'nsec', sk });
     };
-    $('login-public-form').onsubmit = async (ev) => {
+    $('login-public-form').onsubmit = (ev) => {
       ev.preventDefault();
-      try {
-        const pk = HB.hex(HB.parsePubkey($('npub').value));
-        await login({ npub: HB.npubEncode(HB.unhex(pk)), pk, signer: 'public' });
-      } catch (e) {
-        showLogin(e.message);
-      }
+      viewPublic($('npub').value);
     };
     $('logout').onclick = () => {
       if (session && session.sk) session.sk.fill(0);
@@ -315,7 +339,8 @@
   async function loadMiner(force) {
     if (!force && cache.miner && Date.now() - cache.at < 15000) return cache.miner;
     const { body } = await api(`/miner/${session.npub}`, { auth: session.signer !== 'public' });
-    if (HB.hex(HB.parsePubkey(body.npub)) !== session.pk) throw new Error('/miner returned a different npub');
+    // Bech32 only: an address miner's id is a hash, not a point on the curve.
+    if (HB.hex(HB.bech32Decode(body.npub, 'npub')) !== session.pk) throw new Error('/miner returned a different miner');
     cache.miner = body;
     cache.at = Date.now();
     return body;
@@ -348,7 +373,7 @@
     const best = ws.reduce((n, w) => Math.max(n, Number(w.best_share_diff || 0)), 0);
     const rows = ws.map(
       (w) => `<tr>
-        <td><span class="dot ${w.online ? 'on' : 'off'}"></span><span class="mono">${esc(m.alias || short(m.npub, 10))}.${esc(w.name || '(default)')}</span></td>
+        <td><span class="dot ${w.online ? 'on' : 'off'}"></span><span class="mono">${esc(m.alias || short(session.npub, 10))}.${esc(w.name || '(default)')}</span></td>
         <td>${w.online ? '<span class="ok">online</span>' : '<span class="bad">offline</span>'}</td>
         <td>${esc(w.path || '')}</td>
         <td>${splitCell(w)}</td>
@@ -573,11 +598,16 @@
     );
     const hubRules = Object.entries(m.audit.rules || {});
     const parityGap = rc.accepted - rc.total;
-    const auditorToml = `[miner]
-npub = "${session.npub}"
+    const payTo = m.binding && m.binding.addr ? m.binding.addr : '…';
+    const identity = session.address
+      ? `payout_address = "${session.npub}"`
+      : `npub = "${session.npub}"
 nsec_file = "~/.hashbridge/miner.nsec"
-payout_address = "${m.binding && m.binding.addr ? m.binding.addr : '…'}"
-donation_bps = ${m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : hub.donation_bps}
+payout_address = "${payTo}"
+donation_bps = ${m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : hub.donation_bps}`;
+    const relays = (hub.relays || []).map((r) => `"${r}"`).join(', ');
+    const auditorToml = `[miner]
+${identity}
 chain = "${hub.chain}"
 
 [hub]
@@ -585,7 +615,14 @@ api_base = "${location.origin}"
 hub_npub = "${hub.npub}"
 
 [sources]
-network = "http://127.0.0.1:3339"   # sharechain + chain read API`;
+relays = [${relays}]
+
+# Your own node; or, with none, [sources.esplora] url = "https://…/api"
+[sources.bitcoind]
+rpc_url = "http://127.0.0.1:38332"
+rpc_cookie = "~/.bitcoin/signet/.cookie"
+from_height = 0    # the block you started mining at
+p2pool_api = "http://127.0.0.1:46884"    # a HashBridge node, for federated blocks`;
     return `
       <div class="stats">
         ${stat('Envelopes verified', `${verified.ok}`, verified.bad ? `<span class="bad">${verified.bad} failed</span>` : 'none failed this session')}
@@ -603,7 +640,7 @@ network = "http://127.0.0.1:3339"   # sharechain + chain read API`;
       </div>
       <div class="card">
         <h2>Full audit: the <code>auditor</code> CLI</h2>
-        <p>The auditor runs all five rules against independent sources (sharechain, chain, relays), keeps your receipts, and publishes kind-1381 evidence when a rule fails. Save this as <code>auditor.toml</code>:</p>
+        <p>The auditor runs all ten rules against independent sources (sharechain, chain, relays), keeps your receipts, and publishes kind-1381 evidence when a rule fails. Save this as <code>auditor.toml</code>:</p>
         <pre>${esc(auditorToml)}</pre>
         <pre>auditor -c auditor.toml run --accepted ${rc.accepted}
 auditor -c auditor.toml watch --interval 60
@@ -726,6 +763,13 @@ auditor -c auditor.toml evidence</pre>
     } catch (e) {
       banner(`Cannot load a verified /hub: ${e.message}`);
       $('login').hidden = true;
+      return;
+    }
+    // A link to one miner's page: #/miner/<address or npub>.
+    const link = /^#\/miner\/([^/?]+)$/.exec(location.hash);
+    if (link) {
+      location.hash = '#/workers';
+      await viewPublic(decodeURIComponent(link[1]));
       return;
     }
     showLogin();

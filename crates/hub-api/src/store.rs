@@ -61,23 +61,29 @@
 //! used and when. An older database gains the table, empty, on open.
 
 use crate::state::*;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use hubledger::fpps::{DayRate, RateSource};
+use hubledger::keyrot::{self, HubKeys};
 use hubledger::nostr::Event;
 use hubledger::scoring::{ScoreLedger, StoredScore};
 use hubledger::types::{
     leaves_from_bytes, leaves_to_bytes, Path, Receipt, Rescale, SnapshotHeader,
 };
 use hubledger::util::Key32;
-use hubledger::Hash32;
+use hubledger::{Hash32, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS key_rotations (
+  n            INTEGER PRIMARY KEY,
+  rotation     TEXT NOT NULL,
+  confirmation TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hub_meta (
   key             TEXT PRIMARY KEY,
   value           TEXT NOT NULL
@@ -455,7 +461,7 @@ pub struct SizeReport {
 
 pub struct Store {
     conn: Connection,
-    hub: Key32,
+    keys: HubKeys,
     worker_ids: HashMap<WorkerId, i64>,
     dirty_workers: HashSet<WorkerId>,
     dirty_miners: HashSet<Key32>,
@@ -581,10 +587,10 @@ impl Store {
             // adds `pool_shares` and `upstream_outages`, which `SCHEMA` has
             // just created; version 6 the upstream FPPS tables, also just
             // created, and `ledger_entries.period_day`; version 7
-            // `split_auto`, just created too. Raising the version stops an
-            // older build from misreading it. One transaction, so a crash
-            // cannot add a column and keep the version.
-            Some(v) if ["1", "2", "3", "4", "5", "6"].contains(&v.as_str()) => {
+            // `split_auto`, just created too; version 8 `key_rotations`, likewise.
+            // Raising the version stops an older build from misreading it. One
+            // transaction, so a crash cannot add a column and keep the version.
+            Some(v) if ["1", "2", "3", "4", "5", "6", "7"].contains(&v.as_str()) => {
                 let tx = conn.unchecked_transaction()?;
                 let has = |table: &str, column: &str| -> rusqlite::Result<bool> {
                     tx.query_row(
@@ -630,8 +636,12 @@ impl Store {
                 )?;
             }
             Some(h) if h == hub.hex() => {}
-            Some(h) => bail!("database belongs to hub {h}, not {}", hub.hex()),
+            Some(h) => bail!(
+                "database belongs to hub {h}, not {}. After a key rotation the hub runs on the new key",
+                hub.hex()
+            ),
         }
+        let keys = Self::read_key_chain(&conn, &hub)?;
         let mut worker_ids = HashMap::new();
         {
             let mut st = conn.prepare("SELECT id, npub, name, path FROM workers")?;
@@ -652,7 +662,7 @@ impl Store {
         }
         Ok(Self {
             conn,
-            hub,
+            keys,
             worker_ids,
             dirty_workers: HashSet::new(),
             dirty_miners: HashSet::new(),
@@ -670,6 +680,127 @@ impl Store {
                 r.get(0)
             })
             .optional()?)
+    }
+
+    fn read_key_chain(conn: &Connection, hub: &Key32) -> Result<HubKeys> {
+        let mut st = conn.prepare("SELECT rotation, confirmation FROM key_rotations ORDER BY n")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut pairs = Vec::new();
+        for row in rows {
+            let (a, b) = row?;
+            pairs.push((serde_json::from_str(&a)?, serde_json::from_str(&b)?));
+        }
+        HubKeys::from_pairs(hub, &pairs).map_err(|e| anyhow!("key_rotations: {e}"))
+    }
+
+    /// The hub's keys, oldest first with what each signs.
+    pub fn keys(&self) -> &HubKeys {
+        &self.keys
+    }
+
+    /// When the last snapshot was taken, on any path.
+    pub fn last_snapshot_ms(&self) -> Result<Option<u64>> {
+        let ms: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(taken_at_ms) FROM snapshots", [], |r| r.get(0))?;
+        Ok(ms.map(|m| m as u64))
+    }
+
+    /// The `(rotation, confirmation)` events, oldest first.
+    pub fn key_rotations(&self) -> Result<Vec<(Event, Event)>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT rotation, confirmation FROM key_rotations ORDER BY n")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (a, b) = row?;
+            out.push((serde_json::from_str(&a)?, serde_json::from_str(&b)?));
+        }
+        Ok(out)
+    }
+
+    /// Hand the hub to `new` (kind 1382): from each path's next snapshot on, only
+    /// `new` signs. The hub must be stopped; it restarts on the new key.
+    pub fn rotate_key(
+        &mut self,
+        old: &SigningKey,
+        new: &SigningKey,
+        chain: &str,
+        now_s: u64,
+    ) -> Result<(Event, Event)> {
+        if old.pubkey() != self.keys.current() {
+            bail!("this database's hub signs with {}", self.keys.current());
+        }
+        if self.keys.contains(&new.pubkey()) {
+            bail!("the new key has already been this hub's");
+        }
+        let next = |conn: &Connection, path: Path| -> Result<u32> {
+            let saved: Option<u32> = conn
+                .query_row(
+                    "SELECT next_snapshot_seq FROM ledger_state WHERE path = ?1",
+                    [path.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let taken: Option<u32> = conn.query_row(
+                "SELECT MAX(snapshot_seq) FROM snapshots WHERE path = ?1",
+                [path.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok(saved.unwrap_or(0).max(taken.map_or(0, |t| t + 1)))
+        };
+        let effective = [
+            next(&self.conn, Path::Federation)?,
+            next(&self.conn, Path::Upstream)?,
+        ];
+        let rotation = keyrot::rotation_event(old, &new.pubkey(), effective, chain, now_s);
+        let confirmation = keyrot::confirmation_event(new, &rotation, now_s);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO key_rotations (rotation, confirmation) VALUES (?1, ?2)",
+            params![
+                serde_json::to_string(&rotation)?,
+                serde_json::to_string(&confirmation)?
+            ],
+        )?;
+        Self::put_meta_tx(&tx, "hub_npub", new.pubkey().hex())?;
+        tx.commit()?;
+        self.keys = Self::read_key_chain(&self.conn, &new.pubkey())?;
+        Ok((rotation, confirmation))
+    }
+
+    /// How far a relay has got (`engine::relay`).
+    pub fn relay_cursor(&self, url: &str) -> Result<crate::engine::RelayCursor> {
+        match self.meta_get(&format!("relay_cursor:{url}"))? {
+            Some(v) => serde_json::from_str(&v).context("hub_meta relay cursor"),
+            None => Ok(Default::default()),
+        }
+    }
+
+    pub fn put_relay_cursor(&mut self, url: &str, c: &crate::engine::RelayCursor) -> Result<()> {
+        self.put_meta(&format!("relay_cursor:{url}"), serde_json::to_string(c)?)
+    }
+
+    /// The newest relay binding applied: a reconnect asks only from there.
+    pub fn relay_bindings_since(&self) -> Result<u64> {
+        Ok(self.meta_u64("relay_bindings_since")?.unwrap_or(0))
+    }
+
+    pub fn put_relay_bindings_since(&mut self, t: u64) -> Result<()> {
+        if t > self.relay_bindings_since()? {
+            self.put_meta("relay_bindings_since", t.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn put_meta(&mut self, k: &str, v: String) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![k, v],
+        )?;
+        Ok(())
     }
 
     fn meta_u64(&self, k: &str) -> Result<Option<u64>> {
@@ -988,7 +1119,7 @@ impl Store {
     }
 
     pub fn snapshot(&self, path: Path, seq: u32) -> Result<Option<StoredSnapshot>> {
-        let hub = self.hub;
+        let hub = self.keys.key_at(path, seq);
         let row = self
             .conn
             .query_row(
@@ -1034,7 +1165,7 @@ impl Store {
     /// Headers of the snapshots kept on `path` with `snapshot_seq > after`,
     /// oldest first, up to `limit`, each with what references it.
     pub fn snapshot_headers(&self, path: Path, after: u32, limit: usize) -> Result<Vec<HeaderRow>> {
-        let hub = self.hub;
+        let keys = &self.keys;
         let mut st = self.conn.prepare_cached(
             "SELECT snapshot_seq, scale_gen, d_at_snapshot, total_stored, leaf_count, tree_root,
                donation_bps_committed, taken_at_ms, referenced_by, version
@@ -1044,7 +1175,7 @@ impl Store {
         let rows = st.query_map(params![path.as_str(), after, limit as i64], |r| {
             Ok((
                 SnapshotHeader {
-                    hub_npub: hub,
+                    hub_npub: keys.key_at(path, r.get(0)?),
                     path,
                     snapshot_seq: r.get(0)?,
                     scale_gen: r.get(1)?,
@@ -1602,7 +1733,10 @@ impl Store {
     pub fn put_hub_share(&mut self, r: &HubShareRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO hub_shares (share_hash, snapshot_seq, height, sent_ms, acked, accepted,
-               reason, block_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               reason, block_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (share_hash) DO UPDATE SET acked = excluded.acked,
+               accepted = excluded.accepted, reason = excluded.reason,
+               block_hash = excluded.block_hash",
             params![
                 blob(&r.share_hash),
                 r.snapshot_seq,
@@ -1832,12 +1966,12 @@ impl Store {
         Ok(())
     }
 
-    fn receipt_row(hub: Key32, r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredReceipt> {
+    fn receipt_row(keys: &HubKeys, r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredReceipt> {
         let path: String = r.get(3)?;
         Ok(StoredReceipt {
             seq: r.get::<_, i64>(0)? as u64,
             receipt: Receipt {
-                hub_npub: hub,
+                hub_npub: keys.key_at(path_of(&path)?, r.get(4)?),
                 path: path_of(&path)?,
                 miner_npub: key(r.get(2)?)?,
                 share_hash: key(r.get(1)?)?,
@@ -1865,7 +1999,7 @@ impl Store {
         since: u64,
         limit: usize,
     ) -> Result<Vec<StoredReceipt>> {
-        let hub = self.hub;
+        let keys = &self.keys;
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {} FROM receipts WHERE npub = ?1 AND path = ?2 AND seq > ?3
              ORDER BY seq LIMIT ?4",
@@ -1878,7 +2012,7 @@ impl Store {
                 since.min(i64::MAX as u64) as i64,
                 limit as i64
             ],
-            |r| Self::receipt_row(hub, r),
+            |r| Self::receipt_row(keys, r),
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1890,13 +2024,13 @@ impl Store {
         npub: &Key32,
         limit: usize,
     ) -> Result<Vec<StoredReceipt>> {
-        let hub = self.hub;
+        let keys = &self.keys;
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {} FROM receipts WHERE npub = ?1 AND path = ?2 ORDER BY seq DESC LIMIT ?3",
             Self::RECEIPT_COLS
         ))?;
         let rows = st.query_map(params![blob(npub), path.as_str(), limit as i64], |r| {
-            Self::receipt_row(hub, r)
+            Self::receipt_row(keys, r)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2258,14 +2392,14 @@ impl Store {
             }
         }
         for path in PATHS {
-            let hub = self.hub;
+            let keys = &self.keys;
             let mut q = c.prepare(
                 "SELECT scale_gen_old, scale_gen_new, factor_fp, at_snapshot_seq, sig
                  FROM rescales WHERE path = ?1 ORDER BY scale_gen_new",
             )?;
             for row in q.query_map([path.as_str()], |r| {
                 Ok(Rescale {
-                    hub_npub: hub,
+                    hub_npub: keys.key_at(path, r.get(3)?),
                     path,
                     scale_gen_old: r.get(0)?,
                     scale_gen_new: r.get(1)?,
@@ -2635,7 +2769,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -2675,13 +2809,13 @@ mod tests {
         assert!(state.miners.contains_key(&miner));
         s.conn
             .execute(
-                "UPDATE hub_meta SET value = '8' WHERE key = 'schema_version'",
+                "UPDATE hub_meta SET value = '9' WHERE key = 'schema_version'",
                 [],
             )
             .unwrap();
         drop(s);
         let err = Store::open(Some(&path), "full", hub).err().unwrap();
-        assert!(err.to_string().contains("schema version 8"), "{err}");
+        assert!(err.to_string().contains("schema version 9"), "{err}");
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));
         }
@@ -2750,7 +2884,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -3037,7 +3171,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -3154,7 +3288,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -3306,7 +3440,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -3500,7 +3634,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,

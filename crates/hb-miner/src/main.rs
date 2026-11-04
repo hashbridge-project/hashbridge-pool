@@ -48,6 +48,9 @@ enum Cmd {
         /// Make your per-miner page public (no NIP-98 needed).
         #[arg(long)]
         public: bool,
+        /// Also publish the binding here, besides the relays the hub lists. Repeat for more.
+        #[arg(long)]
+        relay: Vec<String>,
         /// Bind for any hub (`d = any`) instead of this hub only.
         #[arg(long)]
         any_hub: bool,
@@ -104,6 +107,7 @@ fn init(
     worker: String,
     public: bool,
     any_hub: bool,
+    relay: Vec<String>,
 ) -> Result<()> {
     let base = hub_api.trim_end_matches('/').to_string();
     let env: Envelope = ureq::get(&format!("{base}/hub"))
@@ -150,6 +154,14 @@ fn init(
         ),
         Err(e) => return Err(e.into()),
     }
+    // The hub's relays and the miner's own, so the binding outlives this hub's say-so.
+    let mut relays = relay;
+    for r in info["relays"].as_array().into_iter().flatten() {
+        if let Some(r) = r.as_str().filter(|r| !relays.iter().any(|o| o == r)) {
+            relays.push(r.to_string());
+        }
+    }
+    let on_relays = hub_api::relay::publish_all(&relays, &ev);
 
     let stratum = info["stratum"]["federation"]
         .as_str()
@@ -173,6 +185,9 @@ fn init(
     );
     println!("Your npub: {}", key.npub());
     println!("Binding published to the hub (event {}).", &ev.id[..16]);
+    if !relays.is_empty() {
+        println!("Binding on {on_relays} of {} relays.", relays.len());
+    }
     println!();
     println!("Point your miner at:");
     println!("  URL:      stratum+tcp://{host}:{port}");
@@ -211,6 +226,7 @@ fn main() -> Result<()> {
             worker,
             public,
             any_hub,
+            relay,
         } => init(
             hub_api,
             payout_address,
@@ -222,6 +238,7 @@ fn main() -> Result<()> {
             worker,
             public,
             any_hub,
+            relay,
         ),
         Cmd::Mine {
             url,

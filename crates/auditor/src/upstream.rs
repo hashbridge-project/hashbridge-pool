@@ -27,9 +27,9 @@ use anyhow::{anyhow, Result};
 use hubledger::fpps::{
     self as hf, BlockFacts, BlockSource, DayRate, Obligation, DAY_MS, DAY_S, TERMS_DELAY_S,
 };
+use hubledger::keyrot::HubKeys;
 use hubledger::nostr::Event;
 use hubledger::types::{LedgerLeaf, Path, Receipt};
-use hubledger::Key32;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -89,7 +89,7 @@ impl BlockSource for SrcChain<'_> {
 /// current at a day's close.
 struct Closing<'a> {
     src: &'a dyn Sources,
-    hub: Key32,
+    keys: HubKeys,
     npub_hex: String,
     /// `(seq, taken_at_ms)`, oldest first.
     list: Vec<(u32, u64)>,
@@ -97,7 +97,9 @@ struct Closing<'a> {
 }
 
 impl<'a> Closing<'a> {
-    fn load(src: &'a dyn Sources, hub: &Key32, npub_hex: &str) -> Result<Self> {
+    fn load(src: &'a dyn Sources, keys: &HubKeys, npub_hex: &str) -> Result<Self> {
+        let current = keys.current();
+        let hub = &current;
         let mut list = Vec::new();
         let mut after = 0u64;
         loop {
@@ -122,7 +124,7 @@ impl<'a> Closing<'a> {
         }
         Ok(Self {
             src,
-            hub: *hub,
+            keys: keys.clone(),
             npub_hex: npub_hex.to_string(),
             list,
             leaves: HashMap::new(),
@@ -141,12 +143,12 @@ impl<'a> Closing<'a> {
         else {
             return (None, None);
         };
-        let (src, hub, npub) = (self.src, self.hub, self.npub_hex.clone());
+        let (src, keys, npub) = (self.src, self.keys.clone(), self.npub_hex.clone());
         let leaf = self
             .leaves
             .entry(seq)
             .or_insert_with(
-                || match load_snapshot(src, &hub, Path::Upstream, seq, &npub) {
+                || match load_snapshot(src, &keys, Path::Upstream, seq, &npub) {
                     Ok((view, true)) => view.leaf,
                     _ => None,
                 },
@@ -216,7 +218,8 @@ pub(crate) fn check(
                 .push((None, format!("a terms version's event does not parse: {e}"))),
         }
     }
-    let (versions, problems) = hf::check_terms_chain(hub, &up.events);
+    let keys = crate::hub_keys(hub, src)?;
+    let (versions, problems) = hf::check_terms_chain_by(&keys.all(), &up.events);
     for (seq, why) in problems {
         up.rule8.push((None, format!("terms version {seq} {why}")));
     }
@@ -314,7 +317,7 @@ pub(crate) fn check(
     // Recompute each day (rule 9) and count what is past due (rule 5).
     let mut chain = SrcChain::new(src);
     let mut memo = BTreeMap::new();
-    let mut closing = Closing::load(src, hub, &cfg.miner_npub.hex())?;
+    let mut closing = Closing::load(src, &keys, &cfg.miner_npub.hex())?;
     let interval_s = (info["distribution"]["interval_days"]
         .as_f64()
         .unwrap_or(0.0)

@@ -74,6 +74,14 @@ pub struct PoolStats {
     pub signatures: Vec<Vec<u8>>,
     /// Pool signature in each block's coinbase.
     pub block_signatures: Vec<Vec<u8>>,
+    /// Send no work, as a node does while its share chain syncs.
+    pub hold_work: bool,
+    /// Keep the connection and answer nothing, as a dead TCP path looks from outside.
+    pub silent: bool,
+    /// Send each frame in pieces, as a network with a small MTU or lost packets does.
+    pub split_frames: bool,
+    /// Refuse every share, as a share chain does that cannot keep up with its hashrate.
+    pub refuse_shares: bool,
 }
 
 /// A share as the API serves it.
@@ -120,6 +128,34 @@ impl Sharechain {
         self.shares.last()
     }
 
+    /// The share whose Bitcoin header hashes to `btc_hash`.
+    pub fn by_btc_hash(&self, btc_hash: &Key32) -> Option<&NodeShare> {
+        self.index.by_btc_hash(btc_hash)
+    }
+
+    /// A share on the tip, for tests that shape the chain directly. `nonce` keeps
+    /// a share on a new branch from repeating one on the old.
+    pub fn extend(&mut self, nonce: u32) {
+        let header = Header {
+            version: 0x2000_0000,
+            prev_hash: [0; 32],
+            merkle_root: [0; 32],
+            time: 1_700_000_000 + self.shares.len() as u32,
+            bits: 0x207f_ffff,
+            nonce,
+        };
+        self.push(other_address(), header, 0x207f_ffff, vec![]);
+    }
+
+    /// Reorganise: the top `depth` shares leave the chain, as for a partition's loser.
+    pub fn rewind(&mut self, depth: usize) {
+        for _ in 0..depth {
+            if let Some(gone) = self.shares.pop() {
+                self.by_hash.remove(&gone.share.hash);
+            }
+        }
+    }
+
     /// The coinbase outputs a share on top of `parent` pays.
     fn outputs(&self, parent: Option<Key32>) -> Vec<TxOut> {
         let Some(parent) = parent.and_then(|p| self.index.get(&p)) else {
@@ -138,6 +174,7 @@ impl Sharechain {
             payees: vec![],
             uncles: vec![],
             btc_hash: Key32::default(),
+            time: 0,
         };
         let win: Vec<_> = p2pool::window(&self.index, &paying, CHAIN, SIM_PARAMS)
             .expect("sim window")
@@ -153,6 +190,13 @@ impl Sharechain {
         let height = self.shares.len() as u32;
         let prev = self.tip().map(|t| t.share.hash).unwrap_or_default();
         let btc_hash = Key32(header.hash());
+        let ancestors: Vec<u32> = self.shares.iter().rev().take(11).map(|s| s.time).collect();
+        let time = match ancestors.is_empty() {
+            true => header.time,
+            false => header
+                .time
+                .max(hubledger::split_auto::median(&ancestors) + 1),
+        };
         let share = NodeShare {
             hash: Key32(hubledger::sha256(&[&btc_hash.0[..], b"share"].concat())),
             prev,
@@ -162,13 +206,7 @@ impl Sharechain {
             payees,
             uncles: vec![],
             btc_hash,
-        };
-        let ancestors: Vec<u32> = self.shares.iter().rev().take(11).map(|s| s.time).collect();
-        let time = match ancestors.is_empty() {
-            true => header.time,
-            false => header
-                .time
-                .max(hubledger::split_auto::median(&ancestors) + 1),
+            time,
         };
         self.by_hash.insert(share.hash, self.shares.len());
         self.index.insert(share.clone());
@@ -272,8 +310,21 @@ fn take_share(
     };
     let hash = header.hash();
     let mut s = stats.lock().unwrap();
+    if s.refuse_shares && meets(&hash, target) {
+        s.rejected += 1;
+        return Err("Share timestamp is not greater than median time past");
+    }
     if !meets(&hash, target) {
         s.rejected += 1;
+        // As the node does: a block is a block, whatever the share chain says.
+        if meets(&hash, hubledger::target::from_compact(j.bits)) {
+            let block = btc::block_bytes(&header, &cb, false, &[]);
+            if let Ok(None) = chain.submit_block(&block) {
+                s.blocks.push(Key32(hash));
+                s.block_signatures
+                    .push(j.coinb2[1..1 + SIGNATURE_LEN].to_vec());
+            }
+        }
         return Err("below the share chain target");
     }
     s.accepted.push((user.clone(), Key32(hash)));
@@ -328,6 +379,29 @@ pub async fn serve_ipc(
 
 async fn ipc_send(w: &mut OwnedWriteHalf, id: u64, msg: node_ipc::Msg) -> anyhow::Result<()> {
     w.write_all(&node_ipc::encode(id, msg)).await?;
+    Ok(())
+}
+
+/// As [`ipc_send`], in pieces with pauses between them when the test asks for that.
+async fn ipc_send_as(
+    w: &mut OwnedWriteHalf,
+    id: u64,
+    msg: node_ipc::Msg,
+    stats: &Mutex<PoolStats>,
+) -> anyhow::Result<()> {
+    if !stats.lock().unwrap().split_frames {
+        return ipc_send(w, id, msg).await;
+    }
+    let frame = node_ipc::encode(id, msg);
+    // Inside the length, then inside the body: both must survive the wait.
+    let cuts = [2, frame.len() / 2, frame.len()];
+    let mut from = 0;
+    for to in cuts {
+        w.write_all(&frame[from..to]).await?;
+        w.flush().await?;
+        from = to;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
     Ok(())
 }
 
@@ -404,6 +478,9 @@ async fn ipc_session(
         tokio::select! {
             env = ipc_recv(&mut r) => {
                 let Some(env) = env? else { return Ok(()) };
+                if stats.lock().unwrap().silent {
+                    continue;
+                }
                 match env.msg {
                     Msg::SetRoot { snapshot_seq, root: hex_root, payees } => {
                         let mut sig = b"HBR1".to_vec();
@@ -446,23 +523,29 @@ async fn ipc_session(
                             }
                             Err(why) => Msg::SubmitResult { job_id, hash: String::new(), share: false, block: false, reason: Some(why.into()) },
                         };
-                        ipc_send(&mut w, env.id, reply).await?;
+                        ipc_send_as(&mut w, env.id, reply, &stats).await?;
                     }
                     other => anyhow::bail!("unexpected {other:?}"),
                 }
             }
             _ = poll.tick() => {
-                if let Some(last) = jobs.last() {
-                    if chain.tip()?.1 != last.prev {
-                        resend = Some(0);
-                    }
+                let parent = sharechain.lock().unwrap().tip().map(|t| t.share.hash);
+                match jobs.last() {
+                    Some(last) if chain.tip()?.1 == last.prev && last.parent == parent => {}
+                    _ => resend = Some(0),
                 }
+            }
+        }
+        {
+            let s = stats.lock().unwrap();
+            if s.hold_work || s.silent {
+                continue;
             }
         }
         if let (Some(id), Some((seq, sig, list))) = (resend, &root) {
             let j = job(&chain, &sharechain.lock().unwrap(), n, sig, list);
             n += 1;
-            ipc_send(&mut w, id, work_msg(&j, share_bits, *seq)).await?;
+            ipc_send_as(&mut w, id, work_msg(&j, share_bits, *seq), &stats).await?;
             jobs.push(j);
             if jobs.len() > 8 {
                 jobs.remove(0);

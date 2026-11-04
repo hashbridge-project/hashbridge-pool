@@ -133,6 +133,8 @@ impl WindowQ {
 struct HubSharesQ {
     from_seq: u32,
     to_seq: u32,
+    /// Rows to skip: the list only grows at its end, so offsets stay put.
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -212,11 +214,12 @@ async fn window(State(s): State<ApiState>, AxPath(block): AxPath<String>) -> Api
 
 /// The hub's hub-shares by the snapshot they committed (audit rule 7).
 async fn hubshares(State(s): State<ApiState>, Query(q): Query<HubSharesQ>) -> ApiResult {
-    let body = s
-        .engine
-        .lock()
-        .unwrap()
-        .hub_shares_body(q.from_seq, q.to_seq, HUB_SHARES_PAGE);
+    let body = s.engine.lock().unwrap().hub_shares_body(
+        q.from_seq,
+        q.to_seq,
+        q.offset.unwrap_or(0),
+        HUB_SHARES_PAGE,
+    );
     signed(&s.engine, body)
 }
 
@@ -317,6 +320,11 @@ async fn binding(State(s): State<ApiState>, Json(ev): Json<Event>) -> ApiResult 
     }
 }
 
+async fn key_rotations(State(s): State<ApiState>) -> ApiResult {
+    let body = s.engine.lock().unwrap().key_rotations_body()?;
+    signed(&s.engine, body)
+}
+
 async fn ehash() -> ApiResult {
     Err(ApiError::ModeDisabled(
         "this hub pays in mode A; eHash (mode B) is not enabled".into(),
@@ -396,6 +404,7 @@ pub fn router(engine: SharedEngine) -> Router {
     };
     Router::new()
         .route("/hub", get(hub))
+        .route("/key/rotations", get(key_rotations))
         .route("/miner/:npub", get(miner))
         .route("/ledger/:seq", get(ledger))
         .route("/snapshots", get(snapshots))

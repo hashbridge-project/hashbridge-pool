@@ -790,6 +790,71 @@ def check_split_auto(f, hub_sk):
 FAILS = []
 
 
+KEY_ROTATION = 1382
+
+
+def rotation_link(rotation, confirmation):
+    """hubledger::keyrot::parse_rotation: (old, new, [fed, upstream]), or None."""
+    for ev in (rotation, confirmation):
+        if ev["kind"] != KEY_ROTATION or nostr_id(ev).hex() != ev["id"]:
+            return None
+        if not schnorr_verify(H(ev["id"]), H(ev["pubkey"]), H(ev["sig"])):
+            return None
+    new = tag_of(rotation, "new_pubkey")
+    if new is None or new == rotation["pubkey"] or confirmation["pubkey"] != new:
+        return None
+    if tag_of(confirmation, "e") != rotation["id"]:
+        return None
+    fed, up = tag_of(rotation, "effective_seq"), tag_of(rotation, "effective_seq_upstream")
+    if fed is None or up is None:
+        return None
+    return rotation["pubkey"], new, [int(fed), int(up)]
+
+
+def key_chain(anchor, links):
+    """hubledger::keyrot::HubKeys::from_pairs: [(key, [fed, upstream])], or None."""
+    if not links:
+        return [(anchor, [0, 0])]
+    spans = []
+    for link in links:
+        got = rotation_link(link["rotation"], link["confirmation"])
+        if got is None:
+            return None
+        old, new, eff = got
+        if not spans:
+            spans = [(old, [0, 0])]
+        last, start = spans[-1]
+        if old != last or eff[0] < start[0] or eff[1] < start[1]:
+            return None
+        spans.append((new, eff))
+    keys = [s[0] for s in spans]
+    if len(set(keys)) != len(keys) or anchor not in keys:
+        return None
+    return spans
+
+
+def key_at(spans, path, seq):
+    i = 0 if path == "federation" else 1
+    for key, start in reversed(spans):
+        if start[i] <= seq:
+            return key
+    return spans[0][0]
+
+
+def check_key_rotation(f):
+    """fixtures/v1/key-rotation.json."""
+    k = f["keys"]
+    for anchor in (k["a"], k["b"], k["c"]):
+        spans = key_chain(anchor, f["chain"])
+        check(spans is not None and spans[-1][0] == f["current"], "rotation chain from any key")
+        for at in f["key_at"]:
+            check(key_at(spans, at["path"], at["seq"]) == at["key"],
+                  f"rotation key at {at['path']} {at['seq']}")
+    check(key_chain(k["stranger"], f["chain"]) is None, "rotation chain refuses a stranger")
+    for r in f["refused"]:
+        check(key_chain(k["a"], r["chain"]) is None, f"rotation refused: {r['why']}")
+
+
 def check(cond, what):
     if not cond:
         FAILS.append(what)
@@ -935,6 +1000,7 @@ def main(d):
 
     n_rates, n_obligations = check_upstream(load("upstream-fpps.json"), hub_sk)
     n_auto_days, n_auto_fractions, n_auto_filters = check_split_auto(load("split-auto.json"), hub_sk)
+    check_key_rotation(load("key-rotation.json"))
 
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")

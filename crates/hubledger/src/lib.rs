@@ -13,6 +13,7 @@ pub mod canon;
 pub mod due;
 pub mod fpps;
 pub mod hash;
+pub mod keyrot;
 pub mod keys;
 pub mod merkle;
 pub mod nostr;

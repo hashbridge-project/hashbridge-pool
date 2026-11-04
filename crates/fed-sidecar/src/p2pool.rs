@@ -74,6 +74,8 @@ pub struct NodeShare {
     /// Hash of the share's Bitcoin header: the block hash when it met the
     /// network target, and the hub-share hash when a hub mined it.
     pub btc_hash: Key32,
+    /// Its Bitcoin header's time, or 0 where the node's answer gives none (uncles).
+    pub time: u32,
 }
 
 /// Shares by hash and by Bitcoin header hash.
@@ -205,6 +207,58 @@ pub fn split_by_weight(total: u64, weights: &[u128]) -> Vec<u64> {
         out.push(v);
     }
     out
+}
+
+/// How far before and after a block's time the share its job was built on can be.
+const TIP_BEFORE_S: u32 = 600;
+const TIP_AFTER_S: u32 = 60;
+
+/// Attribute a block that is no share in the chain: it met the Bitcoin target but not
+/// the share chain's, or its share lost a race and no later share took it as an uncle.
+/// Either way it pays the federation's window, whichever hub found it.
+///
+/// A coinbase is fixed by the tip it was built on, so the tip is found by trying the
+/// shares around the block's time, newest first, and the uncles (their time is not
+/// given): the first whose window the coinbase pays exactly. Hub and auditor run this
+/// over the same shares in the same order, so they agree. `None` means this node's
+/// chain does not explain the coinbase: most often a tip that lost a partition.
+pub fn attribute_by_tip(
+    index: &ShareIndex,
+    block_time: u32,
+    coinbase: &[TxOut],
+    hub_script: &[u8],
+    chain: &str,
+    p: WindowParams,
+) -> Option<Attribution> {
+    let earliest = block_time.saturating_sub(TIP_BEFORE_S);
+    let latest = block_time.saturating_add(TIP_AFTER_S);
+    let mut tips: Vec<&NodeShare> = index
+        .shares
+        .values()
+        .filter(|s| {
+            // An uncle has no time of its own: it is as old as the share it extended.
+            let time = match s.time {
+                0 => index.get(&s.prev).map_or(0, |parent| parent.time),
+                t => t,
+            };
+            time >= earliest && time <= latest
+        })
+        .collect();
+    tips.sort_unstable_by_key(|s| (std::cmp::Reverse(s.height), s.hash.0));
+    tips.into_iter().find_map(|tip| {
+        let paying = NodeShare {
+            hash: Key32::default(),
+            prev: tip.hash,
+            height: tip.height + 1,
+            bits: tip.bits,
+            payee: vec![],
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: Key32::default(),
+            time: block_time,
+        };
+        attribute(index, &paying, coinbase, hub_script, chain, p).ok()
+    })
 }
 
 /// Attribute the block whose paying share is `paying` and whose coinbase pays
@@ -366,6 +420,7 @@ mod tests {
                 payees: vec![],
                 uncles: vec![],
                 btc_hash: key(&format!("btc {h}")),
+                time: 0,
             };
             prev = s.hash;
             idx.insert(s.clone());
@@ -413,6 +468,138 @@ mod tests {
         assert_eq!(w.iter().map(|x| x.1).collect::<Vec<_>>(), want);
     }
 
+    /// A coinbase paying the window of the tip `tip`, by the payout rule.
+    fn coinbase_on(idx: &ShareIndex, tip: &NodeShare, p: WindowParams) -> Vec<TxOut> {
+        let paying = NodeShare {
+            hash: Key32::default(),
+            prev: tip.hash,
+            height: tip.height + 1,
+            bits: BITS,
+            payee: vec![],
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: Key32::default(),
+            time: 0,
+        };
+        let shares: Vec<WindowShare> = window(idx, &paying, CHAIN, p)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        payee::compute(
+            &shares,
+            5_000_000_000,
+            None,
+            None,
+            CHAIN,
+            &Limits::for_chain(CHAIN),
+        )
+        .unwrap()
+        .outputs
+    }
+
+    /// A chain whose shares are `time + 10 * height` old.
+    fn timed(payees: &[u8], time: u32) -> (ShareIndex, Vec<NodeShare>) {
+        let (_, mut v) = chain(payees);
+        let mut idx = ShareIndex::default();
+        for s in v.iter_mut() {
+            s.time = time + 10 * s.height;
+            idx.insert(s.clone());
+        }
+        (idx, v)
+    }
+
+    #[test]
+    fn a_block_that_is_no_share_is_attributed_by_the_tip_it_paid() {
+        let (hub, p) = (
+            7u8,
+            WindowParams {
+                maturity_skip: 100,
+                window_shares: 100,
+            },
+        );
+        let (idx, v) = timed(&[1, hub, 2, hub, 3, hub, 4, hub], 1_000);
+        // Built on share 5, found a little later, with newer shares around it.
+        let coinbase = coinbase_on(&idx, &v[5], p);
+        let a = attribute_by_tip(&idx, 1_055, &coinbase, &script(hub), CHAIN, p).unwrap();
+        let hub_sats = coinbase
+            .iter()
+            .find(|o| o.script == script(hub))
+            .unwrap()
+            .value;
+        assert_eq!(a.hub_sats, hub_sats);
+        // The hub's shares up to the tip it paid, and not share 7, which came after.
+        let mut parts: Vec<Key32> = a.parts.iter().map(|p| p.0).collect();
+        parts.sort_unstable_by_key(|k| k.0);
+        let mut want = vec![v[1].btc_hash, v[3].btc_hash, v[5].btc_hash];
+        want.sort_unstable_by_key(|k| k.0);
+        assert_eq!(parts, want);
+        assert_eq!(a.parts.iter().map(|p| p.1).sum::<u64>(), hub_sats);
+    }
+
+    #[test]
+    fn a_coinbase_no_window_explains_is_not_attributed() {
+        let (hub, p) = (
+            7u8,
+            WindowParams {
+                maturity_skip: 100,
+                window_shares: 100,
+            },
+        );
+        let (idx, v) = timed(&[1, hub, 2, hub, 3, hub], 1_000);
+        // A hub keeping a block: the whole reward to itself, the other miners unpaid.
+        let selfish = vec![TxOut {
+            value: 5_000_000_000,
+            script: script(hub),
+        }];
+        assert!(attribute_by_tip(&idx, 1_050, &selfish, &script(hub), CHAIN, p).is_none());
+        // Moved a sat from another payee to itself.
+        let mut skim = coinbase_on(&idx, &v[5], p);
+        for o in skim.iter_mut() {
+            if o.script == script(1) {
+                o.value -= 1;
+            }
+            if o.script == script(hub) {
+                o.value += 1;
+            }
+        }
+        assert!(attribute_by_tip(&idx, 1_050, &skim, &script(hub), CHAIN, p).is_none());
+        // The right coinbase, at a time far from any share: no tip to try.
+        let honest = coinbase_on(&idx, &v[5], p);
+        assert!(attribute_by_tip(&idx, 100_000, &honest, &script(hub), CHAIN, p).is_none());
+        assert!(attribute_by_tip(&idx, 1_050, &honest, &script(hub), CHAIN, p).is_some());
+    }
+
+    #[test]
+    fn a_tip_that_became_an_uncle_still_explains_its_block() {
+        let (hub, p) = (
+            7u8,
+            WindowParams {
+                maturity_skip: 100,
+                window_shares: 100,
+            },
+        );
+        let (mut idx, v) = timed(&[1, hub, 2, hub], 1_000);
+        // A share on v[1] that lost to v[2]; the node gives no time for an uncle.
+        let uncle = NodeShare {
+            hash: key("uncle tip"),
+            prev: v[1].hash,
+            height: 2,
+            bits: BITS,
+            payee: script(hub),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("btc uncle tip"),
+            time: 0,
+        };
+        idx.insert(uncle.clone());
+        let coinbase = coinbase_on(&idx, &uncle, p);
+        let a = attribute_by_tip(&idx, 1_020, &coinbase, &script(hub), CHAIN, p).unwrap();
+        let parts: Vec<Key32> = a.parts.iter().map(|x| x.0).collect();
+        assert!(parts.contains(&uncle.btc_hash), "{parts:?}");
+        assert!(!parts.contains(&v[3].btc_hash), "{parts:?}");
+    }
+
     #[test]
     fn attributes_the_hub_output_across_its_shares() {
         let hub = 7u8;
@@ -427,6 +614,7 @@ mod tests {
             payees: vec![],
             uncles: vec![],
             btc_hash: key("btc uncle"),
+            time: 0,
         };
         idx.insert(uncle.clone());
         v[4].uncles = vec![uncle.hash];
@@ -440,6 +628,7 @@ mod tests {
             payees: vec![],
             uncles: vec![],
             btc_hash: key("block"),
+            time: 0,
         };
         let p = WindowParams {
             maturity_skip: 100,
@@ -494,6 +683,7 @@ mod tests {
             payees: vec![],
             uncles: vec![],
             btc_hash: key("block"),
+            time: 0,
         };
         let p = WindowParams {
             maturity_skip: 100,
@@ -542,6 +732,7 @@ mod tests {
             payees: vec![],
             uncles: vec![],
             btc_hash: key("block"),
+            time: 0,
         };
         let p = WindowParams {
             maturity_skip: 100,

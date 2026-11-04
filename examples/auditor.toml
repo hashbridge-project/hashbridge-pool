@@ -26,6 +26,17 @@ network = "http://127.0.0.1:3339"
 # from_height = 0                            # first height to scan
 # p2pool_api = "http://127.0.0.1:46884"      # a federated hub: a HashBridge node on its sharechain
 #                                            # (also what split=auto's rule 10 reads)
+# No node of your own (a community hub): an Esplora API. Each block is checked against
+# its hash, its proof of work and its merkle root, but the explorer still chooses
+# which chain it reports. Every block from from_height on is read in full.
+# [sources.esplora]
+# url = "https://mempool.space/signet/api"
+# from_height = 0
+# p2pool_api = "https://hub.example/node"    # as above
+
+# NIP-01 relays (list the hub's, from GET /hub, and your own): rule 3 compares the hub's
+# snapshot headers against what it published there, and evidence goes there.
+# relays = ["wss://relay.example"]        # under [sources]
 
 [rules]
 credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring

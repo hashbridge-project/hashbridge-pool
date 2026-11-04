@@ -1,8 +1,10 @@
-# Profiles (spec §4 "Deployment"):
-#   devnet - a whole federation with CPU miners on one machine (no node needed)
-#   hub    - a standalone hub against your own bitcoind (bring the node; see examples/hub.toml)
-# The `federation`, `sv2` and `mint` profiles arrive with the P2Poolv2 sidecar,
-# SRI and CDK integrations.
+# Run a hub. scripts/hub-up.sh writes the configs below and brings these up; see
+# docs/operator.md. Profiles (spec §4 "Deployment"):
+#   devnet     - a whole simulated federation with CPU miners on one machine, no node needed
+#   hub        - bitcoind, the hub, Prometheus and Grafana: a standalone hub
+#   federation - adds the HashBridge node, which joins the hub to the federation
+#   relay      - your own NIP-01 relay, so evidence against you cannot be censored by one you chose
+#   tls        - Caddy in front of the API, for a hub miners reach over the internet
 services:
   devnet:
     profiles: ["devnet"]
@@ -18,17 +20,105 @@ services:
       - "3360:3360"
       - "3361:3361"
 
+  bitcoind:
+    profiles: ["hub"]
+    build: { context: docker, dockerfile: bitcoind.Dockerfile }
+    image: hashbridge-bitcoind:28.1
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH:?run scripts/hub-up.sh first}"]
+    volumes:
+      - ./config/bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
+      - bitcoin:/home/bitcoin/.bitcoin
+    restart: unless-stopped
+
   hub:
     profiles: ["hub"]
     build: { context: ., dockerfile: docker/Dockerfile }
-    image: hashbridge:0.1
+    image: ${HB_IMAGE:-hashbridge:0.1}
     command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
-    network_mode: host          # reaches bitcoind RPC on localhost
+    depends_on: [bitcoind]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "${HB_STRATUM_PORT:-3333}:3333"   # Stratum
+      - "${HB_API_BIND:-127.0.0.1}:${HB_API_PORT:-8080}:8080"   # API, /ui/ and /metrics; tls publishes it
     volumes:
-      - ./config/hub.toml:/etc/hashbridge/hub.toml:ro
-      - ./secrets:/secrets:ro
+      - ./config:/etc/hashbridge:ro
       - hubdata:/data/hub
     restart: unless-stopped
 
+  node:
+    profiles: ["federation"]
+    build:
+      context: ${NODE_SRC:-../hashbridge-node}
+      dockerfile: docker/p2poolv2/Dockerfile
+    image: ${HB_NODE_IMAGE:-hashbridge-node:0.1}
+    depends_on: [bitcoind]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "${HB_NODE_P2P_PORT:-6884}:6884"   # share chain P2P
+    volumes:
+      - ./config/node.toml:/etc/p2poolv2/config.toml:ro
+      - nodedata:/p2poolv2
+    restart: unless-stopped
+
+  relay:
+    profiles: ["relay"]
+    image: scsibug/nostr-rs-relay:0.9.0
+    ports:
+      - "${HB_RELAY_BIND:-127.0.0.1}:${HB_RELAY_PORT:-7777}:8080"
+    volumes:
+      - relaydata:/usr/src/app/db
+    restart: unless-stopped
+
+  prometheus:
+    profiles: ["hub"]
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    ports:
+      - "127.0.0.1:${HB_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./docker/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docker/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["hub"]
+    image: grafana/grafana:11.4.0
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?run scripts/hub-up.sh first}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${HB_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./docker/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    restart: unless-stopped
+
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2.9.1-alpine
+    command: ["caddy", "reverse-proxy", "--from", "${HB_HOST:-hub.example}", "--to", "hub:8080"]
+    depends_on: [hub]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
+    restart: unless-stopped
+
 volumes:
+  bitcoin:
   hubdata:
+  nodedata:
+  relaydata:
+  prometheus:
+  grafana:
+  caddy:

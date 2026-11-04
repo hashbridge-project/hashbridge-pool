@@ -162,6 +162,7 @@ impl NodeApi {
                 .map(|a| a.iter().map(|u| key(u, "uncle")).collect())
                 .unwrap_or(Ok(vec![]))?,
             btc_hash: key(&b["block_hash"], "bitcoin block_hash")?,
+            time: 0,
         }))
     }
 
@@ -206,6 +207,7 @@ impl NodeApi {
                     .unwrap_or(Ok(vec![]))?,
                 btc_hash: Self::btc_hash(&h["bitcoin_header"])
                     .with_context(|| format!("share at {height}"))?,
+                time: h["time"].as_u64().unwrap_or(0) as u32,
             });
         }
         // Each header's parent is the share below it.
@@ -264,7 +266,10 @@ impl NodeApi {
     }
 
     /// Index confirmed shares from `from` (or from just below the last synced
-    /// height) to the tip, and every uncle they name. Returns the tip.
+    /// height) to the tip, and every uncle they name. Returns the tip. A reorg can
+    /// reach below that overlap, when a partition heals: the shares that replaced
+    /// older ones would be missing for good, and every window over them with them
+    /// (lab, 2026-11-03). So it goes on down until the chain joins what is indexed.
     pub fn sync(
         &mut self,
         index: &mut ShareIndex,
@@ -274,8 +279,21 @@ impl NodeApi {
         let Some(tip) = self.tip()? else {
             return Ok(None);
         };
-        let h = synced.map_or(from, |s| s.saturating_sub(REORG_DEPTH).max(from));
+        let mut h = synced.map_or(from, |s| s.saturating_sub(REORG_DEPTH).max(from));
         self.index_range(index, h, tip)?;
+        let mut step = REORG_DEPTH;
+        while synced.is_some() && h > from {
+            let Some(bottom) = self.confirmed(h, 1)?.pop() else {
+                break;
+            };
+            if index.get(&bottom.prev).is_some() {
+                break;
+            }
+            let lower = h.saturating_sub(step).max(from);
+            self.index_range(index, lower, h - 1)?;
+            h = lower;
+            step = step.saturating_mul(2);
+        }
         Ok(Some(tip))
     }
 

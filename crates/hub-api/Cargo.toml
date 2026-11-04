@@ -21,6 +21,7 @@ toml.workspace = true
 hex.workspace = true
 base64.workspace = true
 tokio.workspace = true
+tungstenite.workspace = true
 axum.workspace = true
 ureq.workspace = true
 clap.workspace = true

@@ -148,10 +148,16 @@ impl TermsVersion {
 
 /// The terms a kind-1383 event of `hub` carries; its tags must agree.
 pub fn parse_terms_event(hub: &Key32, ev: &Event) -> Result<Terms, String> {
+    parse_terms_event_by(std::slice::from_ref(hub), ev)
+}
+
+/// As [`parse_terms_event`], for a hub that has rotated keys: a version is signed
+/// by whichever of them was in force.
+pub fn parse_terms_event_by(keys: &[Key32], ev: &Event) -> Result<Terms, String> {
     if !ev.verify() {
         return Err("does not verify".into());
     }
-    if ev.pubkey != hub.hex() {
+    if !keys.iter().any(|k| ev.pubkey == k.hex()) {
         return Err("is signed by another key".into());
     }
     if ev.kind != kinds::UPSTREAM_TERMS {
@@ -174,11 +180,19 @@ pub fn parse_terms_event(hub: &Key32, ev: &Event) -> Result<Terms, String> {
 /// [`TERMS_DELAY_S`] after it. Returns the versions that parse, in order, and
 /// each problem found as `(seq, why)`.
 pub fn check_terms_chain(hub: &Key32, events: &[Event]) -> (Vec<TermsVersion>, Vec<(u32, String)>) {
+    check_terms_chain_by(std::slice::from_ref(hub), events)
+}
+
+/// As [`check_terms_chain`], for a hub that has rotated keys.
+pub fn check_terms_chain_by(
+    keys: &[Key32],
+    events: &[Event],
+) -> (Vec<TermsVersion>, Vec<(u32, String)>) {
     let mut versions: Vec<TermsVersion> = Vec::new();
     let mut problems = Vec::new();
     for (i, ev) in events.iter().enumerate() {
         let want = i as u32 + 1;
-        let t = match parse_terms_event(hub, ev) {
+        let t = match parse_terms_event_by(keys, ev) {
             Ok(t) => t,
             Err(why) => {
                 problems.push((want, format!("the event {why}")));

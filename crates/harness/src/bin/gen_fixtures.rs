@@ -295,6 +295,7 @@ fn main() -> Result<()> {
 
     write(&dir, "upstream-fpps.json", &upstream_fpps(&hub, &miners))?;
     write(&dir, "split-auto.json", &split_auto(&hub))?;
+    write(&dir, "key-rotation.json", &key_rotation())?;
     Ok(())
 }
 
@@ -303,6 +304,89 @@ fn main() -> Result<()> {
 /// a retarget day, a day without blocks, a day not final yet), a terms chain
 /// of three versions and a late one, and the obligations of three miners'
 /// receipts across the days and versions.
+/// Kind 1382: a chain of two rotations, which key signs which snapshot, and chains
+/// every implementation must refuse.
+fn key_rotation() -> Value {
+    use hubledger::keyrot::{confirmation_event, rotation_event, HubKeys};
+    use hubledger::types::Path;
+    let (a, b, c) = (
+        SigningKey::from_seed("fixture-rotation-a"),
+        SigningKey::from_seed("fixture-rotation-b"),
+        SigningKey::from_seed("fixture-rotation-c"),
+    );
+    let mallory = SigningKey::from_seed("fixture-rotation-mallory");
+    let t = 1_800_000_000;
+    let link = |old: &SigningKey, new: &SigningKey, eff: [u32; 2]| {
+        let r = rotation_event(old, &new.pubkey(), eff, "signet", t);
+        let c = confirmation_event(new, &r, t + 1);
+        (r, c)
+    };
+    let pair_json = |p: &(hubledger::nostr::Event, hubledger::nostr::Event)| json!({ "rotation": p.0, "confirmation": p.1 });
+    let chain = vec![link(&a, &b, [10, 4]), link(&b, &c, [20, 9])];
+    let keys = HubKeys::from_pairs(&a.pubkey(), &chain).unwrap();
+    let mut key_at = Vec::new();
+    for (path, seqs) in [
+        (Path::Federation, [0u32, 9, 10, 19, 20, 1000]),
+        (Path::Upstream, [0, 3, 4, 8, 9, 1000]),
+    ] {
+        for seq in seqs {
+            key_at.push(json!({
+                "path": path.as_str(),
+                "seq": seq,
+                "key": keys.key_at(path, seq).hex(),
+            }));
+        }
+    }
+    let unconfirmed = {
+        let r = rotation_event(&a, &b.pubkey(), [10, 4], "signet", t);
+        (r.clone(), confirmation_event(&mallory, &r, t + 1))
+    };
+    let other_event = {
+        let r = rotation_event(&a, &b.pubkey(), [10, 4], "signet", t);
+        let other = rotation_event(&a, &b.pubkey(), [11, 4], "signet", t);
+        (r, confirmation_event(&b, &other, t + 1))
+    };
+    let tampered = {
+        let (mut r, c) = link(&a, &b, [10, 4]);
+        r.tags[1][1] = "0".into();
+        (r, c)
+    };
+    let refused: Vec<(
+        &str,
+        Vec<(hubledger::nostr::Event, hubledger::nostr::Event)>,
+    )> = vec![
+        ("confirmed by another key", vec![unconfirmed]),
+        ("the confirmation names another event", vec![other_event]),
+        ("a tampered rotation", vec![tampered]),
+        (
+            "rotated by a key already rotated out",
+            vec![link(&a, &b, [10, 4]), link(&a, &c, [20, 9])],
+        ),
+        (
+            "takes effect before the last",
+            vec![link(&a, &b, [10, 4]), link(&b, &c, [5, 9])],
+        ),
+        (
+            "a key comes back",
+            vec![link(&a, &b, [10, 4]), link(&b, &a, [20, 9])],
+        ),
+    ];
+    let refused: Vec<Value> = refused
+        .iter()
+        .map(|(why, pairs)| {
+            assert!(HubKeys::from_pairs(&a.pubkey(), pairs).is_err(), "{why}");
+            json!({ "why": why, "chain": pairs.iter().map(pair_json).collect::<Vec<_>>() })
+        })
+        .collect();
+    json!({
+        "keys": { "a": a.pubkey().hex(), "b": b.pubkey().hex(), "c": c.pubkey().hex(), "stranger": mallory.pubkey().hex() },
+        "chain": chain.iter().map(pair_json).collect::<Vec<_>>(),
+        "current": keys.current().hex(),
+        "key_at": key_at,
+        "refused": refused,
+    })
+}
+
 fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     use hubledger::fpps::{self as hf, MemChain, PoolTerms, Terms, DAY_S};
     const D: u64 = 20_400;

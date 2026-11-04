@@ -10,6 +10,7 @@ pub mod devnet;
 pub mod load;
 pub mod netapi;
 pub mod pool_sim;
+pub mod relay_sim;
 pub mod sv2_sim;
 
 pub use devnet::{Devnet, DevnetConfig};

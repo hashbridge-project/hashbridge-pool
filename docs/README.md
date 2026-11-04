@@ -9,6 +9,9 @@ A federated, self-hosted Bitcoin mining pool: self-hosted hubs (a validating `bi
 | `01 - Build Spec.md` | The specification, 15 numbered sections: build-vs-fork decision, constraints and share-rate math, architecture, hub (Tier A) and federation (Tier B) specs, ledger-commitment extension, payout layer and opt-out project donation, miner experience, protocol and messages, threat model, bootstrapping plan, build plan, open questions, glossary, references. Four diagrams inline as Mermaid. | Before writing any code; it is the normative design. |
 | `02 - Phase Plan.md` | Five phases for a two-developer team: objectives, entry criteria, workstreams with owner and estimate, deliverables, measurable exit gates, risks, definition of done, dependency order, and a 24-ticket **First issues** backlog. | To pick up work; start at "First issues". |
 | `03 - Reference Schemas.md` | Key-level contracts: `params.toml`, `hub.toml`, `sidecar.toml`, `auditor.toml`; SQL DDL for hub, sidecar and auditor; the six Nostr event kinds; the hub API (signed envelope, auth, every endpoint's body). | While implementing any crate; these are the interfaces between crates and between hub and miner. |
+| `operator.md`, `miner-guide.md` | Running a hub, and mining on one and auditing it. | Before you run anything. |
+| `implementation-status.md` | What is built, what still stands in, what is not started, and every amendment to the spec above. | Before trusting the spec on a detail. |
+| `openapi.yaml`, `nip-draft.md` | The hub's API, and its Nostr events. | When writing a client. |
 | `diagrams/*.png`, `diagrams/src/*.mmd` | Rendered PNGs and Mermaid sources of the four diagrams in the spec. The Mermaid is the source of truth; the same blocks are inlined in `01`. | Only if you want the pictures outside the spec. |
 
 ## Reading order for a new developer

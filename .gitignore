@@ -9,3 +9,7 @@ lab/testminer/
 lab/bitaxe/
 lab/fed/
 lab/sv2/
+/.env
+/config/
+lab/two-hubs/.env
+lab/two-hubs/run/

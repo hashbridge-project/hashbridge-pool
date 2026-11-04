@@ -60,7 +60,7 @@ impl Engine {
     /// then a new terms version if `[upstream]` says something else.
     pub(super) fn load_upstream_accounting(&mut self) -> anyhow::Result<()> {
         let events = self.store.terms()?;
-        let (versions, problems) = hf::check_terms_chain(&self.hub, &events);
+        let (versions, problems) = hf::check_terms_chain_by(&self.store.keys().all(), &events);
         for (seq, why) in &problems {
             tracing::warn!(seq, "the stored upstream terms: version {seq} {why}");
         }

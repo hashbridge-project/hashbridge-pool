@@ -77,6 +77,36 @@ test('snapshots.json: rule 3 hash and rule 4 paths', () => {
   }
 });
 
+test('keys.json: a miner that mines as its address', () => {
+  const k = fx('keys.json');
+  assert(k.address_miners.length >= 3);
+  for (const a of k.address_miners) {
+    assert(HB.looksLikeAddress(a.address));
+    const { hrp, script } = HB.addressToScript(a.address);
+    assert.strictEqual(hrp, 'tb');
+    assert.strictEqual(HB.hex(script), a.script);
+    assert.strictEqual(HB.hex(HB.addressMinerId(script)), a.miner_id);
+    // A checksum error anywhere is refused.
+    const last = a.address.slice(-1) === 'q' ? 'p' : 'q';
+    assert.throws(() => HB.addressToScript(a.address.slice(0, -1) + last));
+  }
+  assert(!HB.looksLikeAddress(k.hub.npub));
+  assert.throws(() => HB.addressToScript('npub1abc'));
+});
+
+test('key-rotation.json: the chain the auditor follows', () => {
+  const f = fx('key-rotation.json');
+  for (const known of [f.keys.a, f.keys.b, f.keys.c]) {
+    assert.strictEqual(HB.keyChainEnd(known, f.chain), f.current);
+  }
+  assert.strictEqual(HB.keyChainEnd(f.keys.stranger, f.chain), null);
+  assert.strictEqual(HB.keyChainEnd(f.keys.a, []), f.keys.a);
+  for (const r of f.refused) {
+    if (r.why === 'takes effect before the last') continue; // the page reads no sequences
+    assert.strictEqual(HB.keyChainEnd(f.keys.a, r.chain), null, r.why);
+  }
+});
+
 test('canonical JSON (canon.rs sorted_and_compact)', () => {
   const t = HB.parseRaw('{"b": 1, "a": {"z": [1, {"y": "q", "x": null}], "c": "s"}}');
   assert.strictEqual(HB.canonicalOf(t), '{"a":{"c":"s","z":[1,{"x":null,"y":"q"}]},"b":1}');

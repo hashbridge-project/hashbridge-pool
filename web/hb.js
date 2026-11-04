@@ -316,6 +316,34 @@
     return new Uint8Array(bytes);
   }
 
+  const BECH32M = 0x2bc830a3;
+
+  const looksLikeAddress = (s) => /^(bc|tb|bcrt)1/i.test(s.trim());
+
+  /** A segwit address's output script (btc.rs address_to_script), with its hrp. */
+  function addressToScript(addr) {
+    const s = addr.trim().toLowerCase();
+    const pos = s.lastIndexOf('1');
+    const hrp = s.slice(0, pos);
+    if (pos < 1 || !['bc', 'tb', 'bcrt'].includes(hrp)) throw new Error('not a bitcoin address');
+    const data = [...s.slice(pos + 1)].map((c) => {
+      const i = CHARSET.indexOf(c);
+      if (i < 0) throw new Error('bad address character');
+      return i;
+    });
+    if (data.length < 7) throw new Error('address too short');
+    const check = polymod(hrpExpand(hrp).concat(data)) >>> 0;
+    const version = data[0];
+    if (check !== (version === 0 ? 1 : BECH32M)) throw new Error('bad address checksum');
+    const program = convertBits(data.slice(1, -6), 5, 8, false);
+    const fits = version === 0 ? program.length === 20 || program.length === 32 : program.length >= 2 && program.length <= 40;
+    if (version > 16 || !fits) throw new Error('not a segwit address');
+    return { hrp, script: new Uint8Array([version === 0 ? 0 : 0x50 + version, program.length, ...program]) };
+  }
+
+  /** A miner that mines as its address has this id (keys.rs address_miner_id). */
+  const addressMinerId = (script) => taggedHash('hashbridge/address-miner', script);
+
   /** `npub1...` or 64 hex characters, checked to be on the curve (keys.rs parse_pubkey). */
   function parsePubkey(s) {
     s = s.trim();
@@ -613,6 +641,40 @@
     }
   }
 
+  const KEY_ROTATION = 1382;
+
+  const tagOf = (ev, name) => (ev.tags.find((t) => t[0] === name) || [])[1];
+
+  /** A rotation and its confirmation (keyrot.rs parse_rotation): `{ old, next }`, or null. */
+  function rotationLink({ rotation, confirmation }) {
+    if (rotation.kind !== KEY_ROTATION || confirmation.kind !== KEY_ROTATION) return null;
+    if (!verifyEvent(rotation) || !verifyEvent(confirmation)) return null;
+    const next = tagOf(rotation, 'new_pubkey');
+    if (!next || next === rotation.pubkey || confirmation.pubkey !== next) return null;
+    if (tagOf(confirmation, 'e') !== rotation.id) return null;
+    if (tagOf(rotation, 'effective_seq') === undefined) return null;
+    if (tagOf(rotation, 'effective_seq_upstream') === undefined) return null;
+    return { old: rotation.pubkey, next };
+  }
+
+  /**
+   * The key a chain of rotations ends at, when it holds `known` and every link
+   * was signed by the key before it and the key it names; otherwise null.
+   */
+  function keyChainEnd(known, links) {
+    if (links.length === 0) return known;
+    const keys = [];
+    for (const l of links) {
+      const link = rotationLink(l);
+      if (!link) return null;
+      if (keys.length === 0) keys.push(link.old);
+      if (link.old !== keys[keys.length - 1]) return null;
+      keys.push(link.next);
+    }
+    if (new Set(keys).size !== keys.length || !keys.includes(known)) return null;
+    return keys[keys.length - 1];
+  }
+
   const HTTP_AUTH = 27235;
 
   /** The unsigned kind-27235 template nip98.rs `auth_header` builds. */
@@ -630,9 +692,10 @@
     sha256, sha256d, taggedHash, TAGS,
     schnorrVerify, schnorrSign, pubFromSecret,
     bech32Encode, bech32Decode, parsePubkey, parseSecret, npubEncode,
+    looksLikeAddress, addressToScript, addressMinerId,
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     parseRaw, canonicalOf, verifyEnvelope,
-    eventId, signEvent, verifyEvent, nip98Template, nip98Header, HTTP_AUTH,
+    eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, HTTP_AUTH,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;
   else root.HB = HB;

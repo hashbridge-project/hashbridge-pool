@@ -5,7 +5,9 @@ services:
   bitcoind:
     image: hashbridge-bitcoind:28.1
     build: { context: ../docker, dockerfile: bitcoind.Dockerfile }
-    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}"]
+    # It has listen=0, so it dials the SV2 pool's node. On the command line, since a
+    # recreated container forgets an RPC addnode and the pool's chain goes stale.
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}", "-addnode=pool-bitcoind:38333"]
     volumes:
       - ./bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
       - bitcoin:/home/bitcoin/.bitcoin

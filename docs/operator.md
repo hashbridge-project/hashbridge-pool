@@ -1,15 +1,143 @@
-# Operator guide: hub storage
+# Operator guide
 
-This covers the hub's database: what it stores, how to configure and back it up,
-the retention jobs, the load-test results and how to size the disk. The rest of
-the operator guide (install, keys, Compose) is Phase plan 1.11 and is not
-written yet.
+How to run a hub: install, keys, relays, monitoring, joining the federation, and the
+database underneath it. Miners need [the miner guide](miner-guide.md) instead.
+
+## Before you start
+
+**No mainnet yet.** No release has had the external review the phase plan requires
+before real funds (3.7), and `scripts/hub-up.sh` refuses mainnet without
+`HB_ALLOW_MAINNET=1`. Run on signet or Testnet4. A hub that takes other people's work
+also holds their money between blocks, so read `01 - Build Spec.md` §10 first and
+take advice on custody where you are (3.8).
+
+You need Docker with Compose, a validating node's worth of machine (about 4 cores,
+8 GB RAM and 60 GB of SSD with pruning; see Sizing below for the database), and the
+HashBridge node's source next to this repository, at `../hashbridge-node` or wherever
+`NODE_SRC` says.
+
+## Install
+
+```bash
+scripts/hub-up.sh --chain signet --host hub.example --peer /dns4/seed.example/tcp/6884
+```
+
+That writes `.env` and `config/` on the first run and keeps them after that, builds
+the images, and starts Bitcoin Core, the hub, its node, Prometheus and Grafana. Options:
+
+| Option | What it does |
+| --- | --- |
+| `--peer <multiaddr>` | Joins the federation through this node. Repeat for more |
+| `--first-node` | Starts a new federation |
+| `--standalone` | No federation: the hub mines solo for its miners |
+| `--signet-challenge <hex>` | A private signet |
+| `--relay <url>` | Publishes to this relay. Repeat: the policy is at least two |
+| `--own-relay` | Also runs a relay here |
+| `--project-address <addr>` | Charges the project donation and pays it here. Without it none is charged |
+| `--tls` | Caddy in front of the API on ports 80 and 443 |
+
+**What happens next.** Bitcoin Core syncs first, and the node waits for it. The node
+then syncs the share chain while the hub mines standalone, on real jobs and paying
+from its own blocks, and `hb_standalone_fallback` stays `1`. When the chain is current
+the node sends work, and the hub moves its miners over by itself. `GET /hub` then says
+`"mode": "federated"`. The hub's port 3333 is open throughout.
+
+**What to publish.** Miners need your stratum URL, and for auditing `GET /hub`'s
+`npub` and your node's read API. The node's API (port 46884) is not published by
+default: put it behind your proxy if miners are to audit federated blocks.
+
+### Upstream pool
+
+To mine a share of work for a Stratum V2 pool as well, add `[upstream]` and a `split`
+port to `config/hub.toml`, as `examples/hub.toml` describes, and restart the hub. It
+then publishes terms (kind 1383) and owes its miners FPPS on what the pool pays
+(TDR 06). Changing terms takes effect 24 h after publishing, so plan ahead.
+
+## Keys
+
+| Secret | Where | If it leaks |
+| --- | --- | --- |
+| Hub key | `config/hub.nsec` | Someone can sign receipts and snapshots as you. Rotate it (below) |
+| Bitcoin wallet | `bitcoind`'s `hub` wallet | Your miners' balances are spendable by the thief. Keep only a window's worth in it |
+| RPC password | `.env` and `config/` | Whoever reaches the port controls your node's wallet |
+| Node link token | `config/hub-ipc-token` | Someone could mine through your node, from inside your network |
+
+The hub key signs; it holds no money. The payout address's key stays in Bitcoin Core,
+and changing the payout address is delayed by `payout_change_delay_blocks`, published
+in `GET /hub`, so a stolen hub key cannot redirect payouts at once.
+
+### Rotating the hub key
+
+Do this after a suspected leak, or on a schedule. Make the new key, stop the hub, wait
+for `rotate-key` to agree it has stopped, then start on the new key:
+
+```bash
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > config/hub-2.nsec && chmod 644 config/hub-2.nsec
+```
+
+```bash
+docker compose --profile hub stop hub
+```
+
+```bash
+docker compose --profile hub run --rm hub hb-hub --config /etc/hashbridge/hub.toml rotate-key --new-key-file /etc/hashbridge/hub-2.nsec
+```
+
+```bash
+sed -i 's#^hub_nsec_file = .*#hub_nsec_file = "/etc/hashbridge/hub-2.nsec"#' config/hub.toml
+```
+
+```bash
+docker compose --profile hub up -d hub
+```
+
+The old key signs a rotation event naming the new key, and the new key signs a
+confirmation, both kind 1382. From each path's next snapshot on, only the new key counts.
+Old receipts keep verifying under the old key. Relays get both events, auditors follow the
+chain from whichever key they know, and the web UI tells miners the key changed, so
+announce it where your miners will see it.
+
+`rotate-key` refuses within 90 s of the database's last snapshot, since a running hub would
+keep signing with the old key. The database then opens only for the new key: the old one is
+refused with a message saying why.
+
+If the old key was stolen, the thief can still sign what looks like your hub's history
+up to the rotation: rotate fast. They cannot sign past it without being caught by any
+auditor reading your relays, because the audit stops on a rotation the hub does not serve.
+
+## Relays
+
+List at least two relays in `[identity] relays`, ideally one of your own (`--own-relay`):
+a relay you chose could otherwise censor the evidence against you. The hub publishes its
+announcement (38382), snapshot headers (38381: every upstream snapshot, and every
+federation snapshot a hub-share referenced), rescales (1380), upstream terms (1383) and
+key rotations (1382), and applies payout bindings (38380) it finds there. Each relay has
+its own cursor in the database, so one that was down catches up. A relay being down costs
+the hub nothing else: it never waits on one. Upstream headers run to about 2,900 events a
+day at the default refresh, which public relays may rate-limit: the hub slows down when
+told to, and resumes.
+
+## Monitoring
+
+Grafana is on `127.0.0.1:3000` (user `admin`, password in `.env`), with the **HashBridge
+hub** board, and Prometheus on `127.0.0.1:9090` with the rules in
+`docker/monitoring/alerts.yml`. Neither is published beyond the host. Point Prometheus's
+`alerting:` at your Alertmanager to be told. The ones to act on at once:
+
+| Alert | Meaning |
+| --- | --- |
+| `ReceiptsBehindShares` | A share has no receipt: audit rule 2 fails on this |
+| `SnapshotStale` | No fresh snapshot, so no fresh jobs |
+| `StandaloneFallback` | Off the federation for more than 5 minutes. Expected while joining |
+| `WindowPayoutUnattributed` | A block paid your address and no window on your node explains it. A few after a known partition are normal; those sats stay with the hub and no rule covers them |
+| `UpstreamLinkDown` | The SV2 pool or its JDS is unreachable |
+| `RelayDisconnected` | Proofs are not reaching a relay you promised |
 
 ## The database
 
 The hub keeps its state in one SQLite file (`[storage] db_path`), in WAL mode.
 The schema is the hub DDL from `03 - Reference Schemas.md` ("Database schema"),
-created on first start; `hub_meta.schema_version` is `7`. Version 2 lets a
+created on first start; `hub_meta.schema_version` is `8`. Version 2 lets a
 binding have no event (a miner that mines as its address, ADR-006 §6).
 Version 3 adds `snapshots.version`, the snapshot format (version 2 commits
 each miner's donation rate in its leaf; `implementation-status.md` amendment

@@ -2,10 +2,12 @@
 //! solo/PPLNS community pool"). Federation membership needs the P2Poolv2-based
 //! sidecar (Phase 2); until then `hb-devnet` runs federated hubs in one process.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use hub_api::bitcoind::BitcoindRpc;
+use hub_api::store::Store;
 use hub_api::{api, stratum, Engine, HubConfig};
+use hubledger::SigningKey;
 use std::sync::{Arc, Mutex};
 
 #[derive(Parser)]
@@ -23,6 +25,13 @@ enum Cmd {
     Run,
     /// Validate the config and print it resolved.
     ConfigCheck,
+    /// Hand the hub to a new signing key (kind 1382). Stop the hub first; it then
+    /// runs on the new key, and from each path's next snapshot on only that key signs.
+    RotateKey {
+        /// The new key, as a hex secret or nsec. Created if the file does not exist.
+        #[arg(long)]
+        new_key_file: std::path::PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -42,8 +51,65 @@ async fn main() -> Result<()> {
             println!("# payout script: {}", hex::encode(cfg.payout_script()?));
             Ok(())
         }
+        Cmd::RotateKey { new_key_file } => rotate_key(&cfg, &new_key_file),
         Cmd::Run => run(cfg).await,
     }
+}
+
+fn rotate_key(cfg: &HubConfig, new_key_file: &std::path::Path) -> Result<()> {
+    let db = cfg
+        .storage
+        .db_path
+        .as_deref()
+        .context("storage.db_path is not set: this hub keeps nothing to rotate")?;
+    let old = cfg.hub_key()?;
+    let new = if new_key_file.exists() {
+        SigningKey::parse(&std::fs::read_to_string(new_key_file)?)?
+    } else {
+        let key = SigningKey::generate();
+        write_secret(new_key_file, &key.nsec())?;
+        println!("Wrote a new key to {}", new_key_file.display());
+        key
+    };
+    let mut store = Store::open(Some(db), &cfg.storage.synchronous, old.pubkey())?;
+    // A running hub would keep signing with the old key past the line drawn here. It
+    // takes a snapshot every refresh, which shows from any container or machine.
+    let now_ms = hubledger::util::now_ms();
+    if let Some(last) = store.last_snapshot_ms()? {
+        let age = now_ms.saturating_sub(last) / 1000;
+        if age < 90 {
+            anyhow::bail!(
+                "this database took a snapshot {age} s ago: stop the hub first. \
+                 If it is stopped, try again in {} s",
+                90 - age
+            );
+        }
+    }
+    let now_s = now_ms / 1000;
+    let (rotation, _) = store.rotate_key(&old, &new, &cfg.network.chain, now_s)?;
+    println!("Hub key rotated: {} -> {}", old.npub(), new.npub());
+    println!("Rotation event {}", rotation.id);
+    println!(
+        "Effective from snapshot {} (federation) and {} (upstream).",
+        rotation.tag("effective_seq").unwrap_or("?"),
+        rotation.tag("effective_seq_upstream").unwrap_or("?"),
+    );
+    println!("Now set identity.hub_nsec_file to the new key and start the hub. Its relays");
+    println!("get both events; miners' auditors follow the chain from the key they know.");
+    Ok(())
+}
+
+fn write_secret(path: &std::path::Path, secret: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(secret.as_bytes())?;
+    Ok(())
 }
 
 async fn run(cfg: HubConfig) -> Result<()> {
@@ -141,6 +207,12 @@ async fn run(cfg: HubConfig) -> Result<()> {
         tracing::info!(listen = %s.listen, path = %s.path, "stratum listening");
         let feeds = stratum::Feeds::for_listener(s, &rx, &up_rx);
         tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), feeds));
+    }
+    for url in &cfg.identity.relays {
+        let (engine, url) = (engine.clone(), url.clone());
+        std::thread::Builder::new()
+            .name("relay".into())
+            .spawn(move || hub_api::relay::run(engine, url))?;
     }
     let l = tokio::net::TcpListener::bind(&cfg.api.listen).await?;
     tracing::info!(listen = %cfg.api.listen, "api listening");

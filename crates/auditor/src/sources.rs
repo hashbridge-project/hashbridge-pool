@@ -35,6 +35,22 @@ pub trait Sources {
     fn chain_tip(&self) -> Result<u32, SourceError>;
     fn chain_payments(&self, script: &[u8]) -> Result<Vec<Payment>, SourceError>;
     fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError>;
+    /// The snapshot header events (kind 38381) by these authors, the hub's keys, that
+    /// the auditor's relays hold under these `d` tags: what the hub told the world.
+    /// Empty without relays.
+    fn relay_headers(&self, _authors: &[Key32], _d_tags: &[String]) -> Vec<Event> {
+        Vec::new()
+    }
+    /// Blocks paying the hub that neither the hub nor the auditor's view of the share
+    /// chain can explain, with what each paid it.
+    fn unexplained_blocks(&self) -> Vec<(Key32, u64)> {
+        Vec::new()
+    }
+    /// The key rotation events (kind 1382) by these authors on the auditor's relays,
+    /// with the confirmations that name them.
+    fn relay_rotations(&self, _authors: &[Key32]) -> Vec<Event> {
+        Vec::new()
+    }
     /// The payee list (TDR 05) of the sharechain share whose Bitcoin header
     /// hashes to `share`, from the sharechain; `None` where shares carry none.
     fn share_payees(&self, _share: &Key32) -> Option<Vec<fed_sidecar::payee::Payee>> {

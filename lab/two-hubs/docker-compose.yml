@@ -1,0 +1,97 @@
+# Two hubs on one federation (phase plan 2.6's shape, at two rather than three):
+# each hub has its own Bitcoin node and its own HashBridge node, the nodes peer
+# over P2P, and CPU miners mine each hub. Bring up with lab/two-hubs/up.sh; it
+# is separate from the miner lab in lab/docker-compose.yml, on its own chain.
+name: hashbridge-two
+services:
+  btc-a:
+    image: hashbridge-bitcoind:28.1
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}"]
+    volumes:
+      - ./bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
+      - btc-a:/home/bitcoin/.bitcoin
+    restart: unless-stopped
+
+  btc-b:
+    image: hashbridge-bitcoind:28.1
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}", "-addnode=btc-a:38333"]
+    depends_on: [btc-a]
+    volumes:
+      - ./bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
+      - btc-b:/home/bitcoin/.bitcoin
+    restart: unless-stopped
+
+  # The chain over Esplora's API, for auditors with no node (ESPLORA=1 audit.sh).
+  esplora:
+    image: python:3.12-alpine
+    command: ["python3", "-I", "/esplora-shim.py", "3002"]
+    depends_on: [btc-a]
+    environment:
+      RPC_URL: http://btc-a:38332
+      RPC_USER: hb
+      RPC_PASS: ${RPCPASS}
+    volumes:
+      - ./esplora-shim.py:/esplora-shim.py:ro
+    restart: unless-stopped
+
+  # A real NIP-01 relay: both hubs publish here and take bindings from it.
+  relay:
+    image: scsibug/nostr-rs-relay:0.9.0
+    volumes:
+      - relay:/usr/src/app/db
+    restart: unless-stopped
+
+  node-a:
+    image: hashbridge-node:0.1-cpu
+    depends_on: [btc-a]
+    environment:
+      RUST_LOG: info
+    volumes:
+      - ./run/node-a.toml:/etc/p2poolv2/config.toml:ro
+      - node-a:/p2poolv2
+    restart: unless-stopped
+
+  node-b:
+    image: hashbridge-node:0.1-cpu
+    depends_on: [btc-b, node-a]
+    environment:
+      RUST_LOG: info
+    volumes:
+      - ./run/node-b.toml:/etc/p2poolv2/config.toml:ro
+      - node-b:/p2poolv2
+    restart: unless-stopped
+
+  hub-a:
+    image: ${HUB_IMAGE:-hashbridge:0.1}
+    command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
+    depends_on: [btc-a, node-a]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "8081:8080"   # API and miner web UI
+    volumes:
+      - ./run/hub-a:/etc/hashbridge:ro
+      - hub-a:/data/hub
+    restart: unless-stopped
+
+  hub-b:
+    image: ${HUB_IMAGE:-hashbridge:0.1}
+    command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
+    depends_on: [btc-b, node-b]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "8082:8080"
+    volumes:
+      - ./run/hub-b:/etc/hashbridge:ro
+      - hub-b:/data/hub
+    restart: unless-stopped
+
+volumes:
+  relay:
+  btc-a:
+  btc-b:
+  node-a:
+  node-b:
+  hub-a:
+  hub-b:
