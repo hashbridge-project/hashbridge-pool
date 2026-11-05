@@ -1,0 +1,15 @@
+# Network parameter files
+
+One file per network: what every hub on a federation has to agree on, and the seeds to
+find it by. `[network] params_file` in `hub.toml` names one (`scripts/hub-up.sh` does this
+for you). The hub refuses a node on a different chain, and publishes the file's hash as
+`federation_id`.
+
+The node compiles these values in. `genesis_time` and `floor_bits` are build arguments; the
+rest are constants in its source, listed here so that a change to them is a visible change
+to the federation. The genesis hash commits only the time and the floor.
+
+None of these chains has launched. `genesis_time` is what the node's source says until
+someone starts the network: a chain started later mines at its floor until its height
+catches up, one share for every 10 seconds of the gap. `scripts/new-network.sh` starts one
+at the current time and writes its file. `seeds` stays empty until someone runs a seed.

@@ -219,12 +219,30 @@ async fn hubshares(State(s): State<ApiState>, Query(q): Query<HubSharesQ>) -> Ap
         q.to_seq,
         q.offset.unwrap_or(0),
         HUB_SHARES_PAGE,
-    );
+    )?;
+    signed(&s.engine, body)
+}
+
+#[derive(Deserialize)]
+struct HubShareProofsReq {
+    shares: Vec<Key32>,
+}
+
+/// What `/hubshare` answers, for many hub-shares at once.
+async fn hubshare_proofs(State(s): State<ApiState>, Json(q): Json<HubShareProofsReq>) -> ApiResult {
+    if q.shares.len() > HUB_SHARE_PROOFS_PAGE {
+        return Err(ApiError::BadRequest(format!(
+            "at most {HUB_SHARE_PROOFS_PAGE} hub-shares per request"
+        )));
+    }
+    let body = s.engine.lock().unwrap().hub_share_proofs_body(&q.shares)?;
     signed(&s.engine, body)
 }
 
 /// Most hub-shares one `/hubshares` answer lists.
 const HUB_SHARES_PAGE: usize = 20_000;
+/// A proof is up to some 8 KB, so this answer is a few MB at most.
+pub const HUB_SHARE_PROOFS_PAGE: usize = 500;
 
 /// The upstream link's outages (TDR 06 §5.2).
 async fn upstream_outages(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
@@ -247,6 +265,11 @@ async fn upstream_statements(State(s): State<ApiState>, Query(q): Query<WindowQ>
 }
 
 /// The hub's upstream terms chain (TDR 06 §5.6, U1).
+async fn network(State(s): State<ApiState>) -> ApiResult {
+    let body = s.engine.lock().unwrap().network_body()?;
+    signed(&s.engine, body)
+}
+
 async fn upstream_terms(State(s): State<ApiState>) -> ApiResult {
     let body = s.engine.lock().unwrap().upstream_terms_body()?;
     signed(&s.engine, body)
@@ -405,6 +428,7 @@ pub fn router(engine: SharedEngine) -> Router {
     Router::new()
         .route("/hub", get(hub))
         .route("/key/rotations", get(key_rotations))
+        .route("/network", get(network))
         .route("/miner/:npub", get(miner))
         .route("/ledger/:seq", get(ledger))
         .route("/snapshots", get(snapshots))
@@ -414,6 +438,7 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/window/:block", get(window))
         .route("/hubshare/:share", get(hubshare))
         .route("/hubshares", get(hubshares))
+        .route("/hubshares/proofs", post(hubshare_proofs))
         .route("/upstream/outages", get(upstream_outages))
         .route("/upstream/statements", get(upstream_statements))
         .route("/upstream/terms", get(upstream_terms))

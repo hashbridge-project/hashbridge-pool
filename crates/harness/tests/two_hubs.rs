@@ -198,6 +198,7 @@ async fn two_hubs_credit_blocks_either_found_without_a_share() {
                         chain: "regtest".into(),
                         path: Path::Federation,
                         known_terms: vec![],
+                        federation_id: None,
                         split: None,
                     },
                     &src,

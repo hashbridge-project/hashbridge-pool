@@ -146,6 +146,12 @@ struct RulesCfg {
     /// (rule 8: a history the hub rewrote fails). Unset, each run starts
     /// from what the hub serves.
     terms_file: Option<String>,
+    /// Your copy of the federation's parameter file. Set, a hub on any other
+    /// federation is refused.
+    network_file: Option<String>,
+    /// Where the auditor keeps what it has read between runs: the hub-share proofs,
+    /// which cannot change, and the blocks scanned, so that a run reads only new ones.
+    state_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +198,13 @@ fn parse_path(s: &str) -> Result<Path> {
 type Loaded = (AuditConfig, Box<dyn Sources>, AlertsCfg, Option<String>);
 
 /// The terms chain kept in `file`, if any.
+fn read_federation_id(file: &str) -> Result<String> {
+    let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    let p = fed_sidecar::network::NetworkParams::parse(&text)
+        .map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    Ok(p.federation_id())
+}
+
 fn read_terms(file: Option<&str>) -> Result<Vec<hubledger::nostr::Event>> {
     match file.map(expand) {
         Some(f) if std::path::Path::new(&f).exists() => Ok(serde_json::from_str(
@@ -255,6 +268,7 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
     };
     let chain = f.miner.chain.clone();
     let (relays, publish) = (f.sources.relays, f.evidence.publish);
+    let state_file = f.rules.state_file.as_deref().map(expand);
     let with_node_api = |src: NodeSources,
                          api: Option<String>,
                          user: Option<String>,
@@ -284,7 +298,8 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
                 &f.miner.chain,
             )?;
             let src = NodeSources::new(f.hub.api_base, rpc, expected_script.clone(), n.from_height)
-                .with_relays(relays, publish);
+                .with_relays(relays, publish)
+                .with_state_file(state_file.clone());
             Box::new(with_node_api(
                 src,
                 n.p2pool_api,
@@ -300,6 +315,7 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
                 expected_script.clone(),
                 e.from_height,
             )
+            .with_state_file(state_file.clone())
             .with_relays(relays, publish);
             Box::new(with_node_api(
                 src,
@@ -323,6 +339,12 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
             chain: f.miner.chain,
             path: ledger,
             known_terms: read_terms(f.rules.terms_file.as_deref())?,
+            federation_id: f
+                .rules
+                .network_file
+                .as_deref()
+                .map(read_federation_id)
+                .transpose()?,
             split,
         },
         sources,
@@ -350,6 +372,12 @@ fn print(r: &Report) {
     }
     if r.relay_headers_checked > 0 {
         println!("relay headers compared {}", r.relay_headers_checked);
+    }
+    if r.blocks_before_retention > 0 {
+        println!(
+            "left out {} blocks older than the hub keeps hub-shares for",
+            r.blocks_before_retention
+        );
     }
     if r.unexplained_blocks > 0 {
         println!(
@@ -442,6 +470,7 @@ fn main() -> Result<()> {
             cfg.accepted_shares = accepted;
             let r = audit(&cfg, src.as_ref())?;
             keep_terms(terms_file, &r);
+            src.save_state();
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -455,6 +484,7 @@ fn main() -> Result<()> {
         Cmd::Evidence => {
             let r = audit(&cfg, src.as_ref())?;
             keep_terms(terms_file, &r);
+            src.save_state();
             for e in &r.evidence {
                 println!("{}", serde_json::to_string(e)?);
             }
@@ -466,6 +496,7 @@ fn main() -> Result<()> {
             match audit(&cfg, src.as_ref()) {
                 Ok(r) => {
                     keep_terms(terms_file, &r);
+                    src.save_state();
                     if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
                         cfg.known_terms = r.terms.clone();
                     }

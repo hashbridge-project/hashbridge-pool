@@ -45,12 +45,16 @@ pub struct HubConfig {
 pub struct NetworkCfg {
     /// mainnet | testnet4 | signet | regtest
     pub chain: String,
+    /// The federation's parameter file (`networks/<chain>.toml`). Set, the hub publishes
+    /// its hash as `federation_id` and refuses a node on any other share chain.
+    pub params_file: Option<String>,
 }
 
 impl Default for NetworkCfg {
     fn default() -> Self {
         Self {
             chain: "regtest".into(),
+            params_file: None,
         }
     }
 }
@@ -417,6 +421,27 @@ pub struct WalletCfg {
     /// Balances below this are carried forward rather than paid.
     pub dust_sats: u64,
     pub coinbase_maturity: u32,
+    /// A BDK wallet of its own: two descriptors, external then change, with the hot key
+    /// in them. Its first address must be `identity.payout_address`. Unset, the hub pays
+    /// through `bitcoind.wallet` (`sendmany`). `hb-hub new-wallet` writes one.
+    pub descriptor_file: Option<String>,
+    /// Where that wallet keeps its state. It can be rebuilt from the chain from `birth_height`.
+    pub state_file: Option<String>,
+    /// The height to read the chain from: no later than the wallet's first coinbase. Unset,
+    /// the node's tip when the wallet first looks, so restoring a wallet from its
+    /// descriptors alone must set this, or it will not see what it already holds.
+    pub birth_height: Option<u32>,
+    /// Confirmation target for the node's fee estimate.
+    pub fee_target_blocks: u32,
+    /// sat/vB when the node has no estimate, as on a new signet.
+    pub fallback_fee_sat_vb: f64,
+    /// A distribution waits while the estimate is over this.
+    pub max_fee_sat_vb: f64,
+    /// Sweep what is not owed to miners here, once `cold_sweep_min_sats` of it has built up.
+    pub cold_sweep_address: Option<String>,
+    pub cold_sweep_min_sats: u64,
+    /// Left in the hot wallet for fees.
+    pub cold_keep_sats: u64,
 }
 
 impl Default for WalletCfg {
@@ -426,6 +451,15 @@ impl Default for WalletCfg {
             distribution_min_sats: 50_000,
             dust_sats: 1_000,
             coinbase_maturity: 100,
+            descriptor_file: None,
+            state_file: None,
+            birth_height: None,
+            fee_target_blocks: 6,
+            fallback_fee_sat_vb: 2.0,
+            max_fee_sat_vb: 200.0,
+            cold_sweep_address: None,
+            cold_sweep_min_sats: 1_000_000,
+            cold_keep_sats: 1_000_000,
         }
     }
 }
@@ -466,6 +500,10 @@ pub struct StorageCfg {
     /// Receipts are deleted this many days after the block that paid their snapshot
     /// matured (Reference schemas `retention.receipts_days_after_maturity`).
     pub receipts_days_after_maturity: u32,
+    /// Hub-shares and their proofs are deleted this many days after they were sent; 0
+    /// keeps them. An auditor cannot check a block older than this, so it starts there.
+    /// At least 30: a share can be paid for as long as it is in the window, about 15 days.
+    pub hub_share_days: u32,
 }
 
 impl Default for StorageCfg {
@@ -475,6 +513,7 @@ impl Default for StorageCfg {
             synchronous: "normal".into(),
             retention_shares: "max(2 windows, 24h)".into(),
             receipts_days_after_maturity: 30,
+            hub_share_days: 90,
         }
     }
 }
@@ -632,6 +671,30 @@ impl HubConfig {
             if s.min_difficulty < 1.0 / 65536.0 {
                 bail!("min_difficulty below 1/65536 gives shares zero weight");
             }
+        }
+        if self.wallet.descriptor_file.is_some() != self.wallet.state_file.is_some() {
+            bail!("wallet.descriptor_file and wallet.state_file go together");
+        }
+        if self.wallet.cold_sweep_address.is_some() {
+            if self.wallet.descriptor_file.is_none() {
+                bail!("wallet.cold_sweep_address needs wallet.descriptor_file");
+            }
+            // A sweep's fee comes out of this, not out of what miners are owed.
+            if self.wallet.cold_keep_sats < 10_000 {
+                bail!("wallet.cold_keep_sats is under 10,000: a sweep's fee comes out of it");
+            }
+        }
+        if !(self.wallet.fallback_fee_sat_vb > 0.0
+            && self.wallet.max_fee_sat_vb >= self.wallet.fallback_fee_sat_vb)
+        {
+            bail!("wallet: fallback_fee_sat_vb above 0, and max_fee_sat_vb at least that");
+        }
+        if (1..30).contains(&self.storage.hub_share_days) {
+            bail!(
+                "storage.hub_share_days is {}: 0 keeps them, or at least 30, since a share \
+                 can be paid for about 15 days",
+                self.storage.hub_share_days
+            );
         }
         let default = self.default_split()?;
         if let Some(why) = self.split.auto_params().problem() {

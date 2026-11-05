@@ -7,6 +7,14 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Added
 
+- **Launch parameters.** `networks/<chain>.toml`, `[network] params_file`, `GET /network`, a federation
+  id, and `scripts/new-network.sh` to start a chain at a time of its own. A hub refuses a node on
+  another share chain, and an auditor a hub on another federation.
+- **A BDK wallet.** `[wallet] descriptor_file` and `hb-hub new-wallet`: the hub's funds in a wallet of
+  its own, paid out one transaction at a time, recorded before it is sent, with a sweep of what is not
+  owed to a cold address.
+- **Cheaper audits.** `POST /hubshares/proofs`, and `[rules] state_file` so that a run reads only new
+  blocks and proofs.
 - **Nostr relays.** A hub publishes its announcement, snapshot headers, rescales, terms and
   key rotations to `[identity] relays`, and takes payout bindings from them. The auditor compares
   headers against `[sources] relays` (rule 3) and publishes evidence there. `hb-miner init`
@@ -22,8 +30,27 @@ no published binaries or images, and no version here has been reviewed for real 
 - `lab/two-hubs`: two hubs on two Bitcoin nodes and two HashBridge nodes, for testing the federation
   itself. The node takes `HASHBRIDGE_SHARE_FLOOR_BITS` at build time for such test networks.
 
+### Changed
+
+- Hub-shares live in the database, not in memory, and are pruned after `[storage] hub_share_days`.
+  An auditor starts there.
+- A window payout writes one ledger entry per account per block, not one per snapshot, and a hub splits
+  a block a little at a time without holding the engine's lock. In the two-hub lab a hub's memory went
+  from 800 MB to under 60 MB and its database from 868 MB to 80 MB over a comparable run.
+
 ### Fixed
 
+- A block that paid the hub with no share on the chain and no tip explaining it, one built on a
+  branch that lost, was credited to nobody. It now goes to the hub's latest share before it, and
+  rule 5 covers it.
+- A block whose share later left the chain was paid from what the hub saw when it was found, which an
+  auditor reading the chain later could not reproduce. The hub now decides at maturity.
+- A standalone block that lost a race after its node accepted it was paid for at maturity all the same,
+  out of what the hub owed others. It now pays nothing, and the hub says so.
+- Retention no longer stalls a busy hub. The hourly job scanned all of `shares` under the engine's lock,
+  which held every miner up for 22 s at 10 million rows, and a prune would have held it for seconds
+  per batch. Under the load test's 110 shares/s, deleting 363,837 shares and 112 snapshots now leaves
+  the worst submit at 136 ms.
 - A hub joining a federation left its miners on a stale job, earning receipts for work that could
   never be a block, until its node finished syncing. It now mines standalone until the node has work.
 - `GET /hub` said `"mode": "standalone"` for a hub mining through a HashBridge node.

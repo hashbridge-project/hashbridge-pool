@@ -23,10 +23,11 @@
 //! path. It is no federation hub-share, so the federation audit leaves it out;
 //! the upstream audit checks its root against the snapshot the hub names.
 
-use crate::sources::{hub_get, Payment, SourceError, Sources};
+use crate::sources::{hub_get, hub_post, Payment, SourceError, Sources};
 use fed_sidecar::federation::{BlockRecord, HubPaid, ShareBlock};
 use fed_sidecar::ipc::PaidShare;
-use fed_sidecar::p2pool::{attribute, attribute_by_tip, ShareIndex, WindowParams};
+use fed_sidecar::p2pool::{attribute, attribute_no_share, NoShareBlock, ShareIndex, WindowParams};
+use hub_api::api::HUB_SHARE_PROOFS_PAGE;
 use hub_api::bitcoind::BitcoindRpc;
 use hub_api::p2pool_api::NodeApi;
 use hubledger::btc::{self, TxOut};
@@ -34,9 +35,12 @@ use hubledger::canon::Envelope;
 use hubledger::fpps::BlockFacts;
 use hubledger::nostr::Event;
 use hubledger::split_auto::ShareFacts;
+use hubledger::util::Clock;
 use hubledger::{Key32, SigningKey};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Read access to the chain: the miner's own node, or a simulated chain in tests.
@@ -127,6 +131,8 @@ struct Scanned {
     parts: Option<Vec<(Key32, u64)>>,
     /// For each of those shares, the listed scripts the coinbase paid.
     listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
+    /// Its window reaches hub-shares older than the hub keeps, so it can't be checked.
+    left_out: bool,
     /// It pays the hub, and neither the hub nor this node's chain explains it.
     unexplained: bool,
 }
@@ -139,6 +145,91 @@ fn pays_by_window(b: &Scanned, script: &[u8]) -> bool {
             .coinbase
             .iter()
             .any(|o| btc::parse_commitment(&o.script).is_some())
+}
+
+/// A hub-share's proof as the hub serves it: the snapshot it names and the root its
+/// coinbase commits, when its header, coinbase and branch agree. A root of zero if not.
+fn check_proof(share: &Key32, b: &serde_json::Value) -> (u32, Key32) {
+    let seq = b["snapshot_seq"].as_u64().unwrap_or(UNLISTED_SEQ as u64) as u32;
+    let hexf = |k: &str| hex::decode(b[k].as_str().unwrap_or("")).map_err(|e| e.to_string());
+    let proof = (|| -> Result<Key32, String> {
+        let header: [u8; 80] = hexf("header_hex")?
+            .try_into()
+            .map_err(|_| "header is not 80 bytes".to_string())?;
+        let header = btc::Header::from_bytes(&header);
+        if header.hash() != share.0 {
+            return Err("header does not hash to the share".into());
+        }
+        let coinbase = hexf("coinbase_hex")?;
+        let mut branch = Vec::new();
+        for h in b["branch"].as_array().into_iter().flatten() {
+            let v = hex::decode(h.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+            branch.push(
+                <[u8; 32]>::try_from(v).map_err(|_| "branch hash is not 32 bytes".to_string())?,
+            );
+        }
+        if btc::merkle_root_from_branch(&btc::txid(&coinbase), &branch) != header.merkle_root {
+            return Err("coinbase and branch do not reach the header's merkle root".into());
+        }
+        let sig = btc::coinbase_script_sig(&coinbase).map_err(|e| format!("{e:?}"))?;
+        hub_api::engine::root_in(&sig).ok_or_else(|| "scriptSig commits no hub root".into())
+    })();
+    match proof {
+        Ok(root) => (seq, root),
+        Err(why) => {
+            tracing::warn!(share = %share.short(), "hub-share proof: {why}");
+            (seq, Key32::default())
+        }
+    }
+}
+
+/// What a run keeps for the next (`[rules] state_file`), for one hub and one miner.
+#[derive(Serialize, Deserialize)]
+struct SavedState {
+    hub: Key32,
+    #[serde(with = "hubledger::util::hex_vec")]
+    hub_script: Vec<u8>,
+    miner_script: Option<String>,
+    from_height: u32,
+    /// Proofs are of a header's hash, so they cannot change.
+    proofs: Vec<(Key32, u32, Key32)>,
+    /// The blocks that matter up to here, and that block's hash to check it is still there.
+    scanned_to: Option<(u32, Key32)>,
+    blocks: Vec<SavedBlock>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedBlock {
+    height: u32,
+    hash: Key32,
+    coinbase: Vec<TxOut>,
+    payments: Vec<Payment>,
+}
+
+/// A run keeps what it scanned up to this far below the tip: the rest may yet reorganise.
+const SAVED_DEPTH: u32 = 12;
+
+/// The lowest height in `lo..=hi` whose block is at least as new as `time`, by bisection:
+/// block times are nearly ordered, and being a block or two off here only moves where an
+/// audit starts. `None` if every block is older.
+fn first_height_from(
+    time: u32,
+    mut lo: u32,
+    mut hi: u32,
+    time_at: impl Fn(u32) -> anyhow::Result<u32>,
+) -> anyhow::Result<Option<u32>> {
+    if lo > hi || time_at(hi)? < time {
+        return Ok(None);
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if time_at(mid)? < time {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(lo))
 }
 
 /// The sharechain side of a federated audit.
@@ -171,7 +262,15 @@ struct Scan {
     hub: Option<Key32>,
     hub_script: Option<Vec<u8>>,
     maturity: u32,
+    /// The blocks that pay the hub or the miner, or commit a root: the rest are read and dropped.
     blocks: Vec<Scanned>,
+    /// How far the chain has been read, and that block's hash.
+    scanned_to: Option<(u32, Key32)>,
+    /// `/hub`'s `hub_share_days`: a hub-share older than this may be gone.
+    hub_share_days: u64,
+    before_retention: u32,
+    /// The first height this audit reads.
+    kept_from: Option<u32>,
 }
 
 pub struct NodeSources {
@@ -184,6 +283,10 @@ pub struct NodeSources {
     fed: Option<Mutex<Fed>>,
     relays: Vec<String>,
     publish: bool,
+    /// `[rules] state_file`.
+    state_file: Option<String>,
+    proof_requests: AtomicU64,
+    clock: Clock,
 }
 
 fn other(e: impl std::fmt::Display) -> SourceError {
@@ -206,7 +309,75 @@ impl NodeSources {
             fed: None,
             relays: Vec::new(),
             publish: false,
+            state_file: None,
+            proof_requests: AtomicU64::new(0),
+            clock: Clock::default(),
         }
+    }
+
+    /// What "now" is, for how far back the hub still keeps hub-shares. For tests.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Keep what this audit reads in `file`, and start from what is there.
+    pub fn with_state_file(mut self, file: Option<String>) -> Self {
+        self.state_file = file;
+        self
+    }
+
+    /// Start from the state file, if it is for this audit and the chain still has its top.
+    fn load_state(&self, scan: &mut Scan) {
+        let Some(file) = &self.state_file else { return };
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let saved: SavedState = match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("{file}: {e}; starting over");
+                return;
+            }
+        };
+        let same = Some(saved.hub) == scan.hub
+            && Some(&saved.hub_script) == scan.hub_script.as_ref()
+            && saved.miner_script == self.miner_script.as_ref().map(hex::encode)
+            && saved.from_height == self.from_height;
+        if !same {
+            tracing::warn!("{file} is for another audit; starting over");
+            return;
+        }
+        if let Some(fed) = &self.fed {
+            let mut fed = fed.lock().unwrap();
+            for (share, seq, root) in saved.proofs {
+                fed.proven.insert(share, (seq, root));
+            }
+        }
+        let Some((height, hash)) = saved.scanned_to else {
+            return;
+        };
+        if self.block_hash_at(height).ok() != Some(hash) {
+            tracing::warn!("{file}: the chain no longer has its block {height}; rescanning");
+            return;
+        }
+        scan.scanned_to = saved.scanned_to;
+        scan.blocks = saved
+            .blocks
+            .into_iter()
+            .map(|b| Scanned {
+                height: b.height,
+                hash: b.hash,
+                coinbase: b.coinbase,
+                payments: b.payments,
+                seq: None,
+                upstream: false,
+                parts: None,
+                listed_paid: BTreeMap::new(),
+                unexplained: false,
+                left_out: false,
+            })
+            .collect();
     }
 
     fn relay_query(&self, filter: &serde_json::Value) -> Vec<Event> {
@@ -252,42 +423,51 @@ impl NodeSources {
         if &env.hub_npub != hub || !env.verify() {
             return Err(other("/hubshare response not signed by the hub"));
         }
-        let b = &env.body;
-        let seq = b["snapshot_seq"].as_u64().unwrap_or(UNLISTED_SEQ as u64) as u32;
-        let hexf = |k: &str| hex::decode(b[k].as_str().unwrap_or("")).map_err(|e| e.to_string());
-        let proof = (|| -> Result<Key32, String> {
-            let header: [u8; 80] = hexf("header_hex")?
-                .try_into()
-                .map_err(|_| "header is not 80 bytes".to_string())?;
-            let header = btc::Header::from_bytes(&header);
-            if header.hash() != share.0 {
-                return Err("header does not hash to the share".into());
-            }
-            let coinbase = hexf("coinbase_hex")?;
-            let mut branch = Vec::new();
-            for h in b["branch"].as_array().into_iter().flatten() {
-                let v = hex::decode(h.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                branch.push(
-                    <[u8; 32]>::try_from(v)
-                        .map_err(|_| "branch hash is not 32 bytes".to_string())?,
-                );
-            }
-            if btc::merkle_root_from_branch(&btc::txid(&coinbase), &branch) != header.merkle_root {
-                return Err("coinbase and branch do not reach the header's merkle root".into());
-            }
-            let sig = btc::coinbase_script_sig(&coinbase).map_err(|e| format!("{e:?}"))?;
-            hub_api::engine::root_in(&sig).ok_or_else(|| "scriptSig commits no hub root".into())
-        })();
-        Ok(match proof {
-            Ok(root) => (seq, root),
-            Err(why) => {
-                tracing::warn!(share = %share.short(), "hub-share proof: {why}");
-                (seq, Key32::default())
-            }
-        })
+        Ok(check_proof(share, &env.body))
     }
 
-    /// Attribute the P2Poolv2 blocks scanned so far and prove their hub shares.
+    /// `prove` for many shares, those it already has aside, a page of requests at a time.
+    fn prove_many(&self, hub: &Key32, fed: &mut Fed, shares: &[Key32]) -> Result<(), SourceError> {
+        let wanted: Vec<Key32> = shares
+            .iter()
+            .filter(|s| !fed.proven.contains_key(s))
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for page in wanted.chunks(HUB_SHARE_PROOFS_PAGE) {
+            let env = hub_post(
+                &self.hub_api,
+                "/hubshares/proofs",
+                &json!({ "shares": page }),
+            )?;
+            if &env.hub_npub != hub || !env.verify() {
+                return Err(other("/hubshares/proofs response not signed by the hub"));
+            }
+            self.proof_requests.fetch_add(1, Ordering::Relaxed);
+            for p in env.body["proofs"].as_array().into_iter().flatten() {
+                let Ok(share) = Key32::from_hex(p["share_hash"].as_str().unwrap_or("")) else {
+                    continue;
+                };
+                if page.contains(&share) {
+                    fed.proven.insert(share, check_proof(&share, p));
+                }
+            }
+            // What the hub left out it does not admit to.
+            for share in page {
+                fed.proven
+                    .entry(*share)
+                    .or_insert((UNLISTED_SEQ, Key32::default()));
+            }
+        }
+        Ok(())
+    }
+
+    /// How many requests for proofs this audit has made.
+    pub fn proof_requests(&self) -> u64 {
+        self.proof_requests.load(Ordering::Relaxed)
+    }
+
     fn attribute_fed(&self, hub: &Key32, scan: &mut Scan) -> Result<(), SourceError> {
         let Some(fed) = &self.fed else {
             return Ok(());
@@ -312,72 +492,64 @@ impl NodeSources {
             }
             fed.synced = Some(t);
         }
-        // Reach down to the blocks to attribute: each one's paying share and
-        // the window below it. The first sync indexes one window below the
-        // node's tip, which alone attributed only a block at the tip (found by
-        // a flaky rule 7 test, 2026-11-01). A block whose share is missing but
-        // newer than one found (not yet confirmed, say) is left as it was; one
-        // older than every share found is looked for a window lower at a time.
+        // Reach down to the blocks to attribute: each one's paying share and the window
+        // below it. The first sync indexes one window below the node's tip, which alone
+        // attributed only a block at the tip (found by a flaky rule 7 test, 2026-11-01).
+        // A block that is no share goes by its time, further down.
         let span = fed.params.maturity_skip + fed.params.window_shares;
-        let todo: Vec<(u32, Key32)> = scan
+        let todo: Vec<u32> = scan
             .blocks
             .iter()
-            .filter(|b| b.parts.is_none() && pays_by_window(b, &script))
-            .map(|b| (b.height, b.hash))
+            .filter(|b| b.parts.is_none() && !b.left_out && pays_by_window(b, &script))
+            .map(|b| b.height)
             .collect();
-        while fed.synced.is_some() && fed.indexed_from > 0 {
-            let found: Vec<(u32, u32)> = todo
-                .iter()
-                .filter_map(|(h, k)| fed.index.by_btc_hash(k).map(|s| (*h, s.height)))
-                .collect();
-            let oldest_found = found.iter().map(|f| f.0).min();
-            let older_missing = todo.iter().any(|(h, k)| {
-                fed.index.by_btc_hash(k).is_none() && oldest_found.is_none_or(|o| *h < o)
-            });
-            let want = match found.iter().map(|f| f.1).min() {
-                _ if older_missing => fed.indexed_from.saturating_sub(span),
-                Some(lowest) => lowest.saturating_sub(span),
-                None => break,
-            };
-            if want >= fed.indexed_from {
-                break;
+        if fed.synced.is_some() {
+            if let Some(oldest) = todo.first() {
+                let time = self.rpc.header_facts(*oldest).map_err(other)?.time;
+                fed.api
+                    .index_to_time(&mut fed.index, &mut fed.indexed_from, time, span)
+                    .map_err(other)?;
             }
-            fed.api
-                .index_range(&mut fed.index, want, fed.indexed_from - 1)
-                .map_err(other)?;
-            fed.indexed_from = want;
         }
         let chain = fed.api.chain().to_string();
         for b in scan.blocks.iter_mut() {
-            if b.parts.is_some() || !pays_by_window(b, &script) {
+            if b.parts.is_some() || b.left_out || !pays_by_window(b, &script) {
                 continue;
             }
-            let Some(paying) = fed.index.by_btc_hash(&b.hash) else {
-                // Not a share: it may still be the federation's block, this hub's
-                // or another's, if its coinbase pays the window of a tip around it.
+            let Some(paying) = fed.index.on_chain_by_btc_hash(&b.hash) else {
+                // Not a share: it may still be the federation's block, this hub's or
+                // another's. Too near the tip to say yet, it is left for a later run.
                 let time = self.rpc.header_facts(b.height).map_err(other)?.time;
-                match attribute_by_tip(&fed.index, time, &b.coinbase, &script, &chain, fed.params) {
+                if !fed.index.is_past(time) {
+                    continue;
+                }
+                fed.api
+                    .index_to_time(&mut fed.index, &mut fed.indexed_from, time, span)
+                    .map_err(other)?;
+                self.prove_many(hub, fed, &[b.hash])?;
+                let own = fed.proven[&b.hash].0 != UNLISTED_SEQ;
+                let block = NoShareBlock {
+                    hash: b.hash,
+                    time,
+                    own,
+                    coinbase: &b.coinbase,
+                };
+                match attribute_no_share(&fed.index, block, &script, &chain, fed.params) {
                     Some(a) => {
                         b.listed_paid = a.listed_paid;
                         let mut parts = a.parts;
                         // A block the hub found itself still commits its root.
-                        if self.prove(hub, &b.hash)?.0 != UNLISTED_SEQ {
+                        if own && !parts.iter().any(|p| p.0 == b.hash) {
                             parts.push((b.hash, 0));
                         }
                         b.parts = Some(parts);
                     }
-                    // A block the hub knows commits a root it must answer for. One it
-                    // does not know, whose tip this node's chain has not got (it lost
-                    // a partition, say), is reported, not failed: a hub that wanted to
-                    // keep a block would pay another script, which no scan finds, and
-                    // every hub in that block's window would be accused of it.
+                    // Reported, not failed: nothing says whose work it was, and a hub
+                    // that wanted to keep a block would pay another script, which no
+                    // scan finds. Every hub in that block's window would be accused of it.
                     None => {
-                        if self.prove(hub, &b.hash)?.0 != UNLISTED_SEQ {
-                            b.parts = Some(vec![(b.hash, 0)]);
-                        } else {
-                            b.parts = Some(vec![]);
-                            b.unexplained = true;
-                        }
+                        b.parts = Some(vec![]);
+                        b.unexplained = true;
                     }
                 }
                 continue;
@@ -393,15 +565,43 @@ impl NodeSources {
                 }
             }
         }
-        for b in &scan.blocks {
-            for (share, _) in b.parts.iter().flatten() {
-                if !fed.proven.contains_key(share) {
-                    let p = self.prove(hub, share)?;
-                    fed.proven.insert(*share, p);
-                }
+        let parts: Vec<Key32> = scan
+            .blocks
+            .iter()
+            .flat_map(|b| b.parts.iter().flatten().map(|p| p.0))
+            .collect();
+        self.prove_many(hub, fed, &parts)?;
+        self.leave_out_what_is_gone(scan, fed);
+        Ok(())
+    }
+
+    /// A block a little newer than the hub's cutoff still pays shares older than it, up
+    /// to a window's worth. Their proofs are gone, which proves nothing against the hub,
+    /// so neither can the block be checked. A proof missing for a newer share stays missing.
+    fn leave_out_what_is_gone(&self, scan: &mut Scan, fed: &Fed) {
+        if scan.hub_share_days == 0 {
+            return;
+        }
+        // A day's margin, as for where the scan starts.
+        let keep = (scan.hub_share_days.saturating_sub(1) * 86_400) as u32;
+        let cutoff = ((self.clock.now_ms() / 1000) as u32).saturating_sub(keep);
+        let mut left_out = 0;
+        for b in scan.blocks.iter_mut() {
+            let gone = b.parts.iter().flatten().any(|(share, _)| {
+                fed.proven.get(share).is_some_and(|p| p.0 == UNLISTED_SEQ)
+                    && fed
+                        .index
+                        .by_btc_hash(share)
+                        .is_some_and(|s| s.time != 0 && s.time < cutoff)
+            });
+            if gone {
+                b.parts = None;
+                b.listed_paid.clear();
+                b.left_out = true;
+                left_out += 1;
             }
         }
-        Ok(())
+        scan.before_retention += left_out;
     }
 
     fn block_hash_at(&self, height: u32) -> Result<Key32, SourceError> {
@@ -422,18 +622,36 @@ impl NodeSources {
             scan.hub = Some(*hub);
             scan.hub_script = Some(hex::decode(script).map_err(other)?);
             scan.maturity = env.body["coinbase_maturity"].as_u64().unwrap_or(100) as u32;
+            scan.hub_share_days = env.body["hub_share_days"].as_u64().unwrap_or(0);
+            self.load_state(&mut scan);
         }
         let tip = self.tip()?;
-        while let Some(last) = scan.blocks.last() {
-            if last.height <= tip && self.block_hash_at(last.height)? == last.hash {
-                break;
+        // A block that left the chain, and everything read above it.
+        if let Some((height, hash)) = scan.scanned_to {
+            if height > tip || self.block_hash_at(height)? != hash {
+                while let Some(last) = scan.blocks.last() {
+                    if last.height <= tip && self.block_hash_at(last.height)? == last.hash {
+                        break;
+                    }
+                    scan.blocks.pop();
+                }
+                scan.scanned_to = scan.blocks.last().map(|b| (b.height, b.hash));
             }
-            scan.blocks.pop();
         }
+        // A state file can be older than what the hub still keeps, too.
+        let first = match scan.kept_from {
+            Some(first) => first,
+            None => {
+                let first = self.first_kept_height(&mut scan, tip)?;
+                scan.kept_from = Some(first);
+                scan.blocks.retain(|b| b.height >= first);
+                first
+            }
+        };
         let next = scan
-            .blocks
-            .last()
-            .map_or(self.from_height, |b| b.height + 1);
+            .scanned_to
+            .map_or(first, |(height, _)| (height + 1).max(first));
+        let hub_script = scan.hub_script.clone().unwrap_or_default();
         for height in next..=tip {
             let hash = self.block_hash_at(height)?;
             let txs = self.rpc.block_txs(&hash).map_err(other)?;
@@ -459,23 +677,50 @@ impl NodeSources {
                 .next()
                 .map(|t| t.outputs)
                 .unwrap_or_default();
-            scan.blocks.push(Scanned {
-                height,
-                hash,
-                coinbase,
-                payments,
-                seq: None,
-                upstream: false,
-                parts: None,
-                listed_paid: BTreeMap::new(),
-                unexplained: false,
-            });
+            scan.scanned_to = Some((height, hash));
+            let matters = !payments.is_empty()
+                || coinbase
+                    .iter()
+                    .any(|o| o.script == hub_script || btc::parse_commitment(&o.script).is_some());
+            if matters {
+                scan.blocks.push(Scanned {
+                    height,
+                    hash,
+                    coinbase,
+                    payments,
+                    seq: None,
+                    upstream: false,
+                    parts: None,
+                    listed_paid: BTreeMap::new(),
+                    unexplained: false,
+                    left_out: false,
+                });
+            }
         }
         Ok(scan)
     }
 
     fn tip(&self) -> Result<u32, SourceError> {
         self.rpc.tip().map_err(other)
+    }
+
+    /// Where the scan starts. On a federated audit, no earlier than the hub keeps
+    /// hub-shares: a block before that can't be checked, and proves nothing against it.
+    /// A day's margin, for the hub's clock and the prune's own pace.
+    fn first_kept_height(&self, scan: &mut Scan, tip: u32) -> Result<u32, SourceError> {
+        if self.fed.is_none() || scan.hub_share_days == 0 {
+            return Ok(self.from_height);
+        }
+        let now = (self.clock.now_ms() / 1000) as u32;
+        let keep = (scan.hub_share_days.saturating_sub(1) * 86_400) as u32;
+        let first = first_height_from(now.saturating_sub(keep), self.from_height, tip, |h| {
+            Ok(self.rpc.header_facts(h)?.time)
+        })
+        .map_err(other)?
+        .unwrap_or(tip.saturating_add(1));
+        // Height 0 pays no one, so it is not a block left out.
+        scan.before_retention = first.saturating_sub(self.from_height.max(1));
+        Ok(first)
     }
 
     /// The hub's blocks: coinbases that pay its script and carry a commitment.
@@ -530,6 +775,16 @@ impl NodeSources {
 impl Sources for NodeSources {
     fn hub_get(&self, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
         hub_get(&self.hub_api, path, auth)
+    }
+
+    fn share_chain_genesis(&self) -> Result<Option<String>, SourceError> {
+        let Some(fed) = &self.fed else {
+            return Ok(None);
+        };
+        let fed = fed.lock().unwrap();
+        fed.api
+            .genesis()
+            .map_err(|e| SourceError::Other(format!("{e:#}")))
     }
 
     fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
@@ -699,6 +954,78 @@ impl Sources for NodeSources {
             .filter(|(_, root)| *root != Key32::default())
     }
 
+    fn prove_hub_shares(&self, hub: &Key32, shares: &[Key32]) -> HashMap<Key32, (u32, Key32)> {
+        let Some(fed) = &self.fed else {
+            return shares
+                .iter()
+                .filter_map(|s| Some((*s, self.prove_hub_share(hub, s)?)))
+                .collect();
+        };
+        let mut fed = fed.lock().unwrap();
+        if let Err(e) = self.prove_many(hub, &mut fed, shares) {
+            tracing::warn!("hub-share proofs: {e}");
+        }
+        shares
+            .iter()
+            .filter_map(|s| Some((*s, *fed.proven.get(s)?)))
+            .filter(|(_, p)| p.1 != Key32::default())
+            .collect()
+    }
+
+    fn blocks_before_retention(&self) -> u32 {
+        self.scan.lock().unwrap().before_retention
+    }
+
+    fn save_state(&self) {
+        let Some(file) = &self.state_file else { return };
+        let scan = self.scan.lock().unwrap();
+        let (Some(hub), Some(hub_script)) = (scan.hub, scan.hub_script.clone()) else {
+            return;
+        };
+        let proofs = self.fed.as_ref().map_or(Vec::new(), |fed| {
+            let fed = fed.lock().unwrap();
+            fed.proven
+                .iter()
+                .filter(|(_, p)| p.0 != UNLISTED_SEQ && p.1 != Key32::default())
+                .map(|(share, p)| (*share, p.0, p.1))
+                .collect()
+        });
+        let keep_to = self
+            .tip()
+            .ok()
+            .and_then(|tip| tip.checked_sub(SAVED_DEPTH))
+            .filter(|h| scan.scanned_to.is_some_and(|s| s.0 >= *h) && *h >= self.from_height);
+        let scanned_to = keep_to.and_then(|h| self.block_hash_at(h).ok().map(|hash| (h, hash)));
+        let saved = SavedState {
+            hub,
+            hub_script,
+            miner_script: self.miner_script.as_ref().map(hex::encode),
+            from_height: self.from_height,
+            proofs,
+            scanned_to,
+            blocks: scanned_to.map_or(Vec::new(), |(top, _)| {
+                scan.blocks
+                    .iter()
+                    .filter(|b| b.height <= top)
+                    .map(|b| SavedBlock {
+                        height: b.height,
+                        hash: b.hash,
+                        coinbase: b.coinbase.clone(),
+                        payments: b.payments.clone(),
+                    })
+                    .collect()
+            }),
+        };
+        let tmp = format!("{file}.tmp");
+        let written = serde_json::to_vec(&saved)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            eprintln!("keeping the audit's state in {file}: {e}");
+        }
+    }
+
     fn share_bits(&self, share: &Key32) -> Option<u32> {
         let fed = self.fed.as_ref()?.lock().unwrap();
         fed.index.by_btc_hash(share).map(|s| s.bits)
@@ -821,5 +1148,22 @@ impl Sources for NodeSources {
                 received_ms: 0,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_block_of_a_time_is_found_by_bisection() {
+        let times = [10u32, 20, 30, 40, 50];
+        let at = |h: u32| Ok(times[h as usize]);
+        assert_eq!(first_height_from(25, 0, 4, at).unwrap(), Some(2));
+        assert_eq!(first_height_from(30, 0, 4, at).unwrap(), Some(2));
+        assert_eq!(first_height_from(5, 0, 4, at).unwrap(), Some(0));
+        assert_eq!(first_height_from(50, 0, 4, at).unwrap(), Some(4));
+        assert_eq!(first_height_from(55, 0, 4, at).unwrap(), None);
+        assert_eq!(first_height_from(25, 3, 2, at).unwrap(), None);
     }
 }

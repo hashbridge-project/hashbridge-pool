@@ -317,8 +317,7 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
         let (acked, paid, up_receipts, up_blocks, up_seq) = {
             let e = engine.lock().unwrap();
             (
-                e.state
-                    .hub_shares
+                e.hub_share_rows()
                     .iter()
                     .filter(|r| r.accepted == Some(true))
                     .count(),
@@ -637,6 +636,7 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
                     chain: "regtest".into(),
                     path,
                     known_terms: vec![],
+                    federation_id: None,
                     split: None,
                 },
                 &src,
@@ -706,7 +706,7 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
     {
         let mut e = engine.lock().unwrap();
         let before = count_snapshots(&e, Path::Upstream);
-        e.run_retention(hubledger::util::now_ms() + 2 * 86_400_000);
+        e.run_retention_to_end(hubledger::util::now_ms() + 2 * 86_400_000);
         let after = count_snapshots(&e, Path::Upstream);
         assert!(after < before, "no upstream snapshot pruned ({before})");
         let newest = e.state.upstream.newest_seq();

@@ -31,6 +31,9 @@ struct Cli {
     /// full | normal
     #[arg(long, default_value = "normal")]
     synchronous: String,
+    /// `[storage] retention_shares`, to run the hourly prune under load
+    #[arg(long)]
+    retention_shares: Option<String>,
     /// Grind each worker's shares before the clock starts (runs up to ~7 refreshes).
     #[arg(long)]
     pregrind: bool,
@@ -53,6 +56,7 @@ fn main() -> Result<()> {
         refresh_secs: cli.refresh_secs,
         db_path: cli.db,
         synchronous: cli.synchronous,
+        retention_shares: cli.retention_shares,
         pregrind: cli.pregrind,
         ..Default::default()
     };

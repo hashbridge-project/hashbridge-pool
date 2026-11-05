@@ -147,6 +147,8 @@ CREATE TABLE IF NOT EXISTS shares (
   UNIQUE (job_id, version, ntime, nonce, extranonce2)
 );
 CREATE INDEX IF NOT EXISTS shares_worker_time ON shares (worker_id, accepted_ms);
+-- The hourly job reads a path's shares by age, under the engine's lock.
+CREATE INDEX IF NOT EXISTS shares_path_id ON shares (path, id);
 CREATE TABLE IF NOT EXISTS scores (
   npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
@@ -213,10 +215,21 @@ CREATE TABLE IF NOT EXISTS hub_shares (
   reason          TEXT,
   block_hash      BLOB
 );
+CREATE INDEX IF NOT EXISTS hub_shares_seq ON hub_shares (snapshot_seq);
+-- What the BDK wallet signed, written before it is sent: a transaction here that the
+-- chain has not confirmed is sent again. Added without a schema bump, since a build
+-- without that wallet never touches it.
+CREATE TABLE IF NOT EXISTS wallet_txs (
+  txid            BLOB PRIMARY KEY,
+  raw             BLOB NOT NULL,
+  kind            TEXT NOT NULL,
+  created_ms      INTEGER NOT NULL,
+  confirmed       INTEGER NOT NULL DEFAULT 0
+);
 -- ADR-005: what a hub-share forwarded to a P2Poolv2 node committed. The node's
 -- API gives the share's header but not its coinbase, so the hub keeps both for
 -- auditors (/hubshare). Added without a schema bump: older databases gain the
--- empty table on open. Never pruned, like hub_shares.
+-- empty table on open. Pruned with hub_shares, `[storage] hub_share_days`.
 CREATE TABLE IF NOT EXISTS hub_share_proofs (
   share_hash      BLOB PRIMARY KEY,
   header          BLOB NOT NULL,
@@ -465,6 +478,28 @@ pub struct Store {
     worker_ids: HashMap<WorkerId, i64>,
     dirty_workers: HashSet<WorkerId>,
     dirty_miners: HashSet<Key32>,
+    /// Shares up to here that the prune has left are kept for their hub-shares, and go
+    /// when those do: it need not read them again.
+    shares_pruned_to: i64,
+}
+
+/// The lowest `key` in `lo..=hi` for which `holds` is true, where it stays true above that.
+/// `hi` is taken to hold. The rows it decides on are in key order, so a prune finds where to
+/// stop in a few point reads, rather than walking every row it is about to delete, each time.
+fn first_holding(
+    mut lo: i64,
+    mut hi: i64,
+    mut holds: impl FnMut(i64) -> Result<bool>,
+) -> Result<i64> {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if holds(mid)? {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
 }
 
 /// A stored snapshot's header and the hub-share or block that references it.
@@ -477,6 +512,21 @@ fn path_of(s: &str) -> rusqlite::Result<Path> {
             rusqlite::types::Type::Text,
             format!("unknown path {s}").into(),
         )
+    })
+}
+
+const HUB_SHARE_COLUMNS: &str =
+    "share_hash, snapshot_seq, height, sent_ms, accepted, reason, block_hash";
+
+fn hub_share_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubShareRow> {
+    Ok(HubShareRow {
+        share_hash: key(r.get(0)?)?,
+        snapshot_seq: r.get(1)?,
+        height: r.get(2)?,
+        sent_ms: r.get::<_, i64>(3)? as u64,
+        accepted: r.get(4)?,
+        reason: r.get(5)?,
+        block: r.get::<_, Option<Vec<u8>>>(6)?.is_some(),
     })
 }
 
@@ -666,6 +716,7 @@ impl Store {
             worker_ids,
             dirty_workers: HashSet::new(),
             dirty_miners: HashSet::new(),
+            shares_pruned_to: 0,
         })
     }
 
@@ -1751,6 +1802,135 @@ impl Store {
         Ok(())
     }
 
+    /// Record what the wallet signed, before it leaves.
+    pub fn put_wallet_tx(
+        &mut self,
+        txid: &Key32,
+        raw: &[u8],
+        kind: &str,
+        at_ms: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO wallet_txs (txid, raw, kind, created_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![blob(txid), raw, kind, at_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// What the wallet signed that the chain has not confirmed, oldest first.
+    pub fn unconfirmed_wallet_txs(&self) -> Result<Vec<(Key32, Vec<u8>)>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT txid, raw FROM wallet_txs WHERE confirmed = 0 ORDER BY created_ms, rowid",
+        )?;
+        let rows = q.query_map([], |r| Ok((key(r.get(0)?)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_wallet_tx_confirmed(&mut self, txid: &Key32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
+            params![blob(txid)],
+        )?;
+        Ok(())
+    }
+
+    /// What a block's payout paid each hub-share.
+    pub fn payout_shares(&self, block: &Key32) -> Result<Vec<PaidShareRow>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT share_hash, snapshot_seq, sats FROM payout_shares WHERE block_hash = ?1",
+        )?;
+        let rows = q.query_map(params![blob(block)], |r| {
+            Ok(PaidShareRow {
+                share_hash: key(r.get(0)?)?,
+                snapshot_seq: r.get(1)?,
+                sats: r.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// A hub-share by its hash.
+    pub fn hub_share(&self, share_hash: &Key32) -> Result<Option<HubShareRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {HUB_SHARE_COLUMNS} FROM hub_shares WHERE share_hash = ?1"),
+                params![blob(share_hash)],
+                hub_share_row,
+            )
+            .optional()?)
+    }
+
+    /// The hub-shares committing snapshots `from..=to`, by snapshot and then as they
+    /// came: new rows only join the end of their snapshot, so an offset never skips one.
+    pub fn hub_shares_page(
+        &self,
+        from: u32,
+        to: u32,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<HubShareRow>> {
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT {HUB_SHARE_COLUMNS} FROM hub_shares
+             WHERE snapshot_seq BETWEEN ?1 AND ?2 ORDER BY snapshot_seq, rowid
+             LIMIT ?3 OFFSET ?4"
+        ))?;
+        let rows = q.query_map(
+            params![from, to, limit as i64, offset as i64],
+            hub_share_row,
+        )?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Every hub-share, oldest first. For tests: there is no limit on how many.
+    pub fn hub_share_rows(&self) -> Result<Vec<HubShareRow>> {
+        let mut q = self.conn.prepare(&format!(
+            "SELECT {HUB_SHARE_COLUMNS} FROM hub_shares ORDER BY sent_ms, rowid"
+        ))?;
+        let rows = q.query_map([], hub_share_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The height of the first hub-share the node accepted.
+    pub fn first_accepted_hub_share_height(&self) -> Result<Option<u32>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT height FROM hub_shares WHERE accepted = 1 ORDER BY rowid LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Delete up to `batch` of the oldest hub-shares sent before `before_ms` and their
+    /// proofs. One that was a block stays: it commits a root the chain still shows.
+    pub fn prune_hub_shares(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let gone: Vec<Vec<u8>> = {
+            let mut q = tx.prepare_cached(
+                "SELECT share_hash FROM hub_shares WHERE sent_ms < ?1 AND block_hash IS NULL
+                 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = q.query_map(params![before_ms as i64, batch as i64], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for hash in &gone {
+            // Kept for this hub-share, and past the prune of `shares` by now.
+            tx.execute("DELETE FROM shares WHERE share_hash = ?1", params![hash])?;
+            tx.execute(
+                "DELETE FROM hub_shares WHERE share_hash = ?1",
+                params![hash],
+            )?;
+            tx.execute(
+                "DELETE FROM hub_share_proofs WHERE share_hash = ?1",
+                params![hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(gone.len())
+    }
+
     /// Header, coinbase and merkle branch of a hub-share sent to a P2Poolv2 node.
     pub fn put_hub_share_proof(
         &mut self,
@@ -2061,33 +2241,58 @@ impl Store {
 
     /// The `accepted_ms` of `path`'s oldest stored share, `None` when it has none.
     pub fn oldest_share_ms(&self, path: Path) -> Result<Option<u64>> {
-        let t: Option<i64> = self.conn.query_row(
-            "SELECT MIN(accepted_ms) FROM shares WHERE path = ?1",
-            [path.as_str()],
-            |r| r.get(0),
-        )?;
-        Ok(t.map(|v| v as u64))
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT accepted_ms FROM shares WHERE path = ?1 ORDER BY id LIMIT 1",
+                [path.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v as u64))
     }
 
     /// Delete up to `batch` shares accepted before `cutoff_ms` that no hub-share
     /// references. Shares are inserted in time order, so the expired rows are a
     /// prefix of the id order and both statements stop at the boundary.
     pub fn prune_shares(&mut self, cutoff_ms: u64, batch: usize) -> Result<usize> {
-        let boundary: i64 = self.conn.query_row(
-            "SELECT COALESCE(
-               (SELECT id FROM shares WHERE accepted_ms >= ?1 ORDER BY id LIMIT 1),
-               (SELECT IFNULL(MAX(id), 0) + 1 FROM shares))",
-            [cutoff_ms as i64],
-            |r| r.get(0),
+        let (first, last): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT (SELECT MIN(id) FROM shares), (SELECT MAX(id) FROM shares)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let n = self.conn.execute(
-            "DELETE FROM shares WHERE id IN (
-               SELECT s.id FROM shares s WHERE s.id < ?1
-                 AND NOT EXISTS (SELECT 1 FROM hub_shares h WHERE h.share_hash = s.share_hash)
-               ORDER BY s.id LIMIT ?2)",
-            params![boundary, batch as i64],
-        )?;
-        Ok(n)
+        let (Some(first), Some(last)) = (first, last) else {
+            return Ok(0);
+        };
+        let conn = &self.conn;
+        let boundary = first_holding(first, last + 1, |id| {
+            let accepted: Option<i64> = conn
+                .query_row(
+                    "SELECT accepted_ms FROM shares WHERE id >= ?1 ORDER BY id LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(accepted.is_none_or(|ms| ms >= cutoff_ms as i64))
+        })?;
+        let deleted: Vec<i64> = {
+            let mut q = conn.prepare_cached(
+                "DELETE FROM shares WHERE id IN (
+                   SELECT s.id FROM shares s WHERE s.id > ?3 AND s.id < ?1
+                     AND NOT EXISTS (SELECT 1 FROM hub_shares h WHERE h.share_hash = s.share_hash)
+                   ORDER BY s.id LIMIT ?2)
+                 RETURNING id",
+            )?;
+            let rows = q.query_map(
+                params![boundary, batch as i64, self.shares_pruned_to],
+                |r| r.get(0),
+            )?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        if let Some(top) = deleted.iter().max() {
+            self.shares_pruned_to = *top;
+        }
+        Ok(deleted.len())
     }
 
     /// Delete `path`'s unreferenced snapshots whose job set is stale (template
@@ -2100,27 +2305,40 @@ impl Store {
         path: Path,
         min_live_template: u64,
         keep_seq: u32,
+        limit: usize,
     ) -> Result<usize> {
         let day_close = match path {
             Path::Federation => "",
             Path::Upstream => {
                 "AND EXISTS (SELECT 1 FROM snapshots later WHERE later.path = snapshots.path
                    AND later.snapshot_seq > snapshots.snapshot_seq
-                   AND later.taken_at_ms / ?4 = snapshots.taken_at_ms / ?4)"
+                   AND later.taken_at_ms / ?5 = snapshots.taken_at_ms / ?5)"
             }
         };
         let sql = format!(
-            "DELETE FROM snapshots WHERE path = ?1 AND referenced_by IS NULL
-               AND template_id < ?2 AND snapshot_seq <> ?3 {day_close}"
+            "DELETE FROM snapshots WHERE rowid IN (
+               SELECT rowid FROM snapshots WHERE path = ?1 AND referenced_by IS NULL
+                 AND template_id < ?2 AND snapshot_seq <> ?3 {day_close} LIMIT ?4)"
         );
         let n = match path {
             Path::Federation => self.conn.execute(
                 &sql,
-                params![path.as_str(), min_live_template as i64, keep_seq],
+                params![
+                    path.as_str(),
+                    min_live_template as i64,
+                    keep_seq,
+                    limit as i64
+                ],
             )?,
             Path::Upstream => self.conn.execute(
                 &sql,
-                params![path.as_str(), min_live_template as i64, keep_seq, DAY_MS],
+                params![
+                    path.as_str(),
+                    min_live_template as i64,
+                    keep_seq,
+                    limit as i64,
+                    DAY_MS
+                ],
             )?,
         };
         Ok(n)
@@ -2155,14 +2373,26 @@ impl Store {
         batch: usize,
     ) -> Result<usize> {
         let fed = Path::Federation.as_str();
-        let boundary: i64 = self.conn.query_row(
-            "SELECT COALESCE(
-               (SELECT seq FROM receipts WHERE path = ?3 AND (snapshot_seq >= ?1 OR unix_ms > ?2)
-                  ORDER BY seq LIMIT 1),
-               (SELECT IFNULL(MAX(seq), 0) + 1 FROM receipts))",
-            params![below_snapshot, cut_ms as i64, fed],
-            |r| r.get(0),
+        let (first, last): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT (SELECT MIN(seq) FROM receipts), (SELECT MAX(seq) FROM receipts)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let (Some(first), Some(last)) = (first, last) else {
+            return Ok(0);
+        };
+        let conn = &self.conn;
+        let boundary = first_holding(first, last + 1, |seq| {
+            let row: Option<(u32, i64)> = conn
+                .query_row(
+                    "SELECT snapshot_seq, unix_ms FROM receipts
+                     WHERE path = ?1 AND seq >= ?2 ORDER BY seq LIMIT 1",
+                    params![fed, seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.is_none_or(|(snapshot, ms)| snapshot >= below_snapshot || ms > cut_ms as i64))
+        })?;
         Ok(self.conn.execute(
             "DELETE FROM receipts WHERE seq IN (
                SELECT seq FROM receipts WHERE path = ?3 AND seq < ?1 ORDER BY seq LIMIT ?2)",
@@ -2413,43 +2643,6 @@ impl Store {
         }
         {
             let mut q = c.prepare(
-                "SELECT share_hash, snapshot_seq, height, sent_ms, accepted, reason, block_hash
-                 FROM hub_shares ORDER BY sent_ms, rowid",
-            )?;
-            for row in q.query_map([], |r| {
-                Ok(HubShareRow {
-                    share_hash: key(r.get(0)?)?,
-                    snapshot_seq: r.get(1)?,
-                    height: r.get(2)?,
-                    sent_ms: r.get::<_, i64>(3)? as u64,
-                    accepted: r.get(4)?,
-                    reason: r.get(5)?,
-                    block: r.get::<_, Option<Vec<u8>>>(6)?.is_some(),
-                })
-            })? {
-                st.hub_shares.push(row?);
-            }
-        }
-        {
-            let mut shares: HashMap<Key32, Vec<PaidShareRow>> = HashMap::new();
-            let mut q = c.prepare(
-                "SELECT block_hash, share_hash, snapshot_seq, sats FROM payout_shares
-                 ORDER BY rowid",
-            )?;
-            for row in q.query_map([], |r| {
-                Ok((
-                    key(r.get(0)?)?,
-                    PaidShareRow {
-                        share_hash: key(r.get(1)?)?,
-                        snapshot_seq: r.get(2)?,
-                        sats: r.get::<_, i64>(3)? as u64,
-                    },
-                ))
-            })? {
-                let (b, s) = row?;
-                shares.entry(b).or_default().push(s);
-            }
-            let mut q = c.prepare(
                 "SELECT block_hash, height, total_sats, donation_sats, received_ms
                  FROM window_payouts ORDER BY received_ms, rowid",
             )?;
@@ -2463,9 +2656,7 @@ impl Store {
                     shares: vec![],
                 })
             })? {
-                let mut w = row?;
-                w.shares = shares.remove(&w.block_hash).unwrap_or_default();
-                st.window_payouts.push(w);
+                st.window_payouts.push(row?);
             }
         }
         {
@@ -2645,6 +2836,247 @@ mod tests {
         s.record_share(&w, ledger, next_snapshot_seq, None, Some(&r), None)
             .unwrap();
         hash
+    }
+
+    #[test]
+    fn hub_share_pruning_keeps_recent_ones_and_blocks() {
+        let mut s = store();
+        for i in 0..6u8 {
+            let share = Key32([i + 1; 32]);
+            s.put_hub_share(&HubShareRow {
+                share_hash: share,
+                snapshot_seq: 1 + u32::from(i) / 2,
+                height: 100 + u32::from(i),
+                sent_ms: 1_000 * u64::from(i),
+                accepted: Some(i != 3),
+                reason: None,
+                block: i == 1,
+            })
+            .unwrap();
+            s.put_hub_share_proof(&share, &[i; 80], &[i; 10], &[])
+                .unwrap();
+        }
+        // In order, across a page boundary and only in range.
+        let seqs = |p: Vec<HubShareRow>| p.iter().map(|r| r.share_hash.0[0]).collect::<Vec<_>>();
+        assert_eq!(seqs(s.hub_shares_page(1, 2, 0, 3).unwrap()), [1, 2, 3]);
+        assert_eq!(seqs(s.hub_shares_page(1, 2, 3, 3).unwrap()), [4]);
+        assert_eq!(s.first_accepted_hub_share_height().unwrap(), Some(100));
+
+        // Three are old enough, and one of those was a block; a small batch stops early.
+        assert_eq!(s.prune_hub_shares(3_000, 1).unwrap(), 1);
+        assert_eq!(s.prune_hub_shares(3_000, 10).unwrap(), 1);
+        assert_eq!(s.prune_hub_shares(3_000, 10).unwrap(), 0);
+        assert!(s.hub_share(&Key32([1; 32])).unwrap().is_none());
+        assert!(s.hub_share_proof(&Key32([1; 32])).unwrap().is_none());
+        assert!(s.hub_share(&Key32([2; 32])).unwrap().is_some());
+        assert!(s.hub_share_proof(&Key32([2; 32])).unwrap().is_some());
+        assert!(s.hub_share_proof(&Key32([4; 32])).unwrap().is_some());
+    }
+
+    #[test]
+    fn first_holding_finds_where_a_condition_starts() {
+        let at = |start: i64| move |k: i64| -> Result<bool> { Ok(k >= start) };
+        assert_eq!(first_holding(0, 100, at(37)).unwrap(), 37);
+        assert_eq!(first_holding(0, 100, at(0)).unwrap(), 0);
+        assert_eq!(first_holding(0, 100, at(100)).unwrap(), 100);
+        assert_eq!(first_holding(5, 5, at(0)).unwrap(), 5);
+    }
+
+    /// A hub that has run for a day holds some 10 million shares, and these run hourly
+    /// under the engine's lock. A scan of them held every miner up for 22 s in the
+    /// 24-hour load test, on a hub with nothing on its upstream path to find.
+    #[test]
+    fn what_the_hourly_job_asks_does_not_scan_the_shares() {
+        let s = store();
+        let plan = |sql: &str, path: &str| -> String {
+            let mut q = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = q.query_map([path], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ")
+        };
+        for sql in [
+            "SELECT accepted_ms FROM shares WHERE path = ?1 ORDER BY id DESC LIMIT 1 OFFSET 131072",
+            "SELECT accepted_ms FROM shares WHERE path = ?1 ORDER BY id LIMIT 1",
+        ] {
+            let plan = plan(sql, "upstream");
+            assert!(plan.contains("shares_path_id"), "{sql}: {plan}");
+        }
+        // MIN and MAX in one select read every row: SQLite only goes straight to the end of
+        // an index for one of them. A prune asks for both on each step.
+        for (sql, scans) in [
+            ("SELECT MIN(id), MAX(id) FROM shares WHERE ?1 = ?1", true),
+            (
+                "SELECT (SELECT MIN(id) FROM shares), (SELECT MAX(id) FROM shares) WHERE ?1 = ?1",
+                false,
+            ),
+        ] {
+            let plan = plan(sql, "any");
+            assert_eq!(plan.contains("SCAN shares USING"), scans, "{sql}: {plan}");
+        }
+    }
+
+    /// A hub-share keeps its share past the prune of `shares`. The prune does not read
+    /// it again, and it goes when the hub-share does.
+    #[test]
+    fn a_kept_share_goes_with_its_hub_share() {
+        let mut s = store();
+        s.init(&HubState::new(ScoreLedger::new(
+            hubledger::scoring::DEFAULT_ALPHA_FP,
+            32,
+        )))
+        .unwrap();
+        let mut hashes = vec![];
+        for i in 0..20 {
+            hashes.push(share(&mut s, i, 1_000 + i * 10));
+        }
+        s.put_hub_share(&HubShareRow {
+            share_hash: hashes[3],
+            snapshot_seq: 0,
+            height: 1,
+            sent_ms: 50,
+            accepted: Some(true),
+            reason: None,
+            block: false,
+        })
+        .unwrap();
+        assert_eq!(s.prune_shares(1_100, 100).unwrap(), 9);
+        assert_eq!(s.count("shares").unwrap(), 11);
+        assert_eq!(s.prune_shares(1_100, 100).unwrap(), 0);
+        assert_eq!(s.prune_hub_shares(100, 10).unwrap(), 1);
+        assert_eq!(s.count("shares").unwrap(), 10);
+    }
+
+    /// How long a retention step holds the lock on a table of a day's shares and receipts:
+    /// `HB_RETENTION_ROWS` of each, 10 million by default, in a file on the real disk.
+    #[test]
+    #[ignore = "writes gigabytes; run on the target disk, in release"]
+    fn retention_steps_are_short_on_full_tables() {
+        let rows: i64 = std::env::var("HB_RETENTION_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000_000);
+        let file = std::env::temp_dir().join(format!("hb-retention-{}.sqlite", std::process::id()));
+        let mut s = Store::open(Some(file.to_str().unwrap()), "normal", Key32([7; 32])).unwrap();
+        s.init(&HubState::new(ScoreLedger::new(
+            hubledger::scoring::DEFAULT_ALPHA_FP,
+            32,
+        )))
+        .unwrap();
+        let started = std::time::Instant::now();
+        // Only the writing is hurried: what is timed below runs as a hub's does.
+        s.conn
+            .execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -4000000")
+            .unwrap();
+        {
+            let tx = s.conn.transaction().unwrap();
+            {
+                let mut shares = tx
+                    .prepare(
+                        "INSERT INTO shares (worker_id, path, job_id, template_id, version, ntime,
+                           nonce, extranonce2, share_hash, local_target, weight, snapshot_seq,
+                           meets_federation, meets_bitcoin, accepted_ms)
+                         VALUES (1, 'federation', ?1, 1, 1, 1, 1, X'0000000000000000', ?2, 1, 1,
+                           ?3, 0, 0, ?4)",
+                    )
+                    .unwrap();
+                let mut receipts = tx
+                    .prepare(
+                        "INSERT INTO receipts (seq, share_hash, npub, path, snapshot_seq, scale_gen,
+                           local_target, d_fp_after, stored_score_after, total_stored_after,
+                           unix_ms, sig)
+                         VALUES (?1, ?2, ?3, 'federation', ?4, 0, 1,
+                           '18446744073709551616', '18446744073709551616', '18446744073709551616',
+                           ?5, ?6)",
+                    )
+                    .unwrap();
+                let sig = [7u8; 64];
+                for i in 0..rows {
+                    let mut hash = [0u8; 32];
+                    hash[..8].copy_from_slice(&i.to_le_bytes());
+                    let hash = hubledger::sha256(&hash);
+                    let npub = [(i % 251) as u8; 32];
+                    shares.execute(params![i, &hash[..], i / 3_000, i]).unwrap();
+                    receipts
+                        .execute(params![i + 1, &hash[..], &npub[..], i / 3_000, i, &sig[..]])
+                        .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        s.checkpoint().unwrap();
+        s.conn
+            .execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2000")
+            .unwrap();
+        // The bulk write must be on the disk, or it is what the steps below are timing.
+        std::fs::File::open(&file).unwrap().sync_all().unwrap();
+        println!(
+            "{rows} shares and receipts written in {:?}",
+            started.elapsed()
+        );
+
+        let timed = |name: &str, f: &mut dyn FnMut()| -> std::time::Duration {
+            let at = std::time::Instant::now();
+            f();
+            let took = at.elapsed();
+            println!("{name}: {took:?}");
+            took
+        };
+        // As the job did before: no index for it to use.
+        s.conn.execute_batch("DROP INDEX shares_path_id").unwrap();
+        timed("an empty path's age, by scanning", &mut || {
+            s.share_time_at_depth(Path::Upstream, 131_072).unwrap();
+        });
+        s.conn
+            .execute_batch("CREATE INDEX shares_path_id ON shares (path, id)")
+            .unwrap();
+        let mut worst = std::time::Duration::ZERO;
+        worst = worst.max(timed("an empty path's age", &mut || {
+            s.share_time_at_depth(Path::Upstream, 131_072).unwrap();
+            s.oldest_share_ms(Path::Upstream).unwrap();
+        }));
+        worst = worst.max(timed("a full path's age", &mut || {
+            s.share_time_at_depth(Path::Federation, 131_072).unwrap();
+            s.oldest_share_ms(Path::Federation).unwrap();
+        }));
+        // A quarter of each table is due. A step's cost is its rows' index pages, so a run
+        // of them, not the first alone, says what a hub pays hour after hour.
+        const STEP: usize = 50;
+        const STEPS: u32 = 400;
+        let mut slowest = std::time::Duration::ZERO;
+        let at = std::time::Instant::now();
+        for _ in 0..STEPS {
+            let step = std::time::Instant::now();
+            assert_eq!(s.prune_shares(rows as u64 / 4, STEP).unwrap(), STEP);
+            slowest = slowest.max(step.elapsed());
+        }
+        println!(
+            "{STEP} shares a step: average {:?}, slowest {slowest:?}",
+            at.elapsed() / STEPS
+        );
+        worst = worst.max(slowest);
+        let below = (rows / 4 / 3_000) as u32;
+        let mut slowest = std::time::Duration::ZERO;
+        let at = std::time::Instant::now();
+        for _ in 0..STEPS {
+            let step = std::time::Instant::now();
+            assert_eq!(s.prune_receipts(below, u64::MAX / 2, STEP).unwrap(), STEP);
+            slowest = slowest.max(step.elapsed());
+        }
+        println!(
+            "{STEP} receipts a step: average {:?}, slowest {slowest:?}",
+            at.elapsed() / STEPS
+        );
+        worst = worst.max(slowest);
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", file.to_str().unwrap()));
+        }
+        assert!(
+            worst < std::time::Duration::from_secs(2),
+            "a step took {worst:?}"
+        );
     }
 
     #[test]
@@ -2949,8 +3381,10 @@ mod tests {
         s.set_snapshot_referenced(Path::Federation, 2, &Key32([3; 32]))
             .unwrap();
         // templates 8.. are live; snapshot 10 is newest
-        let n = s.prune_snapshots(Path::Federation, 8, 10).unwrap();
-        assert_eq!(n, 6); // 1,3,4,5,6,7
+        // A step takes no more than it is given, and the next carries on.
+        assert_eq!(s.prune_snapshots(Path::Federation, 8, 10, 2).unwrap(), 2);
+        let n = s.prune_snapshots(Path::Federation, 8, 10, 100).unwrap();
+        assert_eq!(n, 4); // of 1,3,4,5,6,7
         assert!(s
             .snapshot(Path::Federation, 2)
             .unwrap()
@@ -2959,7 +3393,7 @@ mod tests {
             .is_some());
         assert!(s.snapshot(Path::Federation, 3).unwrap().is_none());
         assert!(s.snapshot(Path::Federation, 8).unwrap().is_some());
-        let n = s.prune_snapshots(Path::Federation, 100, 10).unwrap();
+        let n = s.prune_snapshots(Path::Federation, 100, 10, 100).unwrap();
         assert_eq!(n, 2); // 8, 9
         assert!(s.snapshot(Path::Federation, 10).unwrap().is_some());
         assert!(s.snapshot(Path::Federation, 2).unwrap().is_some());
@@ -3344,10 +3778,12 @@ mod tests {
         s.set_snapshot_referenced(Path::Upstream, 1, &Key32([3; 32]))
             .unwrap();
         // Templates 8.. are live; snapshot 8 is newest.
-        let n = s.prune_snapshots(Path::Upstream, 8, 8).unwrap();
         // 2 and 4 are not their day's last (3 and 5 are); 6 and 7 are not
-        // day 12's, which so far is 8, the newest.
-        assert_eq!(n, 4);
+        // day 12's, which so far is 8, the newest. One at a time keeps the same ones.
+        for _ in 0..4 {
+            assert_eq!(s.prune_snapshots(Path::Upstream, 8, 8, 1).unwrap(), 1);
+        }
+        assert_eq!(s.prune_snapshots(Path::Upstream, 8, 8, 1).unwrap(), 0);
         let kept = |s: &Store, path| -> Vec<u32> {
             (1..=8)
                 .filter(|q| s.snapshot(path, *q).unwrap().is_some())
@@ -3357,7 +3793,7 @@ mod tests {
         assert_eq!(kept(&s, Path::Federation), (1..=8).collect::<Vec<_>>());
         // The federation path keeps no day's close, only its live, referenced
         // and newest snapshots, and its prune leaves the upstream path's alone.
-        let n = s.prune_snapshots(Path::Federation, 8, 8).unwrap();
+        let n = s.prune_snapshots(Path::Federation, 8, 8, 100).unwrap();
         assert_eq!(n, 7);
         assert_eq!(kept(&s, Path::Federation), vec![8]);
         assert_eq!(kept(&s, Path::Upstream), vec![1, 3, 5, 8]);

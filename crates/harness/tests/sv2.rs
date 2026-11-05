@@ -310,6 +310,7 @@ impl Hub {
                     chain: "regtest".into(),
                     path,
                     known_terms: vec![],
+                    federation_id: None,
                     split: None,
                 },
                 &src,
@@ -436,8 +437,7 @@ async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
             && e.metrics.path_receipts[Path::Upstream.byte() as usize] >= 100
             && blocks_on_custom_jobs >= 1
             && half.stats.accepted.load(Ordering::Relaxed) >= 300
-            && e.state
-                .hub_shares
+            && e.hub_share_rows()
                 .iter()
                 .filter(|r| r.accepted == Some(true))
                 .count()

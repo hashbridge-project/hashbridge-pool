@@ -125,6 +125,19 @@ docker run -d --name auditor -v "$PWD/auditor.toml:/etc/auditor.toml:ro" hashbri
 For an upstream audit add `--path upstream` after `run`. The exit code is `2` when a
 rule fails, for cron or your own alerting.
 
+Two more keys are worth setting, under `[rules]`:
+
+```toml
+state_file = "/data/audit-state.json"   # what this audit has read: a run then reads only what is new
+network_file = "/etc/network.toml"      # your copy of the federation's parameter file
+```
+
+`state_file` saves rereading the chain and asking for proofs again. Reading took about 60 ms a block even
+on a lab's nearly empty blocks, so about 13 minutes over the 90 days a run looks back, and full blocks
+are larger. Keep it on a volume, and if it is lost the next run starts over, with the same result. With `network_file`, a hub on any other federation is refused
+before any rule runs, and with or without it, so is a hub whose share chain is not the one your node
+follows.
+
 ### What the rules check
 
 | Rule | The hub must | Which path |
@@ -144,10 +157,15 @@ rule fails, for cron or your own alerting.
 before a block matures. A rule failing on history from before you joined is possible
 if you set `from_height` too low: start at the block you started mining.
 
-`unexplained blocks` is a report, not a failure: a block paid your hub's address, and
-the node you read from has no window for it. It usually means the block's tip lost a
-partition on the share chain. Lists pay you directly, so little is at stake, but a hub
-showing many of these outside a known network problem is worth asking about.
+`unexplained blocks` is a report, not a failure: a block paid your hub's address, no tip on
+the share chain explains what it paid, and the hub has no share from before it. A block built on a
+branch that lost, with a share from the hub before it, goes to that share's snapshot, and rule 5 covers
+it. So this should be rare, and a hub showing many of these outside a known network problem is worth
+asking about.
+
+`left out N blocks` is a report too: a hub keeps hub-shares for `hub_share_days` (`GET /hub`), and a
+block that paid shares older than that can't be checked. Audit more often than that, less about 15
+days: a block pays shares up to about 15 days old. Anything after that is lost to you for good.
 
 If the audit stops with "relays hold a key rotation the hub does not serve", you may
 not be talking to the real hub: its old key may be in someone else's hands. Stop

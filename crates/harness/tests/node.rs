@@ -205,8 +205,7 @@ async fn run(cheat: Cheat, ident: Ident) {
         let acked = engine
             .lock()
             .unwrap()
-            .state
-            .hub_shares
+            .hub_share_rows()
             .iter()
             .filter(|r| r.accepted == Some(true))
             .count();
@@ -237,7 +236,7 @@ async fn run(cheat: Cheat, ident: Ident) {
         // them, or the hub could not serve the roots its coinbases committed.
         let now = hubledger::util::now_ms();
         for day in 1..=3u64 {
-            e.run_retention(now + day * 86_400_000);
+            e.run_retention_to_end(now + day * 86_400_000);
         }
         assert!(
             e.metrics.snapshots_pruned > 0,
@@ -248,7 +247,7 @@ async fn run(cheat: Cheat, ident: Ident) {
         // Every share the node accepted is one the hub forwarded and recorded.
         for (_, h) in &s.accepted {
             assert!(
-                e.state.hub_shares.iter().any(|r| &r.share_hash == h),
+                e.hub_share_rows().iter().any(|r| &r.share_hash == h),
                 "node share {} unknown to the hub",
                 h.short()
             );
@@ -274,6 +273,7 @@ async fn run(cheat: Cheat, ident: Ident) {
         let mut listed_blocks = 0;
         assert!(e.state.window_payouts.len() >= 3);
         for w in &e.state.window_payouts {
+            let shares = e.store().payout_shares(&w.block_hash).unwrap();
             let blk = blocks.iter().find(|x| x.hash == w.block_hash).unwrap();
             let hub_out: u64 = blk
                 .coinbase_outputs
@@ -291,15 +291,34 @@ async fn run(cheat: Cheat, ident: Ident) {
             // The miner is only ever listed by this hub, so all of its output
             // came through the hub's shares.
             assert_eq!(
-                w.shares.iter().map(|p| p.sats).sum::<u64>(),
+                shares.iter().map(|p| p.sats).sum::<u64>(),
                 hub_out + miner_out
             );
             listed_blocks += (miner_out > 0) as usize;
-            for p in &w.shares {
+            // One entry of each kind per account per block, however many snapshots it paid.
+            let entries = e
+                .state
+                .ledger_entries
+                .iter()
+                .filter(|l| l.block_hash == Some(w.block_hash))
+                .count();
+            let accounts = e
+                .state
+                .ledger_entries
+                .iter()
+                .filter(|l| l.block_hash == Some(w.block_hash))
+                .map(|l| l.npub)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            assert!(
+                entries <= 3 * accounts,
+                "block {}: {entries} entries for {accounts} accounts",
+                w.block_hash.short()
+            );
+            for p in &shares {
                 let r = e
-                    .state
-                    .hub_shares
-                    .iter()
+                    .hub_share_rows()
+                    .into_iter()
                     .find(|r| r.share_hash == p.share_hash)
                     .expect("paid share is a hub-share");
                 assert_eq!(r.snapshot_seq, p.snapshot_seq);
@@ -331,7 +350,7 @@ async fn run(cheat: Cheat, ident: Ident) {
                 credited >= 0 && credited as u64 <= hub_out,
                 "block {}: credited {credited} of {hub_out}; shares {:?}",
                 w.block_hash.short(),
-                w.shares
+                shares
             );
         }
         // TDR 05: the hub's lists pay its miner in the coinbase.
@@ -392,7 +411,7 @@ async fn run(cheat: Cheat, ident: Ident) {
             "part {part}, expected about {net}"
         );
         // The hub's own miner was receipted for its work.
-        assert!(e.metrics.receipts_issued >= e.state.hub_shares.len() as u64);
+        assert!(e.metrics.receipts_issued >= e.hub_share_rows().len() as u64);
         assert_eq!(e.metrics.receipts_issued, e.metrics.shares_accepted);
     }
 
@@ -446,6 +465,7 @@ async fn run(cheat: Cheat, ident: Ident) {
                     chain: "regtest".into(),
                     path: Path::Federation,
                     known_terms: vec![],
+                    federation_id: None,
                     split: None,
                 },
                 &src,

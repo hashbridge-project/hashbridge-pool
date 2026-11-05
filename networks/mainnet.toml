@@ -1,0 +1,15 @@
+# See README.md. Hashed into federation_id, all but seeds.
+schema = 1
+chain = "mainnet"
+share_interval_secs = 10
+asert_halflife_secs = 600
+window_shares = 120960
+maturity_skip = 6048
+uncle_depth = 3
+max_payees = 256
+max_outputs = 500
+dust_sats = 10000
+floor_bits = "1b384bd7"
+genesis_time = 1776855600
+genesis_share_hash = "96d8f631cdb469dfcb18cf606e9c4dde0f6f998a6b0dbdcbe0010207c9bd3cf2"
+seeds = []

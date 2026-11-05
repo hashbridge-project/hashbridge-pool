@@ -30,6 +30,8 @@ tracing-subscriber.workspace = true
 primitive-types.workspace = true
 bech32.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
+bdk_wallet = { version = "3.2", features = ["file_store"] }
+rand.workspace = true
 
 [dev-dependencies]
 # The coinbase round trip against SRI's pool-side code (`sv2_upstream` tests).

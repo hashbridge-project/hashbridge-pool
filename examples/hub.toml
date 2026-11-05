@@ -2,6 +2,7 @@
 # implement are rejected; see docs/implementation-status.md.
 [network]
 chain = "signet"                     # mainnet | testnet4 | signet | regtest
+# params_file = "/etc/hashbridge/network.toml"  # networks/<chain>.toml: refuses a node on any other share chain
 
 [bitcoind]
 rpc_url = "http://127.0.0.1:38332"
@@ -101,6 +102,15 @@ distribution_interval_days = 7.0
 distribution_min_sats = 50000
 dust_sats = 1000
 coinbase_maturity = 100
+# descriptor_file = "/secrets/wallet.desc"   # a BDK wallet of its own (hb-hub new-wallet), not bitcoind's; its first address is payout_address
+# state_file = "/data/hub/wallet.db"         # goes with descriptor_file
+# birth_height = 0                           # read the chain from here. Unset, its tip at first run: set it when restoring
+# fee_target_blocks = 6
+# fallback_fee_sat_vb = 2.0                  # when the node has no estimate
+# max_fee_sat_vb = 200.0                     # a distribution waits while the estimate is over this
+# cold_sweep_address = "bc1q..."             # sweep what is not owed to miners here
+# cold_sweep_min_sats = 1000000
+# cold_keep_sats = 1000000                   # left for fees
 
 [api]
 listen = "0.0.0.0:8080"              # put Caddy in front for TLS
@@ -113,3 +123,5 @@ db_path = "/data/hub/hub.sqlite"     # SQLite, WAL mode; back up with `sqlite3 h
 synchronous = "normal"               # normal: crash-safe | full: also power-loss-safe, needs fast fsync
 retention_shares = "max(2 windows, 24h)"   # Reference schemas retention.shares
 receipts_days_after_maturity = 30    # published; auditors depend on it (see docs/operator.md)
+# hub_share_days = 90                        # hub-shares and proofs, kept for auditors. 0 keeps them; at least 30
+

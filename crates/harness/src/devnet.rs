@@ -167,6 +167,7 @@ impl Devnet {
             let hub_cfg = HubConfig {
                 network: NetworkCfg {
                     chain: "regtest".into(),
+                    params_file: None,
                 },
                 bitcoind: BitcoindCfg {
                     template_refresh_secs: 2,
@@ -200,6 +201,7 @@ impl Devnet {
                     distribution_min_sats: cfg.distribution_min_sats,
                     dust_sats: 1000,
                     coinbase_maturity: cfg.coinbase_maturity,
+                    ..WalletCfg::default()
                 },
                 api: ApiCfg {
                     listen: aaddr.clone(),
@@ -393,6 +395,7 @@ impl Devnet {
             chain: "regtest".into(),
             path: hubledger::types::Path::Federation,
             known_terms: vec![],
+            federation_id: None,
             split: None,
         }
     }

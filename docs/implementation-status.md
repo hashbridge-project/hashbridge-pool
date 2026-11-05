@@ -57,7 +57,6 @@ counterpart:
 | Real component | Stand-in | Gap |
 | --- | --- | --- |
 | An SV2 pool that pays FPPS | SRI's `pool_sv2:v0.8.0`, which has no payout accounting, and `lab/fpps-sim.py`, which pays `hb-fpps-1` from a wallet | Not run against a production pool's payments and statements. |
-| A BDK wallet | `sendmany` on a `bitcoind` wallet | Works, and pays real transactions in the lab. Not separate from `bitcoind`'s wallet, no PSBT or cold sweep. The plan lets this land after Phase 1, since no mainnet funds move before Phase 4. |
 
 ## Not started
 
@@ -70,8 +69,10 @@ Software that could be written and is not:
   with fixed seeds, not coverage-guided.
 - Published artifacts (3.5): `RELEASING.md` has the policy, and nothing is signed or
   published until the project has a key and a registry. Config migration tooling.
-- `join.sh`'s public seed list and status page (3.1), and `params.toml` governance (2.5):
-  these need a public network to exist first.
+- `join.sh`'s public seed list and status page (3.1), and changing a running network's
+  parameters (2.5): these need a public network to exist first. The parameter files are built
+  (amendment 26).
+- A wallet that hands unsigned PSBTs to a signer elsewhere: the BDK wallet's key is hot (amendment 29).
 
 Not software, and not something a build can finish. Each needs people, money or a decision:
 
@@ -80,8 +81,9 @@ Not software, and not something a build can finish. Each needs people, money or 
   legal opinion (3.8), a block drill on a public chain (3.9), and everything in Phase 4:
   mainnet, and verifying a production SV2 pool (Braiins, DMND).
 
-Gates in the plan not yet run at their stated length: the load test at 24 h (1.10), ASICs
-other than the S21 for 48 h (Phase 1's gate 3), three hubs for 72 h under injected faults (2.6).
+Gates in the plan not yet run at their stated length: ASICs other than the S21 for 48 h (Phase 1's
+gate 3), three hubs for 72 h under injected faults (2.6). The load test ran its 24 h and passed
+(`docs/operator.md`, Results).
 Phase 1's gate 5, a coinbase distributed to ten miners with rule 5 passing for all ten, is met across
 two hubs of five rather than one hub of ten.
 
@@ -825,6 +827,103 @@ node.
    replaces `MAX_POOL_TARGET`, ASERT's ceiling and the genesis's anchor, so the network gets its own
    genesis hash and its nodes refuse every other network. Unset, nothing changes. A chain's first
    share is at the genesis's target, since ASERT measures from the parent's time.
+
+26. **Launch parameters** (Phase plan 2.5). The spec's `params.toml` is `networks/<chain>.toml`, one
+    per network. The keys are the node's actual constants: `window_shares = 120960` and `maturity_skip`,
+    `uncle_depth`, `max_payees`, `max_outputs`, `dust_sats`, `floor_bits`, `asert_halflife_secs`,
+    `genesis_time`, `genesis_share_hash`, `seeds`. There is no `network_magic`, since the protocol string
+    carries the genesis hash, and no `share_version`, `project_address` or activation keys: none of them
+    does anything yet, and config rejects what is not implemented.
+    `federation_id` is TaggedHash("hubledger/federation", canonical JSON of the file without its seeds),
+    pinned in `fixtures/v1/network-params.json` and pyledger. The plan commits the file's hash in the
+    genesis share; here it is the other way round, since the node compiles these values in: the file
+    names the genesis hash, and the hash commits the start time and the floor. The other values are
+    held only by the node's source, so two builds that differ in `window_shares` share a genesis. The
+    hub compares its own payout constants with the file (`check_build`).
+    A hub with `[network] params_file` refuses a node whose Welcome names another network or genesis,
+    and mines standalone. Without it, it still refuses another network. `GET /hub` adds
+    `genesis_share_hash`, `GET /network` serves the file, and the auditor stops if the hub's genesis is not
+    that of the node it reads, or (`[rules] network_file`) the hub's federation is not the miner's.
+    `HASHBRIDGE_GENESIS_TIME`, a build argument beside amendment 25's floor, sets the start time, and
+    `p2poolv2_cli genesis --network <n>` prints the resulting hash. `scripts/new-network.sh` does both.
+    The file's values reach the node's build through `HB_GENESIS_TIME` and `HB_SHARE_FLOOR_BITS`.
+
+27. **A block with no share** (amending the attribution in ADR-005 and amendment 24). Three rules, in
+    order, run by hub and auditor alike (`fed_sidecar::p2pool::attribute_no_share`): a tip around its
+    time whose window the coinbase pays exactly; if the hub found the block, its own hub-share; else
+    the hub's latest confirmed share at or before the block's time, within one payout depth. All of what
+    the block paid the hub goes to that one share's snapshot, so rule 5 covers it. Before this, such a
+    block's sats stayed with the hub and no rule looked at them. Payees the coinbase paid directly are
+    not known then, so a miner listed there is credited as well: a small error against the hub's
+    other miners, in a case that needs a reorganisation deeper than the maturity skip once the chain
+    has 6,048 shares, since every tip at a height has the same window until then. Nodes do not keep or
+    serve losing branches for this: the winning side never received them.
+    Two more things follow. The hub decides at maturity from the chain as it is then, not from
+    what it saw when the block was found, and only shares still on the chain count (confirmed, or named
+    as an uncle), since an auditor starting later never saw the others. And the question waits until
+    the chain has gone 60 seconds past the block's time, so that its tips are indexed.
+    A known limit: a share chain partition longer than coinbase maturity. The side that loses decides
+    its blocks without the branch that wins, and an auditor reading the chain afterwards can get another
+    answer. In the lab that made hub B overpay each of its miners by 0.05% to 0.5%, from its own funds. It could
+    go the other way and fail rule 5, though it takes 17 hours of partition on a real chain, and did
+    only here because this signet's maturity is 3 minutes.
+
+28. **Audit cost and hub-share retention.** Hub-shares no longer live in memory: `/hubshare` and
+    `/hubshares` read SQLite, with a new index on `snapshot_seq`. `[storage] hub_share_days` (90 by
+    default, at least 30, 0 keeps them) prunes rows and proofs, except blocks'. The reference schema's
+    list of tables never pruned loses `hub_shares`. `GET /hub` publishes the value. The auditor's
+    federated scan starts there, and leaves out a block newer than that whose window reaches a share
+    older than that, whose proof may be gone. It reports what it left out (`blocks_before_retention`).
+    A missing proof for a share newer than the cutoff still fails rule 3.
+    `POST /hubshares/proofs` serves 500 proofs in one request, so rule 7 and the block scan no longer
+    make one request per hub-share. `[rules] state_file` keeps the proofs, which cannot change, and
+    the blocks that matter up to 12 below the tip, checked against the chain when next read. A run then
+    reads only what is new. It still attributes every block from the share chain. On the S21's history
+    an audit took 403 s, and 376 s from the state file: the 27 s saved is 430 blocks of chain, and 335 s
+    of what is left is 221 blocks with no share, 1.5 s each, since each tries every tip within 11 minutes
+    of its time, against 10 ms for a block with a share. A block misses the share target only where
+    Bitcoin's target is easier than the share floor, as on this signet, and otherwise has no share only
+    if it lost a race and no later share took it as an uncle. So that search stays as it is. A hub runs it
+    outside the engine's lock.
+    The 24-hour load test found the hourly retention job scanning `shares` under the engine's lock,
+    a 22 s stall at 10 million rows. Timing the prunes it had not reached puts a row at about 0.2 ms, so
+    a batch of 10,000 would hold the lock for 2 s. Snapshots are deleted 5 at a time, since each holds
+    every miner's leaf.
+    `shares_path_id` is added, without a schema bump since an index changes no row. A prune finds its
+    end by bisecting the key rather than walking the rows, skips what it kept for hub-shares, and deletes
+    50 rows at a time for at most a fifth of the time, on a 100 ms timer of its own.
+
+29. **The BDK wallet** (Phase plan 1.7). `[wallet] descriptor_file`, as the schema has it, plus
+    `state_file`, `birth_height`, `fallback_fee_sat_vb`, `max_fee_sat_vb`, `cold_sweep_min_sats` and
+    `cold_keep_sats`. `cold_sweep_address` replaces the schema's `cold_sweep_script`, as everywhere else
+    the config takes addresses. It reads blocks through the hub's own RPC client, not `bdk_bitcoind_rpc`,
+    so tests can drive it with blocks they build. `bitcoin` 0.32 is now in `hb-hub`, through `bdk_wallet`.
+    `Engine::distribute` is split into `plan_distribution` and `apply_distribution`, and a transaction
+    is written to `wallet_txs` with its ledger entries before it is sent. Without `descriptor_file`
+    the hub pays through `sendmany` as before. It selects coins oldest first, since BDK's default looks
+    for an exact match, and does nothing but check for new blocks until there is one or a payment comes
+    due. A sweep too heavy to relay takes half as much; a distribution that heavy raises an alert.
+
+30. **A window payout's ledger entries.** One entry of each kind per account per block, with
+    `snapshot_seq` set only if the block paid one snapshot, rather than one per snapshot. In the two-hub
+    lab, five miners and about 180 snapshots a block came to 910 rows, and a hub of 500 miners and 12,000
+    snapshots would have written 18 million for each block. Dues are unchanged, the same integer
+    sums, and nothing read those rows by snapshot. `window_payouts` keeps its shares in the store only.
+    The hub splits a block 32 snapshots at a time, letting go of the engine's lock in between. Older
+    rows are left as they are. The rest of `ledger_entries` is still held in memory.
+
+31. **What a list's rounding costs** (no change; the two-hub lab showed it). A share weighs
+    `10 × integer difficulty`, each payee's part of that is floored (`payee_weight`), and the rest goes
+    to the share's fallback script. A miner the coinbase pays is not credited again, so the hub keeps up
+    to one unit per payee per share. A miner of hashrate `H` holds at least `100·H/2^32` units of a
+    hub-share, so it loses at most `2.1e7/H` of what it earns: 0.004% at 500 GH/s, 0.2% at 10 GH/s. The
+    project's part loses the same way. Below one unit a payee's part is nothing, and if it has no
+    output at all the hub credits it in full, as it does a folded payee.
+    The lab's CPU miners on signet have integer difficulties of 3 to 9, so 30 to 90 units a share. There
+    the hubs' outputs came to 5.8% of what their shares earned rather than 0.99%, the project's 1% was
+    under a unit, and the hubs paid it from their ledgers. Recomputing a coinbase from its window with
+    these floors gives its outputs to within the window's edge. Changing it would change the consensus
+    rule, for an amount that no real miner would see, so it stays.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

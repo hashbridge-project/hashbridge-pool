@@ -164,6 +164,16 @@ impl SimChain {
         self.inner.lock().unwrap().blocks.clone()
     }
 
+    /// The top `depth` blocks lose a race and leave the chain.
+    pub fn reorg(&self, depth: u32) {
+        let mut g = self.inner.lock().unwrap();
+        for _ in 0..depth {
+            if let Some(gone) = g.blocks.pop() {
+                g.by_hash.remove(&gone.hash);
+            }
+        }
+    }
+
     /// Mine `n` blocks found by the rest of the network.
     pub fn advance(&self, n: u32) {
         self.advance_with_fees(n, 0);

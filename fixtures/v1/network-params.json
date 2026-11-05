@@ -1,0 +1,21 @@
+{
+  "federation_id": "f85d743aeaf3e84c7753c617c0074d8a84b6180f2c14f1f51abf64161d83f6ad",
+  "params": {
+    "asert_halflife_secs": 600,
+    "chain": "testnet4",
+    "dust_sats": 546,
+    "floor_bits": "1b384bd7",
+    "genesis_share_hash": "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184",
+    "genesis_time": 1792472400,
+    "maturity_skip": 6048,
+    "max_outputs": 500,
+    "max_payees": 256,
+    "schema": 1,
+    "seeds": [
+      "/dns4/seed.example/tcp/6884"
+    ],
+    "share_interval_secs": 10,
+    "uncle_depth": 3,
+    "window_shares": 120960
+  }
+}

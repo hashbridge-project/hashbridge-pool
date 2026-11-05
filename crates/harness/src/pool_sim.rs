@@ -98,6 +98,8 @@ struct SimShare {
 
 /// The sharechain: shares in height order, all on one chain.
 pub struct Sharechain {
+    /// The genesis hash this node reports.
+    pub genesis: String,
     genesis_script: Vec<u8>,
     other_every: u32,
     shares: Vec<SimShare>,
@@ -108,6 +110,7 @@ pub struct Sharechain {
 impl Sharechain {
     pub fn new(genesis_script: Vec<u8>, other_every: u32) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
+            genesis: "00".repeat(32),
             genesis_script,
             other_every,
             shares: vec![],
@@ -141,6 +144,24 @@ impl Sharechain {
             prev_hash: [0; 32],
             merkle_root: [0; 32],
             time: 1_700_000_000 + self.shares.len() as u32,
+            bits: 0x207f_ffff,
+            nonce,
+        };
+        self.push(other_address(), header, 0x207f_ffff, vec![]);
+    }
+
+    /// The confirmed share at `height`.
+    pub fn at(&self, height: u32) -> Option<&NodeShare> {
+        self.shares.get(height as usize).map(|s| &s.share)
+    }
+
+    /// `extend`, with a share of this time: the chain has gone past some moment.
+    pub fn extend_at(&mut self, nonce: u32, time: u32) {
+        let header = Header {
+            version: 0x2000_0000,
+            prev_hash: [0; 32],
+            merkle_root: [0; 32],
+            time,
             bits: 0x207f_ffff,
             nonce,
         };
@@ -465,7 +486,7 @@ async fn ipc_session(
         extranonce2_size: EN2 as u8,
         version_mask: MASK,
         network: CHAIN.into(),
-        genesis: "00".repeat(32),
+        genesis: sharechain.lock().unwrap().genesis.clone(),
     };
     ipc_send(&mut w, hello.id, welcome).await?;
     let mut jobs: Vec<PoolJob> = Vec::new();
@@ -588,6 +609,7 @@ fn header_json(h: &Header) -> Value {
 async fn chain_info(State(sc): State<Shared>) -> Json<Value> {
     let sc = sc.lock().unwrap();
     Json(json!({
+        "genesis_blockhash": sc.genesis,
         "chain_tip_height": sc.tip().map(|t| t.share.height),
         "chain_tip_blockhash": sc.tip().map(|t| display_hex(&t.share.hash.0)),
     }))

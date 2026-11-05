@@ -21,6 +21,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Write a new wallet's descriptors, and print its first address: set that as
+    /// `identity.payout_address`, and this file as `wallet.descriptor_file`.
+    NewWallet {
+        /// mainnet, testnet4, signet or regtest
+        #[arg(long)]
+        chain: String,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
     /// Run the hub (default).
     Run,
     /// Validate the config and print it resolved.
@@ -42,6 +51,10 @@ async fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    // Its first address goes in the config, so this one runs without one.
+    if let Some(Cmd::NewWallet { chain, out }) = &cli.cmd {
+        return new_wallet(chain, out);
+    }
     let cfg = HubConfig::from_toml(&std::fs::read_to_string(&cli.config)?)?;
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::ConfigCheck => {
@@ -52,6 +65,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RotateKey { new_key_file } => rotate_key(&cfg, &new_key_file),
+        Cmd::NewWallet { .. } => unreachable!("handled above"),
         Cmd::Run => run(cfg).await,
     }
 }
@@ -99,6 +113,21 @@ fn rotate_key(cfg: &HubConfig, new_key_file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn new_wallet(chain: &str, out: &std::path::Path) -> Result<()> {
+    if out.exists() {
+        anyhow::bail!("{} exists: it may hold funds", out.display());
+    }
+    let (external, change) = hub_api::wallet::new_descriptors(chain)?;
+    let address = hub_api::wallet::first_address(&external, &change, chain)?;
+    write_secret(out, &format!("{external}\n{change}\n"))?;
+    println!(
+        "Wrote {}. It holds the hub's hot key: back it up.",
+        out.display()
+    );
+    println!("First address: {address}");
+    Ok(())
+}
+
 fn write_secret(path: &std::path::Path, secret: &str) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -123,6 +152,20 @@ async fn run(cfg: HubConfig) -> Result<()> {
         None,
         None,
     )?));
+
+    if cfg.wallet.descriptor_file.is_some() {
+        let node = Arc::new(BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?);
+        let upstream = cfg.upstream_payout_script()?;
+        let wallet = hub_api::wallet::HubWallet::open(
+            &cfg.wallet,
+            &cfg.network.chain,
+            &cfg.payout_script()?,
+            upstream.as_deref(),
+            node,
+        )?;
+        let e = engine.clone();
+        std::thread::spawn(move || hub_api::wallet::run(e, wallet));
+    }
 
     // One job feed per path (TDR 06 §5.1): the federation's, from the node or
     // the hub's own template, and the upstream path's, from the hub's template.

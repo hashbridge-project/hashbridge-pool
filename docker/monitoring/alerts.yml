@@ -53,6 +53,14 @@ groups:
           summary: "A federated block paid the hub for shares it cannot attribute"
           description: "Often a share orphaned in a race (ADR-005). Repeats mean the hub's database and the share chain disagree."
 
+      - alert: WalletShort
+        expr: hb_wallet_total_sats < hb_owed_sats
+        for: 30m
+        labels: { severity: critical }
+        annotations:
+          summary: "The hub's wallet holds less than its ledger owes"
+          description: "Immature coinbases included. Distributions will fail until it is funded. Look at the last cold sweep, and at what the hub spent."
+
       - alert: UpstreamLinkDown
         expr: hb_upstream_link_up == 0
         for: 5m

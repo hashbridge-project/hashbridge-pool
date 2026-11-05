@@ -46,6 +46,7 @@ use crate::state::*;
 use crate::store::{Meta, ShareWrite, Store};
 use crate::sv2_upstream::{self, Declaring, LinkState, OnFailure, Outgoing, MINER_EXTRANONCE};
 use fed_sidecar::ipc::{Msg, PaidShare};
+use fed_sidecar::network::{node_network_is, NetworkParams};
 use fed_sidecar::payee;
 use hubledger::btc::{self, Header, TxOut};
 use hubledger::due::{miner_due, weighted_donation_bps};
@@ -73,10 +74,66 @@ pub use relay::{RelayBatch, RelayCursor};
 pub const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
 const JOBS_KEPT: usize = 8;
 const RECEIPTS_IN_MINER_VIEW: usize = 100;
-/// Rows deleted per retention step; one step runs per `tick`.
-const PRUNE_BATCH: usize = 10_000;
+/// Rows a retention job deletes at a time. A row costs about 0.2 ms on a table of millions, in
+/// its index pages, so 10,000 at a time would hold the engine's lock for 2 s, over and over.
+const PRUNE_BATCH: usize = 50;
+/// Snapshots a retention job deletes at a time. One holds every miner's leaf, so a hub of 5,000
+/// miners has a quarter of a megabyte in each row and a few hundred due at once.
+const PRUNE_SNAPSHOTS: usize = 5;
+/// The most of its time, 1 part in this many, that pruning may take of the engine's lock. A
+/// busy hub (133 shares/s) must delete 266 rows/s to keep up, and this allows about 1,000.
+const PRUNE_DUTY: u32 = 5;
+/// However long since the last step, the most one holds the lock for.
+const PRUNE_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 86_400_000;
+
+/// `(snapshot, scripts the coinbase paid from its list)`, and the sats it is paid.
+type SnapshotPart = ((u32, Vec<Vec<u8>>), u64);
+
+/// A payout being split, snapshot by snapshot.
+#[derive(Debug)]
+pub struct PayoutSplit {
+    block_hash: Key32,
+    height: u32,
+    total_sats: u64,
+    donation_sats: u64,
+    rows: Vec<PaidShareRow>,
+    /// The snapshot every entry comes from, when there is just one.
+    one_snapshot: Option<u32>,
+    todo: Vec<SnapshotPart>,
+    /// By account and [`ENTRY_ORDER`] index.
+    sums: BTreeMap<(Key32, u8), i64>,
+    scripts: HashMap<Key32, Vec<u8>>,
+    now: u64,
+}
+
+/// The kinds of a payout's entries, in the order they are written.
+const ENTRY_ORDER: [EntryKind; 3] = [EntryKind::Credit, EntryKind::Donation, EntryKind::HubFee];
+
+fn entry_order(kind: EntryKind) -> u8 {
+    ENTRY_ORDER
+        .iter()
+        .position(|k| *k == kind)
+        .expect("a payout's entry kind") as u8
+}
+
+/// One account's part of a distribution, with what each path earned of it.
+#[derive(Debug, Clone)]
+pub struct PlannedPayout {
+    pub npub: Key32,
+    pub script: Vec<u8>,
+    pub parts: Vec<(Path, i64)>,
+}
+
+/// What is due, frozen. Balances can grow while a wallet builds the transaction, and only
+/// this much is paid and entered in the ledger.
+#[derive(Debug, Clone)]
+pub struct DistributionPlan {
+    pub outs: Vec<PlannedPayout>,
+    /// One per `outs`, in order.
+    pub txouts: Vec<TxOut>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Job {
@@ -282,6 +339,12 @@ struct Retention {
     receipts_below: Option<(u32, u64)>,
     /// An upstream receipt prune in progress: delete those signed before this.
     upstream_receipts_before: Option<u64>,
+    /// A hub-share prune in progress: delete those sent before this.
+    hub_shares_before: Option<u64>,
+    /// A snapshot prune in progress, by [`Path::byte`]: `(min_live_template, keep_seq)`.
+    snapshots_below: [Option<(u64, u32)>; 2],
+    /// When the last step ended, which is what the next may spend from.
+    last_step: Option<std::time::Instant>,
 }
 
 /// Per-path counters, indexed by [`Path::byte`].
@@ -305,6 +368,10 @@ pub struct Metrics {
     pub receipts_issued: u64,
     pub hub_shares_sent: u64,
     pub hub_shares_rejected: u64,
+    pub hub_shares_pruned: u64,
+    /// The BDK wallet's balance: what it can spend, and all it tracks.
+    pub wallet_spendable_sats: u64,
+    pub wallet_total_sats: u64,
     pub blocks_found: u64,
     pub stale_blocks: u64,
     pub snapshots_taken: u64,
@@ -394,6 +461,12 @@ pub struct Engine {
     pub metrics: Metrics,
     project_script: Option<Vec<u8>>,
     federation_id: Option<String>,
+    /// `[network] params_file`.
+    network_params: Option<NetworkParams>,
+    /// The height of the first hub-share the node accepted.
+    first_hub_share_height: Option<u32>,
+    /// The share chain the node says it is on, as its genesis hash.
+    node_genesis: Option<String>,
     started_ms: u64,
     /// Share chain target of the node's latest work.
     node_target: Option<U256>,
@@ -436,6 +509,29 @@ pub const PROJECT_ACCOUNT: Key32 = Key32([0; 32]);
 
 /// The miner the `phantom_miner` cheat credits; no one mines as it.
 const PHANTOM_MINER: Key32 = Key32([0x50; 32]);
+
+/// `[network] params_file`, held to this hub's chain and build.
+fn load_network_params(file: &str, cfg: &HubConfig) -> anyhow::Result<NetworkParams> {
+    let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    let p = NetworkParams::parse(&text).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    if p.chain != cfg.network.chain {
+        anyhow::bail!(
+            "{file} is for {}, this hub is on {}",
+            p.chain,
+            cfg.network.chain
+        );
+    }
+    p.check_build()
+        .map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    if p.share_interval_secs != cfg.split.auto_share_interval_secs {
+        anyhow::bail!(
+            "{file} says a share every {} s, [split] auto_share_interval_secs {}",
+            p.share_interval_secs,
+            cfg.split.auto_share_interval_secs
+        );
+    }
+    Ok(p)
+}
 
 fn u32_hex(v: u32) -> String {
     format!("{v:08x}")
@@ -501,6 +597,13 @@ impl Engine {
             .as_deref()
             .map(|a| btc::address_to_script(a, Some(&cfg.network.chain)))
             .transpose()?;
+        let network_params = cfg
+            .network
+            .params_file
+            .as_deref()
+            .map(|f| load_network_params(f, &cfg))
+            .transpose()?;
+        let first_hub_share_height = store.first_accepted_hub_share_height()?;
         let (project_script, federation_id) = match &federation_params {
             Some(m @ Msg::FederationParams { project_script, .. }) => {
                 if configured_project
@@ -514,7 +617,10 @@ impl Engine {
                 let id = hubledger::sha256(&serde_json::to_vec(m).unwrap_or_default());
                 (Some(project_script.clone()), Some(hex::encode(id)))
             }
-            _ => (configured_project, None),
+            _ => (
+                configured_project,
+                network_params.as_ref().map(NetworkParams::federation_id),
+            ),
         };
         let mut state = state;
         match &project_script {
@@ -567,6 +673,9 @@ impl Engine {
             metrics: Metrics::default(),
             project_script,
             federation_id,
+            network_params,
+            first_hub_share_height,
+            node_genesis: None,
             started_ms: clock.now_ms(),
             node_target: None,
             node_live: false,
@@ -1287,6 +1396,36 @@ impl Engine {
         Ok(notify)
     }
 
+    /// `[network] params_file` as this hub read it: `federation_id` is its hash.
+    pub fn network_body(&self) -> Result<Value, ApiError> {
+        self.network_params
+            .as_ref()
+            .map(|p| json!({"params": p, "federation_id": p.federation_id()}))
+            .ok_or_else(|| ApiError::NotFound("this hub names no parameter file".into()))
+    }
+
+    /// What a node's Welcome says it is on. A hub must not mine on another network's
+    /// chain, whatever work the node offers: its hub-shares would pay it nothing here.
+    pub fn check_node_chain(&mut self, network: &str, genesis: &str) -> anyhow::Result<()> {
+        if !node_network_is(&self.cfg.network.chain, network) {
+            anyhow::bail!(
+                "the node is on {network}, this hub on {}",
+                self.cfg.network.chain
+            );
+        }
+        if let Some(p) = self.network_params.as_ref() {
+            if p.genesis_share_hash != genesis {
+                anyhow::bail!(
+                    "the node's share chain starts at {genesis}, the parameter file says {}: \
+                     was it built with the file's genesis_time and floor_bits?",
+                    p.genesis_share_hash
+                );
+            }
+        }
+        self.node_genesis = Some(genesis.to_string());
+        Ok(())
+    }
+
     /// A HashBridge node accepted the link (ADR-006 step 3). It sends no work
     /// before it has a root, so the link is live now and the next driver tick
     /// freezes a snapshot and sends its root. The hub stays standalone until the
@@ -1353,7 +1492,22 @@ impl Engine {
     fn record_hub_share(&mut self, row: HubShareRow) {
         let r = self.store.put_hub_share(&row);
         self.check_store("hub-share", r);
-        self.state.hub_shares.push(row);
+        if row.accepted == Some(true) {
+            let first = self.first_hub_share_height.get_or_insert(row.height);
+            *first = row.height.min(*first);
+        }
+    }
+
+    /// The height of the first hub-share the node accepted: no federated block before
+    /// it can owe this hub anything.
+    pub fn first_hub_share_height(&self) -> Option<u32> {
+        self.first_hub_share_height
+    }
+
+    /// Every hub-share this hub sent, oldest first. They live in the store; this reads
+    /// them all, so it is for tests.
+    pub fn hub_share_rows(&self) -> Vec<HubShareRow> {
+        self.store.hub_share_rows().expect("reading hub-shares")
     }
 
     /// Resolve a stratum username: `npub.worker` or `hex.worker`, then
@@ -2017,13 +2171,33 @@ impl Engine {
             .cloned()
             .collect();
         for b in ready {
-            let paid = [PaidShare {
-                share_hash: b.block_hash,
-                snapshot_seq: b.snapshot_seq,
-                sats: b.value,
-                paid_on_chain: vec![],
-            }];
-            self.apply_window_payout(b.block_hash, b.height, &paid, 0, b.value);
+            // Accepted when it was found, it can lose a race after that. Its coinbase is then
+            // gone, and paying for it would spend what the hub owes others. If the node can't
+            // say, the next tick asks again.
+            let on_chain = match self.chain.coinbase_at(b.height) {
+                Ok(Some((hash, _))) => Key32(hash) == b.block_hash,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(block = %b.block_hash.short(), "reading its height: {e:#}");
+                    continue;
+                }
+            };
+            if on_chain {
+                let paid = [PaidShare {
+                    share_hash: b.block_hash,
+                    snapshot_seq: b.snapshot_seq,
+                    sats: b.value,
+                    paid_on_chain: vec![],
+                }];
+                self.apply_window_payout(b.block_hash, b.height, &paid, 0, b.value);
+            } else {
+                self.metrics.stale_blocks += 1;
+                self.alert(format!(
+                    "block {} at {} left the chain before it matured: it pays nothing",
+                    b.block_hash.short(),
+                    b.height
+                ));
+            }
             let mut paid_rows = Vec::new();
             for sb in self
                 .state
@@ -2039,7 +2213,10 @@ impl Engine {
                 self.check_store("standalone block", r);
             }
         }
-        self.distribute();
+        // A BDK wallet pays on its own thread: it must not read the chain under this lock.
+        if self.cfg.wallet.descriptor_file.is_none() {
+            self.distribute();
+        }
         self.run_retention(self.now());
     }
 
@@ -2049,9 +2226,10 @@ impl Engine {
     /// UTC day stays, TDR 06 §5.1). Daily: federation receipts
     /// `receipts_days_after_maturity` past the maturity of the block that paid
     /// them, and upstream receipts of settled days that much older than now
-    /// (TDR 06 §5.7: the auditor recomputes a day from them). Deletes are
-    /// batched, one batch per tick, so the engine lock is never held for a long
-    /// delete. `ledger_entries`, `distributions`, `window_payouts`, `rescales`
+    /// (TDR 06 §5.7: the auditor recomputes a day from them). Daily too, with
+    /// `hub_share_days`: hub-shares and their proofs. Deletes are small batches, for
+    /// no more than [`PRUNE_DUTY`]'s share of the time, so the engine lock is never
+    /// held for long. `ledger_entries`, `distributions`, `window_payouts`, `rescales`
     /// and referenced snapshots are never deleted.
     pub fn run_retention(&mut self, now: u64) {
         if self.storage_error.is_some() {
@@ -2099,10 +2277,7 @@ impl Engine {
                     .min();
                 let newest = self.state.path(path).newest_seq();
                 if let Some(min_live) = min_live {
-                    match self.store.prune_snapshots(path, min_live, newest) {
-                        Ok(n) => self.metrics.snapshots_pruned += n as u64,
-                        Err(e) => tracing::warn!("retention ({} snapshots): {e:#}", path.as_str()),
-                    }
+                    self.retention.snapshots_below[path.byte() as usize] = Some((min_live, newest));
                 }
             }
         }
@@ -2116,49 +2291,111 @@ impl Engine {
                 Err(e) => tracing::warn!("retention (receipts): {e:#}"),
             }
             self.retention.upstream_receipts_before = self.upstream_receipt_cutoff(now);
+            let days = u64::from(self.cfg.storage.hub_share_days);
+            if days > 0 {
+                self.retention.hub_shares_before = Some(now.saturating_sub(days * DAY_MS));
+            }
         }
-        if let Some(before) = self.retention.upstream_receipts_before {
+        let start = std::time::Instant::now();
+        let hold = self
+            .retention
+            .last_step
+            .map_or(PRUNE_MAX_HOLD, |last| {
+                start.duration_since(last) / PRUNE_DUTY
+            })
+            .min(PRUNE_MAX_HOLD);
+        while self.prune_one_batch() && start.elapsed() < hold {}
+        self.retention.last_step = Some(std::time::Instant::now());
+    }
+
+    /// [`Self::run_retention`], until every job it has started is finished. A hub lets these
+    /// run on; this is for a test or a tool that wants them done.
+    pub fn run_retention_to_end(&mut self, now: u64) {
+        self.run_retention(now);
+        while self.prune_one_batch() {}
+    }
+
+    /// One batch of the first job with work left. Whether any has work left after it.
+    fn prune_one_batch(&mut self) -> bool {
+        let r = &mut self.retention;
+        let snapshots = [Path::Federation, Path::Upstream]
+            .into_iter()
+            .find_map(|p| r.snapshots_below[p.byte() as usize].map(|s| (p, s)));
+        if let Some((path, (min_live, keep))) = snapshots {
+            let slot = path.byte() as usize;
+            match self
+                .store
+                .prune_snapshots(path, min_live, keep, PRUNE_SNAPSHOTS)
+            {
+                Ok(n) => {
+                    self.metrics.snapshots_pruned += n as u64;
+                    if n < PRUNE_SNAPSHOTS {
+                        r.snapshots_below[slot] = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention ({} snapshots): {e:#}", path.as_str());
+                    r.snapshots_below[slot] = None;
+                }
+            }
+        } else if let Some(before) = r.hub_shares_before {
+            match self.store.prune_hub_shares(before, PRUNE_BATCH) {
+                Ok(n) => {
+                    self.metrics.hub_shares_pruned += n as u64;
+                    if n < PRUNE_BATCH {
+                        r.hub_shares_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (hub-shares): {e:#}");
+                    r.hub_shares_before = None;
+                }
+            }
+        } else if let Some(before) = r.upstream_receipts_before {
             match self.store.prune_upstream_receipts(before, PRUNE_BATCH) {
                 Ok(n) => {
                     self.metrics.receipts_pruned += n as u64;
                     if n < PRUNE_BATCH {
-                        self.retention.upstream_receipts_before = None;
+                        r.upstream_receipts_before = None;
                     }
                 }
                 Err(e) => {
                     tracing::warn!("retention (upstream receipts): {e:#}");
-                    self.retention.upstream_receipts_before = None;
+                    r.upstream_receipts_before = None;
                 }
             }
-        }
-        if let Some(before) = self.retention.shares_before {
+        } else if let Some(before) = r.shares_before {
             match self.store.prune_shares(before, PRUNE_BATCH) {
                 Ok(n) => {
                     self.metrics.shares_pruned += n as u64;
                     if n < PRUNE_BATCH {
-                        self.retention.shares_before = None;
+                        r.shares_before = None;
                     }
                 }
                 Err(e) => {
                     tracing::warn!("retention (shares): {e:#}");
-                    self.retention.shares_before = None;
+                    r.shares_before = None;
                 }
             }
-        }
-        if let Some((below, before)) = self.retention.receipts_below {
+        } else if let Some((below, before)) = r.receipts_below {
             match self.store.prune_receipts(below, before, PRUNE_BATCH) {
                 Ok(n) => {
                     self.metrics.receipts_pruned += n as u64;
                     if n < PRUNE_BATCH {
-                        self.retention.receipts_below = None;
+                        r.receipts_below = None;
                     }
                 }
                 Err(e) => {
                     tracing::warn!("retention (receipts): {e:#}");
-                    self.retention.receipts_below = None;
+                    r.receipts_below = None;
                 }
             }
         }
+        r.snapshots_below.iter().any(Option::is_some)
+            || r.hub_shares_before.is_some()
+            || r.upstream_receipts_before.is_some()
+            || r.shares_before.is_some()
+            || r.receipts_below.is_some()
     }
 
     fn apply_window_payout(
@@ -2169,16 +2406,30 @@ impl Engine {
         donation_sats: u64,
         total_sats: u64,
     ) {
+        if let Some(mut split) =
+            self.start_payout(block_hash, height, paid, donation_sats, total_sats)
+        {
+            while self.payout_step(&mut split, usize::MAX) {}
+            self.finish_payout(split);
+        }
+    }
+
+    fn start_payout(
+        &self,
+        block_hash: Key32,
+        height: u32,
+        paid: &[PaidShare],
+        donation_sats: u64,
+        total_sats: u64,
+    ) -> Option<PayoutSplit> {
         if self
             .state
             .window_payouts
             .iter()
             .any(|w| w.block_hash == block_hash)
         {
-            return;
+            return None;
         }
-        let now = self.now();
-        let fee_bps = self.cfg.identity.fee_bps;
         let rows: Vec<PaidShareRow> = paid
             .iter()
             .map(|p| PaidShareRow {
@@ -2197,26 +2448,37 @@ impl Engine {
                 .entry((p.snapshot_seq, p.paid_on_chain.clone()))
                 .or_default() += p.sats;
         }
-        let mut entries = Vec::new();
-        let mut scripts = Vec::new();
-        for ((snapshot_seq, on_chain), sats) in by_snapshot {
-            let p = PaidShare {
-                share_hash: Key32::default(),
-                snapshot_seq,
-                sats,
-                paid_on_chain: vec![],
-            };
+        Some(PayoutSplit {
+            block_hash,
+            height,
+            total_sats,
+            donation_sats,
+            rows,
+            one_snapshot: (by_snapshot.len() == 1)
+                .then(|| by_snapshot.keys().next().map(|k| k.0))
+                .flatten(),
+            todo: by_snapshot.into_iter().collect(),
+            sums: BTreeMap::new(),
+            scripts: HashMap::new(),
+            now: self.now(),
+        })
+    }
+
+    /// Split up to `snapshots` more of a payout's snapshots. Whether any are left.
+    pub fn payout_step(&mut self, split: &mut PayoutSplit, snapshots: usize) -> bool {
+        let fee_bps = self.cfg.identity.fee_bps;
+        let take = snapshots.min(split.todo.len());
+        for ((snapshot_seq, on_chain), sats) in split.todo.drain(..take) {
             // TDR 05 §4: what the coinbase paid from the share's list is not
             // credited again; folded and unlisted leaves are.
             let project_paid = self
                 .project_script
                 .as_ref()
                 .is_some_and(|s| on_chain.contains(s));
-            let Some(snap) = self.load_snapshot(Path::Federation, p.snapshot_seq) else {
-                if self.missing_snapshots.insert(p.snapshot_seq) {
+            let Some(snap) = self.load_snapshot(Path::Federation, snapshot_seq) else {
+                if self.missing_snapshots.insert(snapshot_seq) {
                     self.alert(format!(
-                        "WindowPayout references snapshot {} which is not retained; its part stays unpaid",
-                        p.snapshot_seq
+                        "WindowPayout references snapshot {snapshot_seq} which is not retained; its part stays unpaid"
                     ));
                 }
                 continue;
@@ -2227,9 +2489,9 @@ impl Engine {
                 // off it here, and the donation is credited to the project account.
                 // The rate is the one the leaf commits, as in the share's payee list.
                 let total = snap.header.total_stored;
-                let base = miner_due(p.sats, leaf.stored_score, total, 0, 0, 0).gross;
+                let base = miner_due(sats, leaf.stored_score, total, 0, 0, 0).gross;
                 let due = miner_due(
-                    p.sats,
+                    sats,
                     leaf.stored_score,
                     total,
                     self.leaf_bps(leaf),
@@ -2240,40 +2502,62 @@ impl Engine {
                     continue;
                 }
                 let donation = base - due.gross;
-                let entry = |npub, kind, sats: i64| LedgerEntry {
-                    npub,
-                    path: Path::Federation,
-                    kind,
-                    sats,
-                    block_hash: Some(block_hash),
-                    snapshot_seq: Some(p.snapshot_seq),
-                    txid: None,
-                    created_ms: now,
-                    period_day: None,
+                let mut add = |npub, kind, amount: i64| {
+                    *split.sums.entry((npub, entry_order(kind))).or_default() += amount;
                 };
                 if donation > 0 && !project_paid {
-                    entries.push(entry(PROJECT_ACCOUNT, EntryKind::Donation, donation as i64));
+                    add(PROJECT_ACCOUNT, EntryKind::Donation, donation as i64);
                 }
-                if on_chain.contains(&leaf.payout_script) {
-                    scripts.push((leaf.miner_npub, leaf.payout_script.clone()));
-                    continue;
+                if !on_chain.contains(&leaf.payout_script) {
+                    add(leaf.miner_npub, EntryKind::Credit, base as i64);
+                    if donation > 0 {
+                        add(leaf.miner_npub, EntryKind::Donation, -(donation as i64));
+                    }
+                    if due.fee > 0 {
+                        add(leaf.miner_npub, EntryKind::HubFee, -(due.fee as i64));
+                    }
                 }
-                entries.push(entry(leaf.miner_npub, EntryKind::Credit, base as i64));
-                if donation > 0 {
-                    entries.push(entry(
-                        leaf.miner_npub,
-                        EntryKind::Donation,
-                        -(donation as i64),
-                    ));
-                }
-                if due.fee > 0 {
-                    entries.push(entry(leaf.miner_npub, EntryKind::HubFee, -(due.fee as i64)));
-                }
-                scripts.push((leaf.miner_npub, leaf.payout_script.clone()));
+                split
+                    .scripts
+                    .insert(leaf.miner_npub, leaf.payout_script.clone());
             }
         }
-        tracing::info!(block = %block_hash.short(), sats = paid.iter().map(|p| p.sats).sum::<u64>(), "window payout received");
-        let row = WindowPayoutRow {
+        !split.todo.is_empty()
+    }
+
+    /// Enter a split payout in the ledger: for each account, one entry of each kind for the
+    /// whole block. Per snapshot it would be millions of rows, for a hub with hundreds of
+    /// miners and a window of thousands of snapshots.
+    pub fn finish_payout(&mut self, split: PayoutSplit) {
+        let PayoutSplit {
+            block_hash,
+            height,
+            total_sats,
+            donation_sats,
+            rows,
+            one_snapshot,
+            sums,
+            scripts,
+            now,
+            ..
+        } = split;
+        let entries: Vec<LedgerEntry> = sums
+            .into_iter()
+            .map(|((npub, order), sats)| LedgerEntry {
+                npub,
+                path: Path::Federation,
+                kind: ENTRY_ORDER[order as usize],
+                sats,
+                block_hash: Some(block_hash),
+                snapshot_seq: one_snapshot,
+                txid: None,
+                created_ms: now,
+                period_day: None,
+            })
+            .collect();
+        let scripts: Vec<(Key32, Vec<u8>)> = scripts.into_iter().collect();
+        tracing::info!(block = %block_hash.short(), sats = rows.iter().map(|p| p.sats).sum::<u64>(), "window payout received");
+        let mut row = WindowPayoutRow {
             block_hash,
             height,
             total_sats,
@@ -2283,6 +2567,8 @@ impl Engine {
         };
         let r = self.store.put_window_payout(&row, &entries, &scripts);
         self.check_store("window payout", r);
+        // The store has them, and only `GET /window` reads them again.
+        row.shares = Vec::new();
         self.state.window_payouts.push(row);
         self.state.push_entries(entries);
         for (npub, script) in scripts {
@@ -2300,25 +2586,33 @@ impl Engine {
         height: u32,
         att: &fed_sidecar::p2pool::Attribution,
     ) {
-        if self.window_paid(&block_hash) {
-            return;
+        if let Some(mut split) = self.start_node_payout(block_hash, height, att) {
+            while self.payout_step(&mut split, usize::MAX) {}
+            self.finish_payout(split);
         }
-        let ours: HashMap<Key32, u32> = self
-            .state
-            .hub_shares
-            .iter()
-            // Every hub-share the node answered, even one it first refused:
-            // the sharechain's window, not that answer, says what was paid.
-            .filter(|r| r.accepted.is_some())
-            .map(|r| (r.share_hash, r.snapshot_seq))
-            .collect();
+    }
+
+    /// [`Self::apply_node_payout`] up to its splitting, which a caller runs in steps with
+    /// the engine's lock let go in between ([`Self::payout_step`], [`Self::finish_payout`]):
+    /// a block on a busy hub pays thousands of snapshots, each to be read and split.
+    pub fn start_node_payout(
+        &mut self,
+        block_hash: Key32,
+        height: u32,
+        att: &fed_sidecar::p2pool::Attribution,
+    ) -> Option<PayoutSplit> {
+        if self.window_paid(&block_hash) {
+            return None;
+        }
         let mut paid = Vec::new();
         let mut unattributed = 0u64;
         for (share_hash, sats) in &att.parts {
-            match ours.get(share_hash) {
+            // Any hub-share the hub sent, even one the node refused or never answered:
+            // the sharechain's window, not that answer, says what was paid.
+            match self.hub_share_seq(share_hash) {
                 Some(seq) => paid.push(PaidShare {
                     share_hash: *share_hash,
-                    snapshot_seq: *seq,
+                    snapshot_seq: seq,
                     sats: *sats,
                     paid_on_chain: att.listed_paid.get(share_hash).cloned().unwrap_or_default(),
                 }),
@@ -2334,7 +2628,7 @@ impl Engine {
             ));
         }
         self.metrics.node_window_payouts += 1;
-        self.apply_window_payout(block_hash, height, &paid, 0, att.hub_sats);
+        self.start_payout(block_hash, height, &paid, 0, att.hub_sats)
     }
 
     /// Whether the hub found `block_hash` on its own template (a standalone
@@ -2344,6 +2638,17 @@ impl Engine {
             .standalone_blocks
             .iter()
             .any(|b| &b.block_hash == block_hash)
+    }
+
+    /// The snapshot a hub-share this hub sent committed.
+    pub fn hub_share_seq(&self, share: &Key32) -> Option<u32> {
+        match self.store.hub_share(share) {
+            Ok(row) => row.map(|r| r.snapshot_seq),
+            Err(e) => {
+                tracing::error!("reading hub-share {}: {e:#}", share.short());
+                None
+            }
+        }
     }
 
     /// Whether a payout for `block_hash` is already recorded.
@@ -2365,6 +2670,17 @@ impl Engine {
     /// (TDR 06 §5.1); the payout is one entry per path, each clearing that
     /// path's part, so no path's part is paid twice.
     pub fn distribute(&mut self) {
+        let Some(plan) = self.plan_distribution() else {
+            return;
+        };
+        match self.chain.send_payments(&self.payout_script, &plan.txouts) {
+            Ok(txid) => self.apply_distribution(plan, Key32(txid), None),
+            Err(e) => self.alert(format!("distribution failed: {e}")),
+        }
+    }
+
+    /// What is due now, for whichever wallet will pay it.
+    pub fn plan_distribution(&self) -> Option<DistributionPlan> {
         let now = self.now();
         let interval_ms = (self.cfg.wallet.distribution_interval_days * 86_400_000.0) as u64;
         let interval_due = now.saturating_sub(self.state.last_distribution_ms) >= interval_ms;
@@ -2379,69 +2695,116 @@ impl Engine {
                 && bal_u >= self.cfg.wallet.dust_sats
                 && (bal_u >= self.cfg.wallet.distribution_min_sats || interval_due)
             {
-                outs.push((*npub, script.0.clone(), bal_u));
+                let parts: Vec<(Path, i64)> = [Path::Federation, Path::Upstream]
+                    .into_iter()
+                    .map(|p| (p, self.state.path_balance(npub, p)))
+                    .filter(|(_, s)| *s != 0)
+                    .collect();
+                debug_assert_eq!(parts.iter().map(|(_, s)| *s).sum::<i64>(), bal);
+                outs.push(PlannedPayout {
+                    npub: *npub,
+                    script: script.0.clone(),
+                    parts,
+                });
             }
         }
         if outs.is_empty() {
-            return;
+            return None;
         }
         let txouts: Vec<TxOut> = outs
             .iter()
-            .map(|(_, s, v)| TxOut {
-                value: if self.cfg.cheats.underpay {
-                    v * 9 / 10
-                } else {
-                    *v
-                },
-                script: s.clone(),
+            .map(|o| {
+                let bal = o.parts.iter().map(|(_, s)| *s).sum::<i64>() as u64;
+                TxOut {
+                    value: if self.cfg.cheats.underpay {
+                        bal * 9 / 10
+                    } else {
+                        bal
+                    },
+                    script: o.script.clone(),
+                }
             })
             .collect();
-        match self.chain.send_payments(&self.payout_script, &txouts) {
-            Ok(txid) => {
-                let txid = Key32(txid);
-                let mut d_outs = Vec::new();
-                let mut entries = Vec::new();
-                for (i, ((npub, script, bal), o)) in outs.iter().zip(&txouts).enumerate() {
-                    let parts: Vec<(Path, i64)> = [Path::Federation, Path::Upstream]
-                        .into_iter()
-                        .map(|p| (p, self.state.path_balance(npub, p)))
-                        .filter(|(_, s)| *s != 0)
-                        .collect();
-                    debug_assert_eq!(parts.iter().map(|(_, s)| *s).sum::<i64>(), *bal as i64);
-                    for (path, sats) in parts {
-                        entries.push(LedgerEntry {
-                            npub: *npub,
-                            path,
-                            kind: EntryKind::Payout,
-                            sats: -sats,
-                            block_hash: None,
-                            snapshot_seq: None,
-                            txid: Some(txid),
-                            created_ms: now,
-                            period_day: None,
-                        });
-                    }
-                    d_outs.push(DistributionOutput {
-                        vout: i as u32,
-                        npub: *npub,
-                        script: script.clone(),
-                        sats: o.value,
-                    });
-                }
-                tracing::info!(txid = %txid.short(), outputs = d_outs.len(), "distribution sent");
-                let d = Distribution {
-                    txid,
+        Some(DistributionPlan { outs, txouts })
+    }
+
+    /// Record a distribution: its ledger entries, and if the wallet has yet to send it,
+    /// the transaction, in time for a restart to send it again.
+    pub fn apply_distribution(&mut self, plan: DistributionPlan, txid: Key32, raw: Option<&[u8]>) {
+        let now = self.now();
+        let mut d_outs = Vec::new();
+        let mut entries = Vec::new();
+        for (i, (planned, o)) in plan.outs.iter().zip(&plan.txouts).enumerate() {
+            for (path, sats) in &planned.parts {
+                entries.push(LedgerEntry {
+                    npub: planned.npub,
+                    path: *path,
+                    kind: EntryKind::Payout,
+                    sats: -*sats,
+                    block_hash: None,
+                    snapshot_seq: None,
+                    txid: Some(txid),
                     created_ms: now,
-                    outputs: d_outs,
-                };
-                self.state.last_distribution_ms = now;
-                let meta = self.meta();
-                let r = self.store.put_distribution(&d, &entries, meta);
-                self.check_store("distribution", r);
-                self.state.distributions.push(d);
-                self.state.push_entries(entries);
+                    period_day: None,
+                });
             }
-            Err(e) => self.alert(format!("distribution failed: {e}")),
+            d_outs.push(DistributionOutput {
+                vout: i as u32,
+                npub: planned.npub,
+                script: planned.script.clone(),
+                sats: o.value,
+            });
+        }
+        tracing::info!(txid = %txid.short(), outputs = d_outs.len(), "distribution sent");
+        let d = Distribution {
+            txid,
+            created_ms: now,
+            outputs: d_outs,
+        };
+        self.state.last_distribution_ms = now;
+        if let Some(raw) = raw {
+            self.record_wallet_tx(&txid, raw, "distribution");
+        }
+        let meta = self.meta();
+        let r = self.store.put_distribution(&d, &entries, meta);
+        self.check_store("distribution", r);
+        self.state.distributions.push(d);
+        self.state.push_entries(entries);
+    }
+
+    /// Note a transaction the wallet signed, before it leaves.
+    pub fn record_wallet_tx(&mut self, txid: &Key32, raw: &[u8], kind: &str) {
+        let at = self.now();
+        let r = self.store.put_wallet_tx(txid, raw, kind, at);
+        self.check_store("wallet transaction", r);
+    }
+
+    /// What the wallet signed that the chain has not confirmed.
+    pub fn unconfirmed_wallet_txs(&self) -> Vec<(Key32, Vec<u8>)> {
+        self.store.unconfirmed_wallet_txs().unwrap_or_else(|e| {
+            tracing::error!("reading wallet transactions: {e:#}");
+            Vec::new()
+        })
+    }
+
+    pub fn wallet_tx_confirmed(&mut self, txid: &Key32) {
+        let r = self.store.set_wallet_tx_confirmed(txid);
+        self.check_store("wallet transaction", r);
+    }
+
+    /// All the ledger's accounts are owed: what no sweep may touch.
+    pub fn total_owed_sats(&self) -> u64 {
+        self.state
+            .balances
+            .values()
+            .map(|b| (*b).max(0) as u64)
+            .sum()
+    }
+
+    /// [`Self::alert`], once for each message in a row: the wallet retries every cycle.
+    pub fn alert_once(&mut self, msg: String) {
+        if self.alerts.last() != Some(&msg) {
+            self.alert(msg);
         }
     }
 
@@ -2596,6 +2959,8 @@ impl Engine {
             "mode": if (self.sidecar.is_some() || self.node_has_work) && !self.standalone_fallback { "federated" } else { "standalone" },
             "federation_id": self.federation_id,
             "params_hash": self.federation_id,
+            "genesis_share_hash": self.node_genesis.as_deref()
+                .or(self.network_params.as_ref().map(|p| p.genesis_share_hash.as_str())),
             "api_version": hubledger::canon::API_VERSION,
             "software_version": env!("CARGO_PKG_VERSION"),
             "fee_bps": self.cfg.identity.fee_bps,
@@ -2611,6 +2976,8 @@ impl Engine {
                 "dust_sats": self.cfg.wallet.dust_sats,
             },
             "coinbase_maturity": self.cfg.wallet.coinbase_maturity,
+            "hub_share_days": self.cfg.storage.hub_share_days,
+            "wallet": if self.cfg.wallet.descriptor_file.is_some() { "bdk" } else { "bitcoind" },
             "payout_change_delay_blocks": self.cfg.identity.payout_change_delay_blocks,
             "template_source": "gbt",
             "template_policy": { "node": "core", "options": {} },
@@ -2836,6 +3203,10 @@ impl Engine {
             .iter()
             .find(|w| &w.block_hash == block)
         {
+            let shares = self
+                .store
+                .payout_shares(block)
+                .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
             return Ok(json!({
                 "block_hash": w.block_hash,
                 "path": Path::Federation,
@@ -2843,7 +3214,7 @@ impl Engine {
                 "total_sats": w.total_sats,
                 "donation_sats": w.donation_sats,
                 "matured": true,
-                "shares": w.shares.iter().map(|s| json!({"share_hash": s.share_hash, "snapshot_seq": s.snapshot_seq, "sats": s.sats})).collect::<Vec<_>>(),
+                "shares": shares.iter().map(|s| json!({"share_hash": s.share_hash, "snapshot_seq": s.snapshot_seq, "sats": s.sats})).collect::<Vec<_>>(),
             }));
         }
         // A standalone block before maturity: the block is the hub-share and names
@@ -2875,14 +3246,19 @@ impl Engine {
     /// `/hubshare`: audit rule 7 counts the proven work of those the sharechain
     /// does not show, since a share the node refused (past median time in a
     /// burst) or the chain orphaned was still mined, and still credited.
-    pub fn hub_shares_body(&self, from: u32, to: u32, offset: usize, limit: usize) -> Value {
-        let rows: Vec<Value> = self
-            .state
-            .hub_shares
+    pub fn hub_shares_body(
+        &self,
+        from: u32,
+        to: u32,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, ApiError> {
+        let page = self
+            .store
+            .hub_shares_page(from, to, offset, limit)
+            .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+        let rows: Vec<Value> = page
             .iter()
-            .filter(|r| (from..=to).contains(&r.snapshot_seq))
-            .skip(offset)
-            .take(limit)
             .map(|r| {
                 json!({
                     "share_hash": r.share_hash,
@@ -2892,35 +3268,53 @@ impl Engine {
                 })
             })
             .collect();
-        json!({
+        Ok(json!({
             "from_seq": from,
             "to_seq": to,
             "truncated": rows.len() == limit,
             "hub_shares": rows,
-        })
+        }))
     }
 
     pub fn hubshare_body(&self, share: &Key32) -> Result<Value, ApiError> {
-        let row = self
-            .state
-            .hub_shares
-            .iter()
-            .find(|r| &r.share_hash == share)
-            .or_else(|| self.node_pending.get(share))
-            .ok_or_else(|| ApiError::NotFound("no hub-share with that hash".into()))?;
-        let (header, coinbase, branch) = self
-            .store
-            .hub_share_proof(share)
+        self.hub_share_proof_json(share)
             .map_err(|e| ApiError::Internal(format!("{e:#}")))?
-            .ok_or_else(|| ApiError::NotFound("no proof kept for that hub-share".into()))?;
-        Ok(json!({
+            .ok_or_else(|| ApiError::NotFound("no hub-share with that hash".into()))
+    }
+
+    /// `hubshare_body`'s answer for each of `shares` the hub still has, to spare an
+    /// auditor a request per share.
+    pub fn hub_share_proofs_body(&self, shares: &[Key32]) -> Result<Value, ApiError> {
+        let mut proofs = Vec::with_capacity(shares.len());
+        for share in shares {
+            let proof = self
+                .hub_share_proof_json(share)
+                .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+            proofs.extend(proof);
+        }
+        Ok(json!({ "proofs": proofs }))
+    }
+
+    fn hub_share_proof_json(&self, share: &Key32) -> anyhow::Result<Option<Value>> {
+        // In flight, the row in the store still says what a restart would have to assume.
+        let row = match self.node_pending.get(share) {
+            Some(row) => Some(row.clone()),
+            None => self.store.hub_share(share)?,
+        };
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let Some((header, coinbase, branch)) = self.store.hub_share_proof(share)? else {
+            return Ok(None);
+        };
+        Ok(Some(json!({
             "share_hash": row.share_hash,
             "snapshot_seq": row.snapshot_seq,
             "accepted": row.accepted,
             "header_hex": hex::encode(header),
             "coinbase_hex": hex::encode(coinbase),
             "branch": branch.iter().map(hex::encode).collect::<Vec<_>>(),
-        }))
+        })))
     }
 
     pub fn is_public_miner(&self, npub: &Key32) -> bool {
@@ -3140,6 +3534,20 @@ impl Engine {
             m.split_switches
         ));
         by_path.push_str(&self.auto_metrics());
+        by_path.push_str(&format!(
+            "# TYPE hb_hub_shares_pruned_total counter\nhb_hub_shares_pruned_total {}\n",
+            m.hub_shares_pruned
+        ));
+        if self.cfg.wallet.descriptor_file.is_some() {
+            by_path.push_str(&format!(
+                "# TYPE hb_wallet_spendable_sats gauge\nhb_wallet_spendable_sats {}\n\
+                 # TYPE hb_wallet_total_sats gauge\nhb_wallet_total_sats {}\n\
+                 # TYPE hb_owed_sats gauge\nhb_owed_sats {}\n",
+                m.wallet_spendable_sats,
+                m.wallet_total_sats,
+                self.total_owed_sats()
+            ));
+        }
         if self.cfg.upstream.is_some() {
             by_path.push_str(&self.upstream_metrics());
         }

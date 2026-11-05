@@ -39,6 +39,9 @@ pub struct LoadConfig {
     /// SQLite file; `None` uses a fresh file in the temp directory.
     pub db_path: Option<String>,
     pub synchronous: String,
+    /// `[storage] retention_shares`; the hub's default if unset. A short one, in a run of
+    /// over an hour, makes the hourly prune fire with the hub under load.
+    pub retention_shares: Option<String>,
     pub difficulty: f64,
     /// Grind every worker's shares against the first job before the clock starts,
     /// so the submit rate does not depend on this machine's hash rate. The job stays
@@ -60,6 +63,7 @@ impl Default for LoadConfig {
                 .unwrap_or(4),
             refresh_secs: 30,
             db_path: None,
+            retention_shares: None,
             synchronous: "normal".into(),
             difficulty: MIN_DIFFICULTY,
             pregrind: false,
@@ -113,6 +117,9 @@ impl Hist {
     }
 }
 
+/// A step of the engine that takes this long is logged, with where its time went.
+const SLOW: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TableSize {
     pub table: String,
@@ -137,6 +144,8 @@ pub struct LoadReport {
     pub receipts_issued: u64,
     pub receipt_rows: u64,
     pub share_rows: u64,
+    pub shares_pruned: u64,
+    pub snapshots_pruned: u64,
     pub receipts_match_accepted: bool,
     pub shares_per_s: f64,
     pub snapshots: u64,
@@ -241,6 +250,10 @@ impl LoadReport {
                 ),
             );
         }
+        row(
+            "Pruned shares / snapshots",
+            format!("{} / {}", self.shares_pruned, self.snapshots_pruned),
+        );
         if let Some(e) = &self.storage_error {
             row("Storage error", e.clone());
         }
@@ -262,6 +275,7 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
     HubConfig {
         network: NetworkCfg {
             chain: "regtest".into(),
+            params_file: None,
         },
         bitcoind: BitcoindCfg {
             template_refresh_secs: refresh_secs,
@@ -292,6 +306,7 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
             distribution_min_sats: 1000,
             dust_sats: 1000,
             coinbase_maturity: 10,
+            ..WalletCfg::default()
         },
         api: ApiCfg::default(),
         storage: StorageCfg {
@@ -427,13 +442,11 @@ pub fn run(cfg: &LoadConfig) -> Result<LoadReport> {
     });
     let fresh = cfg.db_path.is_none();
     let chain = Arc::new(SimChain::new(bits_for(1e9), 100));
-    let engine = Engine::new(
-        hub_config(Some(db_path.clone()), &cfg.synchronous, cfg.refresh_secs),
-        hub_key(),
-        chain,
-        None,
-        None,
-    )?;
+    let mut hub_cfg = hub_config(Some(db_path.clone()), &cfg.synchronous, cfg.refresh_secs);
+    if let Some(retention) = &cfg.retention_shares {
+        hub_cfg.storage.retention_shares = retention.clone();
+    }
+    let engine = Engine::new(hub_cfg, hub_key(), chain, None, None)?;
     let target = normalize(target_from_difficulty(cfg.difficulty));
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
@@ -468,11 +481,25 @@ pub fn run(cfg: &LoadConfig) -> Result<LoadReport> {
     );
 
     // Driver: tick + refresh, as `stratum::run_driver` does.
-    let drive = |sh: &Shared| {
+    let run_start = Instant::now();
+    let drive = move |sh: &Shared| {
         let t0 = Instant::now();
         let mut e = sh.engine.lock().unwrap();
+        let locked = t0.elapsed();
         e.tick();
-        match e.maybe_refresh() {
+        let ticked = t0.elapsed();
+        let refreshed = e.maybe_refresh();
+        if t0.elapsed() >= SLOW {
+            tracing::warn!(
+                at_s = run_start.elapsed().as_secs(),
+                lock_ms = locked.as_millis() as u64,
+                tick_ms = (ticked - locked).as_millis() as u64,
+                refresh_ms = (t0.elapsed() - ticked).as_millis() as u64,
+                shares_pruned = e.metrics.shares_pruned,
+                "slow driver step"
+            );
+        }
+        match refreshed {
             Ok(Some(_)) => {
                 let taken = e.last_snapshot_ms;
                 *sh.job.write().unwrap() = e.current_job().cloned().map(Arc::new);
@@ -575,7 +602,17 @@ pub fn run(cfg: &LoadConfig) -> Result<LoadReport> {
             };
             let t0 = Instant::now();
             let mut e = sh.engine.lock().unwrap();
+            let locked = t0.elapsed();
             let r = e.submit(npub, &name, &p);
+            if t0.elapsed() >= SLOW {
+                tracing::warn!(
+                    at_s = run_start.elapsed().as_secs(),
+                    lock_ms = locked.as_millis() as u64,
+                    submit_ms = (t0.elapsed() - locked).as_millis() as u64,
+                    shares_pruned = e.metrics.shares_pruned,
+                    "slow submit"
+                );
+            }
             if r.is_ok() {
                 sh.pending.lock().unwrap().push(now_ms());
             }
@@ -660,6 +697,8 @@ pub fn run(cfg: &LoadConfig) -> Result<LoadReport> {
         receipts_issued: e.metrics.receipts_issued,
         receipt_rows,
         share_rows,
+        shares_pruned: e.metrics.shares_pruned,
+        snapshots_pruned: e.metrics.snapshots_pruned,
         receipts_match_accepted: receipt_rows == accepted
             && e.metrics.receipts_issued == accepted
             && e.metrics.shares_accepted == accepted,

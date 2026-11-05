@@ -10,6 +10,7 @@ use hubledger::nostr::Event;
 use hubledger::split_auto::ShareFacts;
 use hubledger::{Key32, SigningKey};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -41,6 +42,10 @@ pub trait Sources {
     fn relay_headers(&self, _authors: &[Key32], _d_tags: &[String]) -> Vec<Event> {
         Vec::new()
     }
+    /// The genesis hash of the share chain the auditor reads; `None` where it reads none.
+    fn share_chain_genesis(&self) -> Result<Option<String>, SourceError> {
+        Ok(None)
+    }
     /// Blocks paying the hub that neither the hub nor the auditor's view of the share
     /// chain can explain, with what each paid it.
     fn unexplained_blocks(&self) -> Vec<(Key32, u64)> {
@@ -64,6 +69,20 @@ pub trait Sources {
     /// its coinbase commits, when its header, coinbase and branch agree.
     fn prove_hub_share(&self, _hub: &Key32, _share: &Key32) -> Option<(u32, Key32)> {
         None
+    }
+    /// [`Self::prove_hub_share`] for many hub-shares: those that hold, with what they prove.
+    fn prove_hub_shares(&self, hub: &Key32, shares: &[Key32]) -> HashMap<Key32, (u32, Key32)> {
+        shares
+            .iter()
+            .filter_map(|s| Some((*s, self.prove_hub_share(hub, s)?)))
+            .collect()
+    }
+    /// Save what this run read for the next one, if there is somewhere to.
+    fn save_state(&self) {}
+    /// Blocks older than the hub keeps hub-shares for (`[storage] hub_share_days`), which
+    /// this audit left out.
+    fn blocks_before_retention(&self) -> u32 {
+        0
     }
     /// Blocks the hub found on upstream jobs (TDR 06 step 1), as the chain
     /// shows them: each with the root its coinbase commits and the upstream
@@ -135,6 +154,14 @@ fn get_json<T: serde::de::DeserializeOwned>(
         }
         req.call()
     };
+    retrying(url, call)
+}
+
+/// `call`, waited out when the hub says to slow down, and its answer as JSON.
+fn retrying<T: serde::de::DeserializeOwned>(
+    url: &str,
+    call: impl Fn() -> Result<ureq::Response, ureq::Error>,
+) -> Result<T, SourceError> {
     let mut res = call();
     for _ in 1..RATE_LIMIT_RETRIES {
         let Err(ureq::Error::Status(429, r)) = &res else {
@@ -160,6 +187,17 @@ fn get_json<T: serde::de::DeserializeOwned>(
         ))),
         Err(e) => Err(SourceError::Other(format!("{url}: {e}"))),
     }
+}
+
+/// POST to a signed hub endpoint under `base`.
+pub fn hub_post(base: &str, path: &str, body: &serde_json::Value) -> Result<Envelope, SourceError> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    retrying(&url, || {
+        hub_api::http()
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(60))
+            .send_json(body)
+    })
 }
 
 /// GET a signed hub endpoint under `base`; `auth` signs a NIP-98 header.

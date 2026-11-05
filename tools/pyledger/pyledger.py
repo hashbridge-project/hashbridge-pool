@@ -841,6 +841,14 @@ def key_at(spans, path, seq):
     return spans[0][0]
 
 
+def check_network_params(f):
+    """fixtures/v1/network-params.json: a federation's id, its seeds left out."""
+    params = {k: v for k, v in f["params"].items() if k != "seeds"}
+    body = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    check(tagged_hash("hubledger/federation", body.encode()).hex() == f["federation_id"],
+          "federation id")
+
+
 def check_key_rotation(f):
     """fixtures/v1/key-rotation.json."""
     k = f["keys"]
@@ -1001,6 +1009,7 @@ def main(d):
     n_rates, n_obligations = check_upstream(load("upstream-fpps.json"), hub_sk)
     n_auto_days, n_auto_fractions, n_auto_filters = check_split_auto(load("split-auto.json"), hub_sk)
     check_key_rotation(load("key-rotation.json"))
+    check_network_params(load("network-params.json"))
 
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")

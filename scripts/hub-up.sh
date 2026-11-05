@@ -12,10 +12,14 @@
 #   --host HOST           what miners connect to; also the API's public name
 #   --peer MULTIADDR      a federation node to dial; repeat for more
 #   --first-node          start a new federation: there is no share chain to wait for
+#   --params FILE         the network's parameter file, from scripts/new-network.sh;
+#                         networks/CHAIN.toml by default, and its seeds are dialled too
 #   --standalone          no federation: the hub mines solo for its miners
 #   --relay URL           a NIP-01 relay to publish to; repeat for more (the policy is two)
 #   --own-relay           also run a relay here, in the relay profile
 #   --project-address A   where the project donation goes; without it none is charged
+#   --bdk-wallet          pay from a wallet of the hub's own, config/wallet.desc, not Core's
+#   --cold-address A      with --bdk-wallet: sweep what is not owed to miners to this address
 #   --tls                 Caddy in front of the API, on ports 80 and 443
 #   --no-start            write the configs and stop
 #
@@ -24,8 +28,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=()
-OWN_RELAY=false; PROJECT=""; TLS=false; START=true
+CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
+OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
 usage() { sed -n '/^#   scripts/,/^# HB_PROMETHEUS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -34,10 +38,13 @@ while [ $# -gt 0 ]; do
     --host) HOST="$2"; shift 2 ;;
     --peer) PEERS+=("$2"); shift 2 ;;
     --first-node) FIRST=true; shift ;;
+    --params) PARAMS="$2"; shift 2 ;;
     --standalone) STANDALONE=true; shift ;;
     --relay) RELAYS+=("$2"); shift 2 ;;
     --own-relay) OWN_RELAY=true; shift ;;
     --project-address) PROJECT="$2"; shift 2 ;;
+    --bdk-wallet) BDK=true; shift ;;
+    --cold-address) COLD="$2"; shift 2 ;;
     --tls) TLS=true; shift ;;
     --no-start) START=false; shift ;;
     -h|--help) usage 0 ;;
@@ -58,12 +65,29 @@ case "$CHAIN" in
   *) echo "--chain must be signet or testnet4" >&2; usage ;;
 esac
 [ -n "$HOST" ] || { echo "--host is required: what miners connect to" >&2; usage; }
+[ -z "$COLD" ] || [ "$BDK" = true ] || { echo "--cold-address needs --bdk-wallet" >&2; exit 1; }
+[ -n "$PARAMS" ] || PARAMS="networks/$CHAIN.toml"
+[ -f "$PARAMS" ] || { echo "no parameter file $PARAMS" >&2; exit 1; }
+grep -q "^chain = \"$CHAIN\"" "$PARAMS" || { echo "$PARAMS is not for $CHAIN" >&2; exit 1; }
+param() { sed -n "s/^$1 = \"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$PARAMS" | tr -d '\r'; }
+if [ "$STANDALONE" = false ]; then
+  # The seeds are one quoted multiaddr after another on one line.
+  while read -r s; do [ -z "$s" ] || PEERS+=("$s"); done \
+    < <(sed -n 's/^seeds = \[\(.*\)\]/\1/p' "$PARAMS" | tr -d '\r" ' | tr ',' '\n')
+fi
 if [ "$STANDALONE" = false ] && [ "$FIRST" = false ] && [ ${#PEERS[@]} -eq 0 ]; then
   echo "Name a federation node with --peer, or use --first-node or --standalone." >&2
   exit 1
 fi
 
+# A chain started long after its genesis time stays at the floor until its height catches up.
+if [ "$FIRST" = true ] && [ $(( $(date +%s) - $(param genesis_time) )) -gt 3600 ]; then
+  echo "Warning: $PARAMS starts its chain at $(param genesis_time), long ago. To start a new one" >&2
+  echo "now, run scripts/new-network.sh and pass its file with --params." >&2
+fi
+
 mkdir -p config && chmod 755 config
+[ "$STANDALONE" = true ] || [ -f config/network.toml ] || { cp "$PARAMS" config/network.toml; chmod 644 config/network.toml; }
 
 if [ ! -f .env ]; then
   PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -77,6 +101,10 @@ if [ ! -f .env ]; then
     printf "HB_HOST='%s'\n" "$HOST"
     if [ "$TLS" = true ]; then printf "HB_API_BIND='0.0.0.0'\n"; fi
     if [ -n "${NODE_SRC:-}" ]; then printf "NODE_SRC='%s'\n" "$NODE_SRC"; fi
+    # The node's build must match the file. The real floor is its default: setting it
+    # would change the genesis target as well, which a test network's floor does.
+    printf "HB_GENESIS_TIME='%s'\n" "$(param genesis_time)"
+    if [ "$(param floor_bits)" != 1b384bd7 ]; then printf "HB_SHARE_FLOOR_BITS='%s'\n" "$(param floor_bits)"; fi
     if [ -n "${HB_STRATUM_PORT:-}" ]; then printf "HB_STRATUM_PORT='%s'\n" "$HB_STRATUM_PORT"; fi
     if [ -n "${HB_API_PORT:-}" ]; then printf "HB_API_PORT='%s'\n" "$HB_API_PORT"; fi
     if [ -n "${HB_API_BIND:-}" ] && [ "$TLS" = false ]; then printf "HB_API_BIND='%s'\n" "$HB_API_BIND"; fi
@@ -136,7 +164,18 @@ if [ ! -f config/hub.toml ]; then
   docker compose --profile hub up -d bitcoind
   for _ in $(seq 1 90); do cli getblockcount >/dev/null 2>&1 && break; sleep 1; done
   cli -named createwallet wallet_name=hub load_on_startup=true >/dev/null 2>&1 || cli loadwallet hub >/dev/null 2>&1 || true
-  ADDR="$(cli -rpcwallet=hub getnewaddress hub bech32)"
+  if [ "$BDK" = true ]; then
+    # The image's user reads the file, as it does the hub's key: the host is the boundary.
+    [ -f config/wallet.desc ] || docker compose --profile hub run --rm --no-deps -v "$PWD/config:/out" \
+      --user "$(id -u)" hub hb-hub new-wallet --chain "$CHAIN" --out /out/wallet.desc > config/.wallet.out
+    chmod 644 config/wallet.desc
+    ADDR="$(awk '/^First address/ {print $3}' config/.wallet.out)"
+    [ -n "$ADDR" ] || { echo "no address from new-wallet; see config/.wallet.out" >&2; exit 1; }
+    rm -f config/.wallet.out
+    echo "Wrote the hub's wallet to config/wallet.desc. Back it up with the database (docs/operator.md)."
+  else
+    ADDR="$(cli -rpcwallet=hub getnewaddress hub bech32)"
+  fi
   API_URL="http://$HOST:${HB_API_PORT:-8080}"
   [ "$TLS" = false ] || API_URL="https://$HOST"
   ALL_RELAYS=("${RELAYS[@]+"${RELAYS[@]}"}")
@@ -146,6 +185,7 @@ if [ ! -f config/hub.toml ]; then
 # Written by scripts/hub-up.sh. Every key: examples/hub.toml.
 [network]
 chain = "$CHAIN"
+$( [ "$STANDALONE" = true ] || echo 'params_file = "/etc/hashbridge/network.toml"' )
 
 [bitcoind]
 rpc_url = "http://bitcoind:$RPCPORT"
@@ -171,6 +211,8 @@ listen = "0.0.0.0:3333"
 
 [wallet]
 coinbase_maturity = 100
+$( [ "$BDK" = false ] || printf 'descriptor_file = "/etc/hashbridge/wallet.desc"\nstate_file = "/data/hub/wallet.db"\n' )
+$( [ -z "$COLD" ] || echo "cold_sweep_address = \"$COLD\"" )
 
 [api]
 listen = "0.0.0.0:8080"

@@ -152,6 +152,10 @@ async fn session(
                     EXTRANONCE1_SIZE + EXTRANONCE2_SIZE
                 );
             }
+            engine
+                .lock()
+                .unwrap()
+                .check_node_chain(&network, &genesis)?;
             tracing::info!(%extranonce1, %network, %genesis, "node link accepted");
             (hex::decode(&extranonce1)?, version_mask)
         }

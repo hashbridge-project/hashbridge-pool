@@ -316,6 +316,7 @@ impl Hub {
                     chain: "regtest".into(),
                     path,
                     known_terms: vec![],
+                    federation_id: None,
                     split: Some(split),
                 },
                 &src,

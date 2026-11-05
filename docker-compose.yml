@@ -51,6 +51,9 @@ services:
     build:
       context: ${NODE_SRC:-../hashbridge-node}
       dockerfile: docker/p2poolv2/Dockerfile
+      args:   # from the network's parameter file; scripts/hub-up.sh writes them
+        HASHBRIDGE_GENESIS_TIME: ${HB_GENESIS_TIME:-}
+        HASHBRIDGE_SHARE_FLOOR_BITS: ${HB_SHARE_FLOOR_BITS:-}
     image: ${HB_NODE_IMAGE:-hashbridge-node:0.1}
     depends_on: [bitcoind]
     environment:

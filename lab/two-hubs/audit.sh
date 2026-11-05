@@ -61,9 +61,10 @@ p2pool_api = "http://node-$hub:46884"
 from_height = $FROM
 [rules]
 grace_blocks = 6
+network_file = "/etc/network.toml"
 CFG
   chmod 644 "$cfg"
-  timeout 7200 docker run --rm --network hashbridge-two_default -v "$PWD/$cfg:/etc/auditor.toml:ro" \
+  timeout 7200 docker run --rm --network hashbridge-two_default -v "$PWD/$cfg:/etc/auditor.toml:ro" -v "$PWD/run/network.toml:/etc/network.toml:ro" \
     "$HUB_IMAGE" auditor --config /etc/auditor.toml run > "$log" 2>&1
   local code=$? clean rc bl due got rules rel un
   clean="$(sed 's/\x1b\[[0-9;]*m//g' "$log")"

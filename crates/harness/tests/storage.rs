@@ -146,7 +146,6 @@ fn durable_view(e: &mut Engine, miners: &Miners) -> Value {
         "next_template_id": st.next_template_id,
         "bindings": st.bindings,
         "aliases": st.aliases,
-        "hub_shares": st.hub_shares,
         "window_payouts": st.window_payouts,
         "ledger_entries": st.ledger_entries,
         "distributions": st.distributions,
@@ -274,7 +273,8 @@ fn retention_prunes_only_what_the_schema_allows() {
         .state
         .window_payouts
         .iter()
-        .flat_map(|w| w.shares.iter().map(|s| s.snapshot_seq))
+        .flat_map(|w| e.store().payout_shares(&w.block_hash).unwrap())
+        .map(|s| s.snapshot_seq)
         .collect();
     assert!(!paid_seqs.is_empty());
     let count = |e: &Engine, t: &str| e.store().count(t).unwrap();
@@ -298,7 +298,7 @@ fn retention_prunes_only_what_the_schema_allows() {
     assert!(snapshots < newest as u64, "no snapshot was pruned");
 
     // Not yet expired: nothing goes.
-    e.run_retention(now_ms());
+    e.run_retention_to_end(now_ms());
     assert_eq!(count(&e, "shares"), shares);
     assert_eq!(count(&e, "receipts"), receipts);
 
@@ -306,9 +306,7 @@ fn retention_prunes_only_what_the_schema_allows() {
     // unreferenced snapshots of stale job sets go; receipts stay (block not
     // 30 days past maturity).
     let t1 = now_ms() + 2 * 3_600_000;
-    for _ in 0..5 {
-        e.run_retention(t1);
-    }
+    e.run_retention_to_end(t1);
     assert_eq!(count(&e, "shares"), hub_shares);
     assert_eq!(count(&e, "receipts"), receipts);
     assert!(count(&e, "snapshots") <= snapshots);
@@ -332,9 +330,7 @@ fn retention_prunes_only_what_the_schema_allows() {
 
     // 31 days on: receipts committed in a paid snapshot go, the rest stay.
     let t2 = now_ms() + 31 * 86_400_000;
-    for _ in 0..5 {
-        e.run_retention(t2);
-    }
+    e.run_retention_to_end(t2);
     let left = count(&e, "receipts");
     assert!(left < receipts, "no receipt was pruned");
     let max_paid = *paid_seqs.iter().max().unwrap();

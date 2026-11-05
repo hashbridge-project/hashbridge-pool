@@ -9,13 +9,21 @@
 #     bash -c 'cargo build --bins && scripts/regtest-smoke.sh'
 # With CHEAT=<flag> EXPECT_RULE=<n> (e.g. CHEAT=underpay EXPECT_RULE=5) the hub runs
 # that harness cheat and the run passes only if the auditor catches it by rule n.
+# With BDK=1 the hub pays from a BDK wallet of its own instead of Core's, and sweeps
+# what it is not owing to a cold address, which the run checks.
 set -euo pipefail
 VER="${BITCOIN_VERSION:-28.1}"
 BIN="${BIN:-/target/debug}"
 ARCH="$(uname -m)"; [ "$ARCH" = "aarch64" ] || ARCH="x86_64"
 WORK="$(mktemp -d)"
 D="$WORK/btc"; mkdir -p "$D"
-trap 'kill $(jobs -p) 2>/dev/null || true; [ -x "$CLI" ] && $CLI stop >/dev/null 2>&1 || true' EXIT
+cleanup() {
+  kill $(jobs -p) 2>/dev/null || true
+  [ -n "${CLI:-}" ] || return 0
+  $CLI stop >/dev/null 2>&1 || true
+  for _ in $(seq 1 100); do $CLI getblockcount >/dev/null 2>&1 || break; sleep 0.2; done
+}
+trap cleanup EXIT
 
 if [ -z "${BITCOIN_BIN:-}" ]; then
   cd "$WORK"
@@ -34,7 +42,13 @@ for _ in $(seq 1 300); do $CLI getblockcount >/dev/null 2>&1 && break; sleep 0.2
 $CLI getblockcount >/dev/null || { echo "bitcoind did not start" >&2; exit 1; }
 $CLI createwallet hub >/dev/null
 $CLI createwallet miner >/dev/null
-HUB_ADDR=$($CLI -rpcwallet=hub getnewaddress "" bech32)
+if [ -n "${BDK:-}" ]; then
+  "$BIN/hb-hub" new-wallet --chain regtest --out "$WORK/wallet.desc" | tee "$WORK/wallet.txt"
+  HUB_ADDR=$(awk '/^First address/ {print $3}' "$WORK/wallet.txt")
+  COLD_ADDR=$($CLI -rpcwallet=miner getnewaddress "" bech32)
+else
+  HUB_ADDR=$($CLI -rpcwallet=hub getnewaddress "" bech32)
+fi
 MINER_ADDR=$($CLI -rpcwallet=miner getnewaddress "" bech32)
 $CLI generatetoaddress 101 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # leave IBD
 START=$($CLI getblockcount)
@@ -71,6 +85,10 @@ rate_limit_rps = 0
 db_path = "$WORK/hub.sqlite"
 EOF
 [ -z "${CHEAT:-}" ] || printf '[cheats]\n%s = true\n' "$CHEAT" >> "$WORK/hub.toml"
+if [ -n "${BDK:-}" ]; then
+  # Into its [wallet] table. The sweep keeps little, so a small coinbase reaches it.
+  sed -i "/^\[wallet\]/a descriptor_file = \"$WORK/wallet.desc\"\nstate_file = \"$WORK/wallet.db\"\nbirth_height = $START\nfallback_fee_sat_vb = 2.0\ncold_sweep_address = \"$COLD_ADDR\"\ncold_sweep_min_sats = 100000\ncold_keep_sats = 100000" "$WORK/hub.toml"
+fi
 "$BIN/hb-hub" --config "$WORK/hub.toml" config-check | tail -2
 "$BIN/hb-hub" --config "$WORK/hub.toml" run > "$WORK/hub.log" 2>&1 &
 for _ in $(seq 1 50); do curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && break; sleep 0.2; done
@@ -92,6 +110,17 @@ for _ in $(seq 1 60); do
   [ "$R" != "0.00000000" ] && break; sleep 1
 done
 echo "miner received (unconfirmed ok): $R BTC"
+if [ -n "${BDK:-}" ]; then
+  # The wallet looks every 30 seconds. Its sweep follows its distribution.
+  for _ in $(seq 1 90); do
+    C=$($CLI -rpcwallet=miner getreceivedbyaddress "$COLD_ADDR" 0)
+    [ "$C" != "0.00000000" ] && break; sleep 1
+  done
+  echo "cold address received (unconfirmed ok): $C BTC"
+  [ "$C" != "0.00000000" ] || { grep -iE "wallet|sweep|distribution|alert|warn" "$WORK/hub.log" | tail -20; echo "no sweep"; exit 1; }
+  W=$($CLI -rpcwallet=hub getbalance 2>/dev/null || echo 0)
+  [ "$W" = "0.00000000" ] || { echo "Core's hub wallet moved: $W"; exit 1; }
+fi
 [ "$R" != "0.00000000" ] || [ -n "${CHEAT:-}" ] || { grep -iE "distribution|alert|warn" "$WORK/hub.log" | tail -20; exit 1; }
 curl -s http://127.0.0.1:8080/health
 echo

@@ -117,6 +117,12 @@ impl NodeApi {
         Ok(s)
     }
 
+    /// The genesis hash of the share chain this node follows.
+    pub fn genesis(&self) -> Result<Option<String>> {
+        let v = self.get("/chain_info")?;
+        Ok(v["genesis_blockhash"].as_str().map(str::to_string))
+    }
+
     /// Confirmed tip height, `None` before the chain has a share.
     pub fn tip(&self) -> Result<Option<u32>> {
         let v = self.get("/chain_info")?;
@@ -294,7 +300,45 @@ impl NodeApi {
             h = lower;
             step = step.saturating_mul(2);
         }
+        index.truncate_confirmed(tip);
         Ok(Some(tip))
+    }
+
+    /// Index down to one payout depth (`span` shares) below the share at `time`, which
+    /// is all that a block found then can have paid. `indexed_from` is the lowest height
+    /// indexed so far.
+    pub fn index_to_time(
+        &mut self,
+        index: &mut ShareIndex,
+        indexed_from: &mut u32,
+        time: u32,
+        span: u32,
+    ) -> Result<()> {
+        while *indexed_from > 0 {
+            let want = match index.height_at_time(time) {
+                Some(h) => h.saturating_sub(span),
+                None => indexed_from.saturating_sub(span),
+            };
+            if want >= *indexed_from {
+                break;
+            }
+            self.index_range_down(index, indexed_from, want)?;
+        }
+        Ok(())
+    }
+
+    /// Index down to height `want`, if the index does not reach it yet.
+    pub fn index_range_down(
+        &mut self,
+        index: &mut ShareIndex,
+        indexed_from: &mut u32,
+        want: u32,
+    ) -> Result<()> {
+        if want < *indexed_from {
+            self.index_range(index, want, *indexed_from - 1)?;
+            *indexed_from = want;
+        }
+        Ok(())
     }
 
     /// Index confirmed shares at heights `from..=to`, and every uncle they name.
@@ -305,7 +349,7 @@ impl NodeApi {
             let page = self.confirmed(end, end - h + 1)?;
             let uncles: Vec<Key32> = page.iter().flat_map(|s| s.uncles.clone()).collect();
             for s in page {
-                index.insert(s);
+                index.insert_confirmed(s);
             }
             for u in uncles {
                 if index.get(&u).is_none() {

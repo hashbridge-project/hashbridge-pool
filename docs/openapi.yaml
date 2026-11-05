@@ -24,6 +24,15 @@ paths:
         so follow it from a key you already trust, then check this answer's signature against where
         it ends.
       responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /network:
+    get:
+      summary: The federation's parameter file as this hub read it, and its hash
+      description: |
+        `body.params` is the file, `body.federation_id` its hash, seeds left out
+        (`fed_sidecar::network`). Compare the id with your copy of the file.
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
   /miner/{miner}:
     get:
       summary: Workers, balance, payouts and audit status of one miner
@@ -104,6 +113,24 @@ paths:
         - { name: to_seq, in: query, required: true, schema: { type: integer } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /hubshares/proofs:
+    post:
+      summary: The proofs of up to 500 hub-shares at once
+      description: |
+        Each is what `GET /hubshare/{share}` answers. One the hub has not got is left out, as
+        are those it has pruned (`GET /hub`'s `hub_share_days`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shares]
+              properties:
+                shares: { type: array, maxItems: 500, items: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "400": { $ref: "#/components/responses/Error" }
   /upstream/terms:
     get:
       summary: The hub's upstream terms chain (kind 1383)

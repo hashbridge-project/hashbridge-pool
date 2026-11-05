@@ -7,6 +7,7 @@ use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
 use hub_api::p2pool_api::{NodeApi, REORG_DEPTH};
 use hub_api::{api, fedwatch, node_link, stratum, Engine};
+use hubledger::util::Clock;
 use hubledger::Key32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,14 @@ struct LinkedHub {
 }
 
 async fn linked_hub(hold_work: bool, silence_limit: Duration) -> LinkedHub {
+    linked_hub_on(hold_work, silence_limit, None).await
+}
+
+async fn linked_hub_on(
+    hold_work: bool,
+    silence_limit: Duration,
+    params_file: Option<String>,
+) -> LinkedHub {
     // Easy enough that one CPU thread on a busy machine finds blocks in seconds.
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 4096.0), 2));
     let stats = Arc::new(Mutex::new(PoolStats {
@@ -50,6 +59,7 @@ async fn linked_hub(hold_work: bool, silence_limit: Duration) -> LinkedHub {
     cfg.stratum[0].max_difficulty = 1.0 / 65536.0;
     cfg.sidecar.node_url = Some(pool_addr.clone());
     cfg.sidecar.node_token = Some(TOKEN.into());
+    cfg.network.params_file = params_file;
     cfg.validate().unwrap();
     let key = cfg.hub_key().unwrap();
     let hub_script = cfg.payout_script().unwrap();
@@ -140,6 +150,114 @@ async fn a_joining_hub_mines_standalone_until_its_node_has_work() {
     })
     .await;
     assert_eq!(h.engine.lock().unwrap().hub_body()["mode"], "federated");
+    h.stop.store(true, Ordering::Relaxed);
+}
+
+/// A block can lose a race after its node accepted it. Its coinbase is then gone, and if the
+/// hub paid for it at maturity all the same, it would pay from what it owes others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standalone_block_that_left_the_chain_pays_nothing() {
+    let h = linked_hub(true, Duration::from_secs(60)).await;
+    let rows = || {
+        let e = h.engine.lock().unwrap();
+        e.state
+            .standalone_blocks
+            .iter()
+            .map(|b| (b.block_hash, b.height))
+            .collect::<Vec<_>>()
+    };
+    until("standalone blocks", || rows().len() >= 3).await;
+    h.stop.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let all = rows();
+    let (block, height) = *all.last().unwrap();
+    let (older, _) = all[0];
+
+    // The rest of the network's chain wins from that block up, and goes past its maturity.
+    let maturity = h.engine.lock().unwrap().cfg.wallet.coinbase_maturity;
+    let depth = h.chain.height() - height + 1;
+    h.chain.reorg(depth);
+    h.chain.advance(depth + maturity + 1);
+
+    until("the block before it to be paid", || {
+        h.engine.lock().unwrap().window_paid(&older)
+    })
+    .await;
+    until("the lost block to be settled", || {
+        let e = h.engine.lock().unwrap();
+        e.state
+            .standalone_blocks
+            .iter()
+            .all(|b| b.paid || b.block_hash != block)
+    })
+    .await;
+    let e = h.engine.lock().unwrap();
+    assert!(!e.window_paid(&block), "a block off the chain was paid for");
+    assert!(
+        e.alerts.iter().any(|a| a.contains("left the chain")),
+        "{:?}",
+        e.alerts
+    );
+}
+
+/// A parameter file for this test's chain, whose node reports a genesis of all zeros.
+fn params_file(name: &str, genesis: &str) -> (String, fed_sidecar::network::NetworkParams) {
+    let text = include_str!("../../../networks/signet.toml")
+        .replace("chain = \"signet\"", "chain = \"regtest\"")
+        .replacen(
+            "genesis_share_hash = \"e8c85565a9e955390bab5a2ce462c4c0a322d821c3ad0e1ade393e9c85896703\"",
+            &format!("genesis_share_hash = \"{genesis}\""),
+            1,
+        );
+    let p = fed_sidecar::network::NetworkParams::parse(&text).unwrap();
+    let path = std::env::temp_dir().join(format!("hb-{name}-{}.toml", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    (path.to_str().unwrap().to_string(), p)
+}
+
+/// Its node may be on another network's share chain, built with another start time or
+/// floor. Whatever work it offers, hub-shares there would pay this hub's miners nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_another_share_chain_is_refused() {
+    let (file, _) = params_file("wrong-genesis", &"11".repeat(32));
+    let h = linked_hub_on(false, Duration::from_secs(60), Some(file)).await;
+    let start = h.chain.height();
+    until("blocks on standalone jobs", || {
+        h.chain.height() >= start + 3
+    })
+    .await;
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(!e.node_live, "the link came up on the wrong chain");
+        let hub = e.hub_body();
+        assert_eq!(hub["mode"], "standalone");
+        assert_eq!(hub["genesis_share_hash"], "11".repeat(32));
+    }
+    h.stop.store(true, Ordering::Relaxed);
+}
+
+/// On the right chain the link comes up, and the hub publishes the federation's id. A
+/// node on another Bitcoin network is refused whatever the file says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_the_federations_share_chain_is_used() {
+    let (file, params) = params_file("right-genesis", &"00".repeat(32));
+    let h = linked_hub_on(false, Duration::from_secs(60), Some(file)).await;
+    until("the node's work", || {
+        let e = h.engine.lock().unwrap();
+        e.node_live && !e.standalone_fallback
+    })
+    .await;
+    let mut e = h.engine.lock().unwrap();
+    let hub = e.hub_body();
+    assert_eq!(hub["mode"], "federated");
+    assert_eq!(hub["federation_id"], params.federation_id());
+    assert_eq!(hub["genesis_share_hash"], "00".repeat(32));
+    assert_eq!(
+        e.network_body().unwrap()["federation_id"],
+        params.federation_id()
+    );
+    assert!(e.check_node_chain("bitcoin", &"00".repeat(32)).is_err());
+    drop(e);
     h.stop.store(true, Ordering::Relaxed);
 }
 
@@ -261,15 +379,29 @@ async fn a_reorg_deeper_than_the_overlap_leaves_no_hole_in_the_index() {
     .unwrap();
 }
 
-/// When hashrate far outruns the share chain the node refuses most hub-shares, and a
-/// snapshot may have only refused ones. Their proofs still count for rule 7: its work
-/// was done, and a hub that did it must not be accused of crediting work it can't show
-/// (lab, 2026-11-03: an S21 on the share floor, nine hub-shares in ten refused).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refused_hub_shares_on_snapshots_the_chain_never_saw_count_for_rule_7() {
+/// A hub on a node whose share chain and read API a test can reach, its block watcher
+/// running and one CPU miner on it.
+struct AuditedHub {
+    chain: Arc<SimChain>,
+    stats: Arc<Mutex<PoolStats>>,
+    sharechain: Arc<Mutex<pool_sim::Sharechain>>,
+    engine: Arc<Mutex<Engine>>,
+    hub_api_url: String,
+    node_api: String,
+    hub_npub: Key32,
+    script: Vec<u8>,
+    stop: Arc<AtomicBool>,
+}
+
+/// `others`: shares another hub mined before this one starts. `maturity`: how long a block
+/// waits to be paid.
+async fn audited_hub(others: u32, maturity: u32) -> AuditedHub {
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 4096.0), 2));
     let stats = Arc::new(Mutex::new(PoolStats::default()));
     let sharechain = pool_sim::Sharechain::new(harness::devnet::p2wpkh_for(b"rule 7 pool"), 0);
+    for n in 0..others {
+        sharechain.lock().unwrap().extend(n);
+    }
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = pl.local_addr().unwrap().to_string();
     tokio::spawn(pool_sim::serve_ipc(
@@ -295,7 +427,7 @@ async fn refused_hub_shares_on_snapshots_the_chain_never_saw_count_for_rule_7() 
     cfg.sidecar.node_url = Some(pool_addr.clone());
     cfg.sidecar.node_token = Some(TOKEN.into());
     cfg.validate().unwrap();
-    cfg.wallet.coinbase_maturity = 2;
+    cfg.wallet.coinbase_maturity = maturity;
     let key = cfg.hub_key().unwrap();
     let hub_npub = key.pubkey();
     let hub_script = cfg.payout_script().unwrap();
@@ -350,22 +482,282 @@ async fn refused_hub_shares_on_snapshots_the_chain_never_saw_count_for_rule_7() 
         );
         std::thread::spawn(move || hb_miner::client::mine_forever(&mcfg, stop, s));
     }
+    AuditedHub {
+        chain,
+        stats,
+        sharechain,
+        engine,
+        hub_api_url,
+        node_api,
+        hub_npub,
+        script,
+        stop,
+    }
+}
 
+/// What the audit read, of a chain that counts its blocks.
+#[derive(Default)]
+struct AuditReads {
+    blocks: u64,
+    proof_requests: u64,
+}
+
+struct CountingChain {
+    chain: Arc<SimChain>,
+    block_reads: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl auditor::node::BlockReader for CountingChain {
+    fn tip(&self) -> anyhow::Result<u32> {
+        auditor::node::BlockReader::tip(&self.chain)
+    }
+    fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+        auditor::node::BlockReader::block_hash(&self.chain, height)
+    }
+    fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<hubledger::btc::BlockTx>> {
+        self.block_reads.fetch_add(1, Ordering::Relaxed);
+        auditor::node::BlockReader::block_txs(&self.chain, hash)
+    }
+    fn header_facts(&self, height: u32) -> anyhow::Result<hubledger::fpps::BlockFacts> {
+        auditor::node::BlockReader::header_facts(&self.chain, height)
+    }
+}
+
+impl AuditedHub {
+    /// Rule 5 waits a million blocks: for a test of the other rules.
+    async fn audit(&self) -> auditor::Report {
+        self.audit_keeping(None, Clock::default(), 1_000_000)
+            .await
+            .0
+    }
+
+    async fn audit_keeping(
+        &self,
+        state_file: Option<String>,
+        clock: Clock,
+        grace_blocks: u32,
+    ) -> (auditor::Report, AuditReads) {
+        let (hub_api_url, chain, script, node_api, hub_npub) = (
+            self.hub_api_url.clone(),
+            self.chain.clone(),
+            self.script.clone(),
+            self.node_api.clone(),
+            self.hub_npub,
+        );
+        tokio::task::spawn_blocking(move || {
+            let block_reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let reader = CountingChain {
+                chain,
+                block_reads: block_reads.clone(),
+            };
+            let src = auditor::NodeSources::new(hub_api_url, reader, Some(script.clone()), 0)
+                .with_p2pool(
+                    NodeApi::new(&node_api, None, None, "regtest"),
+                    pool_sim::SIM_PARAMS,
+                )
+                .with_state_file(state_file)
+                .with_clock(clock);
+            let report = auditor::audit(
+                &auditor::AuditConfig {
+                    miner_npub: hubledger::keys::address_miner_id(&script),
+                    miner_key: None,
+                    hub_npub,
+                    expected_script: Some(script),
+                    donation_bps: None,
+                    accepted_shares: None,
+                    grace_blocks,
+                    credit_tolerance_ppm: 0,
+                    chain: "regtest".into(),
+                    path: hubledger::types::Path::Federation,
+                    known_terms: vec![],
+                    federation_id: None,
+                    split: None,
+                },
+                &src,
+            )
+            .unwrap();
+            auditor::Sources::save_state(&src);
+            let reads = AuditReads {
+                blocks: block_reads.load(Ordering::Relaxed),
+                proof_requests: src.proof_requests(),
+            };
+            (report, reads)
+        })
+        .await
+        .unwrap()
+    }
+}
+
+async fn wait_until(what: &str, ok: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(240);
+    while !ok() {
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A block found on a branch that then lost: no share on the chain is it, and no tip on
+/// the chain pays what its coinbase pays. It still paid the hub, so its miners must be
+/// credited, and the auditor must get the same answer from the chain alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_on_a_branch_that_lost_is_still_credited_and_audited() {
+    // Another hub's shares under this hub's, in a window too short to fill: each tip pays
+    // the hub a larger part than the one before, so no tip's window matches another's.
+    // Nothing matures before the branch is lost: a reorganisation that deep, past what a
+    // hub has paid, is not what is under test.
+    const MATURITY: u32 = 40;
+    let h = audited_hub(6, MATURITY).await;
+    wait_until("blocks and hub-shares", || {
+        h.stats.lock().unwrap().blocks.len() >= 6
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let (block, earlier) = {
+        let mut c = h.sharechain.lock().unwrap();
+        let block = *h.stats.lock().unwrap().blocks.last().unwrap();
+        let share = c.by_btc_hash(&block).unwrap().clone();
+        let tip = c.len() as u32 - 1;
+        assert!(
+            (tip as usize) < pool_sim::SIM_PARAMS.window_shares as usize,
+            "the window filled: a chain of {tip}"
+        );
+        // Deeper than the maturity skip under the block's own share: every window with
+        // its newest shares goes.
+        let keep = share.height - pool_sim::SIM_PARAMS.maturity_skip - 2;
+        c.rewind((tip - keep) as usize);
+        assert_eq!(c.len() as u32, keep + 1);
+        let time = h
+            .chain
+            .blocks()
+            .iter()
+            .find(|b| Key32(b.hash.0) == block)
+            .unwrap()
+            .time;
+        // The branch that won, past the block's time.
+        for n in 0..12 {
+            c.extend_at(2_000_000 + n, time + 100 + n);
+        }
+        let earlier: Vec<Key32> = (0..=keep)
+            .rev()
+            .filter_map(|height| c.at(height).map(|s| s.btc_hash))
+            .collect();
+        (block, earlier)
+    };
+    h.chain.advance(MATURITY + 1);
+
+    wait_until("the block's payout", || {
+        h.engine.lock().unwrap().window_paid(&block)
+    })
+    .await;
+    {
+        let e = h.engine.lock().unwrap();
+        assert_eq!(e.metrics.node_unattributed_sats, 0);
+        // All of it to one hub-share, which the chain still has.
+        let shares: Vec<Key32> = e
+            .store()
+            .payout_shares(&block)
+            .unwrap()
+            .iter()
+            .map(|s| s.share_hash)
+            .collect();
+        assert!(
+            shares.len() == 1 && (shares[0] == block || earlier.contains(&shares[0])),
+            "{shares:?}"
+        );
+    }
+
+    // Paid, and mined in, so that the rule can see it.
+    let miner = hubledger::keys::address_miner_id(&h.script);
+    wait_until("the miner's payout", || {
+        h.engine.lock().unwrap().state.balance(&miner) == 0
+    })
+    .await;
+    h.chain.advance(1);
+    let (report, _) = h.audit_keeping(None, Clock::default(), 0).await;
+    assert_eq!(report.unexplained_blocks, 0, "{:?}", report.failures);
+    for rule in [3, 5] {
+        let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
+        assert!(failures.is_empty(), "rule {rule}: {failures:?}");
+    }
+    assert!(report.blocks_checked > 0, "rule 5 read no block");
+}
+
+/// Hub-shares past `hub_share_days` are gone, and with them what the blocks of that time
+/// paid can't be checked. The audit starts after them and says so, and the hub, which did
+/// what it said it would, is not accused of hiding them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
+    const DAY_MS: u64 = 86_400_000;
+    let h = audited_hub(0, 2).await;
+    let blocks = || h.stats.lock().unwrap().blocks.len();
+    wait_until("the old blocks", || blocks() >= 8).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let split = hubledger::util::now_ms();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let then = blocks();
+    // More than a window of them, so that the last blocks pay only new hub-shares.
+    wait_until("the new blocks", || {
+        blocks() >= then + 2 * pool_sim::SIM_PARAMS.window_shares as usize
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    h.chain.advance(3);
+    let paid = |e: &Engine| e.state.window_payouts.len();
+    let matured = paid(&h.engine.lock().unwrap());
+    wait_until("the last blocks' payouts", || {
+        paid(&h.engine.lock().unwrap()) > matured
+    })
+    .await;
+
+    // 90 days after the split, by the hub's default: what came before it is gone.
+    {
+        let mut e = h.engine.lock().unwrap();
+        e.cfg.storage.receipts_days_after_maturity = 100_000;
+        let before = e.hub_share_rows().len() as u64;
+        e.run_retention_to_end(split + 90 * DAY_MS);
+        let pruned = e.metrics.hub_shares_pruned;
+        assert!(pruned > 0, "{before} hub-shares, none old");
+        assert_eq!(e.hub_share_rows().len() as u64, before - pruned);
+    }
+
+    // An audit that does not know how long the hub keeps them accuses it of hiding them.
+    let unaware = h.audit().await;
+    assert!(
+        unaware.failures.iter().any(|f| f.rule == 3),
+        "no failure on rule 3 without the cutoff: the test proves nothing"
+    );
+
+    // Told the time, it leaves those blocks out. The hub's window is a day longer than the
+    // cutoff's, for the prune's own pace, so the audit's clock is 89 days past the split.
+    let clock = Clock::starting_at(split + 89 * DAY_MS);
+    h.chain.advance(1);
+    let (report, _) = h.audit_keeping(None, clock, 0).await;
+    assert!(report.blocks_before_retention > 0);
+    for rule in [3, 5, 7] {
+        let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
+        assert!(failures.is_empty(), "rule {rule}: {failures:?}");
+    }
+    assert!(report.blocks_checked > 0, "nothing was audited");
+}
+
+/// When hashrate far outruns the share chain the node refuses most hub-shares, and a
+/// snapshot may have only refused ones. Their proofs still count for rule 7: its work
+/// was done, and a hub that did it must not be accused of crediting work it can't show
+/// (lab, 2026-11-03: an S21 on the share floor, nine hub-shares in ten refused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_hub_shares_on_snapshots_the_chain_never_saw_count_for_rule_7() {
+    let h = audited_hub(0, 2).await;
+    let (engine, stats, stop) = (&h.engine, &h.stats, &h.stop);
     let acks = |accepted: bool| {
         let e = engine.lock().unwrap();
-        e.state
-            .hub_shares
+        e.hub_share_rows()
             .iter()
             .filter(|r| r.accepted == Some(accepted))
             .count()
     };
-    async fn wait_until(what: &str, ok: impl Fn() -> bool) {
-        let end = std::time::Instant::now() + Duration::from_secs(240);
-        while !ok() {
-            assert!(std::time::Instant::now() < end, "timed out: {what}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
     // Some on the chain, a long stretch refused across many snapshots, some on the chain.
     wait_until("shares on the chain", || acks(true) >= 4).await;
     stats.lock().unwrap().refuse_shares = true;
@@ -377,33 +769,38 @@ async fn refused_hub_shares_on_snapshots_the_chain_never_saw_count_for_rule_7() 
     stop.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let report = tokio::task::spawn_blocking(move || {
-        let src = auditor::NodeSources::new(hub_api_url, chain, Some(script.clone()), 0)
-            .with_p2pool(
-                NodeApi::new(&node_api, None, None, "regtest"),
-                pool_sim::SIM_PARAMS,
-            );
-        auditor::audit(
-            &auditor::AuditConfig {
-                miner_npub: hubledger::keys::address_miner_id(&script),
-                miner_key: None,
-                hub_npub,
-                expected_script: Some(script),
-                donation_bps: None,
-                accepted_shares: None,
-                grace_blocks: 1_000_000,
-                credit_tolerance_ppm: 0,
-                chain: "regtest".into(),
-                path: hubledger::types::Path::Federation,
-                known_terms: vec![],
-                split: None,
-            },
-            &src,
-        )
-        .unwrap()
-    })
-    .await
-    .unwrap();
+    let state = std::env::temp_dir().join(format!("hb-audit-{}.json", std::process::id()));
+    let state = state.to_str().unwrap().to_string();
+    let (report, reads) = h
+        .audit_keeping(Some(state.clone()), Clock::default(), 1_000_000)
+        .await;
+    // A request for a page of proofs, not one for each of hundreds of hub-shares.
+    let refused = acks(false) as u64;
+    assert!(
+        reads.proof_requests < 20 && refused >= 200,
+        "{} requests for {refused} refused hub-shares",
+        reads.proof_requests
+    );
+    // The next run starts from where this one got to, and agrees with it. What it does
+    // read is only the last blocks, which a reorganisation might still change.
+    let chain_blocks = h.chain.height() as u64;
+    assert!(reads.blocks >= chain_blocks, "{} blocks read", reads.blocks);
+    let (again, reads) = h
+        .audit_keeping(Some(state.clone()), Clock::default(), 1_000_000)
+        .await;
+    assert!(
+        reads.blocks <= 13,
+        "{} of {chain_blocks} blocks read again",
+        reads.blocks
+    );
+    assert_eq!(reads.proof_requests, 0, "the proofs were all kept");
+    assert_eq!(
+        format!("{:?}", again.rules),
+        format!("{:?}", report.rules),
+        "{:?}",
+        again.failures
+    );
+    let _ = std::fs::remove_file(&state);
     let on_rule_7: Vec<_> = report.failures.iter().filter(|f| f.rule == 7).collect();
     assert!(on_rule_7.is_empty(), "{on_rule_7:?}");
     assert_eq!(

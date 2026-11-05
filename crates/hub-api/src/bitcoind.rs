@@ -1,6 +1,6 @@
 //! Bitcoin Core / Knots JSON-RPC backend: `getblocktemplate`, `submitblock`, and
-//! mode A distribution through a bitcoind wallet (`sendmany`). The spec's BDK
-//! wallet (Phase plan 1.7) replaces `sendmany` later; the trait stays the same.
+//! mode A distribution through a bitcoind wallet (`sendmany`). With
+//! `[wallet] descriptor_file` the hub pays through [`crate::wallet`] instead.
 
 use crate::chain::{ChainBackend, Template};
 use anyhow::{anyhow, bail, Context, Result};

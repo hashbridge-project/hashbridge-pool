@@ -41,6 +41,8 @@ network = "http://127.0.0.1:3339"
 [rules]
 credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring
 grace_blocks = 1008                      # ~7 days, the hub's distribution policy
+# state_file = "~/.hashbridge/audit-state.json"  # what this audit has read: a run then reads only new blocks and proofs
+# network_file = "~/.hashbridge/network.toml"  # your copy of networks/<chain>.toml: a hub on another federation is refused
 # terms_file = "~/.hashbridge/terms.json"  # the hub's upstream terms chain, kept between runs (rule 8)
 
 [alerts]

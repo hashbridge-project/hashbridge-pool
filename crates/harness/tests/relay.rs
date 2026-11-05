@@ -124,6 +124,7 @@ async fn audit(h: &Hub, relay_url: &str, script: Vec<u8>) -> auditor::Report {
                 chain: "regtest".into(),
                 path: Path::Upstream,
                 known_terms: vec![],
+                federation_id: None,
                 split: None,
             },
             &src,

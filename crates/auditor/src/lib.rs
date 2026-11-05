@@ -106,6 +106,8 @@ pub struct AuditConfig {
     /// The hub's upstream terms chain as this auditor saw it before (rule 8:
     /// a rewritten history fails). Empty the first time.
     pub known_terms: Vec<Event>,
+    /// The federation this miner means to be on, from its copy of the parameter file.
+    pub federation_id: Option<String>,
     /// The split the miner's workers use (rule 10): `split=<n>`, or `auto`.
     /// `None`: rule 10 does not run.
     pub split: Option<hub_api::split::Split>,
@@ -155,6 +157,8 @@ pub struct Report {
     pub unexplained_blocks: usize,
     #[serde(default)]
     pub unexplained_sats: u64,
+    /// Blocks older than the hub keeps hub-shares for, which this audit left out.
+    pub blocks_before_retention: u32,
     /// The hub's upstream terms chain as served, to keep for the next run.
     #[serde(default)]
     pub terms: Vec<Event>,
@@ -210,6 +214,26 @@ impl Ctx {
 /// The hub's key chain (kind 1382) from the key the miner knows. The chain proves
 /// itself, each link signed by the key it replaces and the key it names, so the
 /// answer's own signature is checked last, against where the chain ends.
+/// That the hub is on the federation the miner means, and on the share chain the auditor
+/// reads. Every rule below reads that chain, so on another one they would say nothing.
+fn check_federation(info: &Value, want: Option<&str>, src: &dyn Sources) -> Result<()> {
+    if let Some(want) = want {
+        let id = info["federation_id"].as_str().unwrap_or("none");
+        if id != want {
+            bail!("the hub's federation is {id}, your parameter file's is {want}");
+        }
+    }
+    if let (Some(claimed), Some(seen)) = (
+        info["genesis_share_hash"].as_str(),
+        src.share_chain_genesis()?,
+    ) {
+        if claimed != seen {
+            bail!("the hub mines on share chain {claimed}, your node follows {seen}");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn hub_keys(known: &Key32, src: &dyn Sources) -> Result<HubKeys> {
     let env = src.hub_get("/key/rotations", None)?;
     let mut pairs = Vec::new();
@@ -302,6 +326,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             relay_headers_checked: 0,
             unexplained_blocks: 0,
             unexplained_sats: 0,
+            blocks_before_retention: 0,
             terms: vec![],
             split: None,
             evidence: vec![],
@@ -312,6 +337,9 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     let npub_hex = cfg.miner_npub.hex();
 
     let info = verified(src.hub_get("/hub", None)?, hub)?;
+    if fed {
+        check_federation(&info, cfg.federation_id.as_deref(), src)?;
+    }
     let fee_bps = str_u64(&info, "fee_bps") as u16;
     let hub_donation = str_u64(&info, "donation_bps") as u16;
     let my_bps = cfg.donation_bps.unwrap_or(hub_donation);
@@ -733,6 +761,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         let unexplained = src.unexplained_blocks();
         cx.report.unexplained_blocks = unexplained.len();
         cx.report.unexplained_sats = unexplained.iter().map(|b| b.1).sum();
+        cx.report.blocks_before_retention = src.blocks_before_retention();
         for (block, sats) in &unexplained {
             tracing::warn!(block = %block.short(), sats, "a block pays the hub, and nothing here explains its coinbase");
         }
@@ -1442,30 +1471,26 @@ fn off_chain_proven(
             return n;
         };
         let page = body["hub_shares"].as_array().cloned().unwrap_or_default();
+        let mut wanted: Vec<(Key32, u32)> = Vec::new();
         for r in &page {
             let Ok(share) = Key32::from_hex(r["share_hash"].as_str().unwrap_or("")) else {
                 continue;
             };
-            let seq = r["snapshot_seq"].as_u64().unwrap_or(u64::MAX);
-            let Ok(seq32) = u32::try_from(seq) else {
+            let Ok(seq) = u32::try_from(r["snapshot_seq"].as_u64().unwrap_or(u64::MAX)) else {
                 continue;
             };
-            if !seen.insert(share) || on_chain.contains(&share) {
-                continue;
+            if seen.insert(share) && !on_chain.contains(&share) && meets(&share.0, easiest) {
+                wanted.push((share, seq));
             }
-            let root = *roots
-                .entry(seq32)
-                .or_insert_with(|| match snaps.get(&seq32) {
-                    Some(view) => Some(Key32(view.header.hub_ledger_root())),
-                    None => served_root(hub, seq32, src),
-                });
-            let Some(root) = root else {
-                continue;
-            };
-            let holds = src
-                .prove_hub_share(hub, &share)
-                .is_some_and(|(s, proved)| u64::from(s) == seq && proved == root);
-            if holds && meets(&share.0, easiest) {
+        }
+        let shares: Vec<Key32> = wanted.iter().map(|w| w.0).collect();
+        let proven = src.prove_hub_shares(hub, &shares);
+        for (share, seq) in wanted {
+            let root = *roots.entry(seq).or_insert_with(|| match snaps.get(&seq) {
+                Some(view) => Some(Key32(view.header.hub_ledger_root())),
+                None => served_root(hub, seq, src),
+            });
+            if root.is_some() && proven.get(&share) == root.map(|r| (seq, r)).as_ref() {
                 n += 1;
             }
         }
@@ -1603,6 +1628,59 @@ mod tests {
             taken_at_ms: seq as u64,
             version: hubledger::SNAPSHOT_V2,
         }
+    }
+
+    #[test]
+    fn a_hub_on_another_federation_or_share_chain_is_not_audited() {
+        struct Node(Option<String>);
+        impl Sources for Node {
+            fn hub_get(
+                &self,
+                _: &str,
+                _: Option<&SigningKey>,
+            ) -> std::result::Result<Envelope, SourceError> {
+                unreachable!()
+            }
+            fn fed_hub_shares(
+                &self,
+                _: &Key32,
+            ) -> std::result::Result<Vec<ShareBlock>, SourceError> {
+                unreachable!()
+            }
+            fn fed_blocks(&self) -> std::result::Result<Vec<BlockRecord>, SourceError> {
+                unreachable!()
+            }
+            fn chain_tip(&self) -> std::result::Result<u32, SourceError> {
+                unreachable!()
+            }
+            fn chain_payments(
+                &self,
+                _: &[u8],
+            ) -> std::result::Result<Vec<sources::Payment>, SourceError> {
+                unreachable!()
+            }
+            fn publish_evidence(&self, _: &Event) -> std::result::Result<(), SourceError> {
+                unreachable!()
+            }
+            fn share_chain_genesis(&self) -> std::result::Result<Option<String>, SourceError> {
+                Ok(self.0.clone())
+            }
+        }
+        let info = json!({"federation_id": "aa", "genesis_share_hash": "bb"});
+        let node = Node(Some("bb".into()));
+        check_federation(&info, Some("aa"), &node).unwrap();
+        check_federation(&info, None, &node).unwrap();
+        assert!(check_federation(&info, Some("cc"), &node)
+            .unwrap_err()
+            .to_string()
+            .contains("your parameter file"));
+        assert!(check_federation(&info, None, &Node(Some("dd".into())))
+            .unwrap_err()
+            .to_string()
+            .contains("your node follows dd"));
+        // A hub with no parameter file claims nothing about a federation.
+        assert!(check_federation(&json!({}), Some("aa"), &node).is_err());
+        check_federation(&json!({}), None, &Node(None)).unwrap();
     }
 
     #[test]

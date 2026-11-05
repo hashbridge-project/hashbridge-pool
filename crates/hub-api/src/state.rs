@@ -360,7 +360,6 @@ pub struct HubState {
     pub bindings: BTreeMap<Key32, BindingState>,
     pub aliases: BTreeMap<String, Key32>,
     pub workers: BTreeMap<WorkerId, WorkerStats>,
-    pub hub_shares: Vec<HubShareRow>,
     pub window_payouts: Vec<WindowPayoutRow>,
     /// Append-only; add through [`HubState::push_entries`] so `balances` follows.
     pub ledger_entries: Vec<LedgerEntry>,
@@ -386,7 +385,6 @@ impl HubState {
             bindings: BTreeMap::new(),
             aliases: BTreeMap::new(),
             workers: BTreeMap::new(),
-            hub_shares: Vec::new(),
             window_payouts: Vec::new(),
             ledger_entries: Vec::new(),
             balances: Default::default(),

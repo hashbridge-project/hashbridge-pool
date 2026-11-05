@@ -296,6 +296,7 @@ fn main() -> Result<()> {
     write(&dir, "upstream-fpps.json", &upstream_fpps(&hub, &miners))?;
     write(&dir, "split-auto.json", &split_auto(&hub))?;
     write(&dir, "key-rotation.json", &key_rotation())?;
+    write(&dir, "network-params.json", &network_params())?;
     Ok(())
 }
 
@@ -306,6 +307,33 @@ fn main() -> Result<()> {
 /// receipts across the days and versions.
 /// Kind 1382: a chain of two rotations, which key signs which snapshot, and chains
 /// every implementation must refuse.
+/// A parameter file and the federation's id. The id leaves its seeds out.
+fn network_params() -> Value {
+    let params = fed_sidecar::network::NetworkParams::parse(
+        r#"
+        schema = 1
+        chain = "testnet4"
+        share_interval_secs = 10
+        asert_halflife_secs = 600
+        window_shares = 120960
+        maturity_skip = 6048
+        uncle_depth = 3
+        max_payees = 256
+        max_outputs = 500
+        dust_sats = 546
+        floor_bits = "1b384bd7"
+        genesis_time = 1792472400
+        genesis_share_hash = "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184"
+        seeds = ["/dns4/seed.example/tcp/6884"]
+        "#,
+    )
+    .expect("the fixture's parameter file");
+    serde_json::json!({
+        "params": params,
+        "federation_id": params.federation_id(),
+    })
+}
+
 fn key_rotation() -> Value {
     use hubledger::keyrot::{confirmation_event, rotation_event, HubKeys};
     use hubledger::types::Path;

@@ -6,6 +6,7 @@
 #   P2POOL_API=http://p2pool-a:46884 lab/audit.sh ...   (also audit the hub's P2Poolv2 blocks)
 #   SPLIT=auto P2POOL_API=... lab/audit.sh ...   (rule 10: the miner's split, auto or 0-100;
 #                                                  auto recomputes f from the node's share chain)
+#   STATE=1 lab/audit.sh ...   (keep the audit's progress in audit/, so the next run reads only what is new)
 # A miner whose username is its address (ADR-006 §6) has no npub: pass `-` or the
 # address itself as the first argument and the auditor derives its id from the address.
 # The nsec is optional; with it the auditor also signs evidence events (kind 1381).
@@ -44,11 +45,13 @@ CFG="audit/${ID:0:16}.toml"
   [ -z "${FROM_HEIGHT:-}" ] || echo "from_height = $FROM_HEIGHT"
   echo "[rules]"
   echo "grace_blocks = 6"
+  [ -z "${STATE:-}" ] || echo "state_file = \"/audit/${ID:0:16}.state.json\""
 } > "$CFG"
 chmod 644 "$CFG"
 
 MOUNT=()
-[ -z "$NSEC" ] || MOUNT=(-v "$(cd "$(dirname "$NSEC")" && pwd)/$(basename "$NSEC"):/m/miner.nsec:ro")
+[ -z "${STATE:-}" ] || MOUNT=(-v "$PWD/audit:/audit")
+[ -z "$NSEC" ] || MOUNT+=(-v "$(cd "$(dirname "$NSEC")" && pwd)/$(basename "$NSEC"):/m/miner.nsec:ro")
 CMD=(run)
 [ -z "${WATCH:-}" ] || CMD=(watch --interval "$WATCH")
 SPLIT_ARG=()

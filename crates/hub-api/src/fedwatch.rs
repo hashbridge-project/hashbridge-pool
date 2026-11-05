@@ -14,9 +14,7 @@
 use crate::p2pool_api::NodeApi;
 use crate::SharedEngine;
 use anyhow::Result;
-use fed_sidecar::p2pool::{
-    attribute, attribute_by_tip, Attribution, AttributionError, ShareIndex, WindowParams,
-};
+use fed_sidecar::p2pool::{attribute, attribute_no_share, NoShareBlock, ShareIndex, WindowParams};
 use hubledger::btc::TxOut;
 use hubledger::Key32;
 use std::collections::{BTreeMap, HashSet};
@@ -37,21 +35,18 @@ pub struct FedWatchCfg {
 struct Pending {
     hash: Key32,
     coinbase: Vec<TxOut>,
-    attribution: Option<Attribution>,
-    /// With no share for it, when to look for its tip again.
-    retry_at: u32,
 }
 
-/// A block no window explains is tried again this often, as the index grows, and given
-/// up on this long after maturity: its tip lost a partition and will not come back.
-const TIP_RETRY_BLOCKS: u32 = 6;
-const TIP_GIVE_UP_BLOCKS: u32 = 144;
+/// Snapshots split per hold of the engine's lock, at a millisecond or two each.
+const SPLIT_STEP: usize = 32;
 
 pub struct Watch {
     cfg: FedWatchCfg,
     api: NodeApi,
     index: ShareIndex,
     synced: Option<u32>,
+    /// The lowest share height indexed.
+    indexed_from: u32,
     /// Next Bitcoin height to scan.
     next_height: Option<u32>,
     pending: BTreeMap<u32, Pending>,
@@ -72,6 +67,7 @@ impl Watch {
             api,
             index: ShareIndex::default(),
             synced: None,
+            indexed_from: 0,
             next_height: None,
             pending: BTreeMap::new(),
             warned: HashSet::new(),
@@ -93,13 +89,7 @@ impl Watch {
     pub fn step(&mut self, engine: &SharedEngine) -> Result<()> {
         let (chain, hub_script, chain_name, maturity, first_height, standalone) = {
             let e = engine.lock().unwrap();
-            let first = e
-                .state
-                .hub_shares
-                .iter()
-                .filter(|r| r.accepted == Some(true))
-                .map(|r| r.height)
-                .min();
+            let first = e.first_hub_share_height();
             let standalone: HashSet<Key32> = e
                 .state
                 .standalone_blocks
@@ -129,6 +119,9 @@ impl Watch {
             (None, Some(tip)) => tip.saturating_sub(depth),
         };
         if let Some(tip) = self.api.sync(&mut self.index, self.synced, from)? {
+            if self.synced.is_none() {
+                self.indexed_from = from;
+            }
             self.synced = Some(tip);
         }
 
@@ -147,8 +140,6 @@ impl Watch {
                     Pending {
                         hash,
                         coinbase: outs,
-                        attribution: None,
-                        retry_at: 0,
                     },
                 );
             }
@@ -170,74 +161,35 @@ impl Watch {
                 self.pending.remove(&height);
                 continue;
             }
-            // Attribute as soon as the paying share is indexed, while it is near
-            // the tip; pay at maturity.
-            let att = match p.attribution {
-                Some(a) => a,
-                None => {
-                    let matured = tip >= height + maturity;
-                    let Some(paying) = self.index.by_btc_hash(&p.hash) else {
-                        // No share: found below the share target, by this hub or
-                        // another, or orphaned. Wait for the tips around it to be
-                        // indexed, and let the coinbase name the one it paid.
-                        if !matured || tip < p.retry_at {
-                            continue;
-                        }
-                        let time = chain.header_at(height)?.map(|h| h.facts.time);
-                        let found = time.and_then(|t| {
-                            attribute_by_tip(
-                                &self.index,
-                                t,
-                                &p.coinbase,
-                                &hub_script,
-                                &chain_name,
-                                self.cfg.params,
-                            )
-                        });
-                        match (found, chain.coinbase_at(height)?) {
-                            (Some(a), Some((hash, _))) if Key32(hash) == p.hash => {
-                                engine.lock().unwrap().apply_node_payout(p.hash, height, &a);
-                                self.pending.remove(&height);
-                            }
-                            _ if tip >= height + maturity + TIP_GIVE_UP_BLOCKS => {
-                                let sats: u64 = p
-                                    .coinbase
-                                    .iter()
-                                    .filter(|o| o.script == hub_script)
-                                    .map(|o| o.value)
-                                    .sum();
-                                engine.lock().unwrap().metrics.node_unattributed_sats += sats;
-                                self.pending.remove(&height);
-                            }
-                            _ => {
-                                self.pending.get_mut(&height).unwrap().retry_at =
-                                    tip + TIP_RETRY_BLOCKS;
-                                self.warn(
-                                    engine,
-                                    p.hash,
-                                    format!(
-                                        "block {} at {height} pays the hub, but no window on this node's chain explains its coinbase: its tip may have lost a partition",
-                                        p.hash.short()
-                                    ),
-                                );
-                            }
-                        }
-                        continue;
-                    };
+            if tip < height + maturity {
+                continue;
+            }
+            match chain.coinbase_at(height)? {
+                Some((hash, _)) if Key32(hash) == p.hash => {}
+                _ => {
+                    tracing::warn!(block = %p.hash.short(), height, "federated block left the chain");
+                    self.pending.remove(&height);
+                    continue;
+                }
+            }
+            // Decided at maturity, from the chain as it is then: what an auditor will read.
+            // A share that has left the chain, as this block's own may have, decides nothing.
+            let att = match self.index.on_chain_by_btc_hash(&p.hash).cloned() {
+                Some(paying) => {
+                    self.api.index_range_down(
+                        &mut self.index,
+                        &mut self.indexed_from,
+                        paying.height.saturating_sub(depth),
+                    )?;
                     match attribute(
                         &self.index,
-                        paying,
+                        &paying,
                         &p.coinbase,
                         &hub_script,
                         &chain_name,
                         self.cfg.params,
                     ) {
-                        Ok(a) => {
-                            self.pending.get_mut(&height).unwrap().attribution = Some(a.clone());
-                            a
-                        }
-                        // The node may still be catching up on the window.
-                        Err(AttributionError::Missing(_)) if !matured => continue,
+                        Ok(a) => a,
                         Err(e) => {
                             self.warn(
                                 engine,
@@ -251,21 +203,61 @@ impl Watch {
                         }
                     }
                 }
+                None => {
+                    // No share: found below the share target, by this hub or another, or
+                    // on a branch that lost. Wait until the chain has gone past it, so the
+                    // tips around it are indexed.
+                    let Some(time) = chain.header_at(height)?.map(|h| h.facts.time) else {
+                        continue;
+                    };
+                    if !self.index.is_past(time) {
+                        continue;
+                    }
+                    self.api
+                        .index_to_time(&mut self.index, &mut self.indexed_from, time, depth)?;
+                    let own = engine.lock().unwrap().hub_share_seq(&p.hash).is_some();
+                    let found = attribute_no_share(
+                        &self.index,
+                        NoShareBlock {
+                            hash: p.hash,
+                            time,
+                            own,
+                            coinbase: &p.coinbase,
+                        },
+                        &hub_script,
+                        &chain_name,
+                        self.cfg.params,
+                    );
+                    let Some(a) = found else {
+                        let sats: u64 = p
+                            .coinbase
+                            .iter()
+                            .filter(|o| o.script == hub_script)
+                            .map(|o| o.value)
+                            .sum();
+                        let mut e = engine.lock().unwrap();
+                        e.metrics.node_unattributed_sats += sats;
+                        e.alert(format!(
+                            "block {} at {height} paid the hub {sats} sats, and it has no share \
+                             from before it: nothing says whose work it was",
+                            p.hash.short()
+                        ));
+                        drop(e);
+                        self.pending.remove(&height);
+                        continue;
+                    };
+                    a
+                }
             };
-            if tip < height + maturity {
-                continue;
-            }
-            match chain.coinbase_at(height)? {
-                Some((hash, _)) if Key32(hash) == p.hash => {
-                    tracing::info!(block = %p.hash.short(), height, sats = att.hub_sats, shares = att.parts.len(), "federated block matured");
-                    engine
-                        .lock()
-                        .unwrap()
-                        .apply_node_payout(p.hash, height, &att);
-                }
-                _ => {
-                    tracing::warn!(block = %p.hash.short(), height, "federated block left the chain")
-                }
+            tracing::info!(block = %p.hash.short(), height, sats = att.hub_sats, shares = att.parts.len(), "federated block attributed");
+            // The lock goes between steps: miners should not wait on a block's split.
+            let split = engine
+                .lock()
+                .unwrap()
+                .start_node_payout(p.hash, height, &att);
+            if let Some(mut split) = split {
+                while engine.lock().unwrap().payout_step(&mut split, SPLIT_STEP) {}
+                engine.lock().unwrap().finish_payout(split);
             }
             self.pending.remove(&height);
         }

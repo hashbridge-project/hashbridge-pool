@@ -28,13 +28,16 @@ the images, and starts Bitcoin Core, the hub, its node, Prometheus and Grafana. 
 | Option | What it does |
 | --- | --- |
 | `--peer <multiaddr>` | Joins the federation through this node. Repeat for more |
-| `--first-node` | Starts a new federation |
+| `--first-node` | Starts a new federation. See [Starting a new chain](#starting-a-new-chain) |
+| `--params <file>` | The network's parameter file: `networks/<chain>.toml` by default |
 | `--standalone` | No federation: the hub mines solo for its miners |
 | `--signet-challenge <hex>` | A private signet |
 | `--relay <url>` | Publishes to this relay. Repeat: the policy is at least two |
 | `--own-relay` | Also runs a relay here |
 | `--project-address <addr>` | Charges the project donation and pays it here. Without it none is charged |
 | `--tls` | Caddy in front of the API on ports 80 and 443 |
+| `--bdk-wallet` | Pays from a wallet of the hub's own instead of Bitcoin Core's. See [The wallet](#the-wallet) |
+| `--cold-address <addr>` | With `--bdk-wallet`: sweeps what is not owed to miners to this address |
 
 **What happens next.** Bitcoin Core syncs first, and the node waits for it. The node
 then syncs the share chain while the hub mines standalone, on real jobs and paying
@@ -46,12 +49,61 @@ the node sends work, and the hub moves its miners over by itself. `GET /hub` the
 `npub` and your node's read API. The node's API (port 46884) is not published by
 default: put it behind your proxy if miners are to audit federated blocks.
 
+### Starting a new chain
+
+`networks/<chain>.toml` holds what every hub on a federation has to agree on, and the seeds to
+find it by. The hub refuses a node on any other share chain, and publishes the file's hash as
+`federation_id`. None of the shipped chains has launched, and `seeds` is empty until someone runs
+a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
+time stays at its floor until its height catches up, one share for every 10 seconds of the gap.
+
+Whoever starts a network picks that time, by building the node for it:
+
+```bash
+scripts/new-network.sh --chain testnet4 --out testnet4.toml
+scripts/hub-up.sh --chain testnet4 --host hub.example --first-node --params testnet4.toml
+```
+
+The file names the genesis time and the floor, which every other node must build with, and the
+genesis hash that results: publish it, with your node as a seed, and others join with
+`--params <file>`. A node built any other way starts another chain, and its hub says so and mines
+standalone. A miner's copy of the file goes in the auditor's `[rules] network_file`: a hub on any
+other federation is then refused. Changing a parameter of a running network has no process yet
+(phase plan 2.5): for now it means a new chain.
+
 ### Upstream pool
 
 To mine a share of work for a Stratum V2 pool as well, add `[upstream]` and a `split`
 port to `config/hub.toml`, as `examples/hub.toml` describes, and restart the hub. It
 then publishes terms (kind 1383) and owes its miners FPPS on what the pool pays
 (TDR 06). Changing terms takes effect 24 h after publishing, so plan ahead.
+
+## The wallet
+
+Without `[wallet] descriptor_file` the hub pays through `bitcoind.wallet`, with `sendmany`, and the
+hub's funds are in Bitcoin Core's wallet.
+
+With it the hub has a BDK wallet of its own. `hb-hub new-wallet --chain <chain> --out wallet.desc`
+writes two descriptors, which hold the hot key, and prints the first address: that is
+`identity.payout_address`, and the hub will not start if the two disagree. `scripts/hub-up.sh
+--bdk-wallet` does all of this. Back the file up with the database. To restore on a new machine, set
+`birth_height` to a height before the wallet's first coinbase, or it starts at the tip and does not
+see what it holds. `state_file` can then be left to rebuild from the chain. If `[upstream]
+payout_address` is in this wallet the pool's payments fund distributions; otherwise the hub warns at
+start, and they do not.
+
+Every 30 seconds it reads new blocks, spends only mature coinbases, and pays what is due in one
+transaction, whose fee comes from the hub's share. The fee rate is the node's estimate for
+`fee_target_blocks`, or `fallback_fee_sat_vb` if it has none. A distribution waits while the estimate
+is over `max_fee_sat_vb`, or the wallet cannot fund it, and the hub raises an alert. The transaction is
+written to the database with its ledger entries before it is sent, and sent again until the chain
+has it, so a crash can delay a payment and cannot make a second one.
+
+**Cold sweep.** With `cold_sweep_address`, whatever is left beyond what the ledger owes and
+`cold_keep_sats` goes there once it reaches `cold_sweep_min_sats`. Fees come out of `cold_keep_sats`.
+
+The wallet does not yet produce unsigned PSBTs for a signer elsewhere: its key is hot, which is why
+the sweep exists.
 
 ## Keys
 
@@ -266,18 +318,20 @@ cheap) and keep the hub stopped until the restore is complete.
 
 ## Retention jobs
 
-They run inside the hub (from the driver tick) and delete in batches of 10,000
-rows per tick, so a large prune never holds the engine lock for long.
+They run inside the hub and delete 50 rows at a time (5 snapshots, each of which holds every miner's
+leaf), for at most a fifth of the time and 50 ms at a stretch, so a large prune never holds the engine
+lock for long. That allows about 1,000 rows/s on the disk measured, and a hub of 133 shares/s has to
+delete 266 rows/s.
 
 | Job | When | Deletes | Keeps |
 |---|---|---|---|
 | Shares | hourly | `shares` accepted before the cutoff | rows a `hub_shares` row references |
 | Snapshots | hourly, per path | snapshots with `referenced_by IS NULL` whose job set is stale (template older than every live job of the path), except the path's newest | every referenced snapshot; on the upstream path also the last snapshot of each UTC day, the one current at its close |
 | Receipts | daily | federation receipts whose credit is in a snapshot paid by a block that matured at least `receipts_days_after_maturity` days ago, and that are themselves that old | everything else, every upstream receipt included (their retention comes with upstream payouts, TDR 06 step 5) |
+| Hub-shares | daily | `hub_shares` and `hub_share_proofs` sent more than `hub_share_days` ago (90 by default, 0 keeps them) | hub-shares that were blocks |
 
 Never deleted: `ledger_entries`, `distributions`, `distribution_outputs`,
-`window_payouts`, `payout_shares`, `rescales`, `hub_shares`, `bindings` and
-referenced snapshots. `pool_shares` and `upstream_outages` are not pruned yet
+`window_payouts`, `payout_shares`, `rescales`, `bindings` and referenced snapshots. `pool_shares` and `upstream_outages` are not pruned yet
 either: the upstream statements of TDR 06 step 5 read them. `pool_shares`
 grows by one row per share that meets the pool's target, a small fraction of
 all shares unless the pool's difficulty is close to the hub's.
@@ -296,6 +350,11 @@ all shares unless the pool's difficulty is close to the hub's.
   first matured block whose snapshot includes them; N days is the window
   auditors have to fetch and check them. `GET /hub` publishes N as
   `receipts_retention_days`.
+- **Hub-share cutoff.** A share can be paid for as long as it is in the window, about 15 days, so
+  `hub_share_days` is at least 30. `GET /hub` publishes it, and an auditor starts its federated scan
+  there and says how many blocks it left out: a block older than that cannot be checked, nor can a
+  newer one whose window reaches back past it, so the last 15 days of a hub's retention are the ones
+  it gives up. A miner should audit at least every `hub_share_days` less 15.
 - **Pruned snapshots** answer `410 Gone` on `GET /ledger/{seq}` and
   `GET /proof/{seq}/{npub}`. Unreferenced snapshots stay readable for up to an
   hour after their job set goes stale, which covers late `SnapshotReferenced`
@@ -389,11 +448,50 @@ Reading the numbers:
 - **The hub side has headroom.** Submit p50 of 0.28 ms puts the engine and
   database at roughly 3,000 shares/s before the lock saturates; p99 is
   dominated by WAL checkpoints and lock waits behind a refresh.
-- **Not covered:** the 24 h run (Phase 1 exit gate 2) needs a machine that
-  can grind 8.7 MH/s (about 12 cores without SHA-NI, or SHA-NI) or a hardware
-  miner pool, and should run on the target disk. Hourly and daily retention
-  only fire in long runs; they are covered by `tests/storage.rs` with a moved
-  clock. Stratum framing and TCP are outside the loop.
+- **Not covered:** Stratum framing and TCP are outside the loop, and so are payouts: the
+  simulated chain finds no block in a load test.
+
+**24 hours, 2,000 workers, live grinding, `synchronous = normal`, 30 s refresh** (Phase 1's gate 2,
+2026-11-04 on the project server: 8 cores, Xeon E5-2640 without SHA-NI, a virtual disk, with the miner
+lab's stack idle beside it): gate passes.
+
+| Metric | Value |
+|---|---|
+| Shares/s (target / achieved) | 133.3 / 113.9, the grinders' limit: they had every core |
+| Accepted / receipts issued / receipt rows | 9,844,594 / 9,844,594 / 9,844,594 (equal) |
+| Rejected / stale | 0 / 0 |
+| Snapshots taken | 2,877 |
+| Snapshot commit lag p50 / p99 / max | 15,030 / 29,730 / 36,340 ms |
+| Submit latency p50 / p99 / max | 0.34 / 21.52 / 21,992 ms |
+| Refresh p99 / max | 49.8 / 21,998 ms |
+| Process memory, hours 12 to 15 | 143 to 150 MB |
+| `receipts` / `shares` incl. indexes | 319 / 209 B per row, 5.2 GB in all |
+
+It found what no short run could. The 22 s maximum was the hourly retention job: to find how old a
+path's shares were, it scanned `shares` under the engine's lock, and on a path with no shares, like the
+upstream path of every hub without `[upstream]`, it read the whole table. On 10 million rows that took
+40 s when timed alone, and now takes 0.45 ms (`shares_path_id`). The prunes themselves were out of the
+run's reach, since shares live 24 h. Timed alone (`retention_steps_are_short_on_full_tables`), a row costs
+about 0.2 ms, so the old batches of 10,000 would hold the lock for 2 s each, over and over. Batches are
+now 50 rows: on 3 million rows, 8.5 ms for shares and 13.6 ms for receipts on average, 175 ms at worst.
+
+**A prune under the same load** (75 minutes on the same server, `hb-loadtest --retention-shares 5m`, so
+the first hourly job, at 60 minutes, had an hour's rows to delete while shares kept coming): gate passes.
+
+| Metric | Value |
+|---|---|
+| Shares/s (target / achieved) | 133.3 / 110.5 |
+| Accepted / receipts issued / receipt rows | 497,227 / 497,227 / 497,227 (equal) |
+| Rejected / stale | 0 / 0 |
+| Pruned shares / snapshots | 363,837 / 112 |
+| Snapshot commit lag p50 / p99 / max | 14,970 / 29,730 / 30,084 ms |
+| Submit latency p50 / p99 / max | 0.36 / 21.16 / 135.65 ms |
+| Refresh p99 / max | 63.6 / 64.5 ms |
+
+No step took 500 ms (`hb-loadtest` logs any that does, with where its time went). An 80-minute run just before it, on which one `DELETE` removed all of an hour's
+snapshots, had the same p99 and one stall of 4.16 s during a refresh. It kept no record of where that
+time went, and snapshots have been deleted 5 at a time since, so that `DELETE` is the likely cause but
+not a proven one; a WAL checkpoint on this virtual disk could also take that long.
 
 ## Sizing
 
@@ -410,6 +508,7 @@ shares     = R * T_s * 197 B                         rolling, T_s = max(24 h, 2 
 receipts   = R * (T_pay + N days) * 296 B            rolling
 snapshot   = ~200 B + L * (49 + S) B                 one row
 referenced = f * 8,640/day * snapshot                grows forever (never pruned)
+hub-shares = h/s * hub_share_days * 86,400 * ~1.5 KB  rolling, h = this hub's hub-shares/s
 live snaps = (3600 / refresh + 8) * snapshot         rolling, unreferenced
 ```
 

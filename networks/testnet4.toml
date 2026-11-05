@@ -1,0 +1,15 @@
+# See README.md. Hashed into federation_id, all but seeds.
+schema = 1
+chain = "testnet4"
+share_interval_secs = 10
+asert_halflife_secs = 600
+window_shares = 120960
+maturity_skip = 6048
+uncle_depth = 3
+max_payees = 256
+max_outputs = 500
+dust_sats = 546
+floor_bits = "1b384bd7"
+genesis_time = 1792472400
+genesis_share_hash = "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184"
+seeds = []

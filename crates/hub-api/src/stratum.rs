@@ -81,6 +81,7 @@ pub async fn run_driver(
     jobs: watch::Sender<Option<Arc<JobNotify>>>,
     poll_ms: u64,
 ) {
+    tokio::spawn(run_retention_driver(engine.clone()));
     let mut iv = tokio::time::interval(Duration::from_millis(poll_ms.max(50)));
     loop {
         iv.tick().await;
@@ -98,6 +99,25 @@ pub async fn run_driver(
             Ok(Ok(None)) => {}
             Ok(Err(e)) => tracing::warn!("job refresh failed: {e:#}"),
             Err(e) => tracing::error!("driver task panicked: {e}"),
+        }
+    }
+}
+
+/// Prune often and little: a tick may be a second apart, and all a tick's pruning at once
+/// would be a stall each miner felt.
+async fn run_retention_driver(engine: SharedEngine) {
+    let mut iv = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        iv.tick().await;
+        let e = engine.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let mut g = e.lock().unwrap();
+            let now = g.now();
+            g.run_retention(now);
+        })
+        .await;
+        if let Err(e) = done {
+            tracing::error!("retention task panicked: {e}");
         }
     }
 }

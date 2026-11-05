@@ -78,11 +78,19 @@ pub struct NodeShare {
     pub time: u32,
 }
 
+/// How far above itself an uncle can be named (the node allows three): a margin over
+/// that, only to bound a walk up the chain.
+const UNCLE_REACH: u32 = 8;
+
 /// Shares by hash and by Bitcoin header hash.
 #[derive(Debug, Default)]
 pub struct ShareIndex {
     shares: HashMap<Key32, NodeShare>,
     by_btc: HashMap<Key32, Key32>,
+    /// The confirmed chain as the node last gave it. A running hub still holds shares
+    /// that have left the chain, which an auditor starting later never saw, so what the
+    /// two must agree on reads this.
+    confirmed: BTreeMap<u32, Key32>,
 }
 
 impl ShareIndex {
@@ -93,6 +101,52 @@ impl ShareIndex {
 
     pub fn get(&self, hash: &Key32) -> Option<&NodeShare> {
         self.shares.get(hash)
+    }
+
+    /// A share the node reports confirmed at its height, in place of any there before.
+    pub fn insert_confirmed(&mut self, s: NodeShare) {
+        self.confirmed.insert(s.height, s.hash);
+        self.insert(s);
+    }
+
+    /// The chain is now this high: anything confirmed above it has left.
+    pub fn truncate_confirmed(&mut self, tip: u32) {
+        self.confirmed.split_off(&(tip + 1));
+    }
+
+    fn confirmed_shares(&self) -> impl DoubleEndedIterator<Item = &NodeShare> {
+        self.confirmed.values().filter_map(|h| self.shares.get(h))
+    }
+
+    /// The height of the highest confirmed share no newer than `time`.
+    pub fn height_at_time(&self, time: u32) -> Option<u32> {
+        self.confirmed_shares()
+            .rev()
+            .find(|s| s.time <= time)
+            .map(|s| s.height)
+    }
+
+    /// Whether the chain has gone far enough past `time` that a block's tip, if the
+    /// chain has it, is already indexed.
+    pub fn is_past(&self, time: u32) -> bool {
+        self.confirmed_shares()
+            .next_back()
+            .is_some_and(|tip| tip.time > time.saturating_add(TIP_AFTER_S))
+    }
+
+    /// [`Self::by_btc_hash`], if the share is on the chain: confirmed, or an uncle of a
+    /// share that is.
+    pub fn on_chain_by_btc_hash(&self, btc_hash: &Key32) -> Option<&NodeShare> {
+        let s = self.by_btc_hash(btc_hash)?;
+        let at = |height: u32| self.confirmed.get(&height);
+        let confirmed = at(s.height) == Some(&s.hash);
+        let uncle = || {
+            (s.height + 1..=s.height.saturating_add(UNCLE_REACH))
+                .filter_map(at)
+                .filter_map(|h| self.get(h))
+                .any(|c| c.uncles.contains(&s.hash))
+        };
+        (confirmed || uncle()).then_some(s)
     }
 
     /// The share whose Bitcoin header hashes to `btc_hash`.
@@ -233,8 +287,8 @@ pub fn attribute_by_tip(
     let earliest = block_time.saturating_sub(TIP_BEFORE_S);
     let latest = block_time.saturating_add(TIP_AFTER_S);
     let mut tips: Vec<&NodeShare> = index
-        .shares
-        .values()
+        .confirmed_shares()
+        .flat_map(|s| std::iter::once(s).chain(s.uncles.iter().filter_map(|u| index.get(u))))
         .filter(|s| {
             // An uncle has no time of its own: it is as old as the share it extended.
             let time = match s.time {
@@ -245,6 +299,7 @@ pub fn attribute_by_tip(
         })
         .collect();
     tips.sort_unstable_by_key(|s| (std::cmp::Reverse(s.height), s.hash.0));
+    tips.dedup_by_key(|s| s.hash);
     tips.into_iter().find_map(|tip| {
         let paying = NodeShare {
             hash: Key32::default(),
@@ -258,6 +313,69 @@ pub fn attribute_by_tip(
             time: block_time,
         };
         attribute(index, &paying, coinbase, hub_script, chain, p).ok()
+    })
+}
+
+/// A block the share chain has no share for.
+#[derive(Debug, Clone, Copy)]
+pub struct NoShareBlock<'a> {
+    pub hash: Key32,
+    pub time: u32,
+    /// The hub found it: it has a hub-share with this header.
+    pub own: bool,
+    pub coinbase: &'a [TxOut],
+}
+
+/// What a block with no share of its own paid the hub. Hub and auditor run this over the
+/// same confirmed chain, so they agree on who earned it.
+///
+/// If a tip on the chain explains the coinbase, its window ([`attribute_by_tip`]). If not,
+/// the block was built on a branch that lost, whose shares this chain never had, and no
+/// window can be rebuilt. The hub's shares on that branch were mined at about that time, so
+/// what the block paid goes to the snapshot nearest them: the block's own if the hub found it
+/// (`own`, whose root its coinbase commits), else the snapshot of the hub's latest confirmed
+/// share at or before the block's time. Payees the coinbase paid directly are not known then,
+/// so nothing is held back for them. `None`: the hub has no such share within a payout depth,
+/// and nothing here says whose work it was.
+pub fn attribute_no_share(
+    index: &ShareIndex,
+    block: NoShareBlock,
+    hub_script: &[u8],
+    chain: &str,
+    p: WindowParams,
+) -> Option<Attribution> {
+    let NoShareBlock {
+        hash,
+        time: block_time,
+        own,
+        coinbase,
+    } = block;
+    if let Some(a) = attribute_by_tip(index, block_time, coinbase, hub_script, chain, p) {
+        return Some(a);
+    }
+    let hub_sats: u64 = coinbase
+        .iter()
+        .filter(|o| o.script == hub_script)
+        .map(|o| o.value)
+        .sum();
+    let share = match own {
+        true => hash,
+        false => {
+            let top = index.height_at_time(block_time)?;
+            let lowest = top.saturating_sub(p.maturity_skip + p.window_shares);
+            index
+                .confirmed
+                .range(lowest..=top)
+                .rev()
+                .filter_map(|(_, h)| index.get(h))
+                .find(|s| s.payee == hub_script && s.time <= block_time)?
+                .btc_hash
+        }
+    };
+    Some(Attribution {
+        hub_sats,
+        parts: vec![(share, hub_sats)],
+        listed_paid: BTreeMap::new(),
     })
 }
 
@@ -504,7 +622,7 @@ mod tests {
         let mut idx = ShareIndex::default();
         for s in v.iter_mut() {
             s.time = time + 10 * s.height;
-            idx.insert(s.clone());
+            idx.insert_confirmed(s.clone());
         }
         (idx, v)
     }
@@ -535,6 +653,139 @@ mod tests {
         want.sort_unstable_by_key(|k| k.0);
         assert_eq!(parts, want);
         assert_eq!(a.parts.iter().map(|p| p.1).sum::<u64>(), hub_sats);
+    }
+
+    fn no_share(
+        index: &ShareIndex,
+        hash: Key32,
+        time: u32,
+        own: bool,
+        coinbase: &[TxOut],
+        hub: &[u8],
+        p: WindowParams,
+    ) -> Option<Attribution> {
+        let block = NoShareBlock {
+            hash,
+            time,
+            own,
+            coinbase,
+        };
+        attribute_no_share(index, block, hub, CHAIN, p)
+    }
+
+    #[test]
+    fn a_share_that_left_the_chain_is_not_found_on_it() {
+        let (mut idx, v) = timed(&[1, 2, 3, 4], 1_000);
+        assert!(idx.on_chain_by_btc_hash(&v[3].btc_hash).is_some());
+        idx.truncate_confirmed(2);
+        assert!(idx.by_btc_hash(&v[3].btc_hash).is_some());
+        assert!(idx.on_chain_by_btc_hash(&v[3].btc_hash).is_none());
+        // Named as an uncle by a share on the chain, it is back.
+        let mut naming = v[2].clone();
+        naming.uncles = vec![v[3].hash];
+        naming.height = 2;
+        idx.insert_confirmed(naming);
+        assert!(idx.on_chain_by_btc_hash(&v[3].btc_hash).is_none());
+        let mut above = v[3].clone();
+        above.hash = key("above");
+        above.btc_hash = key("btc above");
+        above.height = 4;
+        above.uncles = vec![v[3].hash];
+        idx.insert_confirmed(above);
+        assert!(idx.on_chain_by_btc_hash(&v[3].btc_hash).is_some());
+    }
+
+    #[test]
+    fn a_block_on_a_lost_branch_goes_to_the_hubs_latest_share_before_it() {
+        let (hub, p) = (
+            7u8,
+            WindowParams {
+                maturity_skip: 100,
+                window_shares: 100,
+            },
+        );
+        let (idx, v) = timed(&[1, hub, 2, hub, 3, 4, 5], 1_000);
+        // Pays the hub, but not what any window here would.
+        let coinbase = vec![
+            TxOut {
+                value: 3_000,
+                script: script(hub),
+            },
+            TxOut {
+                value: 9_000,
+                script: script(9),
+            },
+        ];
+        let block = Key32([0xbb; 32]);
+        let a = no_share(&idx, block, 1_035, false, &coinbase, &script(hub), p).unwrap();
+        assert_eq!(a.hub_sats, 3_000);
+        assert_eq!(a.parts, vec![(v[3].btc_hash, 3_000)]);
+        assert!(a.listed_paid.is_empty());
+
+        // Before the hub's second share, the first; before any, nothing to go on.
+        let a = no_share(&idx, block, 1_025, false, &coinbase, &script(hub), p).unwrap();
+        assert_eq!(a.parts, vec![(v[1].btc_hash, 3_000)]);
+        assert!(no_share(&idx, block, 1_005, false, &coinbase, &script(hub), p).is_none());
+        // A block the hub found commits a snapshot of its own.
+        let a = no_share(&idx, block, 1_005, true, &coinbase, &script(hub), p).unwrap();
+        assert_eq!(a.parts, vec![(block, 3_000)]);
+
+        // Only a payout depth back: an older share could not have been paid by this block.
+        let mut payees = vec![1u8; 70];
+        payees[1] = hub;
+        let (old, v) = timed(&payees, 1_000);
+        let at = v[69].time + 5;
+        let got = |params| no_share(&old, block, at, false, &coinbase, &script(hub), params);
+        assert_eq!(got(p).unwrap().parts, vec![(v[1].btc_hash, 3_000)]);
+        let near = WindowParams {
+            maturity_skip: 1,
+            window_shares: 1,
+        };
+        assert!(got(near).is_none());
+    }
+
+    /// A running hub holds shares a reorg took off the chain. An auditor starting later has
+    /// never seen them, so they must not change the answer.
+    #[test]
+    fn shares_that_left_the_chain_decide_nothing() {
+        let (hub, p) = (
+            7u8,
+            WindowParams {
+                maturity_skip: 100,
+                window_shares: 100,
+            },
+        );
+        let (idx, v) = timed(&[1, hub, 2, hub, 3, hub, 4, hub], 1_000);
+        let coinbase = coinbase_on(&idx, &v[7], p);
+        assert!(attribute_by_tip(&idx, 1_075, &coinbase, &script(hub), CHAIN, p).is_some());
+
+        // The top three shares leave, replaced by a chain with no hub share.
+        let (mut moved, _) = timed(&[1, hub, 2, hub, 3, hub, 4, hub], 1_000);
+        moved.truncate_confirmed(4);
+        assert!(moved.get(&v[7].hash).is_some());
+        assert!(attribute_by_tip(&moved, 1_075, &coinbase, &script(hub), CHAIN, p).is_none());
+        let a = no_share(
+            &moved,
+            Key32([0xbb; 32]),
+            1_075,
+            false,
+            &coinbase,
+            &script(hub),
+            p,
+        )
+        .unwrap();
+        // The latest still on the chain, not the higher one that left.
+        assert_eq!(a.parts.len(), 1);
+        assert_eq!(a.parts[0].0, v[3].btc_hash);
+    }
+
+    #[test]
+    fn the_chain_is_past_a_time_only_a_margin_after_it() {
+        let (idx, _) = timed(&[1, 2, 3], 1_000);
+        // The tip is at 1,020.
+        assert!(idx.is_past(1_020 - TIP_AFTER_S - 1));
+        assert!(!idx.is_past(1_020 - TIP_AFTER_S));
+        assert!(!ShareIndex::default().is_past(0));
     }
 
     #[test]
@@ -594,6 +845,11 @@ mod tests {
         };
         idx.insert(uncle.clone());
         let coinbase = coinbase_on(&idx, &uncle, p);
+        // No share on the chain names it yet: it left with its branch.
+        assert!(attribute_by_tip(&idx, 1_020, &coinbase, &script(hub), CHAIN, p).is_none());
+        let mut naming = v[3].clone();
+        naming.uncles = vec![uncle.hash];
+        idx.insert_confirmed(naming);
         let a = attribute_by_tip(&idx, 1_020, &coinbase, &script(hub), CHAIN, p).unwrap();
         let parts: Vec<Key32> = a.parts.iter().map(|x| x.0).collect();
         assert!(parts.contains(&uncle.btc_hash), "{parts:?}");
