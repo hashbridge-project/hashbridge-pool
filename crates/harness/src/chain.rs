@@ -15,7 +15,7 @@
 use anyhow::{bail, Result};
 use auditor::Payment;
 use fed_sidecar::federation::ChainView;
-use hub_api::chain::{witness_commitment_script, ChainBackend, Template};
+use hub_api::chain::{witness_commitment_script, ChainBackend, PaymentState, Template};
 use hubledger::btc::{self, TxOut};
 use hubledger::fpps::{median_time_past, BlockFacts};
 use hubledger::target::{from_compact, meets};
@@ -73,6 +73,9 @@ struct Inner {
     spent_by_script: HashMap<Vec<u8>, u64>,
     mempool: Vec<SimTx>,
     listeners: Vec<TipListener>,
+    /// Whether the next payment is lost ([`SimChain::lose_next_payment`]), and those lost.
+    lose_next: bool,
+    lost: Vec<(Key32, Vec<PaymentRec>)>,
 }
 
 impl Inner {
@@ -117,6 +120,8 @@ impl SimChain {
                 spent_by_script: HashMap::new(),
                 mempool: vec![],
                 listeners: vec![],
+                lose_next: false,
+                lost: vec![],
             }),
         }
     }
@@ -223,6 +228,12 @@ impl SimChain {
         });
         g.external_in.push(txid);
         txid.0
+    }
+
+    /// The next payment the hub sends leaves its wallet and never reaches the network, as
+    /// when its node is killed before relaying it: no block has it until it is sent again.
+    pub fn lose_next_payment(&self) {
+        self.inner.lock().unwrap().lose_next = true;
     }
 
     /// The chain's clock.
@@ -432,17 +443,46 @@ impl ChainBackend for SimChain {
         }
         let txid = Key32(hubledger::sha256d(&ser));
         let height = g.blocks.len() as u32 - 1;
-        for (i, o) in outputs.iter().enumerate() {
-            g.payments.push(PaymentRec {
+        let recs: Vec<PaymentRec> = outputs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| PaymentRec {
                 txid,
                 vout: i as u32,
                 script: o.script.clone(),
                 sats: o.value,
                 height,
-            });
+            })
+            .collect();
+        if std::mem::take(&mut g.lose_next) {
+            g.lost.push((txid, recs));
+        } else {
+            g.payments.extend(recs);
         }
         *g.spent_by_script.entry(from_script.to_vec()).or_default() += total;
         Ok(txid.0)
+    }
+
+    /// A lost payment sent again is in the next block.
+    fn resend_payment(&self, txid: &Hash32) -> Result<PaymentState> {
+        let mut g = self.inner.lock().unwrap();
+        let tip = g.blocks.len() as u32 - 1;
+        if let Some(p) = g.payments.iter().find(|p| p.txid.0 == *txid) {
+            return Ok(if p.height <= tip {
+                PaymentState::Confirmed(p.height)
+            } else {
+                PaymentState::Pending
+            });
+        }
+        let Some(i) = g.lost.iter().position(|(id, _)| id.0 == *txid) else {
+            bail!("no payment {}", hex::encode(txid));
+        };
+        let (_, recs) = g.lost.remove(i);
+        g.payments.extend(recs.into_iter().map(|r| PaymentRec {
+            height: tip + 1,
+            ..r
+        }));
+        Ok(PaymentState::Pending)
     }
 }
 

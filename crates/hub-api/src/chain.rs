@@ -49,6 +49,17 @@ pub struct HeaderInfo {
     pub facts: BlockFacts,
 }
 
+/// Where a payment [`ChainBackend::send_payments`] made stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentState {
+    /// In the main chain, at this height.
+    Confirmed(u32),
+    /// In no block yet: sent to the network again.
+    Pending,
+    /// A transaction spending the same coins confirmed: this one never will.
+    Conflicted,
+}
+
 pub trait ChainBackend: Send + Sync {
     fn template(&self) -> anyhow::Result<Template>;
     /// `(height, hash)` of the best block.
@@ -57,6 +68,10 @@ pub trait ChainBackend: Send + Sync {
     fn submit_block(&self, block: &[u8]) -> anyhow::Result<Option<String>>;
     /// Pay `outputs` from the hub's matured coinbase funds; returns the txid.
     fn send_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> anyhow::Result<Hash32>;
+    /// Where the payment `txid` stands, sent again if no block has it yet.
+    fn resend_payment(&self, _txid: &Hash32) -> anyhow::Result<PaymentState> {
+        anyhow::bail!("this chain backend does not follow its payments")
+    }
     /// Hash and coinbase outputs of the main-chain block at `height`, `None` above the tip.
     fn coinbase_at(&self, height: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>>;
     /// The main-chain block at `height`: its hash, header time, median time

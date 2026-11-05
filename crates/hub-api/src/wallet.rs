@@ -86,19 +86,8 @@ impl WalletNode for crate::bitcoind::BitcoindRpc {
     }
 
     fn broadcast(&self, tx: &Transaction) -> Result<()> {
-        match self.query("sendrawtransaction", json!([hex::encode(serialize(tx))])) {
-            Ok(_) => Ok(()),
-            // Sent before, as a restart or a rebroadcast finds.
-            Err(e) if already_sent(&e.to_string()) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.send_raw(&hex::encode(serialize(tx)))
     }
-}
-
-fn already_sent(error: &str) -> bool {
-    ["already in", "txn-already-known", "already-in-mempool"]
-        .iter()
-        .any(|m| error.contains(m))
 }
 
 fn network_of(chain: &str) -> Result<Network> {
@@ -527,9 +516,9 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
                 .record_wallet_tx(&txid, &serialize(&tx), "sweep");
             wallet.sent(&tx)?;
             if let Err(e) = wallet.broadcast(&tx) {
-                tracing::warn!(tx = %txid.short(), "broadcast: {e:#}");
+                tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
             }
-            tracing::info!(tx = %txid.short(), sats, "swept to cold storage");
+            tracing::info!(tx = %tx.compute_txid(), sats, "swept to cold storage");
         }
         Err(e) => engine
             .lock()
@@ -552,7 +541,7 @@ fn send_distribution(
         .apply_distribution(plan, txid, Some(&serialize(tx)));
     wallet.sent(tx)?;
     if let Err(e) = wallet.broadcast(tx) {
-        tracing::warn!(tx = %txid.short(), "broadcast: {e:#}");
+        tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
     }
     Ok(())
 }
@@ -936,16 +925,5 @@ mod tests {
         // Owes more than it has: nothing to sweep, and no underflow.
         assert_eq!(sweep_amount(1_000, 3_000, 0, 1), None);
         assert_eq!(sweep_amount(3_000, 3_000, 0, 0), None);
-    }
-
-    #[test]
-    fn an_already_sent_transaction_is_not_an_error() {
-        assert!(already_sent(
-            "sendrawtransaction: -27 Transaction already in block chain"
-        ));
-        assert!(already_sent("sendrawtransaction: -26 txn-already-known"));
-        assert!(!already_sent(
-            "sendrawtransaction: -25 bad-txns-inputs-missingorspent"
-        ));
     }
 }

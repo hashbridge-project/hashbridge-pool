@@ -241,30 +241,51 @@ syncing, so the hubs mine standalone for the first 5 minutes, then hub A moves t
 work. Node B holds work until the chain is current, the way a new operator joins, and hub B
 follows. For the first hours Bitcoin's difficulty trails the share floor, so most blocks are no
 shares, and hubs report them refused as "below the share chain target". They are still blocks,
-paid by the window of the tip they were built on, whichever hub found them (amendment 24). A
-partition here outlasts coinbase maturity, which is about 3 minutes on this chain, so afterwards the
-losing hub's miners show more received than due (amendment 27).
+paid by the window of the tip they were built on, whichever hub found them (amendment 24). Coinbase
+maturity is 3 to 8 minutes on this chain, so a 5-minute partition can leave blocks that mature before
+the share chain settles. Hub and auditor then attribute those differently, in either direction, and a
+miner's received and due differ by the net (amendment 27).
 
-**Verified on 2026-11-05**, on one run from an empty chain with a start time of its own. The share
-target left the floor after about 15 minutes, as the chain caught its schedule, and then averaged 9.7 s
-a share. Every miner was audited after 30 minutes, then again after every fault in `chaos.sh`:
+**Verified on 2026-11-05**, on the final build, from an empty chain with a start time of its own. The
+share target left the floor after about 15 minutes, as the chain caught its schedule, and then held
+about 10 s a share. Every miner was audited after 30 minutes, then again after every fault in `chaos.sh`:
 
 | Audit | Miners | Rules | Due and received | Relay headers compared | Unexplained blocks |
 | --- | --- | --- | --- | --- | --- |
-| At 30 minutes | all ten | 1 to 7 pass, each | equal to the satoshi, each | 441 to 470 each, none differing | 0 |
-| After the faults | a1 to a5, on hub A | 1 to 7 pass, each | equal to the satoshi, each | 1,495 to 1,580 each, none differing | 0 |
-| After the faults | b1 to b5, on hub B | 1 to 7 pass, each | received 0.05% to 0.06% over due | 1,504 to 1,588 each, none differing | 0 |
+| At 30 minutes | all ten | 1 to 7 pass, each | equal to the satoshi, each | 366 to 398 each, none differing | 0 |
+| After the faults | a1 to a5, on hub A | 1 to 7 pass, each | equal to the satoshi, each | 1,332 to 1,394 each, none differing | 0 |
+| After the faults | b1 to b5, on hub B | 1 to 7 pass, each | received 0.39% to 0.51% over due | 1,346 to 1,411 each, none differing | 0 |
 
 Both nodes agreed on the share chain's tip after each fault, within the few shares a tip moves by.
 During the silent-link fault hub B gave up on its node and mined standalone, then came back by itself.
-Hub B's excess is the partition outlasting this chain's 3-minute maturity (amendment 27). The same ten
-then passed through Esplora (`ESPLORA=1`), with the same dues. Hub A paid from a BDK wallet with a cold
-sweep, and hub B through Bitcoin Core.
+Hub A paid from a BDK wallet with a cold sweep, and hub B through Bitcoin Core.
 
-After 85 minutes the hubs held 58 MB and 39 MB, and hub B's database was 80 MB with 11,451 ledger
-entries for 3,443 payouts. Before amendment 30 a run this long ended at 800 MB, 868 MB and 4.5 million
-entries. With `[rules] state_file` a second audit of one miner took 443 s against 562 s: every block
-here pays the hub, so each is still attributed, and a miner on a real chain saves more.
+Hub B's excess is the 5-minute partition, whose losing side was node B. Comparing the auditor's dues
+with hub B's ledger block by block, 118 blocks found during it matured before the share chain settled,
+and hub B credited more than the auditor on 74 and less on 44 (amendment 27). Every other block agreed.
+On the same chain, 100-second versions of every fault left no such block, and three more 5-minute
+partitions left 12 (net −0.25e9 sats), none, and 10 (net +0.49e9): the net can fall either way.
+
+The first run on this build failed rule 5 for b1 to b5, each 0.42% to 0.58% short, and its chain was
+wiped before that was understood. The second chain showed why. Hub B sent a distribution two seconds
+before `chaos.sh` killed its Bitcoin node, which never relayed it and, back on a chain rewound to
+genesis, kept it in its wallet but not its mempool. Core resends its wallet's transactions only every 12 to 36
+hours, so b1 to b5 were each 0.95e9 to 1.01e9 sats short while hub B's ledger counted them paid, and
+rule 5 failed for three of them. Hub B now sends again what no block has (implementation-status
+amendment 32). Restarted on that build, it resent this transaction and four older ones, all confirmed
+within six minutes, and the ten audits passed rules 1 to 7, with each b-miner's received minus due
+equal to the satoshi to the partition's net from the block-by-block comparison. The first run's
+shortfall was most likely the same, though it can no longer be shown.
+
+A Bitcoin node killed less than an hour after it started rewinds its chain to genesis and syncs it
+again from its peer, 3,562 blocks in 58 s here. Until its wallet catches up, `sendmany` fails with
+`Loading wallet` and `Insufficient funds`, which the hub alerts and retries.
+
+After 80 minutes on the final build the hubs held 53 MB and 38 MB, and hub B's database was 70 MB with
+10,442 ledger entries for 3,112 payouts. Before amendment 30 a run this long ended at 800 MB, 868 MB
+and 4.5 million entries. On an earlier run the same ten passed through Esplora (`ESPLORA=1`) with the
+same dues, and with `[rules] state_file` a second audit of one miner took 443 s against 562 s: every
+block here pays the hub, so each is still attributed, and a miner on a real chain saves more.
 
 An earlier run, on 2026-11-03, also rotated hub A's key by the commands in `docs/operator.md` and
 audited its miners anchored on the old key.
@@ -494,11 +515,18 @@ Verified again on Nov 5 on the final build, upgraded in place from that database
 the hub, copy its database, retag `hashbridge:0.1` and `hashbridge-node:0.1`, then run
 `docker compose --profile fed up -d --no-deps p2pool-a p2pool-b hub`. `--no-deps` leaves both Bitcoin
 nodes running. Build the node without `HASHBRIDGE_SHARE_FLOOR_BITS`, and check it with
-`p2poolv2_cli genesis --network signet`. The S21 was not mining here that day, so this read its history:
-its federation audit passed rules 1 to 7 and 10 over 60,857 receipts and 177 blocks, due and received
-both 674,245,029,450 sats, and its upstream audit rules 1 to 5, 8 and 9. The federation audit took 403 s,
-against about 28 minutes on Nov 3, and 376 s from a state file (`STATE=1`), most of it blocks with no
-share (implementation-status amendment 28).
+`p2poolv2_cli genesis --network signet`. First, its history alone: the S21's federation audit passed
+rules 1 to 7 and 10 over 60,857 receipts and 177 blocks, due and received both 674,245,029,450 sats, and
+its upstream audit rules 1 to 5, 8 and 9. The federation audit took 403 s, against about 28 minutes on
+Nov 3, and 376 s from a state file (`STATE=1`), most of it blocks with no share
+(implementation-status amendment 28).
+
+Then the S21 mined here for 20 minutes on Low Power: 2,350 shares, as many receipts, 18 rejected, and 10
+blocks, with no hub-share refused. That carried the signet's median time past Nov 3, so the hub settled
+the day (173,164,500,041 sats net) and paid it at once. The federation audit passed rules 1 to 7 and 10
+again (61,232 receipts, 187 blocks, Nov 5 at 90.01% upstream against the 90.00% target), and the upstream
+audit rules 1 to 5, 8 and 9, Nov 2's and Nov 3's dues recomputed. Received is above due by exactly that
+day's figure: a day counts as due only `grace_blocks` after it is payable, and the S21 stopped first.
 
 A CPU miner (`lab/test-miner.sh 240 4`) then did the new work: 7,382 shares, as many receipts, none
 rejected. It passed rules 1 to 3, 5 and 7 on the federation path, and 1 to 4 and 8 upstream. Set

@@ -2,10 +2,10 @@
 //! mode A distribution through a bitcoind wallet (`sendmany`). With
 //! `[wallet] descriptor_file` the hub pays through [`crate::wallet`] instead.
 
-use crate::chain::{ChainBackend, Template};
+use crate::chain::{ChainBackend, PaymentState, Template};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
-use hubledger::btc::{from_display_hex, TxOut};
+use hubledger::btc::{display_hex, from_display_hex, TxOut};
 use hubledger::Hash32;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -57,6 +57,17 @@ impl BitcoindRpc {
         self.call(method, params, false)
     }
 
+    /// Send a signed transaction (hex) to the network. One the node has already, in its
+    /// mempool or a block, counts as sent.
+    pub fn send_raw(&self, raw: &str) -> Result<()> {
+        match self.call("sendrawtransaction", json!([raw]), false) {
+            Ok(_) => Ok(()),
+            // Sent before, as a restart or a rebroadcast finds.
+            Err(e) if already_sent(&e.to_string()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn call(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
         let url = match (&self.wallet, use_wallet) {
             (Some(w), true) => format!("{}/wallet/{}", self.url, w),
@@ -79,6 +90,12 @@ impl BitcoindRpc {
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
+}
+
+fn already_sent(error: &str) -> bool {
+    ["already in", "txn-already-known", "already-in-mempool"]
+        .iter()
+        .any(|m| error.contains(m))
 }
 
 pub use hubledger::btc::script_to_address;
@@ -253,6 +270,29 @@ impl ChainBackend for BitcoindRpc {
                 .ok_or_else(|| anyhow!("sendmany returned no txid"))?,
         )?)
     }
+
+    /// The wallet keeps what it sent, and Core resends it by itself only every 12 to 36
+    /// hours: a transaction the node lost (killed before relaying it, its chain rewound
+    /// under it, so that its inputs were missing when it was loaded again) waits that long.
+    fn resend_payment(&self, txid: &Hash32) -> Result<PaymentState> {
+        let id = display_hex(txid);
+        let t = self.call("gettransaction", json!([id]), true)?;
+        let confirmations = t["confirmations"].as_i64().unwrap_or(0);
+        if confirmations > 0 {
+            let height = t["blockheight"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("gettransaction {id}: no blockheight"))?;
+            return Ok(PaymentState::Confirmed(height as u32));
+        }
+        if confirmations < 0 {
+            return Ok(PaymentState::Conflicted);
+        }
+        let raw = t["hex"]
+            .as_str()
+            .ok_or_else(|| anyhow!("gettransaction {id}: no hex"))?;
+        self.send_raw(raw)?;
+        Ok(PaymentState::Pending)
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +304,16 @@ mod tests {
         let a = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
         let s = hubledger::btc::address_to_script(a, Some("mainnet")).unwrap();
         assert_eq!(script_to_address(&s, "mainnet").unwrap(), a);
+    }
+
+    #[test]
+    fn an_already_sent_transaction_is_not_an_error() {
+        assert!(already_sent(
+            "sendrawtransaction: -27 Transaction already in block chain"
+        ));
+        assert!(already_sent("sendrawtransaction: -26 txn-already-known"));
+        assert!(!already_sent(
+            "sendrawtransaction: -25 bad-txns-inputs-missingorspent"
+        ));
     }
 }

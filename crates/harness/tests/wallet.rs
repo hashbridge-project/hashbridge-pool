@@ -16,6 +16,7 @@ use hub_api::state::{EntryKind, LedgerEntry, ScriptHex};
 use hub_api::wallet::{self, HubWallet, WalletNode};
 use hub_api::{Engine, HubConfig};
 use hubledger::types::Path;
+use hubledger::util::Clock;
 use hubledger::Key32;
 use std::sync::{Arc, Mutex};
 
@@ -364,4 +365,61 @@ fn with_a_bdk_wallet_the_engine_does_not_pay_by_itself() {
     assert_eq!(h.balance(&a), 1_000_000);
     assert!(h.engine.lock().unwrap().state.distributions.is_empty());
     assert_eq!(h.engine.lock().unwrap().hub_body()["wallet"], "bdk");
+}
+
+/// Without `descriptor_file`, `bitcoind`'s wallet pays (`sendmany`). A distribution its node
+/// lost, killed before relaying it, is sent again at the next block rather than in the 12 to
+/// 36 hours Bitcoin Core takes to resend it by itself, and is paid once. One in no block an
+/// hour on is alerted, once, by the txid Core shows.
+#[test]
+fn with_bitcoind_a_distribution_the_node_lost_is_sent_again() {
+    let mut cfg = hub_config(None, "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.validate().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&cfg.payout_script().unwrap(), 5_000_000);
+    chain.advance(1);
+    let key = cfg.hub_key().unwrap();
+    let clock = Clock::default();
+    let mut e = Engine::with_clock(cfg, key, chain.clone(), None, None, clock.clone()).unwrap();
+    let npub = Key32([1; 32]);
+    e.state.pay_scripts.insert(npub, ScriptHex(script_of(1)));
+    let created_ms = e.now();
+    e.state.push_entries([LedgerEntry {
+        npub,
+        path: Path::Federation,
+        kind: EntryKind::Credit,
+        sats: 1_000_000,
+        block_hash: None,
+        snapshot_seq: None,
+        txid: None,
+        created_ms,
+        period_day: None,
+    }]);
+
+    // Sent and recorded, and lost.
+    chain.lose_next_payment();
+    e.tick();
+    assert_eq!(e.state.distributions.len(), 1);
+    assert_eq!(e.state.balance(&npub), 0);
+    assert!(chain.payments_to(&script_of(1)).is_empty());
+    assert_eq!(e.unconfirmed_distributions().len(), 1);
+
+    // An hour on, the next block sends it again, and the one after confirms it.
+    clock.advance_ms(3_600_000);
+    chain.advance(1);
+    e.tick();
+    let paid = chain.payments_to(&script_of(1));
+    assert_eq!(paid.len(), 1, "sent again");
+    assert_eq!(paid[0].txid, e.state.distributions[0].txid);
+    assert_eq!(paid[0].sats, 1_000_000);
+    let shown = hubledger::btc::display_hex(&paid[0].txid.0);
+    assert_eq!(e.alerts.len(), 1, "{:?}", e.alerts);
+    assert!(e.alerts[0].contains(&shown), "{:?} names {shown}", e.alerts);
+    chain.advance(1);
+    e.tick();
+    assert!(e.unconfirmed_distributions().is_empty(), "confirmed");
+    assert_eq!(e.state.distributions.len(), 1, "paid once");
+    assert_eq!(chain.payments_to(&script_of(1)).len(), 1);
+    assert_eq!(e.alerts.len(), 1, "alerted once: {:?}", e.alerts);
 }

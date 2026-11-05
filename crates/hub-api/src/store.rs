@@ -2085,6 +2085,38 @@ impl Store {
         Ok(())
     }
 
+    /// Up to `limit` distributions `bitcoind`'s wallet sent that no block is known to have,
+    /// oldest first, with when each was sent. The BDK wallet's are followed in `wallet_txs`.
+    pub fn unconfirmed_distributions(&self, limit: usize) -> Result<Vec<(Key32, u64)>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT d.txid, d.created_ms FROM distributions d WHERE d.status = 'broadcast'
+               AND NOT EXISTS (SELECT 1 FROM wallet_txs w WHERE w.txid = d.txid)
+             ORDER BY d.created_ms, d.rowid LIMIT ?1",
+        )?;
+        let rows = q.query_map(params![limit as i64], |r| {
+            Ok((key(r.get(0)?)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// A distribution confirmed at `height`, or replaced (`None`) by a transaction that
+    /// spent its coins.
+    pub fn set_distribution_mined(&mut self, txid: &Key32, height: Option<u32>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE distributions SET status = ?2, confirmed_height = ?3 WHERE txid = ?1",
+            params![
+                blob(txid),
+                if height.is_some() {
+                    "confirmed"
+                } else {
+                    "replaced"
+                },
+                height
+            ],
+        )?;
+        Ok(())
+    }
+
     /// A newly accepted binding event plus the resulting binding state, alias map
     /// entry and miner row.
     pub fn put_binding(

@@ -38,7 +38,7 @@
 //! `engine::split_auto`, whose loop also reads outside the lock).
 
 use crate::api::ApiError;
-use crate::chain::{ChainBackend, Template};
+use crate::chain::{ChainBackend, PaymentState, Template};
 use crate::config::HubConfig;
 use crate::sidecar::SidecarLink;
 use crate::split::{DayWork, Split};
@@ -452,6 +452,9 @@ pub struct Engine {
     /// Snapshots a payout named but the hub no longer has, alerted once each:
     /// a P2Poolv2 window pays the same shares block after block.
     missing_snapshots: HashSet<u32>,
+    /// The height at which distributions were last followed, and those alerted as stuck.
+    distributions_followed_at: Option<u32>,
+    stuck_distributions: HashSet<Key32>,
     last_tip: Option<Hash32>,
     last_refresh_ms: u64,
     pub last_snapshot_ms: u64,
@@ -509,6 +512,12 @@ pub const PROJECT_ACCOUNT: Key32 = Key32([0; 32]);
 
 /// The miner the `phantom_miner` cheat credits; no one mines as it.
 const PHANTOM_MINER: Key32 = Key32([0x50; 32]);
+
+/// Distributions [`Engine::follow_distributions`] reads at each block.
+const DISTRIBUTIONS_FOLLOWED_PER_BLOCK: usize = 25;
+
+/// A distribution still in no block this long after it was sent is alerted, once.
+const DISTRIBUTION_STUCK_MS: u64 = 3_600_000;
 
 /// `[network] params_file`, held to this hub's chain and build.
 fn load_network_params(file: &str, cfg: &HubConfig) -> anyhow::Result<NetworkParams> {
@@ -664,6 +673,8 @@ impl Engine {
             upstream_refresh_ms: 0,
             alerts: Vec::new(),
             missing_snapshots: HashSet::new(),
+            distributions_followed_at: None,
+            stuck_distributions: HashSet::new(),
             last_tip: None,
             last_refresh_ms: 0,
             last_snapshot_ms: 0,
@@ -2215,6 +2226,10 @@ impl Engine {
         }
         // A BDK wallet pays on its own thread: it must not read the chain under this lock.
         if self.cfg.wallet.descriptor_file.is_none() {
+            if self.distributions_followed_at != Some(tip_height) {
+                self.distributions_followed_at = Some(tip_height);
+                self.follow_distributions();
+            }
             self.distribute();
         }
         self.run_retention(self.now());
@@ -2679,6 +2694,66 @@ impl Engine {
         }
     }
 
+    /// Mode A through `bitcoind`'s wallet, at each new block: see each distribution onto the
+    /// chain. One in no block yet is sent again; one that a transaction spending its coins
+    /// replaced is alerted, since the ledger has paid what it held and its miners have not
+    /// been. A few each block, oldest first, so that a hub's first block on a build that
+    /// follows them reads its earlier ones a few at a time.
+    fn follow_distributions(&mut self) {
+        let pending = match self
+            .store
+            .unconfirmed_distributions(DISTRIBUTIONS_FOLLOWED_PER_BLOCK)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("reading distributions: {e:#}");
+                return;
+            }
+        };
+        let now = self.now();
+        for (txid, sent_ms) in pending {
+            // As Bitcoin Core and block explorers show it.
+            let shown = hubledger::btc::display_hex(&txid.0);
+            match self.chain.resend_payment(&txid.0) {
+                Ok(PaymentState::Confirmed(height)) => {
+                    let r = self.store.set_distribution_mined(&txid, Some(height));
+                    self.check_store("distribution", r);
+                    self.stuck_distributions.remove(&txid);
+                    continue;
+                }
+                Ok(PaymentState::Conflicted) => {
+                    let r = self.store.set_distribution_mined(&txid, None);
+                    self.check_store("distribution", r);
+                    self.alert(format!(
+                        "distribution {shown} was replaced by a transaction spending its coins: \
+                         the ledger counts it paid and its miners were not"
+                    ));
+                    continue;
+                }
+                Ok(PaymentState::Pending) => {}
+                Err(e) => tracing::warn!(tx = %shown, "following a distribution: {e:#}"),
+            }
+            if now.saturating_sub(sent_ms) >= DISTRIBUTION_STUCK_MS
+                && self.stuck_distributions.insert(txid)
+            {
+                self.alert(format!(
+                    "distribution {shown} is in no block an hour after it was sent; \
+                     it is sent again at each block"
+                ));
+            }
+        }
+    }
+
+    /// Distributions `bitcoind`'s wallet sent that no block is known to have yet.
+    pub fn unconfirmed_distributions(&self) -> Vec<(Key32, u64)> {
+        self.store
+            .unconfirmed_distributions(usize::MAX)
+            .unwrap_or_else(|e| {
+                tracing::error!("reading distributions: {e:#}");
+                Vec::new()
+            })
+    }
+
     /// What is due now, for whichever wallet will pay it.
     pub fn plan_distribution(&self) -> Option<DistributionPlan> {
         let now = self.now();
@@ -2755,7 +2830,11 @@ impl Engine {
                 sats: o.value,
             });
         }
-        tracing::info!(txid = %txid.short(), outputs = d_outs.len(), "distribution sent");
+        tracing::info!(
+            txid = %hubledger::btc::display_hex(&txid.0),
+            outputs = d_outs.len(),
+            "distribution sent"
+        );
         let d = Distribution {
             txid,
             created_ms: now,

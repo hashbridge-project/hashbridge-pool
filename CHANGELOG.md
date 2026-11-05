@@ -40,6 +40,10 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Fixed
 
+- A distribution through Bitcoin Core's wallet that the node lost, killed before relaying it, stayed
+  unpaid until Core resent it by itself 12 to 36 hours later, while the ledger counted it paid and rule 5
+  failed. The hub now sends each one again at every block until a block has it, and alerts one still
+  unconfirmed after an hour or replaced.
 - A block that paid the hub with no share on the chain and no tip explaining it, one built on a
   branch that lost, was credited to nobody. It now goes to the hub's latest share before it, and
   rule 5 covers it.

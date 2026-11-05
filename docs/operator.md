@@ -81,7 +81,12 @@ then publishes terms (kind 1383) and owes its miners FPPS on what the pool pays
 ## The wallet
 
 Without `[wallet] descriptor_file` the hub pays through `bitcoind.wallet`, with `sendmany`, and the
-hub's funds are in Bitcoin Core's wallet.
+hub's funds are in Bitcoin Core's wallet. At each new block the hub looks up every distribution that no
+block has yet and sends it again: Core resends one by itself only every 12 to 36 hours, and a node
+killed just after a distribution can lose it. A distribution still in no block an hour after it was
+sent raises an alert, and so does one replaced by a transaction spending its coins: the ledger counts
+that one paid, and its miners were not. After `bitcoind` restarts, a few `Insufficient funds` or
+`Loading wallet` alerts while it catches up are expected; the hub tries again each tick.
 
 With it the hub has a BDK wallet of its own. `hb-hub new-wallet --chain <chain> --out wallet.desc`
 writes two descriptors, which hold the hot key, and prints the first address: that is

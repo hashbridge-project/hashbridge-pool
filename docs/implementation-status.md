@@ -862,11 +862,17 @@ node.
     what it saw when the block was found, and only shares still on the chain count (confirmed, or named
     as an uncle), since an auditor starting later never saw the others. And the question waits until
     the chain has gone 60 seconds past the block's time, so that its tips are indexed.
-    A known limit: a share chain partition longer than coinbase maturity. The side that loses decides
-    its blocks without the branch that wins, and an auditor reading the chain afterwards can get another
-    answer. In the lab that made hub B overpay each of its miners by 0.05% to 0.5%, from its own funds. It could
-    go the other way and fail rule 5, though it takes 17 hours of partition on a real chain, and did
-    only here because this signet's maturity is 3 minutes.
+    A known limit: a share chain partition still unsettled when the first block found during it
+    matures. The side that loses decides those blocks without the branch that wins, and an auditor
+    reading the chain afterwards can get another answer, in either direction. On a real chain that takes
+    a partition of about 17 hours; on the two-hub lab's signet maturity is 3 to 8 minutes. Measured
+    there block by block against the auditor's dues, on one chain: a 5-minute partition left 118 blocks
+    attributed differently, the hub crediting more on 74 (11.9e9 sats) and less on 44 (7.3e9), so its
+    miners received 0.39% to 0.51% more than due. Three more 5-minute partitions left 12 blocks (net
+    −0.25e9 sats), none, and 10 (net +0.49e9): the first and third ones' blocks matured within 2½
+    minutes of the partition ending, the second one's, mined more slowly, after about 3. 100-second
+    partitions left none. Hub and auditor agreed on every other block, through node, hub and Bitcoin
+    node kills, a silent link and latency. Since the net can fall either way, rule 5 can fail on it.
 
 28. **Audit cost and hub-share retention.** Hub-shares no longer live in memory: `/hubshare` and
     `/hubshares` read SQLite, with a new index on `snapshot_seq`. `[storage] hub_share_days` (90 by
@@ -924,6 +930,21 @@ node.
     under a unit, and the hubs paid it from their ledgers. Recomputing a coinbase from its window with
     these floors gives its outputs to within the window's edge. Changing it would change the consensus
     rule, for an amount that no real miner would see, so it stays.
+
+32. **Following a distribution `bitcoind` sent** (no format change; the two-hub lab found it). Without
+    `descriptor_file` the hub paid with `sendmany` and, once it had a txid, never looked again. Bitcoin
+    Core resends its wallet's unconfirmed transactions only every 12 to 36 hours. In the lab a
+    distribution sent two seconds before its node was killed never left the node, which came back on a
+    chain rewound to genesis (it flushes its chain state hourly) with the transaction in its wallet and
+    not its mempool. The ledger had paid five miners 0.95e9 to 1.01e9 sats each that no block had, and rule 5
+    failed for three of them. Now, at each new block, the hub looks up each distribution no block is
+    known to have (`gettransaction`): one in a block is marked `confirmed` with its height, columns the
+    schema had and nothing set; one in none is sent again (`sendrawtransaction`); one a transaction
+    spending its coins replaced is marked `replaced` and alerted, since the ledger counts it paid and its
+    miners were not. One still in no block an hour after it was sent is alerted once. It reads 25 a block,
+    oldest first, so a hub's first block on this build reads its earlier distributions a few at a time.
+    The BDK wallet already resent from `wallet_txs`. Still open on this path: a crash between `sendmany`
+    returning and the ledger's write would pay those balances again; the BDK wallet records first.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
