@@ -336,26 +336,26 @@ pub async fn run(engine: SharedEngine, poll_ms: u64) {
         )
     };
     let poll = std::time::Duration::from_millis(poll_ms.max(50));
-    let mut api = Some(NodeApi::new(
-        &url,
-        user.as_deref(),
-        password.as_deref(),
-        &chain,
-    ));
+    let new_api = || NodeApi::new(&url, user.as_deref(), password.as_deref(), &chain);
+    let mut api = Some(new_api());
     loop {
         let plan = engine.lock().unwrap().auto_plan();
         if let Some(plan) = plan {
-            let mut a = api
-                .take()
-                .expect("the node API is put back after each read");
-            let (plan, a, read) = tokio::task::spawn_blocking(move || {
+            let mut a = api.take().unwrap_or_else(new_api);
+            let read = tokio::task::spawn_blocking(move || {
                 let r = read_auto(&plan, &mut a);
                 (plan, a, r)
             })
-            .await
-            .expect("the split=auto read panicked");
-            api = Some(a);
-            engine.lock().unwrap().apply_auto(&plan, read);
+            .await;
+            match read {
+                Ok((plan, a, read)) => {
+                    api = Some(a);
+                    engine.lock().unwrap().apply_auto(&plan, read);
+                }
+                // A bug in one read must not end the loop, unseen, for good: the
+                // next round plans again.
+                Err(err) => tracing::error!("the split=auto read panicked: {err}"),
+            }
         }
         tokio::time::sleep(poll).await;
     }
@@ -585,7 +585,7 @@ mod tests {
             ntime: 1,
             nonce: 0,
             version: 0x2000_0000,
-            targets: vec![],
+            target: U256::MAX,
         };
         let credit = |e: &mut Engine, i: u8| {
             let p = SubmitParams {

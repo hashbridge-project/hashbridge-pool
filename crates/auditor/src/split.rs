@@ -23,13 +23,13 @@ use crate::{str_u64, verified, AuditConfig};
 use anyhow::Result;
 use hub_api::split::Split;
 use hubledger::fpps::{self as hf, TermsVersion};
+use hubledger::keyrot::HubKeys;
 use hubledger::nostr::Event;
 use hubledger::split_auto::{self as sa, ShareFacts, ShareSource};
 use hubledger::target::{share_weight, U256};
 use hubledger::types::Receipt;
-use hubledger::util::{now_ms, u128_str};
+use hubledger::util::u128_str;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const DAY_MS: u64 = 86_400_000;
@@ -224,7 +224,11 @@ impl ShareSource for SrcShares<'_> {
 }
 
 /// The hub's terms chain, as rule 8 reads it (`None` without terms).
-fn terms(cfg: &AuditConfig, src: &dyn Sources) -> Result<Option<Vec<TermsVersion>>> {
+fn terms(
+    cfg: &AuditConfig,
+    keys: &HubKeys,
+    src: &dyn Sources,
+) -> Result<Option<Vec<TermsVersion>>> {
     let body = match src.hub_get("/upstream/terms", None) {
         Ok(env) => verified(env, &cfg.hub_npub)?,
         Err(SourceError::NotFound(_)) => return Ok(None),
@@ -236,8 +240,10 @@ fn terms(cfg: &AuditConfig, src: &dyn Sources) -> Result<Option<Vec<TermsVersion
         .flatten()
         .filter_map(|t| serde_json::from_value(t["event"].clone()).ok())
         .collect();
-    let keys = crate::hub_keys(&cfg.hub_npub, src)?;
-    Ok(Some(hf::check_terms_chain_by(&keys.all(), &events).0))
+    let (dated, _) = crate::dated_terms(&events);
+    Ok(Some(
+        hf::check_terms_chain_on(&keys.all(), dated, &cfg.chain).0,
+    ))
 }
 
 /// The outages the hub lists; none for a hub without an SV2 pool.
@@ -267,11 +273,13 @@ pub(crate) struct Checked {
     pub report: SplitReport,
 }
 
-/// Rule 10 for the miner's receipts on both paths.
+/// Rule 10 for the miner's receipts on both paths. `retention_days` is the
+/// longest receipt retention the hub has published, as the audit holds it to.
 pub(crate) fn check(
     cfg: &AuditConfig,
+    keys: &HubKeys,
     src: &dyn Sources,
-    info: &Value,
+    retention_days: u64,
     declared: Split,
     federation: &[Receipt],
     upstream: &[Receipt],
@@ -289,22 +297,20 @@ pub(crate) fn check(
     };
     let mut failures = Vec::new();
     let mut judged = 0usize;
-    // Days past the hub's receipt retention are not judged.
+    // Days past the hub's receipt retention are not judged. The receipts are dated
+    // no more than a day past this auditor's clock (rule 2), so none moves it on.
     let newest_ms = federation
         .iter()
         .chain(upstream)
         .map(|r| r.unix_ms)
         .max()
         .unwrap_or(0);
-    let now_day = now_ms().max(newest_ms) / DAY_MS;
-    let retention = info["receipts_retention_days"]
-        .as_u64()
-        .unwrap_or(30)
-        .max(1);
+    let now_day = cfg.clock.now_ms().max(newest_ms) / DAY_MS;
+    let retention = retention_days.max(1);
     let oldest = now_day.saturating_sub(retention - 1);
     // `split=auto`: the terms and the share chain.
     let versions = match declared {
-        Split::Auto => terms(cfg, src)?,
+        Split::Auto => terms(cfg, keys, src)?,
         Split::Fixed(_) => None,
     };
     if declared == Split::Auto && versions.is_none() {
@@ -438,7 +444,7 @@ pub(crate) fn check(
 }
 
 fn label(day: u64) -> String {
-    hub_api::sv2_upstream::day_label(day)
+    crate::day_label(day)
 }
 
 #[cfg(test)]

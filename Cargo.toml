@@ -52,5 +52,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [profile.dev]
 opt-level = 1
 
+# Money and audit arithmetic saturates or is checked where it can overflow; an
+# overflow anywhere else is a bug, and the shipped binaries stop on it as the
+# tests do, rather than pay or sign a wrapped number.
+[profile.release]
+overflow-checks = true
+
 [profile.dev.package."*"]
 opt-level = 3

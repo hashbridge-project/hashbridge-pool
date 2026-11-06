@@ -37,6 +37,7 @@ body {
 }
 
 code, .mono { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12.5px; }
+.wrap { word-break: break-all; }
 code { background: var(--code); padding: 1px 4px; border-radius: 4px; }
 pre { background: var(--code); padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12.5px; }
 h1 { font-size: 20px; margin: 0 0 8px; }

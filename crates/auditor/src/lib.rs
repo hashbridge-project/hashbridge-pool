@@ -24,9 +24,10 @@
 //!    leave too few hub-shares.
 //! 8. Upstream terms (ADR-006 U1, TDR 06 §5.6): the hub's kind-1383 terms
 //!    chain is signed, unbroken, unchanged since the auditor last saw it, and
-//!    each change took effect at least 24 h after it was published; every
-//!    upstream credit is under the version in force for its receipts, and no
-//!    upstream receipt predates the first version.
+//!    each change took effect at least 24 h after it was published, none dated
+//!    before the auditor's last read that did not hold it; every upstream
+//!    credit is under the version in force for its receipts, and no upstream
+//!    receipt predates the first version.
 //! 9. Upstream obligation by work (ADR-006 U2, TDR 06 §5.7): for each settled
 //!    UTC day, the FPPS due recomputed from the miner's upstream receipts and
 //!    the chain alone is no more than the hub's figure and its ledger entries.
@@ -42,6 +43,17 @@
 //! The miner's donation rate is `[miner] donation_bps`, else the hub's
 //! published default. Rules 5 and 6 compute with the rate a version-2 leaf
 //! commits (amendment 15), and with the miner's for a version-1 leaf.
+//!
+//! What the hub publishes about itself is held to what the auditor first saw
+//! (`state::Memory`, kept in `[rules] state_file`), where a change would cost the
+//! miner: a fee raised since fails rule 5, a default donation rate a leaf commits
+//! above the one first seen does, and a payout minimum or distribution interval
+//! counts for no more than first seen; the longest receipt retention published
+//! holds too. A hub's coinbase maturity counts for no more than Bitcoin's, and its
+//! payout minimum, distribution interval and settlement delay for no more than the
+//! miner allows (`max_unpaid_sats`, `max_interval_days`, `max_settle_days`). An
+//! upstream path once served, and each upstream day's due once recomputed, are
+//! kept too: neither goes when the hub stops answering for it.
 //!
 //! An audit covers one path (TDR 06 §5.1): the miner's receipts, rescales and
 //! snapshots on it. On the federation path rules 1 to 7 run, and rule 10
@@ -61,9 +73,12 @@
 //! mines only upstream is owed.
 
 pub mod esplora;
+#[cfg(test)]
+mod mock;
 pub mod node;
 pub mod sources;
 pub mod split;
+pub mod state;
 mod upstream;
 
 use anyhow::{anyhow, bail, Result};
@@ -76,15 +91,118 @@ use hubledger::nostr::{kinds, tag, Event};
 use hubledger::scoring::{apply_rescale, credit_for};
 use hubledger::target::{from_compact, meets, share_weight, U256};
 use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
-use hubledger::util::now_ms;
+use hubledger::util::Clock;
 use hubledger::{Key32, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use esplora::EsploraReader;
 pub use node::NodeSources;
 pub use sources::{HttpSources, Payment, SourceError, Sources};
+pub use state::Memory;
+
+/// Bitcoin's coinbase maturity, the same on every chain. A hub that said its blocks
+/// take longer would keep them out of rule 5's reach, so rule 5 waits no longer.
+pub const COINBASE_MATURITY: u32 = 100;
+/// What rule 5 lets a hub hold of a miner's due, unpaid, by default: a hub's
+/// distribution minimum, but no more than this (`[rules] max_unpaid_sats`). A
+/// minimum is the hub's published policy, and the one it published when this
+/// auditor first read it binds it (`state::Memory`); the cap is for one that was
+/// never meant to be reached, so it is above any minimum a pool commonly sets.
+pub const MAX_UNPAID_SATS: u64 = 10_000_000;
+/// The longest distribution interval rule 5 lets a hub wait after an upstream day
+/// settles, by default (`[rules] max_interval_days`): the spec's "within 7 days".
+pub const MAX_INTERVAL_DAYS: u32 = 7;
+/// The most days after an upstream day closes that rule 5 lets a hub's terms put its
+/// settlement, by default (`[rules] max_settle_days`): what a hub takes, 0 to 7.
+pub const MAX_SETTLE_DAYS: u32 = 7;
+/// How far past the hub's own answer, or this auditor's clock, a receipt may be
+/// dated: a clock's error, not a date no share could have.
+const RECEIPT_CLOCK_SLACK_MS: u64 = split::DAY_MS;
+/// The last day a report names by its date (9999-12-31); a later one, which only a
+/// hub's number can be, is named by its number.
+const LAST_DATED_DAY: u64 = 2_932_896;
+/// The latest time, in seconds, that a terms version may be dated or take effect.
+const LAST_DATED_S: u64 = (LAST_DATED_DAY + 1) * 86_400 - 1;
+/// Pages and items of one list a hub may serve before the audit stops reading it:
+/// far beyond any miner's, and short of what would never end.
+const MAX_PAGES: usize = 100_000;
+const MAX_ITEMS: usize = 50_000_000;
+
+/// What a hub did that leaves the audit unable to go on: an answer not signed by
+/// it, a list whose pages do not move on. `auditor` reports it as the hub's doing
+/// (exit 2, the webhook), not as its own failure to run.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct HubFault(pub String);
+
+/// An audit that panicked ([`audit_guarded`]). Every number an audit works on is the
+/// hub's or the chain's, so it is taken as the hub's doing, as a [`HubFault`] is.
+#[derive(Debug, thiserror::Error)]
+#[error("the audit stopped on an answer it could not work with ({0})")]
+pub struct Panicked(pub String);
+
+/// Whether an audit stopped on something the hub did ([`HubFault`], [`Panicked`], or
+/// an answer from its API that no hub meaning to be audited gives,
+/// [`SourceError::Hub`]) rather than on the auditor's side: its settings, its
+/// sources, a hub that could not be reached.
+pub fn hub_fault(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.is::<HubFault>()
+            || c.is::<Panicked>()
+            || matches!(c.downcast_ref::<SourceError>(), Some(SourceError::Hub(_)))
+    })
+}
+
+/// [`audit_with`], a panic in it caught and returned as [`Panicked`]: one hub's
+/// numbers must not end `auditor watch`, nor leave a cron run with no webhook.
+pub fn audit_guarded(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Result<Report> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        audit_with(cfg, src, memory)
+    }))
+    .unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".into());
+        Err(Panicked(why).into())
+    })
+}
+
+/// `YYYY-MM-DD` of a day number since the epoch, or the number of a day past
+/// 9999 (only a hub's number is), so that no number a hub sends stops a report.
+pub fn day_label(day: u64) -> String {
+    if day > LAST_DATED_DAY {
+        return format!("day {day}");
+    }
+    hub_api::sv2_upstream::day_label(day)
+}
+
+/// The hub's terms chain up to the first version published or taking effect past
+/// 9999, and why it ends there. No real version is, and the chain's arithmetic
+/// takes no times past it.
+pub(crate) fn dated_terms(events: &[Event]) -> (&[Event], Option<String>) {
+    for (i, ev) in events.iter().enumerate() {
+        let effective = serde_json::from_str::<Value>(&ev.content)
+            .ok()
+            .and_then(|c| c["effective_from"].as_u64())
+            .unwrap_or(0);
+        if ev.created_at > LAST_DATED_S || effective > LAST_DATED_S {
+            return (
+                &events[..i],
+                Some(format!(
+                    "terms version {} is dated {} and takes effect at {effective}, past any date",
+                    i + 1,
+                    ev.created_at
+                )),
+            );
+        }
+    }
+    (events, None)
+}
 
 #[derive(Debug, Clone)]
 pub struct AuditConfig {
@@ -111,6 +229,23 @@ pub struct AuditConfig {
     /// The split the miner's workers use (rule 10): `split=<n>`, or `auto`.
     /// `None`: rule 10 does not run.
     pub split: Option<hub_api::split::Split>,
+    /// `[rules] max_unpaid_sats`: the most of its due a hub may hold back unpaid
+    /// before rule 5 fails, whatever distribution minimum it publishes. `None`:
+    /// [`MAX_UNPAID_SATS`].
+    pub max_unpaid_sats: Option<u64>,
+    /// `[rules] max_interval_days`: the longest rule 5 lets a hub's distribution
+    /// interval keep an upstream due waiting, whatever it publishes. `None`:
+    /// [`MAX_INTERVAL_DAYS`].
+    pub max_interval_days: Option<u32>,
+    /// `[rules] max_settle_days`: the most days after an upstream day that rule 5
+    /// lets the hub's terms put its settlement. `None`: [`MAX_SETTLE_DAYS`].
+    pub max_settle_days: Option<u32>,
+    /// The share chain's genesis by the miner's own parameter file: the node the
+    /// auditor reads must follow it, whatever the hub says.
+    pub genesis_share_hash: Option<String>,
+    /// What time it is: the system's clock, which tests move across UTC days as
+    /// they move the hub's.
+    pub clock: Clock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +310,13 @@ pub struct Report {
     #[serde(default)]
     pub split: Option<split::SplitReport>,
     pub evidence: Vec<Event>,
+    /// What this run could not judge, and why: a first run, receipts the hub's
+    /// retention has deleted.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// What the next run should remember of the hub (`[rules] state_file`).
+    #[serde(default)]
+    pub memory: Memory,
 }
 
 impl Report {
@@ -219,22 +361,29 @@ impl Ctx {
     }
 }
 
-/// The hub's key chain (kind 1382) from the key the miner knows. The chain proves
-/// itself, each link signed by the key it replaces and the key it names, so the
-/// answer's own signature is checked last, against where the chain ends.
 /// That the hub is on the federation the miner means, and on the share chain the auditor
 /// reads. Every rule below reads that chain, so on another one they would say nothing.
-fn check_federation(info: &Value, want: Option<&str>, src: &dyn Sources) -> Result<()> {
+/// `genesis` is the share chain's by the miner's own parameter file: the node read must
+/// follow it whether or not the hub names one.
+fn check_federation(
+    info: &Value,
+    want: Option<&str>,
+    genesis: Option<&str>,
+    src: &dyn Sources,
+) -> Result<()> {
     if let Some(want) = want {
         let id = info["federation_id"].as_str().unwrap_or("none");
         if id != want {
             bail!("the hub's federation is {id}, your parameter file's is {want}");
         }
     }
-    if let (Some(claimed), Some(seen)) = (
-        info["genesis_share_hash"].as_str(),
-        src.share_chain_genesis()?,
-    ) {
+    let seen = src.share_chain_genesis()?;
+    if let (Some(want), Some(seen)) = (genesis, seen.as_deref()) {
+        if !want.eq_ignore_ascii_case(seen) {
+            bail!("your node follows share chain {seen}, your parameter file's is {want}");
+        }
+    }
+    if let (Some(claimed), Some(seen)) = (info["genesis_share_hash"].as_str(), seen) {
         if claimed != seen {
             bail!("the hub mines on share chain {claimed}, your node follows {seen}");
         }
@@ -242,27 +391,53 @@ fn check_federation(info: &Value, want: Option<&str>, src: &dyn Sources) -> Resu
     Ok(())
 }
 
-pub(crate) fn hub_keys(known: &Key32, src: &dyn Sources) -> Result<HubKeys> {
+/// The hub's key chain (kind 1382) from the key the miner knows, each rotation made
+/// for `chain`. The chain proves itself, each link signed by the key it replaces and
+/// the key it names, so the answer's own signature is checked last, against where
+/// the chain ends.
+pub(crate) fn hub_keys(known: &Key32, chain: &str, src: &dyn Sources) -> Result<HubKeys> {
     let env = src.hub_get("/key/rotations", None)?;
     let mut pairs = Vec::new();
     for link in env.body["rotations"].as_array().into_iter().flatten() {
-        pairs.push((
-            serde_json::from_value(link["rotation"].clone())?,
-            serde_json::from_value(link["confirmation"].clone())?,
-        ));
+        let pair = (
+            serde_json::from_value(link["rotation"].clone()),
+            serde_json::from_value(link["confirmation"].clone()),
+        );
+        match pair {
+            (Ok(r), Ok(c)) => pairs.push((r, c)),
+            _ => {
+                return Err(
+                    HubFault("/key/rotations: a link that is no pair of events".into()).into(),
+                )
+            }
+        }
     }
-    let keys = HubKeys::from_pairs(known, &pairs).map_err(|e| anyhow!("hub key rotation: {e}"))?;
+    let keys = HubKeys::from_pairs_on(known, &pairs, chain)
+        .map_err(|e| anyhow!("hub key rotation: {e}"))?;
     verified(env, &keys.current())?;
     // A rotation the hub does not admit to: its old key may be in someone else's
-    // hands, serving this API. Both signatures must hold, so a relay can't invent one.
+    // hands, serving this API. Both signatures must hold, so a relay can't invent one;
+    // and it must be for this chain, where the same key may serve another too.
     let served: HashSet<String> = pairs.iter().map(|(r, _)| r.id.clone()).collect();
     let on_relays = src.relay_rotations(&keys.all());
-    for rotation in on_relays.iter().filter(|e| e.tag("new_pubkey").is_some()) {
+    for rotation in on_relays
+        .iter()
+        .filter(|e| e.tag("new_pubkey").is_some() && keyrot::names_chain(e, chain))
+    {
         if served.contains(&rotation.id) {
             continue;
         }
+        // Only the events that could confirm it are verified: by the key it names,
+        // naming it. Verifying every pair cost a relay's events squared.
+        let named = rotation
+            .tag("new_pubkey")
+            .and_then(|k| hubledger::keys::parse_pubkey(k).ok())
+            .map(|k| k.hex());
         let confirmed = on_relays
             .iter()
+            .filter(|c| {
+                Some(&c.pubkey) == named.as_ref() && c.tag("e") == Some(rotation.id.as_str())
+            })
             .any(|c| keyrot::parse_rotation(rotation, c).is_ok());
         if confirmed {
             bail!(
@@ -278,20 +453,162 @@ pub(crate) fn hub_keys(known: &Key32, src: &dyn Sources) -> Result<HubKeys> {
 
 fn verified(env: Envelope, hub: &Key32) -> Result<Value> {
     if &env.hub_npub != hub {
-        return Err(anyhow!(
+        return Err(HubFault(format!(
             "response signed by {}, expected hub {}",
-            env.hub_npub,
-            hub
-        ));
+            env.hub_npub, hub
+        ))
+        .into());
     }
     if !env.verify() {
-        return Err(anyhow!("response signature does not verify"));
+        return Err(HubFault("response signature does not verify".into()).into());
     }
     Ok(env.body)
 }
 
 pub(crate) fn str_u64(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(|x| x.as_u64()).unwrap_or(0)
+}
+
+/// A rate as a hub serves it, no more than all of it.
+fn bps(v: &Value, k: &str) -> u16 {
+    str_u64(v, k).min(10_000) as u16
+}
+
+/// Keeps a hub's paging honest: each page must move its cursor on, and a list must
+/// end within [`MAX_PAGES`] and [`MAX_ITEMS`]. A hub that paged for ever would leave
+/// the audit running, or out of memory, for ever.
+pub(crate) struct Pages {
+    what: String,
+    cursor: u64,
+    pages: usize,
+    items: usize,
+}
+
+impl Pages {
+    pub(crate) fn new(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            cursor: 0,
+            pages: 0,
+            items: 0,
+        }
+    }
+
+    /// After a page of `n` items that names `next`: the cursor to ask from next, or
+    /// `None` at the end of the list.
+    pub(crate) fn next(&mut self, n: usize, next: Option<u64>) -> Result<Option<u64>> {
+        self.pages += 1;
+        self.items += n;
+        if self.pages > MAX_PAGES || self.items > MAX_ITEMS {
+            return Err(HubFault(format!(
+                "{}: more than {MAX_PAGES} pages or {MAX_ITEMS} items",
+                self.what
+            ))
+            .into());
+        }
+        match next {
+            Some(c) if n > 0 => {
+                if c <= self.cursor {
+                    return Err(HubFault(format!(
+                        "{}: a page after {} names {c} as the next",
+                        self.what, self.cursor
+                    ))
+                    .into());
+                }
+                self.cursor = c;
+                Ok(Some(c))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The hub's policy as rule 5 takes it: what this auditor first saw (kept in
+/// `memory`), so that a hub cannot re-price history by changing what it serves.
+/// Only a change against the miner is held against the hub: a fee raised fails rule
+/// 5, and one lowered is noted (rule 5 still prices with the fee first seen, which
+/// the blocks before the change paid). A lower payout minimum or distribution
+/// interval, or a longer receipt retention, counts from when it is seen. A changed
+/// default donation rate is noted: version-2 leaves commit the rate, and rule 5
+/// fails one above the default first seen. A first run takes what is served, and
+/// says so.
+fn pinned_policy(cx: &mut Ctx, memory: &mut Memory, served: state::HubPolicy) -> state::HubPolicy {
+    let Some(first) = memory.first_seen.clone() else {
+        cx.report.notes.push(
+            "a first run: the hub's fee, default donation rate and payout minimum are taken as \
+             it serves them now, and kept (with [rules] state_file) to hold it to later"
+                .into(),
+        );
+        memory.first_seen = Some(served.clone());
+        return served;
+    };
+    let since = day_label(first.seen_ms / split::DAY_MS);
+    if served.fee_bps > first.fee_bps {
+        cx.fail(
+            5,
+            None,
+            format!(
+                "the hub's fee is {} bps; it was {} bps when this auditor first read it ({since}), \
+                 and a rise re-prices every block rule 5 reads. Rule 5 computes with {} bps. If \
+                 the operator announced it and you accept it, `auditor forget` starts this \
+                 auditor's record of the hub over",
+                served.fee_bps, first.fee_bps, first.fee_bps
+            ),
+        );
+    } else if served.fee_bps < first.fee_bps {
+        cx.report.notes.push(format!(
+            "the hub's fee is {} bps, lower than the {} bps it was when this auditor first read \
+             it ({since}); rule 5 still prices with {} bps, the most the hub may take",
+            served.fee_bps, first.fee_bps, first.fee_bps
+        ));
+    }
+    if served.donation_bps != first.donation_bps {
+        cx.report.notes.push(format!(
+            "the hub's default donation rate is {} bps, {} bps when this auditor first read it \
+             ({since}): a leaf that commits more than {} bps for a miner without its own rate \
+             fails rule 5",
+            served.donation_bps, first.donation_bps, first.donation_bps
+        ));
+    }
+    let retention = first
+        .receipts_retention_days
+        .max(served.receipts_retention_days);
+    memory.first_seen = Some(state::HubPolicy {
+        receipts_retention_days: retention,
+        ..first.clone()
+    });
+    state::HubPolicy {
+        tolerance_sats: first.tolerance_sats.min(served.tolerance_sats),
+        receipts_retention_days: retention,
+        interval_s: first.interval_s.min(served.interval_s),
+        ..first
+    }
+}
+
+/// A receipt score lifted from scale generation `from` to `to` by the published
+/// factors; `None` when one is missing.
+fn lift(factors: &HashMap<u16, u128>, score: u128, from: u16, to: u16) -> Option<u128> {
+    let mut s = score;
+    for g in u32::from(from) + 1..=u32::from(to) {
+        s = apply_rescale(s, *factors.get(&(g as u16))?);
+    }
+    Some(s)
+}
+
+/// The scale generation each snapshot on a path is at, by the rescales the hub
+/// published: a rescale applies from its `at_snapshot_seq` on.
+#[derive(Default)]
+struct Generations(BTreeMap<u32, u16>);
+
+impl Generations {
+    fn add(&mut self, r: &Rescale) {
+        let g = self.0.entry(r.at_snapshot_seq).or_insert(r.scale_gen_new);
+        *g = (*g).max(r.scale_gen_new);
+    }
+
+    fn at(&self, seq: u32) -> u16 {
+        self.0.range(..=seq).map(|(_, g)| *g).max().unwrap_or(0)
+    }
 }
 
 #[derive(Clone)]
@@ -302,10 +619,18 @@ struct SnapView {
 }
 
 /// Run the rules once for one path: 1 to 7 and 10 on the federation path; 1
-/// to 5, 8 and 9 on the upstream path.
+/// to 5, 8 and 9 on the upstream path. A first run's: nothing remembered of the hub.
 pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
+    audit_with(cfg, src, &Memory::default())
+}
+
+/// [`audit`], remembering what earlier runs saw of the hub (`[rules] state_file`):
+/// the policy it first served, and its terms chain at the last read. The report's
+/// `memory` is what to keep for the next run.
+pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Result<Report> {
+    let mut memory = memory.of(&cfg.hub_npub);
     // `hub_npub` is the key the miner knows; from here on, the one it signs with.
-    let keys = hub_keys(&cfg.hub_npub, src)?;
+    let keys = hub_keys(&cfg.hub_npub, &cfg.chain, src)?;
     let cfg = &AuditConfig {
         hub_npub: keys.current(),
         ..cfg.clone()
@@ -321,7 +646,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             hub_npub: cfg.hub_npub,
             miner_npub: cfg.miner_npub,
             path,
-            checked_ms: now_ms(),
+            checked_ms: cfg.clock.now_ms(),
             rules: BTreeMap::new(),
             failures: vec![],
             receipts: 0,
@@ -340,6 +665,8 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             terms: vec![],
             split: None,
             evidence: vec![],
+            notes: vec![],
+            memory: Memory::default(),
         },
         touched: BTreeMap::new(),
     };
@@ -347,98 +674,164 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     let npub_hex = cfg.miner_npub.hex();
 
     let info = verified(src.hub_get("/hub", None)?, hub)?;
+    cx.report.notes.extend(src.notes());
     if fed {
-        check_federation(&info, cfg.federation_id.as_deref(), src)?;
+        check_federation(
+            &info,
+            cfg.federation_id.as_deref(),
+            cfg.genesis_share_hash.as_deref(),
+            src,
+        )?;
+        if !src.reads_share_chain()
+            && (info["mode"] == "federated" || !info["federation_id"].is_null())
+        {
+            cx.report.notes.push(
+                "the hub is on a federation, and this auditor reads no share chain (set \
+                 p2pool_api to a HashBridge node's read API): blocks that pay it through \
+                 share windows are not audited, and rules 5 to 7 judge none of them"
+                    .into(),
+            );
+        }
     }
-    let fee_bps = str_u64(&info, "fee_bps") as u16;
-    let hub_donation = str_u64(&info, "donation_bps") as u16;
-    let my_bps = cfg.donation_bps.unwrap_or(hub_donation);
-    let maturity = str_u64(&info, "coinbase_maturity") as u32;
-    let tolerance_sats =
-        str_u64(&info["distribution"], "min_sats").max(str_u64(&info["distribution"], "dust_sats"));
+    // What `/hub` says decides rule 5's numbers and the audit's reach, so it is held
+    // to what this auditor first saw, and to what Bitcoin and the miner allow.
+    let seen_ms = cx.report.checked_ms;
+    let max_interval_days = cfg.max_interval_days.unwrap_or(MAX_INTERVAL_DAYS);
+    let served_interval_days = info["distribution"]["interval_days"]
+        .as_f64()
+        .filter(|d| d.is_finite())
+        .unwrap_or(0.0)
+        .max(0.0);
+    if served_interval_days > f64::from(max_interval_days) {
+        cx.report.notes.push(format!(
+            "the hub distributes every {served_interval_days} days, more than [rules] \
+             max_interval_days ({max_interval_days}): rule 5 counts an upstream due \
+             {max_interval_days} days after it settles. Raise it if you accept the hub's \
+             interval"
+        ));
+    }
+    let policy = pinned_policy(
+        &mut cx,
+        &mut memory,
+        state::HubPolicy {
+            seen_ms,
+            fee_bps: bps(&info, "fee_bps"),
+            donation_bps: bps(&info, "donation_bps"),
+            tolerance_sats: str_u64(&info["distribution"], "min_sats")
+                .max(str_u64(&info["distribution"], "dust_sats")),
+            receipts_retention_days: info["receipts_retention_days"].as_u64().unwrap_or(30),
+            // A fraction of a day in the hub's config; whole seconds from here on, and
+            // no more than the miner allows.
+            interval_s: (served_interval_days.min(f64::from(max_interval_days))
+                * split::DAY_MS as f64
+                / 1000.0)
+                .ceil() as u64,
+        },
+    );
+    let fee_bps = policy.fee_bps;
+    // A leaf's committed rate must be the miner's own, or for a miner without one no
+    // more than the hub's default first seen; upstream dues are priced at one that is.
+    let rates = Rates {
+        own: cfg.donation_bps,
+        default: policy.donation_bps,
+    };
+    let my_bps = rates.mine();
+    let maturity = str_u64(&info, "coinbase_maturity").min(u64::from(COINBASE_MATURITY)) as u32;
+    let max_unpaid = cfg.max_unpaid_sats.unwrap_or(MAX_UNPAID_SATS);
+    let tolerance_sats = policy.tolerance_sats.min(max_unpaid);
+    if policy.tolerance_sats > max_unpaid && cfg.expected_script.is_some() {
+        cx.report.notes.push(format!(
+            "the hub pays a balance once it reaches {} sats, more than [rules] max_unpaid_sats \
+             ({max_unpaid}): rule 5 fails whenever your unpaid due is between them. Raise it if \
+             you accept the hub's minimum",
+            policy.tolerance_sats
+        ));
+    }
 
     // ---- receipts (rule 2) ----
     let mut receipts: Vec<(u64, Receipt)> = Vec::new();
     let mut since = 0u64;
+    let mut pages = Pages::new(format!("/receipts?{pq}"));
     // The hub's time on the last page: every receipt issued before it was served.
     let mut receipts_read_ms: u64;
     loop {
-        let env = src.hub_get(
+        let env = match src.hub_get(
             &format!("/receipts/{npub_hex}?{pq}&since={since}&limit=1000"),
             None,
-        )?;
+        ) {
+            Ok(env) => env,
+            // A hub with no upstream path says so; one that had one, or says it has,
+            // cannot.
+            Err(SourceError::NotFound(b)) if !fed && since == 0 => {
+                match upstream_path_owed(&info, &memory, hub, src)? {
+                    Some(why) => {
+                        cx.fail(
+                            8,
+                            None,
+                            format!("{why}, and answers that it has no upstream path"),
+                        );
+                        return Ok(finish(cx, memory));
+                    }
+                    None => return Err(SourceError::NotFound(b).into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
         receipts_read_ms = env.signed_at_ms;
         let body = verified(env, hub)?;
         let page = body["receipts"].as_array().cloned().unwrap_or_default();
         for r in &page {
             let seq = r["seq"].as_u64().unwrap_or(0);
-            let bytes = hex::decode(r["hex"].as_str().unwrap_or("")).unwrap_or_default();
-            match Receipt::from_bytes(&bytes) {
-                Ok(rc) if rc.path != path => cx.fail(
-                    2,
-                    None,
-                    format!(
-                        "receipt seq {seq} is on the {} path, served as {}",
-                        rc.path.as_str(),
-                        path.as_str()
-                    ),
-                ),
-                Ok(rc)
-                    if rc.verify()
-                        && rc.hub_npub == keys.key_at(path, rc.snapshot_seq)
-                        && rc.miner_npub == cfg.miner_npub =>
-                {
-                    receipts.push((seq, rc))
-                }
-                Ok(_) => cx.fail(
-                    2,
-                    None,
-                    format!("receipt seq {seq} has a bad signature or wrong keys"),
-                ),
-                Err(e) => cx.fail(2, None, format!("receipt seq {seq} does not decode: {e}")),
+            match served_receipt(cfg, &keys, path, r, receipts_read_ms) {
+                Ok(rc) => receipts.push((seq, rc)),
+                Err(why) => cx.fail(2, None, format!("receipt seq {seq} {why}")),
             }
         }
-        match body["next"].as_u64() {
-            Some(n) if !page.is_empty() => since = n,
-            _ => break,
+        match pages.next(page.len(), body["next"].as_u64())? {
+            Some(n) => since = n,
+            None => break,
         }
+    }
+    if !fed {
+        memory.upstream_seen_ms.get_or_insert(seen_ms);
     }
     receipts.sort_by_key(|r| r.0);
     cx.report.receipts = receipts.len();
 
     let rescales_body = verified(src.hub_get(&format!("/rescales?{pq}"), None)?, hub)?;
     let mut factors: HashMap<u16, u128> = HashMap::new(); // scale_gen_new -> factor
+    let mut gens = Generations::default();
     for r in rescales_body["rescales"]
         .as_array()
         .cloned()
         .unwrap_or_default()
     {
         let bytes = hex::decode(r["hex"].as_str().unwrap_or("")).unwrap_or_default();
+        // A rescale is signed between snapshots `at - 1` and `at`, as a receipt then
+        // is, so by the key of the snapshot before: a rotation may take effect at `at`.
         match Rescale::from_bytes(&bytes) {
             Ok(rs)
                 if rs.verify()
-                    && rs.hub_npub == keys.key_at(path, rs.at_snapshot_seq)
+                    && rs.hub_npub == keys.key_at(path, rs.at_snapshot_seq.saturating_sub(1))
                     && rs.path == path =>
             {
                 factors.insert(rs.scale_gen_new, rs.factor_fp);
+                gens.add(&rs);
             }
             _ => cx.fail(2, None, "rescale event with a bad signature"),
         }
     }
-    let lift = |score: u128, from: u16, to: u16| -> Option<u128> {
-        let mut s = score;
-        for g in from + 1..=to {
-            s = apply_rescale(s, *factors.get(&g)?);
-        }
-        Some(s)
-    };
-
     let mut prev: Option<&Receipt> = None;
     for (seq, r) in &receipts {
         let before = match prev {
-            None => 0,
+            // The first receipt served may follow ones the hub's retention deleted
+            // (receipts_retention_days), so its score need not be one credit: more
+            // proves nothing against the hub. Less does, from any start.
+            None => r
+                .stored_score_after
+                .saturating_sub(credit_for(share_weight(r.local_target), r.d_fp_after)),
             Some(p) if p.scale_gen == r.scale_gen => p.stored_score_after,
-            Some(p) => match lift(p.stored_score_after, p.scale_gen, r.scale_gen) {
+            Some(p) => match lift(&factors, p.stored_score_after, p.scale_gen, r.scale_gen) {
                 Some(v) => v,
                 None => {
                     cx.fail(
@@ -464,7 +857,9 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             }
         }
         let expected = credit_for(share_weight(r.local_target), r.d_fp_after);
-        let tol = (expected / 1_000_000 * cfg.credit_tolerance_ppm as u128).max(1);
+        let tol = (expected / 1_000_000)
+            .saturating_mul(u128::from(cfg.credit_tolerance_ppm))
+            .max(1);
         if r.stored_score_after < before {
             cx.fail(
                 2,
@@ -528,14 +923,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             Path::Federation => Path::Upstream,
             Path::Upstream => Path::Federation,
         };
-        let served = info["paths"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|p| p == other.as_str()));
-        let elsewhere = if served {
-            count_receipts(cfg, src, other)?
-        } else {
-            0
-        };
+        let elsewhere = count_receipts(cfg, &keys, src, other)?;
         let issued = receipts.len() + elsewhere;
         if (issued as u64) < n {
             cx.fail(
@@ -565,10 +953,13 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
 
     // ---- snapshots the hub committed (rules 1, 3, 4): on the federation path
     // what the sharechain shows, on the upstream path what the hub signed ----
-    let (hub_shares, prunable): (Vec<ShareBlock>, HashSet<u32>) = if fed {
-        (src.fed_hub_shares(hub)?, HashSet::new())
+    // On the upstream path the snapshot list is read once, here: rule 9's closing
+    // snapshots come from the same list rules 1 to 5 checked.
+    let (hub_shares, prunable, listed) = if fed {
+        (src.fed_hub_shares(hub)?, HashSet::new(), None)
     } else {
-        upstream_commitments(&keys, src, &mut cx)?
+        let (shares, prunable, listed) = upstream_commitments(&keys, src, &mut cx)?;
+        (shares, prunable, Some(listed))
     };
     // seq -> every (root, share) that committed it; a P2Poolv2 window pays many
     // shares of one snapshot, and each must carry its root.
@@ -634,91 +1025,20 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             continue;
         }
         cx.pass(3);
-        let preceding: Vec<&Receipt> = receipts
-            .iter()
-            .map(|r| &r.1)
-            .filter(|r| r.snapshot_seq < seq)
-            .collect();
+        judge_leaf(
+            cfg,
+            &mut cx,
+            src,
+            &view.0,
+            view.1,
+            &receipts,
+            &factors,
+            &gens,
+            Some(share),
+        );
         match &view.0.leaf {
-            None => {
-                if preceding
-                    .iter()
-                    .any(|r| r.scale_gen <= view.0.header.scale_gen)
-                {
-                    cx.fail(1, Some(seq), format!("snapshot {seq} has no leaf for this miner although {} receipts precede it", preceding.len()));
-                    let rs: Vec<String> = preceding
-                        .iter()
-                        .rev()
-                        .take(5)
-                        .map(|r| hex::encode(r.to_bytes()))
-                        .collect();
-                    emit_evidence(
-                        cfg,
-                        &mut cx,
-                        1,
-                        seq,
-                        Some(share),
-                        json!({ "receipts": rs, "header": view.0.header_hex }),
-                        src,
-                    );
-                } else {
-                    cx.pass(1);
-                }
-            }
+            None => {}
             Some(leaf) => {
-                if !view.1 {
-                    cx.fail(
-                        4,
-                        Some(seq),
-                        format!("snapshot {seq}: Merkle path does not reach the tree root"),
-                    );
-                    emit_evidence(
-                        cfg,
-                        &mut cx,
-                        4,
-                        seq,
-                        Some(share),
-                        json!({ "header": view.0.header_hex, "leaf": hex::encode(leaf.to_bytes()) }),
-                        src,
-                    );
-                } else {
-                    cx.pass(4);
-                }
-                let mut max_receipt = (0u128, None::<&Receipt>);
-                for r in &preceding {
-                    if r.scale_gen > view.0.header.scale_gen {
-                        continue;
-                    }
-                    if let Some(v) =
-                        lift(r.stored_score_after, r.scale_gen, view.0.header.scale_gen)
-                    {
-                        if v > max_receipt.0 {
-                            max_receipt = (v, Some(r));
-                        }
-                    }
-                }
-                if leaf.stored_score < max_receipt.0 {
-                    cx.fail(
-                        1,
-                        Some(seq),
-                        format!(
-                            "snapshot {seq}: leaf score {} below receipted score {}",
-                            leaf.stored_score, max_receipt.0
-                        ),
-                    );
-                    let r = max_receipt.1.map(|r| hex::encode(r.to_bytes()));
-                    emit_evidence(
-                        cfg,
-                        &mut cx,
-                        1,
-                        seq,
-                        Some(share),
-                        json!({ "receipts": [r], "header": view.0.header_hex, "leaf": hex::encode(leaf.to_bytes()) }),
-                        src,
-                    );
-                } else {
-                    cx.pass(1);
-                }
                 // Rule 5: the leaf pays the bound script (on the upstream
                 // path too: mode A pays upstream dues where the leaf says).
                 if let Some(exp) = cfg.expected_script.as_ref() {
@@ -744,15 +1064,13 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                     }
                 }
                 // Amendment 15: a version-2 leaf commits the rate its list and
-                // split use, and it must be the miner's. On the upstream path
-                // the leaf current at a day's close gives the day's rate.
-                if let Some(b) = leaf.donation_bps.filter(|b| *b != my_bps) {
+                // split use, and it must be the miner's (`Rates`). On the upstream
+                // path the leaf current at a day's close gives the day's rate.
+                if let Some(b) = leaf.donation_bps.filter(|b| !rates.allows(*b)) {
                     cx.fail(
                         5,
                         Some(seq),
-                        format!(
-                            "snapshot {seq}: leaf commits a donation rate of {b} bps, the miner's is {my_bps}"
-                        ),
+                        format!("snapshot {seq}: {}", rates.refusal(b)),
                     );
                     emit_evidence(
                         cfg,
@@ -774,7 +1092,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     if fed {
         let unexplained = src.unexplained_blocks();
         cx.report.unexplained_blocks = unexplained.len();
-        cx.report.unexplained_sats = unexplained.iter().map(|b| b.1).sum();
+        cx.report.unexplained_sats = unexplained.iter().fold(0u64, |a, b| a.saturating_add(b.1));
         cx.report.blocks_before_retention = src.blocks_before_retention();
         for (block, sats) in &unexplained {
             tracing::warn!(block = %block.short(), sats, "a block pays the hub, and nothing here explains its coinbase");
@@ -782,10 +1100,12 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     }
 
     // ---- rule 6: listed as committed (F1) ----
-    let listable = cfg.expected_script.as_ref().filter(|s| {
-        fed && s.len() <= fed_sidecar::payee::MAX_SCRIPT_LEN
-            && hubledger::btc::script_to_address(s, &cfg.chain).is_ok()
-    });
+    // Only the scripts the node takes in a list (`payee::check_list`); the hub
+    // pays any other from its ledger.
+    let listable = cfg
+        .expected_script
+        .as_ref()
+        .filter(|s| fed && hubledger::btc::is_standard_payout_script(s));
     if let Some(script) = listable {
         let max_payees = fed_sidecar::payee::Limits::for_chain(&cfg.chain).max_payees;
         for s in hub_shares.iter().filter(|s| !s.is_block) {
@@ -800,7 +1120,8 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                 continue;
             }
             let total = snaps[&s.snapshot_seq].header.total_stored;
-            // The rate the leaf commits (version 2), else the miner's own.
+            // The rate the leaf commits (version 2, which rule 5 holds to the
+            // miner's), else the miner's own.
             let bps = leaf.donation_bps.unwrap_or(my_bps);
             let due = if total == 0 {
                 0
@@ -809,7 +1130,14 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                     * U256::from(10_000 - bps.min(10_000))
                     * U256::from(10_000 - fee_bps.min(10_000)))
                     << 32;
-                (n / (U256::from(total) * U256::from(100_000_000u64))).low_u128()
+                // A leaf above its snapshot's total is the hub's own contradiction:
+                // the most a part can be, not a wrapped number.
+                let d = n / (U256::from(total) * U256::from(100_000_000u64));
+                if d > U256::from(u128::MAX) {
+                    u128::MAX
+                } else {
+                    d.low_u128()
+                }
             };
             let listed = list.iter().find(|p| &p.script == script).map(|p| p.part);
             let cut_off =
@@ -857,20 +1185,74 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
     }
 
     // The miner's upstream receipts, which the federation audit reads for
-    // rule 5's upstream dues and rule 10.
-    let serves_upstream = info["paths"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|p| p == Path::Upstream.as_str()));
-    let (up_receipts, up_read_ms) =
-        if fed && serves_upstream && (cfg.expected_script.is_some() || cfg.split.is_some()) {
-            fetch_receipts(cfg, src, Path::Upstream)?
-        } else {
-            (vec![], 0)
-        };
+    // rule 5's upstream dues and rule 10. Whether the hub has an upstream path is
+    // what its API answers, not what `/hub` lists: a hub that left it out of
+    // `paths` would put its upstream dues and the split out of reach. Nor does an
+    // answer that it has none, from a hub that had one, lists one, or publishes
+    // upstream terms (`upstream_path_owed`).
+    let mut path_gone = false;
+    let upstream_read = if fed && (cfg.expected_script.is_some() || cfg.split.is_some()) {
+        let read = fetch_receipts(cfg, &keys, src, Path::Upstream)?;
+        match &read {
+            Some(f) => {
+                memory.upstream_seen_ms.get_or_insert(seen_ms);
+                for why in &f.refused {
+                    cx.fail(2, None, why.clone());
+                }
+            }
+            None => {
+                if let Some(why) = upstream_path_owed(&info, &memory, hub, src)? {
+                    path_gone = true;
+                    let why = format!("{why}, and answers that it has no upstream path");
+                    if cfg.expected_script.is_some() {
+                        cx.fail(
+                            5,
+                            None,
+                            format!("{why}: its upstream dues are out of this audit's reach"),
+                        );
+                    }
+                    if cfg.split.is_some() {
+                        cx.fail(
+                            10,
+                            None,
+                            format!("{why}: the miner's split cannot be checked"),
+                        );
+                    }
+                }
+            }
+        }
+        read
+    } else {
+        None
+    };
+    let serves_upstream = upstream_read.is_some();
+    let Fetched {
+        receipts: up_receipts,
+        read_ms: up_read_ms,
+        ..
+    } = upstream_read.unwrap_or_default();
 
     // ---- rule 10: the split (U3, TDR 06 §5.8) ----
     if let (true, Some(declared)) = (fed, cfg.split) {
-        if serves_upstream {
+        if !serves_upstream {
+            // A split that sends work upstream, on a hub with nowhere to send it.
+            if let (false, hub_api::split::Split::Fixed(b @ 1..)) = (path_gone, declared) {
+                cx.fail(
+                    10,
+                    None,
+                    format!(
+                        "the miner's split sends {:.2}% of its work upstream, and the hub has no \
+                         upstream path",
+                        f64::from(b) / 100.0
+                    ),
+                );
+            }
+            cx.report.split = Some(split::SplitReport {
+                declared: declared.label(),
+                notes: vec!["the hub serves no upstream path".into()],
+                ..Default::default()
+            });
+        } else {
             // Both paths up to the earlier read: the rules above can take
             // minutes, and the later read holds work the earlier one could not
             // (lab, 2026-11-01: 89% upstream read for a miner at 70%).
@@ -885,7 +1267,15 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                 .filter(|r| r.unix_ms < until)
                 .cloned()
                 .collect();
-            let c = split::check(cfg, src, &info, declared, &mine, &ups)?;
+            let c = split::check(
+                cfg,
+                &keys,
+                src,
+                policy.receipts_retention_days,
+                declared,
+                &mine,
+                &ups,
+            )?;
             for f in &c.failures {
                 cx.fail(10, None, f.clone());
             }
@@ -909,26 +1299,56 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                 );
             }
             cx.report.split = Some(c.report);
-        } else {
-            cx.report.split = Some(split::SplitReport {
-                declared: declared.label(),
-                notes: vec!["the hub serves no upstream path".into()],
-                ..Default::default()
-            });
         }
     }
 
     // ---- rules 8 and 9: upstream terms and obligations (TDR 06 step 5) ----
     // On the upstream path for themselves; on the federation path for the
     // upstream dues rule 5 adds to the federation's.
+    let ctx = upstream::Given {
+        keys: &keys,
+        interval_s: policy.interval_s,
+        max_settle_days: cfg.max_settle_days.unwrap_or(MAX_SETTLE_DAYS),
+        rates,
+        listed: listed.as_deref(),
+        last_read: memory.terms_read.as_ref(),
+        kept: memory
+            .upstream_dues
+            .as_ref()
+            .filter(|k| k.miner == cfg.miner_npub),
+        // Read once the chain is scanned, as rule 3 above has.
+        payments_from: src.payments_from_height(),
+    };
     let up = if !fed {
         let rs: Vec<Receipt> = receipts.iter().map(|r| r.1.clone()).collect();
-        upstream::check(cfg, src, &info, &rs)?
+        upstream::check(cfg, src, &ctx, &rs)?
     } else if serves_upstream && cfg.expected_script.is_some() {
-        upstream::check(cfg, src, &info, &up_receipts)?
+        upstream::check(cfg, src, &ctx, &up_receipts)?
     } else {
         None
     };
+    if let Some(u) = &up {
+        // The chain as read now is what a version backdated before the next read
+        // is held to; one with findings is not kept, so they stand again.
+        if u.rule8.is_empty() {
+            memory.terms_read = u.read.clone();
+        }
+        memory.upstream_dues = Some(state::KeptDues {
+            miner: cfg.miner_npub,
+            days: u.kept.clone(),
+        });
+        for (seq, d) in &u.rule5 {
+            cx.fail(5, *seq, d.clone());
+        }
+        // The federation audit's upstream dues rest on the terms too, so a terms
+        // chain rule 8 fails is said there as well.
+        if fed {
+            for (seq, d) in &u.rule8 {
+                cx.fail(8, *seq, d.clone());
+            }
+        }
+        cx.report.notes.extend(u.notes.iter().cloned());
+    }
     if let (false, Some(u)) = (fed, &up) {
         for (seq, d) in &u.rule8 {
             cx.fail(8, *seq, d.clone());
@@ -992,13 +1412,18 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         let mut first_block: Option<Key32> = None;
         // Snapshots rule 3 did not load are asked for once each: a P2Poolv2 window
         // pays the same shares in block after block (lab, 2026-11-01: a block per
-        // share, and a request per paid share ran for hours).
+        // share, and a request per paid share ran for hours). Their leaves set dues
+        // too, so rules 1 and 4 hold them as they do the others.
         let mut late: HashMap<u32, Option<SnapView>> = HashMap::new();
         let mut unserved: BTreeMap<u32, usize> = BTreeMap::new();
-        for b in blocks
-            .iter()
-            .filter(|b| b.matured && b.height + maturity + cfg.grace_blocks <= tip)
-        {
+        let mut foreign: BTreeMap<u32, usize> = BTreeMap::new();
+        for b in blocks.iter().filter(|b| {
+            b.matured
+                && b.height
+                    .saturating_add(maturity)
+                    .saturating_add(cfg.grace_blocks)
+                    <= tip
+        }) {
             let Some(hp) = b.hubs.iter().find(|h| &h.hub_npub == hub) else {
                 continue;
             };
@@ -1007,19 +1432,33 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             for ps in &hp.shares {
                 let view = match snaps.get(&ps.snapshot_seq) {
                     Some(v) => Some(v),
-                    None => late
-                        .entry(ps.snapshot_seq)
-                        .or_insert_with(|| {
-                            load_snapshot(src, &keys, path, ps.snapshot_seq, &npub_hex)
-                                .ok()
-                                .map(|v| v.0)
-                        })
-                        .as_ref(),
+                    None => {
+                        if let Entry::Vacant(slot) = late.entry(ps.snapshot_seq) {
+                            let loaded =
+                                load_snapshot(src, &keys, path, ps.snapshot_seq, &npub_hex).ok();
+                            if let Some((view, proven)) = &loaded {
+                                judge_leaf(
+                                    cfg, &mut cx, src, view, *proven, &receipts, &factors, &gens,
+                                    None,
+                                );
+                            }
+                            slot.insert(loaded.map(|v| v.0));
+                        }
+                        late[&ps.snapshot_seq].as_ref()
+                    }
                 };
                 let Some(view) = view else {
                     *unserved.entry(ps.snapshot_seq).or_default() += 1;
                     continue;
                 };
+                if view
+                    .leaf
+                    .as_ref()
+                    .is_some_and(|l| l.miner_npub != cfg.miner_npub)
+                {
+                    *foreign.entry(ps.snapshot_seq).or_default() += 1;
+                    continue;
+                }
                 if let Some(leaf) = &view.leaf {
                     // TDR 05 §4: the share's payee list paid this in the coinbase,
                     // which rule 6 checks; the hub owes the miner nothing more.
@@ -1030,15 +1469,17 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                     // and the hub fee come off its proportional share. The rate
                     // is the one the leaf commits (version 2, checked above
                     // against the miner's), else the miner's own.
-                    expected += miner_due(
-                        ps.sats,
-                        leaf.stored_score,
-                        view.header.total_stored,
-                        leaf.donation_bps.unwrap_or(my_bps),
-                        0,
-                        fee_bps,
-                    )
-                    .net;
+                    expected = expected.saturating_add(
+                        miner_due(
+                            ps.sats,
+                            leaf.stored_score,
+                            view.header.total_stored,
+                            leaf.donation_bps.unwrap_or(my_bps),
+                            0,
+                            fee_bps,
+                        )
+                        .net,
+                    );
                 }
             }
         }
@@ -1049,16 +1490,38 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                 format!("paying snapshot {seq} not served ({n} paid shares unchecked)"),
             );
         }
+        for (seq, n) in foreign {
+            cx.fail(
+                5,
+                Some(seq),
+                format!(
+                    "paying snapshot {seq} is served with another miner's leaf ({n} paid shares unchecked)"
+                ),
+            );
+        }
         // TDR 06 §5.7: the upstream obligations past due count too.
         let (up_due, up_days) = up.as_ref().map_or((0, 0), |u| (u.dues_sats, u.days_due));
-        expected += up_due;
+        expected = expected.saturating_add(up_due);
         cx.report.upstream_due_sats = up_due;
-        let received: u64 = src.chain_payments(script)?.iter().map(|p| p.sats).sum();
+        let received = src
+            .chain_payments(script)?
+            .iter()
+            .fold(0u64, |a, p| a.saturating_add(p.sats));
         cx.report.expected_sats = expected;
         cx.report.received_sats = received;
         if cx.report.blocks_checked > 0 || up_days > 0 {
-            if received + tolerance_sats < expected {
-                cx.fail(5, None, format!("underpaid: due {expected} sats net of fee and donation ({up_due} of it upstream), received {received}"));
+            if received.saturating_add(tolerance_sats) < expected {
+                cx.fail(
+                    5,
+                    None,
+                    format!(
+                        "underpaid: due {expected} sats net of fee and donation ({up_due} of it \
+                         upstream), received {received}; the hub may hold {tolerance_sats} sats \
+                         unpaid (its payout minimum, {}, and no more than [rules] \
+                         max_unpaid_sats, {max_unpaid})",
+                        policy.tolerance_sats
+                    ),
+                );
                 emit_evidence(
                     cfg,
                     &mut cx,
@@ -1073,7 +1536,12 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             }
         }
     }
+    Ok(finish(cx, memory))
+}
 
+/// The report of an audit that has run what it could: each rule's status, and what
+/// the next run should remember.
+fn finish(mut cx: Ctx, memory: Memory) -> Report {
     // Rules 6 and 7 are the share chain's; 8 and 9 the upstream path's; 10
     // the federation audit's, for a miner that declares its split.
     for rule in 1..=10u8 {
@@ -1084,45 +1552,353 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
         };
         cx.report.rules.insert(rule, st);
     }
-    Ok(cx.report)
+    cx.report.memory = memory;
+    cx.report
+}
+
+/// The donation rates a leaf may commit for this miner (amendment 15): its own, or
+/// for a miner without one, no more than the hub's default when this auditor first
+/// read it. A default lowered since is the miner's gain, and a version-2 leaf says
+/// which it is under.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rates {
+    /// `[miner] donation_bps`.
+    pub own: Option<u16>,
+    /// The hub's default first seen.
+    pub default: u16,
+}
+
+impl Rates {
+    /// The miner's rate where a leaf commits none: its own, else the default.
+    pub fn mine(&self) -> u16 {
+        self.own.unwrap_or(self.default)
+    }
+
+    pub fn allows(&self, committed: u16) -> bool {
+        match self.own {
+            Some(own) => committed == own,
+            None => committed <= self.default,
+        }
+    }
+
+    /// The rate an upstream due is priced at: the committed one where it is
+    /// allowed, else the miner's (and rule 5 fails on the leaf).
+    pub fn priced(&self, committed: Option<u16>) -> u16 {
+        committed.filter(|b| self.allows(*b)).unwrap_or(self.mine())
+    }
+
+    /// Why a leaf's committed rate fails rule 5.
+    pub fn refusal(&self, committed: u16) -> String {
+        match self.own {
+            Some(own) => {
+                format!("leaf commits a donation rate of {committed} bps, the miner's is {own}")
+            }
+            None => format!(
+                "leaf commits a donation rate of {committed} bps for a miner without its own, \
+                 more than the hub's default of {} bps when this auditor first read it",
+                self.default
+            ),
+        }
+    }
+}
+
+/// Why the hub must have an upstream path though it answers that it has none: this
+/// auditor has seen it serve one, `/hub` lists one, or the hub publishes upstream
+/// terms, which only a hub that owes for upstream work does. `None` when nothing
+/// says it has one.
+fn upstream_path_owed(
+    info: &Value,
+    memory: &Memory,
+    hub: &Key32,
+    src: &dyn Sources,
+) -> Result<Option<String>> {
+    if let Some(at) = memory.upstream_seen_ms {
+        return Ok(Some(format!(
+            "the hub served this auditor an upstream path on {}",
+            day_label(at / split::DAY_MS)
+        )));
+    }
+    let listed = info["paths"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|p| p == "upstream"));
+    if listed {
+        return Ok(Some("the hub's /hub lists an upstream path".into()));
+    }
+    match src.hub_get("/upstream/terms", None) {
+        Ok(env) => {
+            verified(env, hub)?;
+            Ok(Some("the hub publishes upstream terms".into()))
+        }
+        Err(SourceError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A receipt the hub served on `path` in an answer it signed at `served_ms`, or why
+/// it is none of the miner's: it must decode, be on that path, verify under the key
+/// in force for its snapshot, name the miner, carry a `D` above zero (no credit is
+/// `w / 0`), and be dated no more than a day past that answer and this auditor's
+/// clock. A receipt from the far future would move every day rule 10 and the
+/// upstream rules judge.
+fn served_receipt(
+    cfg: &AuditConfig,
+    keys: &HubKeys,
+    path: Path,
+    row: &Value,
+    served_ms: u64,
+) -> Result<Receipt, String> {
+    let bytes = hex::decode(row["hex"].as_str().unwrap_or("")).unwrap_or_default();
+    let rc = Receipt::from_bytes(&bytes).map_err(|e| format!("does not decode: {e}"))?;
+    if rc.path != path {
+        return Err(format!(
+            "is on the {} path, served as {}",
+            rc.path.as_str(),
+            path.as_str()
+        ));
+    }
+    if !rc.verify()
+        || rc.hub_npub != keys.key_at(path, rc.snapshot_seq)
+        || rc.miner_npub != cfg.miner_npub
+    {
+        return Err("has a bad signature or wrong keys".into());
+    }
+    if rc.d_fp_after == 0 {
+        return Err("has a D of zero".into());
+    }
+    let latest = served_ms
+        .min(cfg.clock.now_ms())
+        .saturating_add(RECEIPT_CLOCK_SLACK_MS);
+    if rc.unix_ms > latest {
+        return Err(format!(
+            "is dated {} ({} ms), more than a day past the hub's answer serving it or this \
+             auditor's clock",
+            day_label(rc.unix_ms / split::DAY_MS),
+            rc.unix_ms
+        ));
+    }
+    Ok(rc)
+}
+
+/// Rules 1 and 4 on one snapshot the hub served for this miner: its header at the
+/// scale generation the published rescales put it at; its leaf this miner's, on a
+/// Merkle path to the header's root; and no lower than any receipt issued before
+/// it, lifted to its generation. A receipt that cannot be lifted (at a later
+/// generation than the snapshot after it, or with no published rescale between)
+/// fails rule 1 rather than being passed over: a leaf of 1 would otherwise stand.
+#[allow(clippy::too_many_arguments)]
+fn judge_leaf(
+    cfg: &AuditConfig,
+    cx: &mut Ctx,
+    src: &dyn Sources,
+    view: &SnapView,
+    proven: bool,
+    receipts: &[(u64, Receipt)],
+    factors: &HashMap<u16, u128>,
+    gens: &Generations,
+    share: Option<Key32>,
+) {
+    let h = &view.header;
+    let seq = h.snapshot_seq;
+    let published = gens.at(seq);
+    if h.scale_gen != published {
+        cx.fail(
+            1,
+            Some(seq),
+            format!(
+                "snapshot {seq} is at scale generation {}; the rescales the hub published put it at {published}",
+                h.scale_gen
+            ),
+        );
+        emit_evidence(
+            cfg,
+            cx,
+            1,
+            seq,
+            share,
+            json!({ "header": view.header_hex, "published_generation": published }),
+            src,
+        );
+    }
+    let mut highest = (0u128, None::<&Receipt>);
+    let mut unlifted = None::<&Receipt>;
+    for (_, r) in receipts.iter().filter(|(_, r)| r.snapshot_seq < seq) {
+        let lifted = (r.scale_gen <= h.scale_gen)
+            .then(|| lift(factors, r.stored_score_after, r.scale_gen, h.scale_gen))
+            .flatten();
+        match lifted {
+            Some(v) if v > highest.0 => highest = (v, Some(r)),
+            Some(_) => {}
+            None => {
+                unlifted.get_or_insert(r);
+            }
+        }
+    }
+    if let Some(r) = unlifted {
+        cx.fail(
+            1,
+            Some(seq),
+            format!(
+                "snapshot {seq}, at scale generation {}, follows a receipt at generation {} that no published rescale lifts to it",
+                h.scale_gen, r.scale_gen
+            ),
+        );
+        emit_evidence(
+            cfg,
+            cx,
+            1,
+            seq,
+            share,
+            json!({ "receipts": [hex::encode(r.to_bytes())], "header": view.header_hex }),
+            src,
+        );
+    }
+    let receipt_hex = highest.1.map(|r| hex::encode(r.to_bytes()));
+    match &view.leaf {
+        None if highest.0 > 0 => {
+            cx.fail(
+                1,
+                Some(seq),
+                format!(
+                    "snapshot {seq} has no leaf for this miner although its receipts before it credit {}",
+                    highest.0
+                ),
+            );
+            emit_evidence(
+                cfg,
+                cx,
+                1,
+                seq,
+                share,
+                json!({ "receipts": [receipt_hex], "header": view.header_hex }),
+                src,
+            );
+        }
+        None => cx.pass(1),
+        Some(leaf) => {
+            let leaf_hex = hex::encode(leaf.to_bytes());
+            if leaf.miner_npub != cfg.miner_npub {
+                cx.fail(
+                    4,
+                    Some(seq),
+                    format!(
+                        "snapshot {seq}: the hub serves the leaf of {} as this miner's",
+                        leaf.miner_npub
+                    ),
+                );
+                emit_evidence(
+                    cfg,
+                    cx,
+                    4,
+                    seq,
+                    share,
+                    json!({ "header": view.header_hex, "leaf": leaf_hex, "miner": cfg.miner_npub }),
+                    src,
+                );
+            } else if !proven {
+                cx.fail(
+                    4,
+                    Some(seq),
+                    format!("snapshot {seq}: Merkle path does not reach the tree root"),
+                );
+                emit_evidence(
+                    cfg,
+                    cx,
+                    4,
+                    seq,
+                    share,
+                    json!({ "header": view.header_hex, "leaf": leaf_hex }),
+                    src,
+                );
+            } else {
+                cx.pass(4);
+            }
+            if leaf.stored_score < highest.0 {
+                cx.fail(
+                    1,
+                    Some(seq),
+                    format!(
+                        "snapshot {seq}: leaf score {} below receipted score {}",
+                        leaf.stored_score, highest.0
+                    ),
+                );
+                emit_evidence(
+                    cfg,
+                    cx,
+                    1,
+                    seq,
+                    share,
+                    json!({ "receipts": [receipt_hex], "header": view.header_hex, "leaf": leaf_hex }),
+                    src,
+                );
+            } else {
+                cx.pass(1);
+            }
+        }
+    }
 }
 
 /// The miner's receipts on `path` that verify, for receipt parity across
 /// paths. That path's own audit checks them.
-fn count_receipts(cfg: &AuditConfig, src: &dyn Sources, path: Path) -> Result<usize> {
-    Ok(fetch_receipts(cfg, src, path)?.0.len())
+fn count_receipts(
+    cfg: &AuditConfig,
+    keys: &HubKeys,
+    src: &dyn Sources,
+    path: Path,
+) -> Result<usize> {
+    Ok(fetch_receipts(cfg, keys, src, path)?.map_or(0, |r| r.receipts.len()))
 }
 
-/// The miner's receipts on `path` that verify, in issue order, and the hub's
-/// time on the last page: every receipt issued before it is among them.
-fn fetch_receipts(cfg: &AuditConfig, src: &dyn Sources, path: Path) -> Result<(Vec<Receipt>, u64)> {
+/// The miner's receipts on one path, as [`fetch_receipts`] read them.
+#[derive(Default)]
+struct Fetched {
+    /// Those that are the miner's ([`served_receipt`]), in issue order.
+    receipts: Vec<Receipt>,
+    /// The hub's time on the last page: every receipt issued before it is among them.
+    read_ms: u64,
+    /// Why each of the others is not, for rule 2.
+    refused: Vec<String>,
+}
+
+/// The miner's receipts on `path`, each under the key that signed its snapshot (a
+/// hub may have rotated since). `None` when the hub has no such path.
+fn fetch_receipts(
+    cfg: &AuditConfig,
+    keys: &HubKeys,
+    src: &dyn Sources,
+    path: Path,
+) -> Result<Option<Fetched>> {
     let (hub, npub_hex) = (&cfg.hub_npub, cfg.miner_npub.hex());
-    let (mut since, mut out) = (0u64, Vec::new());
+    let mut out = Fetched::default();
+    let mut since = 0u64;
+    let mut pages = Pages::new(format!("/receipts?path={}", path.as_str()));
     loop {
-        let env = src.hub_get(
+        let env = match src.hub_get(
             &format!(
                 "/receipts/{npub_hex}?path={}&since={since}&limit=1000",
                 path.as_str()
             ),
             None,
-        )?;
-        let read_ms = env.signed_at_ms;
+        ) {
+            Ok(env) => env,
+            Err(SourceError::NotFound(_)) if since == 0 => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        out.read_ms = env.signed_at_ms;
         let body = verified(env, hub)?;
         let page = body["receipts"].as_array().cloned().unwrap_or_default();
-        out.extend(
-            page.iter()
-                .filter_map(|r| hex::decode(r["hex"].as_str()?).ok())
-                .filter_map(|b| Receipt::from_bytes(&b).ok())
-                .filter(|r| {
-                    r.path == path
-                        && r.verify()
-                        && &r.hub_npub == hub
-                        && r.miner_npub == cfg.miner_npub
-                }),
-        );
-        match body["next"].as_u64() {
-            Some(next) if !page.is_empty() => since = next,
-            _ => return Ok((out, read_ms)),
+        for r in &page {
+            match served_receipt(cfg, keys, path, r, out.read_ms) {
+                Ok(rc) => out.receipts.push(rc),
+                Err(why) => out.refused.push(format!(
+                    "{} receipt seq {} {why}",
+                    path.as_str(),
+                    r["seq"].as_u64().unwrap_or(0)
+                )),
+            }
+        }
+        match pages.next(page.len(), body["next"].as_u64())? {
+            Some(next) => since = next,
+            None => return Ok(Some(out)),
         }
     }
 }
@@ -1141,12 +1917,15 @@ fn pruned_since_listed(prunable: &HashSet<u32>, seq: u32, e: &anyhow::Error) -> 
         )
 }
 
-/// The upstream snapshots the hub publishes, and of them those no pool share names.
+/// The upstream snapshots the hub publishes, and of them those no pool share names,
+/// and the list as `(seq, taken_at_ms)`.
+type UpstreamCommitments = (Vec<ShareBlock>, HashSet<u32>, Vec<(u32, u64)>);
+
 fn upstream_commitments(
     keys: &HubKeys,
     src: &dyn Sources,
     cx: &mut Ctx,
-) -> Result<(Vec<ShareBlock>, HashSet<u32>)> {
+) -> Result<UpstreamCommitments> {
     let current = keys.current();
     let hub = &current;
     let commit = |seq: u32, root: Key32, by: Key32, is_block: bool| ShareBlock {
@@ -1167,6 +1946,7 @@ fn upstream_commitments(
     // (seq, taken at, whether a pool share names it)
     let mut listed: Vec<(u32, u64, bool)> = Vec::new();
     let mut after = 0u64;
+    let mut pages = Pages::new("/snapshots?path=upstream");
     loop {
         let body = verified(
             src.hub_get(
@@ -1198,9 +1978,9 @@ fn upstream_commitments(
                 ),
             }
         }
-        match body["next"].as_u64() {
-            Some(n) if !page.is_empty() => after = n,
-            _ => break,
+        match pages.next(page.len(), body["next"].as_u64())? {
+            Some(n) => after = n,
+            None => break,
         }
     }
     for b in src.upstream_blocks(hub)? {
@@ -1230,7 +2010,8 @@ fn upstream_commitments(
         })
         .map(|&(seq, _, _)| seq)
         .collect();
-    Ok((out, prunable))
+    let list = listed.iter().map(|&(seq, at, _)| (seq, at)).collect();
+    Ok((out, prunable, list))
 }
 
 /// The root a kind-38381 event commits for upstream snapshot `seq`: signed
@@ -1442,14 +2223,14 @@ fn work_conserved(
         let mean = U256::from((work / u128::from(count)).max(1));
         let count = count + refused;
         let (lo, hi) = credited_bounds(&headers);
-        let lambda = (lo / mean).low_u128() as f64;
-        let lambda_hi = (hi / mean).low_u128() as f64;
+        let lambda = (lo / mean).low_u128();
+        let lambda_hi = (hi / mean).low_u128();
         match judge_work(count, lambda, lambda_hi) {
             WorkVerdict::TooFew => cx.fail(
                 7,
                 Some(b.snapshot_seq),
                 format!(
-                    "snapshots {}..{}: the hub credited work for about {lambda:.0} hub-shares, the sharechain and its proofs show {count} ({refused} of them off the chain)",
+                    "snapshots {}..{}: the hub credited work for about {lambda} hub-shares, the sharechain and its proofs show {count} ({refused} of them off the chain)",
                     a.snapshot_seq, b.snapshot_seq
                 ),
             ),
@@ -1457,7 +2238,7 @@ fn work_conserved(
                 7,
                 Some(b.snapshot_seq),
                 format!(
-                    "snapshots {}..{}: the sharechain and its proofs show {count} hub-shares ({refused} of them off the chain), the hub credited federation work for at most about {lambda_hi:.0}",
+                    "snapshots {}..{}: the sharechain and its proofs show {count} hub-shares ({refused} of them off the chain), the hub credited federation work for at most about {lambda_hi}",
                     a.snapshot_seq, b.snapshot_seq
                 ),
             ),
@@ -1481,15 +2262,27 @@ pub enum WorkVerdict {
 }
 
 /// Rule 7 on `count` hub-shares against `lambda`, the hub-shares the
-/// credited work implies (from below), and `lambda_hi` (from above).
-pub fn judge_work(count: u64, lambda: f64, lambda_hi: f64) -> WorkVerdict {
-    let low = 0.9 * lambda - 5.0 * lambda.sqrt();
-    let high = 1.1 * lambda_hi + 5.0 * lambda_hi.sqrt() + 2.0;
-    if low > 0.0 && (count as f64) < low {
+/// credited work implies (from below), and `lambda_hi` (from above). In
+/// integers, as everything on an audit path: `n < 0.9 λ − 5 √λ` is
+/// `9 λ − 10 n > 50 √λ`, compared squared, and so is the upper bound.
+pub fn judge_work(count: u64, lambda: u128, lambda_hi: u128) -> WorkVerdict {
+    // No span of work comes near 2^64 hub-shares; bounded, nothing below overflows.
+    let cap = |l: u128| U256::from(l.min(u128::from(u64::MAX)));
+    let (n, l, lh) = (U256::from(count), cap(lambda), cap(lambda_hi));
+    let ten = U256::from(10u8);
+    // Whether `d > 50 √x`, for `d` and `x` not negative.
+    let beyond = |d: U256, x: U256| d * d > U256::from(2_500u16) * x;
+    // The lower bound is above zero: 9 λ > 50 √λ.
+    let judged = U256::from(81u8) * l > U256::from(2_500u16);
+    let nine_l = U256::from(9u8) * l;
+    let too_few = judged && nine_l > ten * n && beyond(nine_l - ten * n, l);
+    let high = U256::from(11u8) * lh + U256::from(20u8);
+    let too_many = ten * n > high && beyond(ten * n - high, lh);
+    if too_few {
         WorkVerdict::TooFew
-    } else if (count as f64) > high {
+    } else if too_many {
         WorkVerdict::TooMany
-    } else if low > 0.0 {
+    } else if judged {
         WorkVerdict::Pass
     } else {
         WorkVerdict::NotJudged
@@ -1598,7 +2391,7 @@ fn off_chain_proven(
     // holds; `seen` is for a hub that serves a share twice, which must count once.
     let mut seen: HashSet<Key32> = HashSet::new();
     let mut offset = 0usize;
-    loop {
+    for _ in 0..MAX_PAGES {
         let Ok(env) = src.hub_get(
             &format!("/hubshares?from_seq={a}&to_seq={to}&offset={offset}"),
             None,
@@ -1610,6 +2403,7 @@ fn off_chain_proven(
         };
         let page = body["hub_shares"].as_array().cloned().unwrap_or_default();
         let mut wanted: Vec<(Key32, u32)> = Vec::new();
+        let mut new = 0usize;
         for r in &page {
             let Ok(share) = Key32::from_hex(r["share_hash"].as_str().unwrap_or("")) else {
                 continue;
@@ -1617,9 +2411,18 @@ fn off_chain_proven(
             let Ok(seq) = u32::try_from(r["snapshot_seq"].as_u64().unwrap_or(u64::MAX)) else {
                 continue;
             };
-            if seen.insert(share) && !on_chain.contains(&share) && meets(&share.0, easiest) {
+            if !seen.insert(share) {
+                continue;
+            }
+            new += 1;
+            if !on_chain.contains(&share) && meets(&share.0, easiest) {
                 wanted.push((share, seq));
             }
+        }
+        // A page of nothing new does not move the list on: a hub that serves the
+        // same page for ever has no more to count.
+        if new == 0 || seen.len() > MAX_ITEMS {
+            return n;
         }
         let shares: Vec<Key32> = wanted.iter().map(|w| w.0).collect();
         let proven = src.prove_hub_shares(hub, &shares);
@@ -1632,11 +2435,12 @@ fn off_chain_proven(
                 n += 1;
             }
         }
-        if body["truncated"] != json!(true) || page.is_empty() {
+        if body["truncated"] != json!(true) {
             return n;
         }
         offset += page.len();
     }
+    n
 }
 
 /// The root of the federation snapshot `seq`, by the header the hub serves.
@@ -1738,7 +2542,7 @@ fn emit_evidence(
         kinds::EVIDENCE,
         tags,
         content.to_string(),
-        now_ms() / 1000,
+        cfg.clock.now_ms() / 1000,
     );
     if let Err(e) = src.publish_evidence(&ev) {
         tracing::warn!("publishing evidence: {e}");
@@ -1806,19 +2610,29 @@ mod tests {
         }
         let info = json!({"federation_id": "aa", "genesis_share_hash": "bb"});
         let node = Node(Some("bb".into()));
-        check_federation(&info, Some("aa"), &node).unwrap();
-        check_federation(&info, None, &node).unwrap();
-        assert!(check_federation(&info, Some("cc"), &node)
+        check_federation(&info, Some("aa"), Some("bb"), &node).unwrap();
+        check_federation(&info, None, None, &node).unwrap();
+        assert!(check_federation(&info, Some("cc"), None, &node)
             .unwrap_err()
             .to_string()
             .contains("your parameter file"));
-        assert!(check_federation(&info, None, &Node(Some("dd".into())))
+        assert!(
+            check_federation(&info, None, None, &Node(Some("dd".into())))
+                .unwrap_err()
+                .to_string()
+                .contains("your node follows dd")
+        );
+        // A hub with no parameter file claims nothing about a federation.
+        assert!(check_federation(&json!({}), Some("aa"), None, &node).is_err());
+        check_federation(&json!({}), None, None, &Node(None)).unwrap();
+        // A hub that names no genesis still mines on the one the node follows, which
+        // must be the miner's parameter file's.
+        let silent = json!({"federation_id": "aa"});
+        check_federation(&silent, Some("aa"), Some("bb"), &node).unwrap();
+        assert!(check_federation(&silent, Some("aa"), Some("ee"), &node)
             .unwrap_err()
             .to_string()
-            .contains("your node follows dd"));
-        // A hub with no parameter file claims nothing about a federation.
-        assert!(check_federation(&json!({}), Some("aa"), &node).is_err());
-        check_federation(&json!({}), None, &Node(None)).unwrap();
+            .contains("your parameter file's is ee"));
     }
 
     #[test]
@@ -1963,18 +2777,30 @@ mod tests {
     #[test]
     fn rule_7_bounds_both_ways() {
         // An honest count, too few (a phantom miner), too many.
-        assert_eq!(judge_work(100, 100.0, 100.0), WorkVerdict::Pass);
-        assert_eq!(judge_work(30, 100.0, 100.0), WorkVerdict::TooFew);
-        assert_eq!(judge_work(170, 100.0, 100.0), WorkVerdict::TooMany);
+        assert_eq!(judge_work(100, 100, 100), WorkVerdict::Pass);
+        assert_eq!(judge_work(30, 100, 100), WorkVerdict::TooFew);
+        assert_eq!(judge_work(170, 100, 100), WorkVerdict::TooMany);
         // A hub that receipts half its federation work as upstream: its
         // hub-shares prove twice the federation work it credited.
-        assert_eq!(judge_work(100, 50.0, 50.0), WorkVerdict::TooMany);
+        assert_eq!(judge_work(100, 50, 50), WorkVerdict::TooMany);
         // ...or all of it: no federation credit at all, 40 hub-shares.
-        assert_eq!(judge_work(40, 0.0, 0.0), WorkVerdict::TooMany);
+        assert_eq!(judge_work(40, 0, 0), WorkVerdict::TooMany);
         // Too little work to judge from below, nothing too many above; and
         // the two hub-shares a span's end may carry over.
-        assert_eq!(judge_work(3, 4.0, 4.0), WorkVerdict::NotJudged);
-        assert_eq!(judge_work(2, 0.0, 0.0), WorkVerdict::NotJudged);
+        assert_eq!(judge_work(3, 4, 4), WorkVerdict::NotJudged);
+        assert_eq!(judge_work(2, 0, 0), WorkVerdict::NotJudged);
+        // The bounds exactly, in integers: at λ = 100 the low bound is 40 and the
+        // high one 162; λ = 31 is the least work judged from below.
+        assert_eq!(judge_work(40, 100, 100), WorkVerdict::Pass);
+        assert_eq!(judge_work(39, 100, 100), WorkVerdict::TooFew);
+        assert_eq!(judge_work(162, 100, 100), WorkVerdict::Pass);
+        assert_eq!(judge_work(163, 100, 100), WorkVerdict::TooMany);
+        assert_eq!(judge_work(0, 30, 30), WorkVerdict::NotJudged);
+        assert_eq!(judge_work(0, 31, 31), WorkVerdict::TooFew);
+        assert_eq!(
+            judge_work(u64::MAX, u128::MAX, u128::MAX),
+            WorkVerdict::Pass
+        );
     }
 
     /// Over a span of three decay windows, the credited weight read at the
@@ -2000,13 +2826,13 @@ mod tests {
         assert!(lo < truth / U256::from(3u8) + U256::from(w));
         // Hub-shares ten times a share's weight: 300 for the true work.
         let mean = U256::from(10 * w);
-        let (lambda, lambda_hi) = ((lo / mean).low_u128() as f64, (hi / mean).low_u128() as f64);
+        let (lambda, lambda_hi) = ((lo / mean).low_u128(), (hi / mean).low_u128());
         assert_eq!(judge_work(300, lambda, lambda_hi), WorkVerdict::Pass);
         assert_eq!(judge_work(300, lambda, lambda), WorkVerdict::TooMany);
         // Two thirds of the work receipted upstream: the hub credits 100
         // hub-shares' worth, the chain shows 300.
         assert_eq!(
-            judge_work(300, lambda / 3.0, lambda_hi / 3.0),
+            judge_work(300, lambda / 3, lambda_hi / 3),
             WorkVerdict::TooMany
         );
         // One snapshot pair: the same bounds as rule 7 always used below.

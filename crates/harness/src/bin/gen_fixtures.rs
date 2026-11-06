@@ -238,11 +238,16 @@ fn main() -> Result<()> {
             "final_scores": ledger.scores.iter().map(|(k, s)| json!([k, s.0.to_string()])).collect::<Vec<_>>(),
             "final_total": ledger.total_stored.to_string(),
             "final_d_fp": ledger.d_fp.to_string(),
+            "compact": compact_vectors(),
         }),
     )?;
 
+    // Segwit windows; then every script a share's miner address can be, legacy
+    // ones sorted among bech32 by their base58 strings; then windows refused.
     let cases: Vec<Value> = fixture_cases(0x4842_5030, 100)
         .into_iter()
+        .chain(fed_sidecar::payout::address_cases(0x4842_5033, 40))
+        .chain(fed_sidecar::payout::refusal_cases())
         .map(|c| {
             let r = c.run();
             json!({ "input": c, "output": r })
@@ -251,16 +256,27 @@ fn main() -> Result<()> {
     write(
         &dir,
         "payout.json",
-        &json!({ "seed": 0x4842_5030u64, "cases": cases }),
+        &json!({ "seed": 0x4842_5030u64, "address_seed": 0x4842_5033u64, "cases": cases }),
     )?;
 
-    // TDR 05: payee lists, the dust fold and the output cap, and how a hub
-    // derives its list from a snapshot.
+    // TDR 05: payee lists, the dust fold and the output cap, how a hub derives
+    // its list from a snapshot, and which lists the node takes.
     let windows: Vec<Value> = fed_sidecar::payee::list_cases(0x4842_5031, 40)
         .into_iter()
+        .chain(fed_sidecar::payee::address_list_cases(0x4842_5034, 20))
         .map(|c| {
             let r = c.run();
             json!({ "input": c, "output": r })
+        })
+        .collect();
+    let checks: Vec<Value> = fed_sidecar::payee::check_cases()
+        .into_iter()
+        .map(|c| {
+            let output = match c.run() {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+            json!({ "input": c, "output": output })
         })
         .collect();
     let derive: Vec<Value> = fed_sidecar::payee::derive_cases(0x4842_5032, 60)
@@ -287,9 +303,10 @@ fn main() -> Result<()> {
         &dir,
         "payout-lists.json",
         &json!({
-            "seeds": [0x4842_5031u64, 0x4842_5032u64],
+            "seeds": [0x4842_5031u64, 0x4842_5032u64, 0x4842_5034u64],
             "windows": windows,
             "derive": derive,
+            "checks": checks,
         }),
     )?;
 
@@ -307,6 +324,52 @@ fn main() -> Result<()> {
 /// receipts across the days and versions.
 /// Kind 1382: a chain of two rotations, which key signs which snapshot, and chains
 /// every implementation must refuse.
+/// `from_compact` and the share weight at the edges of the compact encoding: a
+/// zero mantissa at every exponent, negative targets, mantissas pushed to and past
+/// 256 bits, exponents below three, and the targets in use.
+fn compact_vectors() -> Vec<Value> {
+    let mut bits = vec![
+        0x0000_0000u32,
+        0x0100_0000,
+        0x0112_3456,
+        0x0212_3456,
+        0x0312_3456,
+        0x0412_3456,
+        0x0180_0001,
+        0x0480_0001,
+        0x2080_0000,
+        0x1d00_ffff,
+        0x1b38_4bd7,
+        0x1e03_77ae,
+        0x207f_ffff,
+        0x2100_ffff,
+        0x2101_0000,
+        0x2200_0001,
+        0x2200_00ff,
+        0x2200_0100,
+        0x2200_ffff,
+        0x2300_0001,
+        0x2300_0000,
+        0x2200_0000,
+        0x2400_0000,
+        0xff00_0000,
+        0xff7f_ffff,
+        0xff80_0000,
+    ];
+    bits.extend((0..=0x24u32).map(|e| (e << 24) | 0x7f_ffff));
+    bits.into_iter()
+        .map(|b| {
+            let mut target = [0u8; 32];
+            hubledger::target::from_compact(b).to_big_endian(&mut target);
+            json!({
+                "bits": b,
+                "target": hex::encode(target),
+                "weight": share_weight(b),
+            })
+        })
+        .collect()
+}
+
 /// A parameter file and the federation's id. The id leaves its seeds out.
 fn network_params() -> Value {
     let params = fed_sidecar::network::NetworkParams::parse(

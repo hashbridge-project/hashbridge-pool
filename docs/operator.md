@@ -48,7 +48,7 @@ run changes nothing already written: edit `config/` and restart instead. Options
 | `--relay <url>` | Publishes to this relay. Repeat: the policy is at least two |
 | `--own-relay` | Also runs a relay here |
 | `--project-address <addr>` | Charges the project donation and pays it here. Without it none is charged |
-| `--tls` | Caddy in front of the API on ports 80 and 443 |
+| `--tls` | Caddy in front of the API on ports 80 and 443. The plain API stays on `127.0.0.1`, and the rate limit counts each client behind Caddy apart (see [The API](#the-api)) |
 | `--bdk-wallet` | Pays from a wallet of the hub's own instead of Bitcoin Core's. See [The wallet](#the-wallet) |
 | `--cold-address <addr>` | With `--bdk-wallet`: sweeps what is not owed to miners to this address |
 | `--share-interval <s>` | Seconds between a worker's shares (`vardiff_target_secs`, 15 by default). The database and the hub's load grow with the share rate: see [Sizing](#sizing) |
@@ -65,6 +65,46 @@ the node sends work, and the hub moves its miners over by itself. `GET /hub` the
 **What to publish.** Miners need your stratum URL, and for auditing `GET /hub`'s
 `npub` and your node's read API. The node's API (port 46884) is not published by
 default: put it behind your proxy if miners are to audit federated blocks.
+
+**Secrets.** The hub's container runs as you (`HB_UID` and `HB_GID` in `.env`), so
+`config/hub.nsec`, `hub.toml` and `node.toml` (which hold the RPC password and the node's
+token), `wallet.desc` and `hub-ipc-token` are readable by you alone. Run as root, they belong
+to the image's user, 10001, which the hub then runs as. Under rootless Docker, which
+`hub-up.sh` detects (`docker info` lists `rootless` in its security options), the hub runs
+as root in its container (`HB_UID=0`): root there is your own user, and any other user
+there is one of your subordinate ids, which could not read your files. Rootless Podman is
+the same, and detected too (`podman info`'s `host.security.rootless`) when `docker` runs
+Podman; with another engine that is rootless, run `HB_ROOTLESS=1 scripts/hub-up.sh`. An
+install whose `.env` already names another `HB_UID` under a rootless engine is told to set
+`HB_UID='0'` and `HB_GID='0'` there. `hub-up.sh` hands the hub's database volume to that
+user before it starts the hub, through a one-off root container, so it needs no sudo. An
+install from before this ran the hub as 10001 with those files readable by anyone on the
+host: run `scripts/hub-up.sh` again, with the same options, and it tightens
+them and keeps everything else. `bitcoin-cli` gets the RPC password on its input, not its
+command line, and `hb-hub config-check` prints passwords and tokens blanked.
+
+### The API
+
+`[api] rate_limit_rps` (20) is how many requests a second one client may make: an IPv4
+address, or an IPv6 /64. Behind a reverse proxy every client has the proxy's address and
+would share one limit, so name the proxy in `[api] trusted_proxies`: an address, a CIDR
+block, or a host name such as compose's `caddy`, which `--tls` writes. The hub then counts
+the address the proxy says it heard from (`X-Forwarded-For`), and nobody else's header.
+
+`[api] public_base_url` is the address miners use, which `/hub` announces. A miner's private
+pages (`/miner`, `/upstream/days`) take a NIP-98 token that says it is for this hub: its
+query names the hub's key (`hub=`, as the auditor and the web UI send it, whatever address
+they reached the hub at), or, without that, it names `public_base_url`, or a loopback
+address for your own view through a local port or a tunnel. A token a miner signed for
+another hub is refused here, and a refusal says which origin the hub expects. The hub warns
+at start when `public_base_url` is a loopback address and the API listens beyond this
+machine: set it to the address miners use. A window's times (`from`, `to`) past a day
+after the hub's clock are read as that, and a panic with the engine's lock held ends the
+process (exit code 70), for compose to restart it, rather than leave it up doing nothing.
+The lists that read many rows (`/snapshots`, `/hubshares` and the hub-share proofs) are
+read on a second connection to the database, so a slow one never holds up the stratum
+server, and `/health` reports the chain tip the hub last read rather than asking
+`bitcoind`.
 
 ### Starting a new chain
 
@@ -129,6 +169,8 @@ write is not sent.
 
 **Cold sweep.** With `cold_sweep_address`, whatever is left beyond what the ledger owes and
 `cold_keep_sats` goes there once it reaches `cold_sweep_min_sats`. Fees come out of `cold_keep_sats`.
+What the upstream pool paid for days not settled yet is kept too: the ledger credits those days'
+obligations only when they settle. A sweep the hub cannot write to its database is not sent.
 
 The wallet does not yet produce unsigned PSBTs for a signer elsewhere: its key is hot, which is why
 the sweep exists.
@@ -152,8 +194,10 @@ Do this after a suspected leak, or on a schedule. Make the new key, stop the hub
 for `rotate-key` to agree it has stopped, then start on the new key:
 
 ```bash
-head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > config/hub-2.nsec && chmod 644 config/hub-2.nsec
+(umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > config/hub-2.nsec)
 ```
+
+(As root, also `chown 10001:10001 config/hub-2.nsec`: see **Secrets** under [Install](#install).)
 
 ```bash
 docker compose --profile hub stop hub
@@ -192,10 +236,21 @@ a relay you chose could otherwise censor the evidence against you. The hub publi
 announcement (38382), snapshot headers (38381: every upstream snapshot, and every
 federation snapshot a hub-share referenced), rescales (1380), upstream terms (1383) and
 key rotations (1382), and applies payout bindings (38380) it finds there. Each relay has
-its own cursor in the database, so one that was down catches up. A relay being down costs
-the hub nothing else: it never waits on one. Upstream headers run to about 2,900 events a
-day at the default refresh, which public relays may rate-limit: the hub slows down when
-told to, and resumes.
+its own cursor in the database, for what it publishes and for the bindings it takes, so
+one that was down catches up. A relay being down costs the hub nothing else: it never
+waits on one. Upstream headers run to about 2,900 events a day at the default refresh,
+which public relays may rate-limit: the hub slows down when told to, and resumes.
+
+Anyone can send a binding, over a relay or `POST /binding`, so the hub bounds them: at
+most 4 KB with an empty content, dated no more than 10 minutes ahead of the hub's clock, a
+standard payout script (P2PKH, P2SH, P2WPKH, P2WSH or P2TR), and six an hour for one key.
+It keeps a miner's active and pending binding, not the ones they replaced (those stay on
+the relays). Keys that have bound and not yet mined hold at most 5,000 bindings between
+them, each kept 30 days from its last; with that many, a new one takes the place of the key
+the hub bound longest ago, which binds again if it still means to mine (once a key has
+mined, its binding stays). An alias a miner moves off stays theirs for 30 days. A change of
+payout script is refused while the hub has read no tip from Bitcoin Core, since its delay
+is counted from the tip.
 
 ## Monitoring
 
@@ -216,8 +271,10 @@ hub** board, and Prometheus on `127.0.0.1:9090` with the rules in
 `hb_share_rejections_total` counts rejected shares by `reason`: `job_not_found` and `stale` (work on a
 job the hub has moved on from), `duplicate`, `low_difficulty` (below the session's difficulty), and
 `invalid`, which the hub also logs with what was wrong (`ntime` out of range, a bad extranonce, version
-bits outside the mask). A few stale and low-difficulty shares after a new block or a difficulty change
-are normal.
+bits outside the mask), at `info` at most once a minute and at `debug` otherwise. A few stale and
+low-difficulty shares after a new block or a difficulty change are normal: every share on one job (one
+header space, whichever of its ids it names) is credited at one difficulty. A lower difficulty comes at
+once, with the job again under a new id; a higher one comes with the next job.
 
 While the hub mines standalone, its node gone, it records which snapshots its standalone jobs pay and
 serves them at `GET /federation/fallbacks`; your miners' auditors leave that work out of rule 7 and
@@ -252,9 +309,10 @@ next start. Version 6 adds the upstream path's FPPS accounting (amendment 19):
 settled UTC day's rate), `upstream_days` (each miner's obligation per day and
 terms version, as credited), `upstream_payments` (the pool's payments to the
 hub, as the chain shows them) and `ledger_entries.period_day` (the day an
-upstream credit is for), with the partial index `receipts_upstream_time` on
-upstream receipts' time for a day's settlement; an older database gains them
-on open. Version 7 adds `split_auto` (amendment 20): each UTC day's
+upstream credit is for), with a partial index on upstream receipts' time for
+a day's settlement (now `receipts_upstream_work`, which covers what the
+settlement reads; it replaces `receipts_upstream_time` on open, built once on a
+large table); an older database gains them on open. Version 7 adds `split_auto` (amendment 20): each UTC day's
 `split=auto` federation fraction as the hub computed it from the share chain,
 with its inputs; an older database gains it, empty. Version 8 adds
 `key_rotations`. Version 9 adds `distributions.raw`, the transaction Bitcoin
@@ -301,6 +359,7 @@ Departures from the reference DDL, all forced by retention or the engine:
 | new (schema 5) | `pool_shares` (`share_hash`, the hub's `job_id`, the pool's `pool_job_id` and `channel_id`, the compact pool `target`, `seq`, `verdict` = `pending`, `submitted`, `accepted`, `rejected`, `unconfirmed` or `dropped`, `code`, the accepting batch's `ack_seq`, `block`, `created_ms`, `updated_ms`), `upstream_outages` (`start_ms`, `end_ms`, `routed_ms`: when split ports went to the federation, `reason`) | the upstream pool's verdicts and outages (TDR 06 section 5.2), served by `GET /upstream/statements` and `/upstream/outages`; the reference schema's `pool_shares` comes with step 5 |
 | new (schema 7) | `split_auto` (`day`, `from_day`, `terms_seq`, `share_interval_s`, `target_blocks_per_month`, `floor_bps`, `lo_height`, `hi_height`, `shares`, `left_out`, `first_height`, `first_time`, `last_height`, `last_time`, `mean_q64`, `expected_milli`, `f_bps`, `computed_ms`) | `split=auto`'s fraction for each UTC day, computed once from the day before's shares (TDR 06 section 5.4): served by `GET /split/auto`; never pruned (a row a day) |
 | new (schema 6) | `upstream_terms` (`seq`, `event_id`, `created_at`, `effective_from`, `raw_event`), `upstream_rates` (`day`, `source` = `day`, `previous` or `tip`, `from_day`, `blocks`, `first_height`, `last_height`, `subsidy_sats`, `fees_sats`, `reward_sats`, `bits`, `settled_ms`), `upstream_days` (`day`, `npub`, `terms_seq`, `work`, `receipts`, `snapshot_seq`, `donation_bps`, `value_sats`, `gross_sats`, `donation_sats`, `fee_sats`, `net_sats`, `settled_ms`), `upstream_payments` (`txid`, `vout`, `sats`, `height`, `block_hash`, `block_time`, `day`, `seen_ms`); `ledger_entries.period_day` | arrangement 1's FPPS accounting (TDR 06 sections 5.5 to 5.7): served by `GET /upstream/terms`, `/upstream/days/:miner` and `/upstream/statements`; `hub_meta` keeps the payment scan's next height and last hash |
+| new (no schema bump) | `block_rewards` (`height`, `block_hash`, `block_time`, `subsidy`, `totalfee`) | each block's `getblockstats` as the payment scan read it, for the day it is dated in to settle without the node's copy of the block, which a pruned node drops; rows go once no day left to settle can count them. An older build ignores the table |
 
 All u128 values (scores, `D`, totals, rescale factors) are decimal strings.
 
@@ -347,7 +406,10 @@ receipts_days_after_maturity = 30
   the snapshot-lag gate. Measure fsync on your disk (for example with
   `fio --fsync=1`) before choosing `full`. After a power loss with `normal`,
   receipts a miner fetched in the last seconds may be missing on restart and
-  their auditors will flag them; the ledger itself reloads consistently.
+  their auditors will flag them; the ledger itself reloads consistently. A
+  payment is the exception: a distribution or a cold sweep is fsynced when it
+  is written, before it is sent, whatever this says, so a power loss cannot
+  bring back balances it paid.
 - The reference `hub.toml` puts the two retention keys in a `[retention]`
   table; this build reads them from `[storage]` (`retention.shares` is
   `retention_shares`). `retention.snapshots = "referenced"` is the only
@@ -383,7 +445,9 @@ delete 266 rows/s.
 | Hub-shares | daily | `hub_shares` and `hub_share_proofs` sent more than `hub_share_days` ago (90 by default, 0 keeps them) | hub-shares that were blocks |
 
 Never deleted: `ledger_entries`, `distributions`, `distribution_outputs`,
-`window_payouts`, `payout_shares`, `rescales`, `bindings` and referenced snapshots. `pool_shares` and `upstream_outages` are not pruned yet
+`window_payouts`, `payout_shares`, `rescales`, a miner's active and pending binding, and
+referenced snapshots. (A binding a miner replaced goes as it is replaced, and the binding
+of a key that never mined 30 days after its last: see [Relays](#relays).) `pool_shares` and `upstream_outages` are not pruned yet
 either: the upstream statements of TDR 06 step 5 read them. `pool_shares`
 grows by one row per share that meets the pool's target, a small fraction of
 all shares unless the pool's difficulty is close to the hub's.
@@ -603,6 +667,22 @@ at a time under the engine's lock. The load test held 110 shares/s (2,000 worker
 15 s, below); 1,667 shares/s is untested. Raise `vardiff_target_secs`, to 60 s for
 25,000 workers (417 shares/s), and load-test at that rate before relying on it.
 
+**Connections.** Each `[[stratum]]` port takes up to `max_sessions` connections (50,000
+by default), each an open file: at start the hub raises its open-file limit to the hard
+limit (Docker's default soft limit is 1,024) and holds each port's cap to its part of
+that, less 256 for its own files. A full port takes a new connection in place of the one
+that has gone longest without an accepted share (one that never had one first), which it
+closes: connections that hold places and do no work lose them to the miners that come. A
+connection must authorize a worker within `authorize_timeout_secs` (60) and is closed after
+`idle_timeout_secs` (600) with no share accepted, though not while vardiff is still
+lowering a slow miner's difficulty. It may authorize `max_workers_per_session` workers
+(4,096, for a pass-through proxy); past each connection's first, they come from a pool of
+four per `max_sessions`, so all of a port's workers take some 60 MB at most at 50,000
+connections. Per address, `max_sessions_per_ip` is off by default: a farm behind NAT is one
+address, and so is every miner when the hub sees them through rootless Docker's port
+forwarding or a proxy (an IPv6 /64 counts as one address). Refused and evicted connections
+are logged at most once a minute per port. `examples/hub.toml` lists the keys.
+
 **Payouts to many miners.** A distribution pays every balance due in one transaction,
 and a standard transaction holds about 3,200 P2WPKH outputs. A hub with more miners due
 at once than that cannot build it: the BDK wallet alerts that it is too heavy, and
@@ -614,12 +694,18 @@ per account it credits (amendment 30), and a payout one per account it pays. The
 are kept, and held in memory, for good.
 
 **The node.** Pruned is fine. A running hub reads only recent blocks: maturity,
-the block watcher's new blocks and the last day's again after a restart, the FPPS
-day's. After an outage it resumes where it had settled every block (`hub_meta`
-`fedwatch_scan_from`); blocks the node has pruned meanwhile are skipped with an alert,
-and one among them that paid the hub and was not paid before stays unpaid. The BDK
+the block watcher's new blocks and the last day's again after a restart, and the
+upstream payment scan's new blocks, whose `getblockstats` it records as it reads them
+(`block_rewards`) so that a day settles without the node's copy of its blocks. After
+an outage it resumes where it had settled every block (`hub_meta`
+`fedwatch_scan_from`), further back if the chain changed meanwhile; blocks the node has
+pruned meanwhile, or pruned from under a running watcher, are skipped with an alert,
+and one among them that paid the hub and was not paid before stays unpaid. The payment
+scan skips them likewise, and a day it could not read the rewards of waits, alerted,
+for a node that holds them. The BDK
 wallet cannot skip blocks: if the node prunes ones it has not read, it alerts and pays
-nothing until a node that holds them serves it. So keep the prune target well above the
+nothing until a node that holds them serves it, while still sending again what it signed.
+So keep the prune target well above the
 longest outage you plan for: `prune=10000` keeps about six weeks of mainnet blocks.
 A miner who audits from their own node needs `hub_share_days` of blocks, about 25 GB for
 90 days on mainnet, or reads the chain through Esplora instead.

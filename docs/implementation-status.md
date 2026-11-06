@@ -1034,6 +1034,235 @@ node.
     Harness `SimChain::prune_below` prunes the hub's node; tests restart the watcher on a pruned node
     (it failed to pay again before), and run the wallet behind one.
 
+The amendments from 37 on come from a review of the whole MVP (2026-11-06), five reviewers each
+reading one part of the code against the spec, with the hub, a peer hub, a miner, a relay and an
+explorer as the adversaries; each finding was confirmed in the code and covered by a test.
+
+37. **Payee addresses and lists as the node takes them** (amending ADR-004 step 3 and TDR 05 §1).
+    The payout rule names each window script as rust-bitcoin's `Address::from_script(script,
+    network)` prints it on the federation's chain: base58check for P2PKH and P2SH (versions
+    0x00/0x05 on mainnet, 0x6f/0xc4 on testnet4, signet and regtest), lowercase bech32 or bech32m for
+    a witness program (version 0 only with a 20- or 32-byte program). Any other script has no address
+    form, and a window paying one is refused. Before, legacy scripts had none, so one peer's share
+    to a P2PKH address made every window holding it unattributable, for every hub and auditor.
+    - The node rebuilds every window address from its script on its own network, so a peer's share
+      naming its miner on another network sorts the same. The hub reads the node's address strings
+      on any network (`btc::any_address_to_script`); a share whose address or list it cannot read
+      refuses only the windows holding it (`AttributionError::Unreadable`), where before it failed
+      the whole sync, and with it every federated payout.
+    - A payee list takes only P2PKH, P2SH, P2WPKH, P2WSH and P2TR scripts (`payee::check_list`,
+      exactly the node's `check_payees`). The hub leaves any other leaf, and a project script of
+      another kind, to its fallback output and its ledger; rule 6 expects a listing only for those
+      scripts. Lists read from the node are checked by the same rule.
+    - `from_compact` is 0 for a zero mantissa at every exponent, as Core's `SetCompact` and the
+      Python already gave it; it saturated for exponents above 34.
+    - `fixtures/v1` gains, appended with every existing vector unchanged: windows over every address
+      kind (seed 0x48425033) and three refusals in `payout.json`; windows with legacy fallbacks and
+      payees (seed 0x48425034) and 19 list checks (`checks`) in `payout-lists.json`; 63 compact
+      targets (`compact`) in `scoring.json`. pyledger reproduces all of them. The node's own
+      `vectors.json` should gain the new list windows and checks.
+    - Release builds check integer overflow (`[profile.release] overflow-checks`).
+
+38. **Payment paths** (no audit format change, no schema version).
+    - The block watcher keeps the hashes of the last `maturity + 1` heights it read and reads again
+      from the fork when the chain leaves them. It saves `hub_meta.fedwatch_scanned` (height and
+      hash) beside `fedwatch_scan_from`; a restart that no longer finds that block rescans
+      `maturity + 1` blocks further back. Before, a block that won a race at a height already read
+      was never paid. It checks maturity by header, and skips blocks pruned while it runs, with an
+      alert (amendment 36 covered only a start).
+    - The upstream payment scan records each block's `getblockstats` subsidy and fees in
+      `block_rewards` (height, hash, time; dropped once no unsettled day can count them), from the
+      first terms day's blocks on, and settlement takes a block's recorded figures when its header
+      hash matches, the node's otherwise. On a pruned node settlement had asked for blocks already
+      gone, and stopped for good. The figures are those the auditor reads: rules 8 and 9 are
+      unchanged.
+    - Distributions and BDK sweeps are committed with `synchronous = FULL`, whatever `[storage]
+      synchronous` says, before the transaction leaves.
+    - With `bitcoind`'s wallet, every distribution not yet in a block is sent again before a new one
+      is signed, since a restarted node forgets the locks on its coins. A signing failure waits for
+      the next block and alerts once. A payout script with no address is left out of every
+      distribution, its balance kept, and alerted once per script.
+    - A hub-share's snapshot is marked referenced when the hub-share is sent, not when the node
+      answers, so retention cannot take it in between.
+    - The BDK cold sweep also holds back what the pool paid for days not yet settled.
+    - `/miner` payouts give the txid as explorers show it and `confirmed_height`; with `bitcoind`,
+      `vout` is the transaction's output index when the payout scripts are all different, the plan
+      position otherwise.
+    - `/upstream/statements` keeps per-day sums that can no longer change (pool-share counts once
+      every verdict is final or the day is a week old, settled obligations). New indexes
+      `entries_block`, `distribution_outputs_npub`, and `receipts_upstream_work` (covering;
+      replacing `receipts_upstream_time`).
+    - The HTTP agent gives up after 10 s connecting and 120 s per read or write.
+    - Harness: `SimChain::reorg` returns what it removes and `reconnect` puts it back; `prune_keeping`
+      prunes as the tip moves; `restart_node`; `reward_at` honours pruning.
+
+39. **What the auditor holds a hub to, across runs and against its own word.** The auditor took
+    several of the hub's own figures for what it checks, and a cheating hub could choose them.
+    - Rule 5 waits `min(coinbase_maturity, 100)` blocks after a block. Its tolerance is the smallest of
+      the distribution minimum first seen, the one served, and `[rules] max_unpaid_sats` (default
+      10,000,000; a minimum above it is noted, and an underpaid failure names both). The fee and
+      default donation rate are those first seen, kept in `[rules] state_file` (state format 2,
+      `{version, scan, audit}`); a fee raised since fails rule 5, one lowered is noted and priced at
+      the first. A leaf's committed rate must be the miner's own, or for a miner without one no more
+      than the default first seen; upstream dues use the miner's rate, and a day whose closing snapshot
+      holds no such leaf is priced at the terms' rate, no more than that default, and noted. A paying
+      snapshot whose leaf names another miner is not priced and fails rule 5.
+    - Rule 1: each header's `scale_gen` must equal the newest published rescale's `scale_gen_new`
+      with `at_snapshot_seq <= seq` (0 with none), and a receipt that cannot be lifted to it fails;
+      before, it was passed over, and the leaf could be anything.
+    - Rule 2: the first receipt served is checked only for under-credit, since the hub's retention
+      deletes receipts (an honest hub failed rule 2 after 30 days).
+    - Rule 4: the leaf's `miner_npub` must be the miner's.
+    - Rule 8: the terms chain must extend the last read the state file keeps, and a version absent
+      from that read whose `created_at` is more than 600 s before the hub's signed time of it fails
+      (backdating). Rotations and terms must name the miner's chain in their `chain` tag. A day on or
+      before the first upstream receipt still served is not judged (retention again).
+    - The upstream path: whether a hub has one is whether `/receipts?path=upstream` answers, not
+      `/hub`'s `paths`. A block `/window` calls upstream is upstream only if the upstream header the
+      hub signs for that seq hashes to the coinbase's root; otherwise rule 3 holds it to the
+      federation snapshot. `hub_share_days` from 1 to 29 is read as 30.
+    - Esplora: headers are rebuilt from `/blocks/:h` and hashed to their id, linked by `prev_hash`,
+      within the chain's proof-of-work limit and met (`target::pow_target`); on mainnet and signet
+      bits follow the retarget rules, and no block is more than 4x easier per period after an anchor
+      (`[sources.esplora] anchor_height` and `anchor_hash`, or the last run's block, which a run must
+      still find). Duplicate txids are refused (CVE-2012-2459). The coinbase is proven by
+      `/tx/:txid/merkle-proof`, and the median time past computed from verified headers.
+      `btc::parse_outputs` reads segwit transactions, which every real coinbase is.
+    - The auditor exits 2, posting `{hub_npub, miner_npub, path, checked_ms, hub_fault}` to its
+      webhook, when the hub stops the audit: an unsigned or missigned answer, a refusal, paging that
+      does not advance, an answer over 64 MiB, or more than 600 s of rate limiting.
+    - Receipts are checked against the key that signed their snapshot (`key_at`) wherever they are
+      read, and rescales against the key of the snapshot before `at_snapshot_seq`; rule 7 judges in
+      integers; `[rules] network_file` also pins the share chain's genesis.
+    - A second review of these changes found that the hub could still choose some of what the auditor
+      checks, and that some honest hubs now failed:
+      - The upstream path cannot be answered away: a hub this auditor has seen serve one
+        (`upstream_seen_ms` in the state file), that lists one in `/hub`'s `paths`, or that publishes
+        upstream terms, and that answers 404 to `/receipts?path=upstream`, fails rules 5 and 10 on the
+        federation path and rule 8 on the upstream path. A declared split above 0 on a hub with no
+        upstream path fails rule 10, and a 404 to `/upstream/terms` after a read that held versions
+        fails rule 8.
+      - Rule 5's upstream dues: the distribution interval and a version's `settle_days` count for no
+        more than `[rules] max_interval_days` and `max_settle_days` (7 and 7: the spec's "within 7
+        days", and the most a hub takes). Each `(day, version)` is owed the most of the recomputed
+        due, the one an earlier run kept from at least as many receipts (`upstream_dues` in the state
+        file), and the hub's own figure, and counts only if its day settles at or after the first
+        height whose payments the audit counts.
+      - Every sum or product of a hub's numbers saturates or widens, and a report names a day past
+        9999 by its number. A receipt dated more than a day past the earlier of the hub's answer and
+        the auditor's clock (`AuditConfig.clock`), or with a `D` of 0, fails rule 2 and is left out;
+        rule 8's terms chain ends before a version dated or taking effect past 9999. A panic in a run
+        is reported as the hub stopping the audit (exit 2), and `watch` goes on with fresh sources.
+      - Exit 2 is only for answers no hub meaning to be audited gives: a bad signature, paging that
+        does not advance, a body over 64 MiB or not JSON, 600 s of rate limiting. A 401 or 403 is the
+        auditor's settings (the message names `nsec_file`, the clock and `api_base`'s origin), and a
+        5xx or no connection a hub not reached: exit 1. `upstream_root` gives every error but a 404
+        back, for a later run to ask again.
+      - A run holds a lock on the state file (`flock` on `{file}.lock`) from its read to its write,
+        writes through a temporary file of its own, and stops on a file that does not read or is of a
+        newer format. `auditor forget` clears the audit part, `--scan` the scan. Rule 8 findings fail
+        on the federation path too. An explorer whose tip is below the state file's block is waited
+        for.
+      - Off mainnet an Esplora source is trusted, and the report says so: signet's BIP325 signatures
+        are not checked, and its proof of work is far below difficulty 1. `hb-miner init` prints
+        `p2pool_api` for a federated hub (the auditor refuses the placeholder), `grace_blocks` from the
+        hub's interval, `from_height` from `/health`, and `publish = false`.
+
+40. **Payout bindings, bounded** (Reference schemas, kind 38380). Anyone may send one, so the hub
+    refuses a binding over 4,096 bytes as JSON, with more than 16 tags, with a non-empty `content`,
+    dated more than 600 s past the hub's clock, or whose `script` is not P2PKH, P2SH, P2WPKH, P2WSH or
+    P2TR (`btc::is_standard_payout_script`: what the node takes in a payee list; `script` and `addr`
+    must still agree). One key has at most six bindings applied an hour. A key with no credited work
+    (no score on either path, no ledger account, no committed payout script) is one of at most 5,000
+    holding a binding, kept 30 days from its last binding and then dropped with its aliases and miner
+    row; while there are 5,000, a new one takes the place of the one the hub bound longest ago by its
+    own clock (a binding's `created_at` is the sender's), which is dropped the same way and may bind
+    again. A change of payout script is refused while the hub has read no tip: counted from block 0, it
+    would take effect at once.
+    - The store keeps only the bindings `binding_state` names: a replaced one is deleted, and rows an
+      older build kept are deleted at load. Nothing read them: a paid snapshot commits the script it
+      paid, and the events stay on the relays. No schema change.
+    - An alias a miner moves off stays theirs for 30 days, and a binding with no `alias` tag keeps the
+      miner's alias.
+    - Bindings from relays have a cursor per relay (`hub_meta` `relay_bindings_since:<url>`), never
+      later than the hub's clock; the hub asks from a day before it. One binding dated years ahead
+      moved the old single cursor past every honest binding.
+
+41. **The API's public edges** (Reference schemas "API schemas" and "Config schema").
+    - `[api] trusted_proxies` (addresses, CIDR blocks, or host names looked up every 30 s): for a
+      request from one, the rate limit counts the rightmost `X-Forwarded-For` address that is not
+      one. An IPv6 client counts by its /64. A 429 carries `Retry-After: 1`.
+    - `public_base_url` must be an http(s) URL, and `/hub` announces it. A NIP-98 token for a private
+      page must say which hub it is for: if its query names one of the hub's keys (`hub=<hex or
+      npub>`, current or rotated), any origin in `u` is taken; if it names another key, it is refused;
+      without `hub=`, `u` must name `public_base_url`'s origin or a loopback one. The auditor (rule 9's
+      read) and the web UI send `hub=`. A hub's announced origin proves nothing about whose it is,
+      since a hub could announce another's and collect tokens valid there; its key does. A refusal
+      names the origin the hub expects, and the hub warns at start when `public_base_url` is loopback
+      and the API listens beyond it.
+    - Window queries (`from`, `to`) are held to a day past the hub's clock, and day arithmetic
+      saturates. A panic with the engine's lock held ends `hb-hub` (exit 70, `hub_api::poisoned`) for
+      compose's `restart: unless-stopped`; before, a poisoned lock left a process with open ports that
+      refused everything.
+    - `/upstream/days/:miner` takes the same NIP-98 token as `/miner/:miner`; the auditor signs its
+      rule 9 read with the miner's key.
+    - `/hubshares` returns `next` (the last hub-share's hash when `truncated`) and takes
+      `after=<hash>`; an `after` the hub no longer has is 410, and `offset` still works.
+    - `/snapshots`, `/hubshares`, `/hubshare/:share` and `/hubshares/proofs` read on a second,
+      query-only SQLite connection and sign outside the engine's lock. `/health`'s `bitcoind` is the
+      tip `tick` last read (`read_ms_ago`), and bindings use it too: no public request waits on
+      bitcoind under the lock.
+    - Request bodies are 64 KB at most, `/binding`'s 16 KB (413). `/ui/` is served with a content
+      security policy (`default-src 'self'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`,
+      `nosniff` and `no-referrer`.
+
+42. **The Stratum share path** (amending 12 and 14 and the Reference schemas' `[[stratum]]` keys).
+    - **One difficulty per header space.** A session credited a share at the first of its current and
+      previous difficulties the share met, so after a vardiff rise a share mined at the old difficulty
+      could be credited at the new one: about 1.75 times its work at the fourfold step, and a miner
+      juggling sessions could keep it up. A session now credits every share in one header space
+      (`engine::header_space`: prevhash, the coinbase halves around the extranonces, merkle branch,
+      bits, version outside the rolling mask) at one difficulty, whichever of the space's job ids it
+      names, and the share must meet it (still no more than the job's ceiling, amendment 14). A space
+      goes out at the session's difficulty the first time, and its difficulty never rises after: a
+      vardiff rise waits for the next job of another space, announced with it as Stratum V1 has it. A
+      fall goes out at once: `mining.set_difficulty`, then the current job again under a new id (the
+      engine's id with four hex digits appended, unique within the session), and every id of the space
+      credits the lower difficulty. Vardiff measures work credited, not shares. Two engine jobs with
+      one space (upstream custom jobs with `commit_root = false` on an unchanged template) are one.
+      Two thresholds on one space let a miner credit each share at the higher it meets (1 + 0.75k for
+      k fourfold steps), and a threshold raised in place credits shares held back while it was lower.
+      An honest miner, after a fall, has its in-flight shares that met the higher difficulty credited
+      at the lower; after a rise, it sends shares at the old difficulty until the next job. A share
+      must name one of the last 64 job ids its own session was sent, so a single-path port no longer
+      takes the other path's jobs. Receipts and audits are unchanged: `local_target` is what was
+      credited.
+    - **An address is bound by its first share** (amending 12). A session resolves `<address>[.worker]`
+      at `mining.authorize` and binds the address with its first accepted share, so a name that never
+      mines writes no binding or miner row; the binding's `effective_block` is the tip the driver last
+      read. A rejected share counts against a worker only once it has a row, and new worker rows are
+      written in the share's or the flush's transaction.
+    - **ntime follows the acceptor.** A share's ntime is at least its job's `mintime` and at most now +
+      7200. On the hub's own template `mintime` is Bitcoin's (median time past + 1); on node work it is
+      the work's own ntime, where it was 3,600 s before it (the share chain checks the time the node
+      commits when it builds the work, not the share's ntime, so it bounds nothing tighter). On an
+      upstream custom job the floor is the job set's `min_ntime` and the cap `min_ntime + 7200`, as
+      SRI's pool checks; a custom job is stale once a later job set from the same session on the same
+      tip has moved `min_ntime`. The hub had owed FPPS on shares the pool refused.
+    - **Duplicates.** A share whose hash the store already holds, in `shares` or `receipts`, is a
+      duplicate, found before any state changes; before, a replay onto an identical later job reached
+      the unique index and stopped the hub.
+    - **Limits.** New `[[stratum]]` keys: `max_sessions` (50,000, held under the open-file limit, which
+      the hub raises to its hard limit at start, keeping 256 back), `max_sessions_per_ip` (0, off; when
+      set, more are refused; an IPv6 /64 is one address), `max_workers_per_session` (4,096; past each
+      connection's first, from a listener pool of four per `max_sessions`, about 0.3 KB each),
+      `authorize_timeout_secs` (60) and `idle_timeout_secs` (600, from the last accepted share, never
+      under 5 × `vardiff_target_secs`, restarted when vardiff lowers a quiet session's difficulty). A
+      full port takes a new connection in place of the one that has gone longest without an accepted
+      share (one with none first, oldest first), which it closes. A line is at most 16 KiB and a write
+      the client does not take in 30 s closes the connection; a failed accept is logged and the port
+      keeps listening, where it closed for good. Jobs are shared (`Arc<Job>`), not copied with their templates at every share.
+
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and

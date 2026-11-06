@@ -224,31 +224,80 @@ pub fn prevhash_from_stratum(s: &str) -> Result<Hash32, hex::FromHexError> {
     Ok(out)
 }
 
-/// Parse a legacy-serialized transaction's outputs (enough to validate a coinbase).
+/// Parse a transaction's outputs, from its legacy or its segwit serialization: a
+/// coinbase as a block or an explorer serves it has a witness.
 pub fn parse_outputs(tx: &[u8]) -> Result<Vec<TxOut>, DecodeError> {
-    let mut r = Reader::new(tx);
-    r.take(4)?; // version
-    let n_in = r.compact_size()?;
-    if n_in == 0 {
-        return Err(DecodeError::Invalid(
-            "segwit serialization not supported here",
-        ));
+    Ok(parse_tx(tx)?.0.outputs)
+}
+
+/// A coinbase transaction from either serialization: its txid, computed over the
+/// legacy one, and its outputs. Anything but one input spending nothing is refused.
+pub fn parse_coinbase(tx: &[u8]) -> Result<BlockTx, DecodeError> {
+    match parse_tx(tx)? {
+        (t, true) => Ok(t),
+        (_, false) => Err(DecodeError::Invalid("not a coinbase")),
     }
-    for _ in 0..n_in {
-        r.take(36)?;
+}
+
+/// One whole transaction, and whether it is shaped as a coinbase.
+fn parse_tx(tx: &[u8]) -> Result<(BlockTx, bool), DecodeError> {
+    let mut r = Reader::new(tx);
+    let read = read_tx(&mut r, tx)?;
+    r.finish()?;
+    Ok(read)
+}
+
+/// The transaction at `r`'s position in `buf`, in either serialization: its txid
+/// over the legacy serialization and its outputs, and whether it has one input
+/// spending the null outpoint, as a coinbase does.
+fn read_tx(r: &mut Reader, buf: &[u8]) -> Result<(BlockTx, bool), DecodeError> {
+    let start = r.position();
+    r.take(4)?; // version
+    let mut ins_start = r.position();
+    let mut n_in = r.compact_size()?;
+    let segwit = n_in == 0;
+    if segwit {
+        if r.u8()? != 1 {
+            return Err(DecodeError::Invalid("segwit flag"));
+        }
+        ins_start = r.position();
+        n_in = r.compact_size()?;
+    }
+    let mut coinbase = n_in == 1;
+    for i in 0..n_in {
+        let prevout = r.take(36)?;
+        if i == 0 {
+            coinbase &= prevout[..32] == [0; 32] && prevout[32..] == [0xff; 4];
+        }
         r.var_bytes()?;
         r.take(4)?;
     }
     let n_out = r.compact_size()?;
-    let mut outs = Vec::new();
+    let mut outputs = Vec::new();
     for _ in 0..n_out {
         let value = r.u64()?;
         let script = r.var_bytes()?;
-        outs.push(TxOut { value, script });
+        outputs.push(TxOut { value, script });
     }
-    r.take(4)?; // locktime
-    r.finish()?;
-    Ok(outs)
+    let outs_end = r.position();
+    if segwit {
+        for _ in 0..n_in {
+            for _ in 0..r.compact_size()? {
+                r.var_bytes()?;
+            }
+        }
+    }
+    let locktime = r.take(4)?;
+    let mut legacy = buf[start..start + 4].to_vec();
+    legacy.extend_from_slice(&buf[ins_start..outs_end]);
+    legacy.extend_from_slice(locktime);
+    Ok((
+        BlockTx {
+            txid: txid(&legacy),
+            outputs,
+        },
+        coinbase,
+    ))
 }
 
 /// The scriptSig of a legacy-serialized coinbase (one input).
@@ -302,46 +351,7 @@ pub fn parse_block(block: &[u8]) -> Result<(Header, Vec<BlockTx>), DecodeError> 
     let n_tx = r.compact_size()?;
     let mut txs = Vec::new();
     for _ in 0..n_tx {
-        let start = r.position();
-        r.take(4)?; // version
-        let mut ins_start = r.position();
-        let mut n_in = r.compact_size()?;
-        let segwit = n_in == 0;
-        if segwit {
-            if r.u8()? != 1 {
-                return Err(DecodeError::Invalid("segwit flag"));
-            }
-            ins_start = r.position();
-            n_in = r.compact_size()?;
-        }
-        for _ in 0..n_in {
-            r.take(36)?;
-            r.var_bytes()?;
-            r.take(4)?;
-        }
-        let n_out = r.compact_size()?;
-        let mut outputs = Vec::new();
-        for _ in 0..n_out {
-            let value = r.u64()?;
-            let script = r.var_bytes()?;
-            outputs.push(TxOut { value, script });
-        }
-        let outs_end = r.position();
-        if segwit {
-            for _ in 0..n_in {
-                for _ in 0..r.compact_size()? {
-                    r.var_bytes()?;
-                }
-            }
-        }
-        let locktime = r.take(4)?;
-        let mut legacy = block[start..start + 4].to_vec();
-        legacy.extend_from_slice(&block[ins_start..outs_end]);
-        legacy.extend_from_slice(locktime);
-        txs.push(BlockTx {
-            txid: txid(&legacy),
-            outputs,
-        });
+        txs.push(read_tx(&mut r, block)?.0);
     }
     r.finish()?;
     Ok((header, txs))
@@ -402,8 +412,10 @@ pub fn block_bytes(
 pub enum AddressError {
     #[error("not a segwit address: {0}")]
     Decode(String),
-    #[error("not a segwit script")]
-    NotSegwit,
+    #[error("not an address: {0}")]
+    NotAnAddress(String),
+    #[error("the script has no address form")]
+    NoAddress,
     #[error("address is for {got}, expected {expected}")]
     WrongNetwork { expected: String, got: String },
 }
@@ -415,6 +427,69 @@ pub fn hrp_for_chain(chain: &str) -> &'static str {
         "regtest" => "bcrt",
         _ => "tb", // testnet, testnet4, signet
     }
+}
+
+/// The base58 version bytes of a P2PKH and a P2SH address: mainnet's, else the
+/// one pair every test network shares (rust-bitcoin's `NetworkKind`).
+fn base58_versions(chain: &str) -> (u8, u8) {
+    match hrp_for_chain(chain) {
+        "bc" => (0x00, 0x05),
+        _ => (0x6f, 0xc4),
+    }
+}
+
+const BASE58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Base58 of `payload || SHA256d(payload)[..4]`, a `1` for each leading zero byte.
+fn base58check(payload: &[u8]) -> String {
+    let mut data = payload.to_vec();
+    data.extend_from_slice(&sha256d(payload)[..4]);
+    // Base 58 digits, least significant first.
+    let mut digits: Vec<u8> = Vec::new();
+    for &byte in &data {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let zeros = data.iter().take_while(|b| **b == 0).count();
+    std::iter::repeat_n('1', zeros)
+        .chain(digits.iter().rev().map(|d| BASE58[*d as usize] as char))
+        .collect()
+}
+
+/// The payload of a base58check string, `None` if it is not one. Longer strings
+/// than any legacy address are refused before decoding, as rust-bitcoin does.
+fn from_base58check(s: &str) -> Option<Vec<u8>> {
+    if s.len() > 50 {
+        return None;
+    }
+    // Base 256 digits, least significant first.
+    let mut bytes: Vec<u8> = Vec::new();
+    for c in s.bytes() {
+        let mut carry = BASE58.iter().position(|a| *a == c)? as u32;
+        for b in bytes.iter_mut() {
+            carry += (*b as u32) * 58;
+            *b = carry as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push(carry as u8);
+            carry >>= 8;
+        }
+    }
+    let zeros = s.bytes().take_while(|c| *c == b'1').count();
+    let mut data = vec![0u8; zeros];
+    data.extend(bytes.iter().rev());
+    let at = data.len().checked_sub(4)?;
+    let (payload, check) = data.split_at(at);
+    (sha256d(payload)[..4] == *check).then(|| payload.to_vec())
 }
 
 /// Segwit (v0 bech32, v1+ bech32m) address → scriptPubKey.
@@ -436,8 +511,35 @@ pub fn address_to_script(addr: &str, chain: Option<&str>) -> Result<Vec<u8>, Add
     Ok(s)
 }
 
+/// The scriptPubKey of an address on any network, in any form rust-bitcoin's
+/// `Address` prints: segwit with HRP `bc`, `tb` or `bcrt`, or base58check P2PKH
+/// and P2SH (versions 0x00/0x05 and 0x6f/0xc4). For the addresses a node prints:
+/// a peer's share may name its miner on any network, and the payout rule names
+/// every script on the federation's own (the node's `PplnsWindow` does too), so
+/// only the script matters.
+pub fn any_address_to_script(addr: &str) -> Result<Vec<u8>, AddressError> {
+    // rust-bitcoin's `FromStr`: segwit first, then base58.
+    if let Ok((hrp, _, _)) = bech32::segwit::decode(addr) {
+        return match hrp.to_lowercase().as_str() {
+            "bc" | "tb" | "bcrt" => address_to_script(addr, None),
+            _ => Err(AddressError::NotAnAddress(addr.into())),
+        };
+    }
+    let data = from_base58check(addr).ok_or_else(|| AddressError::NotAnAddress(addr.into()))?;
+    match data.as_slice() {
+        [0x00 | 0x6f, hash @ ..] if hash.len() == 20 => {
+            Ok([&[0x76, 0xa9, 0x14][..], hash, &[0x88, 0xac]].concat())
+        }
+        [0x05 | 0xc4, hash @ ..] if hash.len() == 20 => {
+            Ok([&[0xa9, 0x14][..], hash, &[0x87]].concat())
+        }
+        _ => Err(AddressError::NotAnAddress(addr.into())),
+    }
+}
+
 /// A standard output script of at most 34 bytes, which a payee list can carry
-/// (TDR 05): P2PKH, P2SH, P2WPKH, P2WSH or P2TR.
+/// (TDR 05): P2PKH, P2SH, P2WPKH, P2WSH or P2TR. Exactly the node's
+/// `is_payee_script`.
 pub fn is_standard_payout_script(s: &[u8]) -> bool {
     match s {
         [0x76, 0xa9, 0x14, .., 0x88, 0xac] => s.len() == 25,
@@ -448,21 +550,33 @@ pub fn is_standard_payout_script(s: &[u8]) -> bool {
     }
 }
 
-/// Segwit scriptPubKey → address (v0 bech32, v1+ bech32m), lowercase as
-/// rust-bitcoin's `Address::to_string` prints it. The federation payout rule sorts
-/// payees by this string (ADR-004).
+/// scriptPubKey → address, as rust-bitcoin's `Address::from_script(script,
+/// network).to_string()` prints it: base58check for P2PKH and P2SH, mainnet's
+/// versions or the test networks', else a witness program (v0 bech32, v1+ bech32m,
+/// lowercase). The federation payout rule sorts payees by this string (ADR-004).
+/// Any other script has no address form.
 pub fn script_to_address(script: &[u8], chain: &str) -> Result<String, AddressError> {
+    let (p2pkh, p2sh) = base58_versions(chain);
+    match script {
+        [0x76, 0xa9, 0x14, hash @ .., 0x88, 0xac] if hash.len() == 20 => {
+            return Ok(base58check(&[&[p2pkh][..], hash].concat()))
+        }
+        [0xa9, 0x14, hash @ .., 0x87] if hash.len() == 20 => {
+            return Ok(base58check(&[&[p2sh][..], hash].concat()))
+        }
+        _ => {}
+    }
     if script.len() < 4 || script.len() > 42 || script[1] as usize != script.len() - 2 {
-        return Err(AddressError::NotSegwit);
+        return Err(AddressError::NoAddress);
     }
     let v = match script[0] {
         0 => 0u8,
         0x51..=0x60 => script[0] - 0x50,
-        _ => return Err(AddressError::NotSegwit),
+        _ => return Err(AddressError::NoAddress),
     };
-    let hrp = bech32::Hrp::parse(hrp_for_chain(chain)).map_err(|_| AddressError::NotSegwit)?;
-    let version = bech32::Fe32::try_from(v).map_err(|_| AddressError::NotSegwit)?;
-    bech32::segwit::encode(hrp, version, &script[2..]).map_err(|_| AddressError::NotSegwit)
+    let hrp = bech32::Hrp::parse(hrp_for_chain(chain)).map_err(|_| AddressError::NoAddress)?;
+    let version = bech32::Fe32::try_from(v).map_err(|_| AddressError::NoAddress)?;
+    bech32::segwit::encode(hrp, version, &script[2..]).map_err(|_| AddressError::NoAddress)
 }
 
 #[cfg(test)]
@@ -564,6 +678,41 @@ mod tests {
         }
     }
 
+    /// Testnet transaction 4be105f1…4188 (rust-bitcoin's `segwit_tx_decode` vector):
+    /// a real coinbase in the segwit serialization, as `/tx/{txid}/hex` serves it.
+    const TESTNET_SEGWIT_COINBASE: &str = "010000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff3603da1b0e00045503bd5704c7dd8a0d0ced13bb5785010800000000000a636b706f6f6c122f4e696e6a61506f6f6c2f5345475749542fffffffff02b4e5a212000000001976a914876fbb82ec05caa6af7a3b5e5a983aae6c6cc6d688ac0000000000000000266a24aa21a9edf91c46b49eb8a29089980f02ee6b57e7d63d33b18b4fddac2bcd7db2a39837040120000000000000000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn a_real_segwit_coinbase_parses() {
+        let tx = hex::decode(TESTNET_SEGWIT_COINBASE).unwrap();
+        let outs = parse_outputs(&tx).unwrap();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].value, 312_665_524);
+        assert_eq!(
+            hex::encode(&outs[0].script),
+            "76a914876fbb82ec05caa6af7a3b5e5a983aae6c6cc6d688ac"
+        );
+        assert!(is_witness_commitment(&outs[1].script) && outs[1].value == 0);
+        let cb = parse_coinbase(&tx).unwrap();
+        assert_eq!(cb.outputs, outs);
+        assert_eq!(
+            display_hex(&cb.txid),
+            "4be105f158ea44aec57bf12c5817d073a712ab131df6f37786872cfc70734188"
+        );
+        // A trailing byte, a cut one, and a transaction that spends something.
+        assert!(parse_outputs(&[&tx[..], &[0]].concat()).is_err());
+        assert!(parse_outputs(&tx[..tx.len() - 1]).is_err());
+        let mut spends = tx.clone();
+        spends[7] = 1;
+        assert!(parse_outputs(&spends).is_ok() && parse_coinbase(&spends).is_err());
+        // The legacy serialization still parses, to the same txid.
+        let (c1, c2) = coinbase_parts(840_000, &outs);
+        let legacy = assemble_coinbase(&c1, &[0; 4], &[0; 4], &c2);
+        let witness = coinbase_with_witness(&legacy);
+        assert_eq!(parse_outputs(&legacy).unwrap(), outs);
+        assert_eq!(parse_coinbase(&witness).unwrap().txid, txid(&legacy));
+    }
+
     #[test]
     fn stratum_prevhash_round_trip() {
         let h: Hash32 = core::array::from_fn(|i| i as u8);
@@ -585,6 +734,65 @@ mod tests {
             address_to_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Some("signet"))
                 .is_err()
         );
+    }
+
+    /// Legacy scripts by base58check, each network's prefix, and back from any network.
+    /// `hub_api::p2pool_api`'s tests hold every kind against rust-bitcoin itself.
+    #[test]
+    fn legacy_addresses() {
+        // The genesis coinbase's key hash.
+        let h = hex::decode("62e907b15cbf27d5425399ebf6f0fb50ebb88f18").unwrap();
+        let p2pkh = [&[0x76, 0xa9, 0x14][..], &h, &[0x88, 0xac]].concat();
+        let p2sh = [&[0xa9, 0x14][..], &h, &[0x87]].concat();
+        let main = script_to_address(&p2pkh, "mainnet").unwrap();
+        assert_eq!(main, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa");
+        assert!(script_to_address(&p2sh, "mainnet")
+            .unwrap()
+            .starts_with('3'));
+        for chain in ["testnet4", "signet", "regtest"] {
+            let a = script_to_address(&p2pkh, chain).unwrap();
+            assert!(a.starts_with('m') || a.starts_with('n'), "{a}");
+            assert!(script_to_address(&p2sh, chain).unwrap().starts_with('2'));
+        }
+        for chain in ["mainnet", "signet", "regtest"] {
+            for s in [&p2pkh, &p2sh] {
+                let a = script_to_address(s, chain).unwrap();
+                assert_eq!(&any_address_to_script(&a).unwrap(), s);
+                // The user-facing parser stays segwit-only.
+                assert!(address_to_script(&a, None).is_err());
+            }
+        }
+        // A changed character fails the checksum; leading zero bytes are 1s.
+        assert!(any_address_to_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb").is_err());
+        assert!(any_address_to_script(&"1".repeat(60)).is_err());
+        assert_eq!(
+            base58check(&[0, 0, 1]).chars().take(2).collect::<String>(),
+            "11"
+        );
+        assert_eq!(
+            from_base58check(&base58check(&[0, 0, 1])).unwrap(),
+            vec![0, 0, 1]
+        );
+        // Witness programs of any network; an unknown HRP is no address.
+        let wpkh = address_to_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", None).unwrap();
+        for chain in ["mainnet", "signet", "regtest"] {
+            let a = script_to_address(&wpkh, chain).unwrap();
+            assert_eq!(any_address_to_script(&a).unwrap(), wpkh);
+        }
+        let other =
+            bech32::segwit::encode_v0(bech32::Hrp::parse("ltc").unwrap(), &[7; 20]).unwrap();
+        assert!(any_address_to_script(&other).is_err());
+        // Neither legacy nor a witness program, or a version 0 program of 25 bytes.
+        for s in [
+            vec![0x6a, 0x01, 0x00],
+            [&[0x00, 0x19][..], &[7; 25]].concat(),
+        ] {
+            assert!(
+                script_to_address(&s, "mainnet").is_err(),
+                "{}",
+                hex::encode(&s)
+            );
+        }
     }
 
     #[test]

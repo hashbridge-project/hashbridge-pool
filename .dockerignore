@@ -1,2 +1,13 @@
 .git
 target
+# An operator's secrets and state: never in an image layer.
+config
+.env
+.env.*
+data
+**/*.nsec
+**/*.desc
+**/*.sqlite
+**/*.sqlite-*
+# The lab's configs, keys and data; nothing in it is built.
+lab

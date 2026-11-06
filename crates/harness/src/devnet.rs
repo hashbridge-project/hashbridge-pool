@@ -208,6 +208,7 @@ impl Devnet {
                     public_base_url: format!("http://{aaddr}"),
                     nip98_for_miner_pages: true,
                     rate_limit_rps: 0,
+                    ..ApiCfg::default()
                 },
                 storage: StorageCfg::default(),
                 cheats,
@@ -397,6 +398,11 @@ impl Devnet {
             known_terms: vec![],
             federation_id: None,
             split: None,
+            max_unpaid_sats: None,
+            max_interval_days: None,
+            max_settle_days: None,
+            genesis_share_hash: None,
+            clock: Default::default(),
         }
     }
 

@@ -3,7 +3,9 @@
 //! maturity per script and refuses to spend immature or missing funds. Its
 //! mempool holds the transactions tests add ([`SimChain::add_tx`]); templates
 //! carry them with their wtxids and a witness commitment, as Bitcoin Core's
-//! do, and a block may include them. No transaction validation, no reorgs.
+//! do, and a block may include them. No transaction validation. A test makes a
+//! reorganisation by taking blocks off the top ([`SimChain::reorg`]) and mining
+//! others, or putting them back ([`SimChain::reconnect`]).
 //!
 //! For the upstream path's FPPS accounting (TDR 06 step 5) it serves headers
 //! (time, median time past, bits), `getblockstats`' subsidy and fees (blocks
@@ -75,14 +77,21 @@ struct Inner {
     listeners: Vec<TipListener>,
     /// Whether the next payment is lost ([`SimChain::lose_next_payment`]), and those lost.
     lose_next: bool,
-    /// Blocks below this height are pruned from the hub's node ([`SimChain::prune_below`]).
+    /// Blocks below this height are pruned from the hub's node ([`SimChain::prune_below`]),
+    /// and all but this many of the newest ([`SimChain::prune_keeping`]).
     pruned_below: u32,
-    lost: Vec<(Key32, Vec<PaymentRec>)>,
+    prune_keep: Option<u32>,
+    lost: Vec<(Key32, SignedPayment)>,
+    /// Lost payments the node's wallet forgot on a restart ([`SimChain::restart_node`]):
+    /// their coins are free again, and sending one spends them anew if they still are.
+    forgotten: Vec<(Key32, SignedPayment)>,
     /// How the next broadcast fails ([`SimChain::fail_next_broadcast`]).
     fail_next: Option<BroadcastFailure>,
     /// Payments signed and not sent, by txid; their funds are held back until they are.
     signed: HashMap<Key32, SignedPayment>,
     signed_count: u64,
+    /// Calls to `sign_payments`, funded or not.
+    sign_calls: u64,
 }
 
 /// A payment [`ChainBackend::sign_payments`] signed: who pays how much, and its outputs.
@@ -145,10 +154,13 @@ impl SimChain {
                 listeners: vec![],
                 lose_next: false,
                 pruned_below: 0,
+                prune_keep: None,
                 lost: vec![],
+                forgotten: vec![],
                 fail_next: None,
                 signed: HashMap::new(),
                 signed_count: 0,
+                sign_calls: 0,
             }),
         }
     }
@@ -196,13 +208,34 @@ impl SimChain {
         self.inner.lock().unwrap().blocks.clone()
     }
 
-    /// The top `depth` blocks lose a race and leave the chain.
-    pub fn reorg(&self, depth: u32) {
+    /// The top `depth` blocks lose a race and leave the chain; returned, lowest first, for
+    /// [`SimChain::reconnect`].
+    pub fn reorg(&self, depth: u32) -> Vec<SimBlock> {
         let mut g = self.inner.lock().unwrap();
+        let mut gone = Vec::new();
         for _ in 0..depth {
-            if let Some(gone) = g.blocks.pop() {
-                g.by_hash.remove(&gone.hash);
+            if let Some(b) = g.blocks.pop() {
+                g.by_hash.remove(&b.hash);
+                gone.push(b);
             }
+        }
+        gone.reverse();
+        gone
+    }
+
+    /// Blocks a [`SimChain::reorg`] took away come back on top, as when their branch wins
+    /// after all: each at the height it had, which must be the next.
+    pub fn reconnect(&self, blocks: Vec<SimBlock>) {
+        let mut g = self.inner.lock().unwrap();
+        for b in blocks {
+            assert_eq!(
+                b.height as usize,
+                g.blocks.len(),
+                "reconnected out of order"
+            );
+            g.by_hash.insert(b.hash, b.height);
+            g.blocks.push(b);
+            g.new_tip();
         }
     }
 
@@ -269,17 +302,56 @@ impl SimChain {
     }
 
     /// The hub's node prunes the blocks below `height`, as Bitcoin Core with `prune` set
-    /// does: their headers stay, `coinbase_at` and `block_txs_at` fail as `getblock` does.
-    /// The auditor's reader, a node of the miner's own, still has them.
+    /// does: their headers stay, `coinbase_at` and `block_txs_at` fail as `getblock` does,
+    /// and `reward_at` as `getblockstats` does. The auditor's reader, a node of the miner's
+    /// own, still has them.
     pub fn prune_below(&self, height: u32) {
         self.inner.lock().unwrap().pruned_below = height;
     }
 
+    /// From now on the hub's node keeps only its newest `blocks` blocks, its prune height
+    /// rising with the tip as Core's does.
+    pub fn prune_keeping(&self, blocks: u32) {
+        self.inner.lock().unwrap().prune_keep = Some(blocks);
+    }
+
+    fn pruned_below(g: &Inner) -> u32 {
+        let kept = g
+            .prune_keep
+            .map_or(0, |n| (g.blocks.len() as u32).saturating_sub(n));
+        g.pruned_below.max(kept)
+    }
+
     fn check_held(g: &Inner, height: u32) -> Result<()> {
-        if height < g.pruned_below {
+        if height < Self::pruned_below(g) {
             bail!("block {height}: Block not available (pruned data)");
         }
         Ok(())
+    }
+
+    /// `getblockstats`' subsidy and fees, from any node: pruned or not.
+    fn reward_of(g: &Inner, height: u32) -> Result<(u64, u64)> {
+        match g.blocks.get(height as usize) {
+            Some(b) => Ok((SUBSIDY, b.totalfee)),
+            None => bail!("no block at {height}"),
+        }
+    }
+
+    /// The hub's node restarts, as Bitcoin Core killed and started again does: a payment it
+    /// lost is gone from its wallet too, and the coins it spent are free again until it is
+    /// sent once more, if they still are then.
+    pub fn restart_node(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let lost = std::mem::take(&mut g.lost);
+        for (txid, p) in lost {
+            *g.spent_by_script.entry(p.from_script.clone()).or_default() -= p.total;
+            g.forgotten.push((txid, p));
+        }
+    }
+
+    /// How many times the hub asked its node's wallet to fund and sign a payment.
+    pub fn sign_calls(&self) -> u64 {
+        self.inner.lock().unwrap().sign_calls
     }
 
     /// The chain's clock.
@@ -447,7 +519,8 @@ impl ChainBackend for SimChain {
 
     fn prune_height(&self) -> Result<Option<u32>> {
         let g = self.inner.lock().unwrap();
-        Ok((g.pruned_below > 0).then_some(g.pruned_below))
+        let low = Self::pruned_below(&g);
+        Ok((low > 0).then_some(low))
     }
 
     fn header_at(&self, height: u32) -> Result<Option<hub_api::chain::HeaderInfo>> {
@@ -462,10 +535,8 @@ impl ChainBackend for SimChain {
 
     fn reward_at(&self, height: u32) -> Result<(u64, u64)> {
         let g = self.inner.lock().unwrap();
-        match g.blocks.get(height as usize) {
-            Some(b) => Ok((SUBSIDY, b.totalfee)),
-            None => bail!("no block at {height}"),
-        }
+        Self::check_held(&g, height)?;
+        Self::reward_of(&g, height)
     }
 
     fn block_txs_at(&self, height: u32) -> Result<Option<(Hash32, Vec<btc::BlockTx>)>> {
@@ -485,6 +556,7 @@ impl ChainBackend for SimChain {
     /// serialization's hash.
     fn sign_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> Result<(Hash32, Vec<u8>)> {
         let mut g = self.inner.lock().unwrap();
+        g.sign_calls += 1;
         let total: u64 = outputs.iter().map(|o| o.value).sum();
         let avail = Self::spendable_locked(&g, from_script);
         if total > avail {
@@ -534,11 +606,11 @@ impl ChainBackend for SimChain {
             bail!("no signed payment {}", txid.short());
         };
         let height = g.blocks.len() as u32 - 1;
-        let recs = p.recs.into_iter().map(|r| PaymentRec { height, ..r });
         if std::mem::take(&mut g.lose_next) {
-            g.lost.push((txid, recs.collect()));
+            g.lost.push((txid, p));
         } else {
-            g.payments.extend(recs);
+            g.payments
+                .extend(p.recs.into_iter().map(|r| PaymentRec { height, ..r }));
         }
         if fail == Some(BroadcastFailure::ReplyLost) {
             bail!("connection reset");
@@ -568,7 +640,21 @@ impl ChainBackend for SimChain {
             });
         }
         let recs = if let Some(i) = g.lost.iter().position(|(id, _)| id.0 == *txid) {
-            g.lost.remove(i).1
+            g.lost.remove(i).1.recs
+        } else if let Some(i) = g
+            .forgotten
+            .iter()
+            .position(|(id, _)| id.0 == *txid && raw.is_some())
+        {
+            // Its coins must still be there: another payment may have spent them.
+            let (_, p) = g.forgotten.remove(i);
+            let avail = Self::spendable_locked(&g, &p.from_script);
+            if p.total > avail {
+                g.forgotten.push((Key32(*txid), p));
+                bail!("sendrawtransaction: -25 bad-txns-inputs-missingorspent");
+            }
+            *g.spent_by_script.entry(p.from_script.clone()).or_default() += p.total;
+            p.recs
         } else if raw.is_some_and(|r| hubledger::sha256d(r) == *txid) {
             match g.signed.remove(&Key32(*txid)) {
                 Some(p) => p.recs,
@@ -605,8 +691,9 @@ impl auditor::node::BlockReader for SimChain {
         Self::facts(&g, height).ok_or_else(|| anyhow::anyhow!("no block at {height}"))
     }
 
+    /// The auditor's own node has every block.
     fn reward(&self, height: u32) -> Result<(u64, u64)> {
-        ChainBackend::reward_at(self, height)
+        Self::reward_of(&self.inner.lock().unwrap(), height)
     }
 
     fn block_txs(&self, hash: &Key32) -> Result<Vec<btc::BlockTx>> {

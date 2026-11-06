@@ -570,6 +570,7 @@ mod tests {
             ntime: "00000000".into(),
             clean,
             max_difficulty: None,
+            space: id,
         })
     }
 

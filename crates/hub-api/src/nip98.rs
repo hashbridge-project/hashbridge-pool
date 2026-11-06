@@ -1,7 +1,17 @@
 //! NIP-98 HTTP auth: `Authorization: Nostr <base64 kind-27235 event>`.
 //!
-//! The `u` tag is compared on path and query only, so the hub works behind a TLS
-//! proxy whose public origin differs from the listen address.
+//! The `u` tag's path and query must be the request's. A token a miner signed for
+//! another hub must not be taken here within its minute, so the token must say which
+//! hub it is for. Its query may name the hub's key (`hub=<pubkey>`, which the auditor
+//! and the web UI add): then it is for this hub whatever address the client reached
+//! it at, and a token naming another hub's key is refused. Without one, its origin
+//! must be the hub's public one (`[api] public_base_url`, which `/hub` announces),
+//! whatever origin the request came in on behind a TLS proxy, or a loopback one: the
+//! operator's own view of its hub, through a published local port or a tunnel.
+//!
+//! An origin a hub announces is no proof of whose it is (a hub could announce
+//! another's), so a client does not sign for the origin a hub announces: it names
+//! the key it audits.
 
 use base64::Engine as _;
 use hubledger::keys::parse_pubkey;
@@ -20,10 +30,75 @@ pub fn path_and_query(url: &str) -> &str {
     }
 }
 
+/// `scheme://host[:port]` of an absolute URL, lower case, without the scheme's default
+/// port; `None` for anything else.
+pub fn origin(url: &str) -> Option<String> {
+    let i = url.find("://")?;
+    let scheme = url[..i].to_ascii_lowercase();
+    let rest = &url[i + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let mut host = host.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return None,
+    };
+    if let Some(h) = host.strip_suffix(default) {
+        host = h.to_string();
+    }
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
+/// Whether an origin from [`origin`] names this machine.
+pub fn is_loopback(origin: &str) -> bool {
+    let host = origin.split_once("://").map_or(origin, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map_or(v6, |(h, _)| h),
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Which hub a request's query names (`hub=`): none, this one, or another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named {
+    None,
+    This,
+    Other,
+}
+
+/// The `hub=` of a query, as a key: `named` says whether it is one of the hub's.
+pub fn named_hub(query: Option<&str>, ours: impl Fn(&Key32) -> bool) -> Named {
+    let Some(v) = query
+        .unwrap_or("")
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("hub="))
+    else {
+        return Named::None;
+    };
+    match hubledger::keys::parse_miner_id(v) {
+        Ok(k) if ours(&k) => Named::This,
+        _ => Named::Other,
+    }
+}
+
+/// Check a request's NIP-98 header: signed by `expected`, for `method` on
+/// `req_path_and_query`, within a minute; for this hub by the hub its query
+/// names, else by its origin, `public_origin` or a loopback one.
 pub fn verify(
     header: &str,
     expected: &Key32,
     method: &str,
+    public_origin: &str,
+    named: Named,
     req_path_and_query: &str,
     now_secs: u64,
 ) -> Result<(), String> {
@@ -57,7 +132,22 @@ pub fn verify(
     if path_and_query(u) != req_path_and_query {
         return Err("u tag does not match the request URL".into());
     }
-    Ok(())
+    // The query is signed: what it names, the miner meant.
+    match named {
+        Named::This => return Ok(()),
+        Named::Other => return Err("the request's hub= names another hub than this one".into()),
+        Named::None => {}
+    }
+    let ours = origin(public_origin);
+    match origin(u) {
+        Some(o) if Some(&o) == ours.as_ref() || is_loopback(&o) => Ok(()),
+        o => Err(format!(
+            "u tag names {}, and this hub is {} ([api] public_base_url, in GET /hub): sign \
+             for that origin, or add hub=<this hub's pubkey> to the query",
+            o.as_deref().unwrap_or("no origin"),
+            ours.as_deref().unwrap_or(public_origin)
+        )),
+    }
 }
 
 /// Build the header value (client side; used by the auditor and hb-miner).
@@ -82,14 +172,122 @@ pub fn auth_header(key: &hubledger::SigningKey, method: &str, url: &str, now_sec
 mod tests {
     use super::*;
 
+    const HUB: &str = "https://hub.example";
+
     #[test]
     fn round_trip() {
         let k = hubledger::SigningKey::from_seed("m");
         let h = auth_header(&k, "GET", "https://hub.example/miner/abc?x=1", 1000);
-        assert!(verify(&h, &k.pubkey(), "GET", "/miner/abc?x=1", 1010).is_ok());
-        assert!(verify(&h, &k.pubkey(), "GET", "/miner/abd?x=1", 1010).is_err());
-        assert!(verify(&h, &k.pubkey(), "GET", "/miner/abc?x=1", 2000).is_err());
+        let pk = k.pubkey();
+        let none = Named::None;
+        assert!(verify(&h, &pk, "GET", HUB, none, "/miner/abc?x=1", 1010).is_ok());
+        assert!(verify(&h, &pk, "GET", HUB, none, "/miner/abd?x=1", 1010).is_err());
+        assert!(verify(&h, &pk, "GET", HUB, none, "/miner/abc?x=1", 2000).is_err());
         let other = hubledger::SigningKey::from_seed("o");
-        assert!(verify(&h, &other.pubkey(), "GET", "/miner/abc?x=1", 1010).is_err());
+        assert!(verify(
+            &h,
+            &other.pubkey(),
+            "GET",
+            HUB,
+            none,
+            "/miner/abc?x=1",
+            1010
+        )
+        .is_err());
+    }
+
+    /// A query naming this hub's key makes the token this hub's whatever origin
+    /// the client reached it at (an IP, a LAN name, the default public URL left
+    /// as it was); naming another hub's, it is refused, though signed for an
+    /// origin this hub would take. The query is signed, so a hub that is handed
+    /// a token cannot change what it names.
+    #[test]
+    fn a_token_names_its_hub() {
+        let k = hubledger::SigningKey::from_seed("m");
+        let (a, b) = (
+            hubledger::SigningKey::from_seed("hub a").pubkey(),
+            hubledger::SigningKey::from_seed("hub b").pubkey(),
+        );
+        let ours = |key: &Key32| *key == a;
+        let pq = |hub: &Key32| format!("/upstream/days/x?from=0&hub={}", hub.hex());
+        let named = |q: &str| named_hub(Some(q), ours);
+        assert_eq!(named(&format!("from=0&hub={}", a.hex())), Named::This);
+        assert_eq!(
+            named(&format!("hub={}", hubledger::keys::npub_encode(&a))),
+            Named::This
+        );
+        assert_eq!(named(&format!("from=0&hub={}", b.hex())), Named::Other);
+        assert_eq!(named("hub=junk"), Named::Other);
+        assert_eq!(named("from=0"), Named::None);
+        assert_eq!(named_hub(None, ours), Named::None);
+        // Signed at 192.168.1.5, a hub announcing the loopback default: taken.
+        let at_a = auth_header(
+            &k,
+            "GET",
+            &format!("http://192.168.1.5:8080{}", pq(&a)),
+            1000,
+        );
+        let check = |h: &str, path: &str| {
+            let q = path.split_once('?').map(|(_, q)| q);
+            verify(
+                h,
+                &k.pubkey(),
+                "GET",
+                "http://127.0.0.1:8080",
+                named_hub(q, ours),
+                path,
+                1000,
+            )
+        };
+        check(&at_a, &pq(&a)).unwrap();
+        // Hub B is handed one for itself, at hub A's own origin: A refuses it.
+        let for_b = auth_header(&k, "GET", &format!("http://127.0.0.1:8080{}", pq(&b)), 1000);
+        let e = check(&for_b, &pq(&b)).unwrap_err();
+        assert!(e.contains("another hub"), "{e}");
+        // And the path must still be the one signed.
+        assert!(check(&at_a, &pq(&b)).is_err());
+    }
+
+    /// A token signed for one hub does not open the same page on another, whatever
+    /// origin the request arrived on; the hub's own origin is matched loosely (case,
+    /// default port), and a loopback origin is the operator's view of its own hub.
+    #[test]
+    fn the_origin_must_be_this_hubs() {
+        let k = hubledger::SigningKey::from_seed("m");
+        let pk = k.pubkey();
+        let at = |url: &str| auth_header(&k, "GET", url, 1000);
+        let ok = |url: &str, public: &str| {
+            verify(&at(url), &pk, "GET", public, Named::None, "/miner/a", 1000)
+        };
+        let e = ok("https://other.example/miner/a", HUB).unwrap_err();
+        assert!(
+            e.contains("https://other.example") && e.contains("this hub is https://hub.example"),
+            "the origin it expects: {e}"
+        );
+        assert!(
+            ok("http://hub.example/miner/a", HUB).is_err(),
+            "another scheme"
+        );
+        assert!(
+            ok("https://hub.example:8443/miner/a", HUB).is_err(),
+            "another port"
+        );
+        assert!(ok("/miner/a", HUB).is_err(), "no origin");
+        ok("https://HUB.example:443/miner/a", HUB).unwrap();
+        ok("https://hub.example/miner/a", "https://hub.example/").unwrap();
+        ok("http://hub.example:8080/miner/a", "http://hub.example:8080").unwrap();
+        for local in [
+            "http://127.0.0.1:8080/miner/a",
+            "http://localhost:3341/miner/a",
+            "http://[::1]:8080/miner/a",
+        ] {
+            ok(local, HUB).unwrap();
+        }
+        assert!(ok("http://127.0.0.1.evil.example/miner/a", HUB).is_err());
+        assert_eq!(
+            origin("https://user@Hub.Example:443/x?y").unwrap(),
+            "https://hub.example"
+        );
+        assert_eq!(origin("ftp://hub.example/x"), None);
     }
 }

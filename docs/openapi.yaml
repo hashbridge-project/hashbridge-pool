@@ -9,12 +9,19 @@ info:
 
     `{miner}` is an npub, a hex x-only key, or a bitcoin address (ADR-006 §6). `path` is
     `federation` (the default) or `upstream`.
+
+    Each client may make `rate_limit_rps` requests a second (`[api]`, 20 by default): an IPv4
+    address, or an IPv6 /64, or behind a proxy the hub trusts, the client it names in
+    `X-Forwarded-For`. Past that the answer is 429 with `Retry-After`. Request bodies are
+    64 KB at most, a binding's 16 KB (413).
 servers:
   - url: https://hub.example
 paths:
   /hub:
     get:
       summary: The hub's identity, fees, ports and policies
+      description: |
+        `body.public_base_url` is the origin a NIP-98 token without `hub=` must name.
       responses: { "200": { $ref: "#/components/responses/Signed" } }
   /key/rotations:
     get:
@@ -36,10 +43,16 @@ paths:
   /miner/{miner}:
     get:
       summary: Workers, balance, payouts and audit status of one miner
-      description: Needs NIP-98 unless the miner is public or mines as its address.
+      description: |
+        Needs NIP-98 unless the miner is public or mines as its address. The token's `u` must
+        carry this path and query. With `hub=` naming this hub's key in the query (as the
+        auditor and the web UI send it), its origin may be any; with `hub=` naming another key
+        it is refused; without, its origin must be this hub's `public_base_url` (`/hub`) or a
+        loopback one.
       parameters:
         - { $ref: "#/components/parameters/miner" }
         - { $ref: "#/components/parameters/path" }
+        - { $ref: "#/components/parameters/hub" }
       security: [{ nip98: [] }, {}]
       responses:
         "200": { $ref: "#/components/responses/Signed" }
@@ -107,12 +120,18 @@ paths:
   /hubshares:
     get:
       summary: Every hub-share committing a range of snapshots (audit rule 7)
-      description: 20,000 at most per answer; `truncated` says there is more, at the next `offset`.
+      description: |
+        20,000 at most per answer; `truncated` says there is more, and `next` is the last
+        hub-share's hash: ask again with `after` set to it. `offset` pages too, but each costs a
+        walk past the rows it skips. A cursor whose hub-share was pruned is 410.
       parameters:
         - { name: from_seq, in: query, required: true, schema: { type: integer } }
         - { name: to_seq, in: query, required: true, schema: { type: integer } }
+        - { name: after, in: query, description: "A hub-share hash: the last answer's `next`", schema: { type: string } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
-      responses: { "200": { $ref: "#/components/responses/Signed" } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "410": { $ref: "#/components/responses/Error" }
   /hubshares/proofs:
     post:
       summary: The proofs of up to 500 hub-shares at once
@@ -140,11 +159,16 @@ paths:
   /upstream/days/{miner}:
     get:
       summary: What the hub owes a miner for upstream work, by UTC day (audit rule 9)
+      description: Private as `/miner/{miner}` is, with the same NIP-98 token.
       parameters:
         - { $ref: "#/components/parameters/miner" }
         - { $ref: "#/components/parameters/from" }
         - { $ref: "#/components/parameters/to" }
-      responses: { "200": { $ref: "#/components/responses/Signed" } }
+        - { $ref: "#/components/parameters/hub" }
+      security: [{ nip98: [] }, {}]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "401": { $ref: "#/components/responses/Error" }
   /upstream/statements:
     get:
       summary: The pool's payments and the hub's obligations by day
@@ -176,6 +200,11 @@ paths:
   /binding:
     post:
       summary: Publish a payout binding (kind 38380)
+      description: |
+        At most 4 KB with an empty `content` and 16 tags, dated at most 10 minutes ahead of the
+        hub, with a standard payout script (P2PKH, P2SH, P2WPKH, P2WSH or P2TR); six an hour for
+        one key. While 5,000 keys that have not mined hold a binding, another such key is
+        refused until it has mined.
       requestBody:
         required: true
         content:
@@ -197,6 +226,7 @@ paths:
   /health:
     get:
       summary: Liveness and what the hub is connected to. Not signed
+      description: bitcoind's state is as the hub last read it (`read_ms_ago`), not asked anew.
       responses:
         "200":
           description: Health
@@ -229,7 +259,8 @@ components:
       in: query
       schema: { type: string, enum: [federation, upstream], default: federation }
     from: { name: from, in: query, description: Milliseconds since the epoch, schema: { type: integer, default: 0 } }
-    to: { name: to, in: query, description: Milliseconds since the epoch, exclusive; defaults to now, schema: { type: integer } }
+    to: { name: to, in: query, description: "Milliseconds since the epoch, exclusive; defaults to now. A time past a day after the hub's clock, here or in from, is read as that", schema: { type: integer } }
+    hub: { name: hub, in: query, description: "This hub's key (hex or npub), which the NIP-98 token then signs: the token is this hub's whatever origin it names", schema: { type: string } }
   responses:
     Signed:
       description: A signed answer

@@ -1,10 +1,22 @@
 //! Hub HTTP API (spec §9, Reference schemas "API schemas"). Every successful
 //! response except /health and /metrics is a signed envelope; errors are not signed.
+//!
+//! The stratum server shares the engine's lock, so no request may hold it for long
+//! or wait on bitcoind under it. The lists that read many rows (`/snapshots`,
+//! `/hubshares`, the hub-share proofs) read the database on the API's own
+//! connection and sign outside the lock; `/health` and a binding go by the tip the
+//! engine last read; and the rate limit keeps its own state.
+//!
+//! The rate limit counts per client: the TCP peer, or behind a proxy named in
+//! `[api] trusted_proxies`, the address the proxy says it heard from
+//! (`X-Forwarded-For`), an IPv6 client by its /64.
 
+use crate::engine::bindings::MAX_BINDING_BYTES;
 use crate::nip98;
-use crate::SharedEngine;
-use axum::extract::{ConnectInfo, Path as AxPath, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use crate::store::Store;
+use crate::{Engine, SharedEngine};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxPath, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -18,8 +30,9 @@ use hubledger::Key32;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -47,21 +60,192 @@ impl IntoResponse for ApiError {
             ApiError::ModeDisabled(m) => (StatusCode::NOT_IMPLEMENTED, "mode_disabled", m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", m),
         };
-        (
+        let mut r = (
             status,
             Json(json!({ "error": { "code": code, "message": msg } })),
         )
-            .into_response()
+            .into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        }
+        r
     }
 }
 
 #[derive(Clone)]
 pub struct ApiState {
     pub engine: SharedEngine,
+    /// The API's own connection to the hub's database. `None` for one in memory,
+    /// which has no second connection: those reads take the engine lock.
+    reader: Option<Arc<Mutex<Store>>>,
     limiter: Arc<Mutex<HashMap<IpAddr, (u64, u32)>>>,
+    /// `[api] rate_limit_rps`, read once: the limit never waits on the engine.
+    rps: u32,
+    proxies: Arc<Proxies>,
 }
 
 type ApiResult = Result<Response, ApiError>;
+
+/// Run `f` on the hub's database, off the engine lock: on the API's own connection,
+/// or for a database in memory, under the lock on a blocking thread all the same.
+async fn read_store<T, F>(s: &ApiState, f: F) -> Result<T, ApiError>
+where
+    F: FnOnce(&Store) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (engine, reader) = (s.engine.clone(), s.reader.clone());
+    tokio::task::spawn_blocking(move || match reader {
+        Some(r) => f(&r.lock().unwrap_or_else(|p| p.into_inner())),
+        None => f(engine.lock().unwrap().store()),
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("reading the database: {e}")))
+}
+
+/// An `[api] trusted_proxies` entry: an address or CIDR block, or a host name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedProxy {
+    Net(IpAddr, u8),
+    Host(String),
+}
+
+impl TrustedProxy {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        let (addr, len) = match s.split_once('/') {
+            Some((a, l)) => (a, Some(l)),
+            None => (s, None),
+        };
+        if let Ok(ip) = addr.parse::<IpAddr>() {
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let len = match len {
+                None => max,
+                Some(l) => l
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|l| *l <= max)
+                    .ok_or_else(|| format!("a CIDR block with a prefix of 0 to {max} bits"))?,
+            };
+            return Ok(Self::Net(ip, len));
+        }
+        let host_ok = !s.is_empty()
+            && s.len() <= 253
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        if len.is_none() && host_ok {
+            return Ok(Self::Host(s.to_string()));
+        }
+        Err("an address, a CIDR block or a host name".into())
+    }
+}
+
+fn net_contains(net: IpAddr, len: u8, ip: IpAddr) -> bool {
+    match (net, ip) {
+        (IpAddr::V4(n), IpAddr::V4(i)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            u32::from(n) & mask == u32::from(i) & mask
+        }
+        (IpAddr::V6(n), IpAddr::V6(i)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            u128::from(n) & mask == u128::from(i) & mask
+        }
+        _ => false,
+    }
+}
+
+/// The trusted proxies: the blocks as configured, and the addresses the host names
+/// last resolved to.
+#[derive(Debug, Default)]
+struct Proxies {
+    nets: Vec<(IpAddr, u8)>,
+    hosts: Vec<String>,
+    resolved: RwLock<HashMap<String, Vec<IpAddr>>>,
+}
+
+impl Proxies {
+    fn new(entries: &[String]) -> Self {
+        let mut p = Proxies::default();
+        for e in entries {
+            match TrustedProxy::parse(e) {
+                Ok(TrustedProxy::Net(ip, len)) => p.nets.push((ip.to_canonical(), len)),
+                Ok(TrustedProxy::Host(h)) => p.hosts.push(h),
+                // The config was validated: nothing else gets here.
+                Err(e) => tracing::warn!("api.trusted_proxies: {e}"),
+            }
+        }
+        p
+    }
+
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.nets.iter().any(|(n, len)| net_contains(*n, *len, ip))
+            || self
+                .resolved
+                .read()
+                .unwrap()
+                .values()
+                .any(|a| a.contains(&ip))
+    }
+}
+
+/// Look the proxies' host names up now and every 30 s. A name that does not resolve
+/// keeps the addresses it last had: its container may be restarting.
+async fn resolve_proxies(p: Arc<Proxies>) {
+    loop {
+        for h in &p.hosts {
+            if let Ok(addrs) = tokio::net::lookup_host((h.as_str(), 0)).await {
+                let ips: Vec<IpAddr> = addrs.map(|a| a.ip().to_canonical()).collect();
+                if !ips.is_empty() {
+                    p.resolved.write().unwrap().insert(h.clone(), ips);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+/// The client a request counts against: its TCP peer, unless that is a trusted proxy;
+/// then the last address in `X-Forwarded-For` that is not one, since each proxy
+/// appends the address it heard from. What a client wrote there itself is to the
+/// left of what the proxies added, and is never reached.
+fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &Proxies) -> IpAddr {
+    let mut ip = peer.to_canonical();
+    if !proxies.trusts(ip) {
+        return ip;
+    }
+    let hops: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .collect();
+    for hop in hops.iter().rev() {
+        let hop = hop.trim();
+        let parsed = hop
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| hop.parse::<SocketAddr>().ok().map(|a| a.ip()));
+        match parsed {
+            Some(a) => {
+                ip = a.to_canonical();
+                if !proxies.trusts(ip) {
+                    return ip;
+                }
+            }
+            None => break,
+        }
+    }
+    ip
+}
+
+/// What the rate limit counts by: an IPv4 address, or the /64 of an IPv6 one, which
+/// is what a single subscriber is given.
+fn bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u128::MAX >> 64))),
+        v4 => v4,
+    }
+}
 
 /// Signed at the engine's clock, the one its receipts and snapshots carry.
 fn signed(engine: &SharedEngine, body: Value) -> ApiResult {
@@ -118,14 +302,21 @@ struct WindowQ {
     to: Option<u64>,
 }
 
+/// How far past the hub's clock a window may reach: nothing is recorded
+/// later, and day arithmetic on a time near `u64::MAX` would overflow and
+/// panic under the engine's lock.
+const WINDOW_AHEAD_MS: u64 = 86_400_000;
+
 impl WindowQ {
-    /// `now` is the hub's clock: the window ends after it by default.
+    /// `now` is the hub's clock: the window ends after it by default, and a
+    /// day after it at the latest; one that starts later is empty.
     fn range(&self, now: u64) -> Result<(u64, u64), ApiError> {
         let (from, to) = (self.from.unwrap_or(0), self.to.unwrap_or(now + 1));
         if from >= to {
             return Err(ApiError::BadRequest("from must be before to".into()));
         }
-        Ok((from, to))
+        let end = now.saturating_add(WINDOW_AHEAD_MS);
+        Ok((from.min(end), to.min(end)))
     }
 }
 
@@ -133,7 +324,10 @@ impl WindowQ {
 struct HubSharesQ {
     from_seq: u32,
     to_seq: u32,
-    /// Rows to skip: the list only grows at its end, so offsets stay put.
+    /// The page after this hub-share: the last page's `next`.
+    after: Option<String>,
+    /// Rows to skip, without `after`: the list only grows at its end, so offsets
+    /// stay put, but each costs a walk past the rows it skips.
     offset: Option<usize>,
 }
 
@@ -159,15 +353,23 @@ async fn ledger(
     signed(&s.engine, body)
 }
 
-/// The snapshots the hub keeps on a path, with their kind-38381 events.
+/// The snapshots the hub keeps on a path, with their kind-38381 events: read on the
+/// API's connection, and signed, outside the engine lock.
 async fn snapshots(State(s): State<ApiState>, Query(q): Query<SnapshotsQ>) -> ApiResult {
     let path = check_path(&s.engine, &q.path)?;
-    let body = s.engine.lock().unwrap().snapshots_body(
-        path,
-        q.after.unwrap_or(0),
-        q.limit.unwrap_or(1000),
-    );
-    signed(&s.engine, body)
+    let (after, limit) = (q.after.unwrap_or(0), q.limit.unwrap_or(1000));
+    let (rows, more) =
+        read_store(&s, move |st| Engine::snapshot_rows(st, path, after, limit)).await?;
+    let (key, chain, at) = {
+        let e = s.engine.lock().unwrap();
+        (e.key().clone(), e.cfg.network.chain.clone(), e.now())
+    };
+    tokio::task::spawn_blocking(move || {
+        let body = Engine::snapshots_body(&key, &chain, path, &rows, more);
+        Json(Envelope::sign(&key, body, at)).into_response()
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("signing snapshots: {e}")))
 }
 
 async fn proof(
@@ -214,12 +416,19 @@ async fn window(State(s): State<ApiState>, AxPath(block): AxPath<String>) -> Api
 
 /// The hub's hub-shares by the snapshot they committed (audit rule 7).
 async fn hubshares(State(s): State<ApiState>, Query(q): Query<HubSharesQ>) -> ApiResult {
-    let body = s.engine.lock().unwrap().hub_shares_body(
-        q.from_seq,
-        q.to_seq,
-        q.offset.unwrap_or(0),
-        HUB_SHARES_PAGE,
-    )?;
+    let after = q
+        .after
+        .as_deref()
+        .map(Key32::from_hex)
+        .transpose()
+        .map_err(|_| ApiError::BadRequest("after must be a hub-share's hash, 64 hex".into()))?;
+    // SQLite takes a signed offset.
+    let offset = q.offset.unwrap_or(0).min(i64::MAX as usize);
+    let (from, to) = (q.from_seq, q.to_seq);
+    let body = read_store(&s, move |st| {
+        Engine::hub_shares_body(st, from, to, after.as_ref(), offset, HUB_SHARES_PAGE)
+    })
+    .await??;
     signed(&s.engine, body)
 }
 
@@ -235,7 +444,11 @@ async fn hubshare_proofs(State(s): State<ApiState>, Json(q): Json<HubShareProofs
             "at most {HUB_SHARE_PROOFS_PAGE} hub-shares per request"
         )));
     }
-    let body = s.engine.lock().unwrap().hub_share_proofs_body(&q.shares)?;
+    let in_flight = s.engine.lock().unwrap().hub_shares_in_flight(&q.shares);
+    let body = read_store(&s, move |st| {
+        Engine::hub_share_proofs_body(st, &in_flight, &q.shares)
+    })
+    .await??;
     signed(&s.engine, body)
 }
 
@@ -243,6 +456,8 @@ async fn hubshare_proofs(State(s): State<ApiState>, Json(q): Json<HubShareProofs
 const HUB_SHARES_PAGE: usize = 20_000;
 /// A proof is up to some 8 KB, so this answer is a few MB at most.
 pub const HUB_SHARE_PROOFS_PAGE: usize = 500;
+/// The largest request body: 500 hub-share hashes in JSON are about 34 KB.
+const MAX_BODY: usize = 64 * 1024;
 
 /// The stretches a federated hub mined standalone, with the snapshots it paid then
 /// (audit rule 7 leaves that work out).
@@ -283,13 +498,16 @@ async fn upstream_terms(State(s): State<ApiState>) -> ApiResult {
 }
 
 /// What the hub owes a miner for its upstream work, by UTC day (TDR 06
-/// §5.7, U2).
+/// §5.7, U2). Private, as the miner's page is.
 async fn upstream_days(
     State(s): State<ApiState>,
     AxPath(npub): AxPath<String>,
     Query(q): Query<WindowQ>,
+    headers: HeaderMap,
+    uri: Uri,
 ) -> ApiResult {
     let npub = miner_arg(&s.engine, &npub)?;
+    check_private(&s, &npub, &headers, &uri)?;
     let body = {
         let e = s.engine.lock().unwrap();
         let (from, to) = q.range(e.now())?;
@@ -313,8 +531,65 @@ async fn hubshare(State(s): State<ApiState>, AxPath(share): AxPath<String>) -> A
     let share = Key32::from_hex(&share).map_err(|_| {
         ApiError::BadRequest("share hash must be 64 hex chars (internal byte order)".into())
     })?;
-    let body = s.engine.lock().unwrap().hubshare_body(&share)?;
+    let in_flight = s.engine.lock().unwrap().hub_shares_in_flight(&[share]);
+    let body = read_store(&s, move |st| Engine::hubshare_body(st, &in_flight, &share)).await??;
     signed(&s.engine, body)
+}
+
+/// Per-miner pages are private (spec §9): a NIP-98 token from the miner, for this
+/// hub (its query naming the hub's key, or its origin the hub's), unless the hub
+/// does not ask or the miner made its page public.
+fn check_private(
+    s: &ApiState,
+    npub: &Key32,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), ApiError> {
+    let (need_auth, public, origin, named) = {
+        let e = s.engine.lock().unwrap();
+        let named = nip98::named_hub(uri.query(), |k| e.store().keys().contains(k));
+        (
+            e.cfg.api.nip98_for_miner_pages,
+            e.is_public_miner(npub),
+            e.cfg.api.public_base_url.clone(),
+            named,
+        )
+    };
+    if !need_auth || public {
+        return Ok(());
+    }
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::Unauthorized("NIP-98 Authorization header required".into()))?;
+    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    nip98::verify(auth, npub, "GET", &origin, named, pq, now_ms() / 1000)
+        .map_err(ApiError::Unauthorized)
+}
+
+/// A start-up warning when the API listens beyond this machine while its
+/// `public_base_url` is a loopback one: a client that signs for the address it
+/// reached the hub at (all but the auditor and the web UI, which name the hub's
+/// key) is refused, and two hubs left at the default take each other's tokens.
+pub fn origin_warning(api: &crate::config::ApiCfg) -> Option<String> {
+    let host = |a: &str| -> Option<IpAddr> {
+        let a = a.trim();
+        a.parse::<SocketAddr>()
+            .map(|s| s.ip())
+            .or_else(|_| a.parse::<IpAddr>())
+            .ok()
+    };
+    let listens_beyond = host(&api.listen).is_none_or(|ip| !ip.is_loopback());
+    let origin = nip98::origin(&api.public_base_url)?;
+    let public_is_local = nip98::is_loopback(&origin);
+    (listens_beyond && public_is_local).then(|| {
+        format!(
+            "api.public_base_url is {}, this machine's own, while the API listens on {}: set it \
+             to the URL miners reach the hub at. NIP-98 clients that sign for that URL are \
+             refused otherwise; the auditor and the web UI name the hub's key and are not",
+            api.public_base_url, api.listen
+        )
+    })
 }
 
 async fn miner(
@@ -322,22 +597,11 @@ async fn miner(
     AxPath(npub_s): AxPath<String>,
     Query(q): Query<PathQ>,
     headers: HeaderMap,
-    req_uri: axum::http::Uri,
+    uri: Uri,
 ) -> ApiResult {
     let path = check_path(&s.engine, &q.path)?;
     let npub = miner_arg(&s.engine, &npub_s)?;
-    let (need_auth, public) = {
-        let e = s.engine.lock().unwrap();
-        (e.cfg.api.nip98_for_miner_pages, e.is_public_miner(&npub))
-    };
-    if need_auth && !public {
-        let auth = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| ApiError::Unauthorized("NIP-98 Authorization header required".into()))?;
-        let pq = req_uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        nip98::verify(auth, &npub, "GET", pq, now_ms() / 1000).map_err(ApiError::Unauthorized)?;
-    }
+    check_private(&s, &npub, &headers, &uri)?;
     let body = s.engine.lock().unwrap().miner_body(path, &npub);
     signed(&s.engine, body)
 }
@@ -375,16 +639,16 @@ async fn rate_limit(
     req: Request,
     next: Next,
 ) -> Response {
-    let rps = s.engine.lock().unwrap().cfg.api.rate_limit_rps;
-    if rps > 0 {
+    if s.rps > 0 {
+        let who = bucket(client_ip(addr.ip(), req.headers(), &s.proxies));
         let sec = now_ms() / 1000;
         let mut l = s.limiter.lock().unwrap();
-        let e = l.entry(addr.ip()).or_insert((sec, 0));
+        let e = l.entry(who).or_insert((sec, 0));
         if e.0 != sec {
             *e = (sec, 0);
         }
         e.1 += 1;
-        if e.1 > rps {
+        if e.1 > s.rps {
             return ApiError::RateLimited.into_response();
         }
         if l.len() > 10_000 {
@@ -419,18 +683,67 @@ const UI_FILES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The UI loads its own scripts and styles and talks to this origin only. The login
+/// page takes an nsec, so it is never framed, and nothing else may run in it.
+const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+    img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+    form-action 'self'; frame-ancestors 'none'";
+
 async fn ui_file(file: Option<AxPath<String>>) -> Response {
     let name = file.map(|f| f.0).unwrap_or_else(|| "index.html".into());
     match UI_FILES.iter().find(|(n, _, _)| *n == name) {
-        Some((_, ctype, body)) => ([(header::CONTENT_TYPE, *ctype)], *body).into_response(),
+        Some((_, ctype, body)) => (
+            [
+                (header::CONTENT_TYPE, *ctype),
+                (header::CONTENT_SECURITY_POLICY, UI_CSP),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            *body,
+        )
+            .into_response(),
         None => ApiError::NotFound(format!("no UI file {name}")).into_response(),
     }
 }
 
 pub fn router(engine: SharedEngine) -> Router {
+    let (rps, proxies, db) = {
+        let e = engine.lock().unwrap();
+        let db = e
+            .cfg
+            .storage
+            .db_path
+            .clone()
+            .map(|p| (p, e.store().keys().current()));
+        (
+            e.cfg.api.rate_limit_rps,
+            Proxies::new(&e.cfg.api.trusted_proxies),
+            db,
+        )
+    };
+    let reader = db.and_then(|(path, hub)| match Store::open_reader(&path, hub) {
+        Ok(r) => Some(Arc::new(Mutex::new(r))),
+        Err(e) => {
+            tracing::warn!("the API reads the database under the engine lock: {e:#}");
+            None
+        }
+    });
+    let proxies = Arc::new(proxies);
+    if !proxies.hosts.is_empty() {
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(resolve_proxies(proxies.clone()));
+            }
+            Err(_) => tracing::warn!("api.trusted_proxies: no runtime to look host names up"),
+        }
+    }
     let state = ApiState {
         engine,
+        reader,
         limiter: Arc::new(Mutex::new(HashMap::new())),
+        rps,
+        proxies,
     };
     Router::new()
         .route("/hub", get(hub))
@@ -452,7 +765,10 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/upstream/terms", get(upstream_terms))
         .route("/upstream/days/:npub", get(upstream_days))
         .route("/split/auto", get(split_auto))
-        .route("/binding", post(binding))
+        .route(
+            "/binding",
+            post(binding).layer(DefaultBodyLimit::max(4 * MAX_BINDING_BYTES)),
+        )
         .route("/ehash/blind", post(ehash))
         .route("/ehash/:npub", get(ehash))
         .route("/health", get(health))
@@ -460,6 +776,7 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
         .route("/ui/", get(ui_file))
         .route("/ui/*file", get(ui_file))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .with_state(state)
 }
@@ -471,4 +788,117 @@ pub async fn serve(engine: SharedEngine, listener: tokio::net::TcpListener) -> s
         router(engine).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn xff(v: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in v {
+            h.append("x-forwarded-for", v.parse().unwrap());
+        }
+        h
+    }
+
+    /// Behind a trusted proxy the client is the last address it did not add itself;
+    /// a client cannot pick its own bucket by writing the header, and an untrusted
+    /// peer's header is ignored.
+    #[test]
+    fn the_client_behind_a_trusted_proxy() {
+        let p = Proxies::new(&["172.18.0.0/16".into(), "10.0.0.7".into()]);
+        let caddy = ip("172.18.0.5");
+        assert_eq!(
+            client_ip(caddy, &xff(&["203.0.113.9"]), &p),
+            ip("203.0.113.9")
+        );
+        // What the client sent comes first; the proxy appends what it heard from.
+        let spoofed = xff(&["1.2.3.4, 203.0.113.9"]);
+        assert_eq!(client_ip(caddy, &spoofed, &p), ip("203.0.113.9"));
+        // Two proxies, and the header split over two lines.
+        let chain = xff(&["198.51.100.1", "10.0.0.7"]);
+        assert_eq!(client_ip(caddy, &chain, &p), ip("198.51.100.1"));
+        // No header: the proxy itself. Junk: the last good hop.
+        assert_eq!(client_ip(caddy, &HeaderMap::new(), &p), caddy);
+        assert_eq!(client_ip(caddy, &xff(&["junk"]), &p), caddy);
+        // A peer that is no proxy of ours is the client, whatever it says.
+        let direct = ip("203.0.113.50");
+        assert_eq!(client_ip(direct, &xff(&["9.9.9.9"]), &p), direct);
+        // An IPv4 peer seen as IPv6 is the same peer.
+        assert_eq!(
+            client_ip(ip("::ffff:172.18.0.5"), &xff(&["203.0.113.9"]), &p),
+            ip("203.0.113.9")
+        );
+        // With no proxies, nothing is trusted.
+        let none = Proxies::new(&[]);
+        assert_eq!(client_ip(caddy, &xff(&["203.0.113.9"]), &none), caddy);
+    }
+
+    /// The default `public_base_url` on an API that listens beyond this machine is
+    /// warned of at start; a public one, or an API on loopback only, is not.
+    #[test]
+    fn a_loopback_public_url_is_warned_of() {
+        let cfg = |listen: &str, url: &str| crate::config::ApiCfg {
+            listen: listen.into(),
+            public_base_url: url.into(),
+            ..Default::default()
+        };
+        assert!(origin_warning(&cfg("0.0.0.0:8080", "http://127.0.0.1:8080")).is_some());
+        assert!(origin_warning(&cfg("[::]:8080", "http://localhost:8080")).is_some());
+        assert!(origin_warning(&cfg("192.168.1.5:8080", "http://[::1]:8080")).is_some());
+        assert!(origin_warning(&cfg("127.0.0.1:8080", "http://127.0.0.1:8080")).is_none());
+        assert!(origin_warning(&cfg("0.0.0.0:8080", "https://hub.example")).is_none());
+    }
+
+    /// A window is held to a day past the hub's clock, so day arithmetic on it cannot
+    /// overflow; one that starts later is empty.
+    #[test]
+    fn a_window_ends_a_day_after_now_at_the_latest() {
+        let now = 20_400 * 86_400_000;
+        let w = |from: Option<u64>, to: Option<u64>| WindowQ { from, to }.range(now);
+        let end = now + WINDOW_AHEAD_MS;
+        assert_eq!(w(None, None).unwrap(), (0, now + 1));
+        assert_eq!(w(Some(5), Some(u64::MAX)).unwrap(), (5, end));
+        assert_eq!(w(Some(u64::MAX - 1), Some(u64::MAX)).unwrap(), (end, end));
+        assert!(w(Some(9), Some(9)).is_err());
+    }
+
+    #[test]
+    fn ipv6_clients_count_by_their_64() {
+        assert_eq!(bucket(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1:2::"));
+        assert_eq!(
+            bucket(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
+            ip("2001:db8:1:2::")
+        );
+        assert_ne!(bucket(ip("2001:db8:1:3::1")), ip("2001:db8:1:2::"));
+        assert_eq!(bucket(ip("203.0.113.9")), ip("203.0.113.9"));
+    }
+
+    #[test]
+    fn trusted_proxy_entries() {
+        assert_eq!(
+            TrustedProxy::parse("172.16.0.0/12").unwrap(),
+            TrustedProxy::Net(ip("172.16.0.0"), 12)
+        );
+        assert_eq!(
+            TrustedProxy::parse("::1").unwrap(),
+            TrustedProxy::Net(ip("::1"), 128)
+        );
+        assert_eq!(
+            TrustedProxy::parse("caddy").unwrap(),
+            TrustedProxy::Host("caddy".into())
+        );
+        for bad in ["10.0.0.0/33", "caddy/8", "", "a b", "fd00::/129"] {
+            assert!(TrustedProxy::parse(bad).is_err(), "{bad}");
+        }
+        assert!(net_contains(ip("0.0.0.0"), 0, ip("8.8.8.8")));
+        assert!(net_contains(ip("172.16.0.0"), 12, ip("172.31.255.1")));
+        assert!(!net_contains(ip("172.16.0.0"), 12, ip("172.32.0.1")));
+        assert!(!net_contains(ip("172.16.0.0"), 12, ip("::1")));
+    }
 }

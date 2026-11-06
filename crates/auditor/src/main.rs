@@ -1,7 +1,14 @@
-//! `auditor run | watch | evidence` (Phase plan 1.6). Exit code 2 when a rule fails.
+//! `auditor run | watch | evidence | forget` (Phase plan 1.6). Exit code 2 when a
+//! rule fails, or when the hub leaves the audit unable to run (an answer not signed
+//! by it, a list that never ends, one the audit cannot work with); 1 when the
+//! auditor cannot run for its own reasons (its settings, its sources, a hub it
+//! cannot reach).
 
-use anyhow::{bail, Context, Result};
-use auditor::{audit, AuditConfig, EsploraReader, HttpSources, NodeSources, Report, Sources};
+use anyhow::{anyhow, bail, Context, Result};
+use auditor::state::{self, Memory};
+use auditor::{
+    audit_guarded, AuditConfig, EsploraReader, HttpSources, NodeSources, Report, Sources,
+};
 use clap::{Parser, Subcommand};
 use hubledger::keys::{address_miner_id, parse_pubkey};
 use hubledger::types::Path;
@@ -45,6 +52,15 @@ enum Cmd {
     },
     /// Run once and print the evidence events (kind 1381) for any failure.
     Evidence,
+    /// Forget what this auditor has seen of the hub (`[rules] state_file`'s audit
+    /// part: the fee, rate and minimum it first published, its terms at the last
+    /// read, its upstream path and the upstream dues kept), as after a change the
+    /// operator announced. The chain scan is kept.
+    Forget {
+        /// Forget the chain scan instead, and keep what was seen of the hub.
+        #[arg(long)]
+        scan: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -115,6 +131,10 @@ struct EsploraCfg {
     /// First height to scan. Every later block is read in full, so keep it recent.
     #[serde(default)]
     from_height: u32,
+    /// A block you know is on the chain, from your wallet or a second explorer:
+    /// the explorer's chain must hold it, and difficulty after it is held to its.
+    anchor_height: Option<u32>,
+    anchor_hash: Option<String>,
     p2pool_api: Option<String>,
     p2pool_user: Option<String>,
     p2pool_password: Option<String>,
@@ -150,8 +170,20 @@ struct RulesCfg {
     /// federation is refused.
     network_file: Option<String>,
     /// Where the auditor keeps what it has read between runs: the hub-share proofs,
-    /// which cannot change, and the blocks scanned, so that a run reads only new ones.
+    /// which cannot change, and the blocks scanned, so that a run reads only new ones;
+    /// and what it has seen of the hub, which the next run holds it to (the fee and
+    /// payout minimum it first published, its terms chain at the last read, its
+    /// upstream path, each upstream day's due). Runs that share it take turns.
     state_file: Option<String>,
+    /// The most of your due a hub may hold back unpaid, whatever distribution minimum
+    /// it publishes (default 10,000,000 sats).
+    max_unpaid_sats: Option<u64>,
+    /// The longest a hub's distribution interval may keep an upstream due waiting
+    /// (default 7 days, the spec's).
+    max_interval_days: Option<u32>,
+    /// The most days after an upstream day a hub's terms may put its settlement
+    /// (default 7, the most a hub takes).
+    max_settle_days: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -194,17 +226,24 @@ fn parse_path(s: &str) -> Result<Path> {
 }
 
 /// What `load` returns: the audit settings, the sources, the alerts and the
-/// terms file.
-type Loaded = (AuditConfig, Box<dyn Sources>, AlertsCfg, Option<String>);
+/// terms and state files.
+struct Loaded {
+    cfg: AuditConfig,
+    src: Box<dyn Sources>,
+    alerts: AlertsCfg,
+    terms_file: Option<String>,
+    state_file: Option<String>,
+}
 
-/// The terms chain kept in `file`, if any.
-fn read_federation_id(file: &str) -> Result<String> {
+/// The federation's id and genesis share by the miner's copy of its parameter file.
+fn read_network(file: &str) -> Result<(String, String)> {
     let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
     let p = fed_sidecar::network::NetworkParams::parse(&text)
         .map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
-    Ok(p.federation_id())
+    Ok((p.federation_id(), p.genesis_share_hash.clone()))
 }
 
+/// The terms chain kept in `file`, if any.
 fn read_terms(file: Option<&str>) -> Result<Vec<hubledger::nostr::Event>> {
     match file.map(expand) {
         Some(f) if std::path::Path::new(&f).exists() => Ok(serde_json::from_str(
@@ -231,6 +270,18 @@ fn keep_terms(file: Option<&str>, r: &Report) {
 fn parse_split(s: &hub_api::config::SplitSetting) -> Result<hub_api::split::Split> {
     s.split()
         .context("miner.split (or --split) is \"auto\" or an upstream percent, 0 to 100")
+}
+
+/// `p2pool_api` as the miner set it, unless it is still what `hb-miner init` prints
+/// for a federated hub: an audit without it would judge no federated block.
+fn node_api(api: Option<String>) -> Result<Option<String>> {
+    match api {
+        Some(a) if a.contains(['<', '>', ' ']) => bail!(
+            "p2pool_api is {a:?}: set it to the HashBridge node read API your hub's operator \
+             publishes, or leave it out, and no federated block is audited"
+        ),
+        a => Ok(a),
+    }
 }
 
 fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded> {
@@ -302,13 +353,22 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
                 .with_state_file(state_file.clone());
             Box::new(with_node_api(
                 src,
-                n.p2pool_api,
+                node_api(n.p2pool_api)?,
                 n.p2pool_user,
                 n.p2pool_password,
             ))
         }
         (None, None, Some(e)) => {
-            let reader = EsploraReader::new(&e.url, &f.miner.chain);
+            let mut reader = EsploraReader::new(&e.url, &f.miner.chain);
+            match (e.anchor_height, &e.anchor_hash) {
+                (Some(height), Some(hash)) => {
+                    let hash = hubledger::btc::from_display_hex(hash)
+                        .context("sources.esplora.anchor_hash: a block hash, 64 hex digits")?;
+                    reader = reader.with_anchor(height, hubledger::Key32(hash));
+                }
+                (None, None) => {}
+                _ => bail!("set both of sources.esplora.anchor_height and anchor_hash, or neither"),
+            }
             let src = NodeSources::new(
                 f.hub.api_base,
                 reader,
@@ -319,15 +379,21 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
             .with_relays(relays, publish);
             Box::new(with_node_api(
                 src,
-                e.p2pool_api,
+                node_api(e.p2pool_api)?,
                 e.p2pool_user,
                 e.p2pool_password,
             ))
         }
         _ => bail!("set exactly one of sources.network, sources.bitcoind or sources.esplora"),
     };
-    Ok((
-        AuditConfig {
+    let network = f
+        .rules
+        .network_file
+        .as_deref()
+        .map(read_network)
+        .transpose()?;
+    Ok(Loaded {
+        cfg: AuditConfig {
             miner_npub,
             miner_key: key,
             hub_npub: parse_pubkey(&f.hub.hub_npub)?,
@@ -339,18 +405,19 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
             chain: f.miner.chain,
             path: ledger,
             known_terms: read_terms(f.rules.terms_file.as_deref())?,
-            federation_id: f
-                .rules
-                .network_file
-                .as_deref()
-                .map(read_federation_id)
-                .transpose()?,
+            federation_id: network.as_ref().map(|n| n.0.clone()),
             split,
+            max_unpaid_sats: f.rules.max_unpaid_sats,
+            max_interval_days: f.rules.max_interval_days,
+            max_settle_days: f.rules.max_settle_days,
+            genesis_share_hash: network.map(|n| n.1),
+            clock: Default::default(),
         },
-        sources,
-        f.alerts,
-        f.rules.terms_file,
-    ))
+        src: sources,
+        alerts: f.alerts,
+        terms_file: f.rules.terms_file,
+        state_file,
+    })
 }
 
 fn print(r: &Report) {
@@ -386,11 +453,9 @@ fn print(r: &Report) {
         );
     }
     if !r.fallbacks.is_empty() {
-        let ms: u64 = r
-            .fallbacks
-            .iter()
-            .map(|f| f.end_ms.unwrap_or(r.checked_ms).saturating_sub(f.start_ms))
-            .sum();
+        let ms = r.fallbacks.iter().fold(0u64, |a, f| {
+            a.saturating_add(f.end_ms.unwrap_or(r.checked_ms).saturating_sub(f.start_ms))
+        });
         println!(
             "standalone {} times, {} minutes in all, its node gone: rule 7 leaves that work out",
             r.fallbacks.len(),
@@ -416,7 +481,7 @@ fn print(r: &Report) {
                 |b: Option<u16>| b.map_or("-".to_string(), |b| format!("{:.2}%", b as f64 / 100.0));
             println!(
                 "  {}  {} receipts{}  upstream {}  target {}{}",
-                hub_api::sv2_upstream::day_label(d.day),
+                auditor::day_label(d.day),
                 d.receipts,
                 if d.left_out > 0 {
                     format!(" ({} in outages left out)", d.left_out)
@@ -435,8 +500,8 @@ fn print(r: &Report) {
         if let Some(p) = &sp.period {
             println!(
                 "  {} to {}: {} receipts, upstream {}, target {}{}",
-                hub_api::sv2_upstream::day_label(p.first_day),
-                hub_api::sv2_upstream::day_label(p.last_day),
+                auditor::day_label(p.first_day),
+                auditor::day_label(p.last_day),
                 p.receipts,
                 p.upstream_bps
                     .map_or("-".to_string(), |b| format!("{:.2}%", b as f64 / 100.0)),
@@ -461,6 +526,9 @@ fn print(r: &Report) {
             println!("  note: {n}");
         }
     }
+    for n in &r.notes {
+        println!("note: {n}");
+    }
     for f in &r.failures {
         println!("  FAIL rule {} {:?}: {}", f.rule, f.snapshot_seq, f.detail);
     }
@@ -472,6 +540,52 @@ fn alert(cfg: &AlertsCfg, r: &Report) {
     }
 }
 
+/// An audit the hub stopped: said and sent where a failed rule would be. There is no
+/// evidence to sign, since what the hub sent is not its signed word.
+fn hub_stopped(cfg: &AuditConfig, alerts: &AlertsCfg, e: &anyhow::Error) {
+    println!("hub    {}", cfg.hub_npub);
+    println!("miner  {}", cfg.miner_npub);
+    println!("the hub left the audit unable to run: {e:#}");
+    if !alerts.webhook.is_empty() {
+        let _ = ureq::post(&alerts.webhook).send_json(serde_json::json!({
+            "hub_npub": cfg.hub_npub,
+            "miner_npub": cfg.miner_npub,
+            "path": cfg.path,
+            "checked_ms": hubledger::util::now_ms(),
+            "hub_fault": format!("{e:#}"),
+        }));
+    }
+}
+
+/// One run, its state kept: the scan by the sources, the hub by `memory`. With a
+/// state file, the run holds its lock throughout and starts from what it holds,
+/// which another run may have written since.
+fn run_once(
+    cfg: &AuditConfig,
+    src: &dyn Sources,
+    memory: &mut Memory,
+    terms_file: Option<&str>,
+    state_file: Option<&str>,
+) -> Result<Report> {
+    let _held = state_file
+        .map(state::lock)
+        .transpose()
+        .map_err(|e| anyhow!(e))?;
+    if let Some(file) = state_file {
+        *memory = state::read_memory(file).map_err(|e| anyhow!(e))?;
+    }
+    let r = audit_guarded(cfg, src, memory)?;
+    keep_terms(terms_file, &r);
+    src.save_state();
+    *memory = r.memory.clone();
+    if let Some(file) = state_file {
+        if let Err(e) = state::write_memory(file, memory) {
+            eprintln!("keeping what this audit saw of the hub in {file}: {e}");
+        }
+    }
+    Ok(r)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -480,41 +594,86 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let (mut cfg, src, alerts, terms_file) =
-        load(&cli.config, cli.path.as_deref(), cli.split.as_deref())?;
-    let terms_file = terms_file.as_deref();
+    let reload = || load(&cli.config, cli.path.as_deref(), cli.split.as_deref());
+    let Loaded {
+        mut cfg,
+        mut src,
+        alerts,
+        terms_file,
+        state_file,
+    } = reload()?;
+    let (terms_file, state_file) = (terms_file.as_deref(), state_file.as_deref());
+    let mut memory = Memory::default();
+    let exit = |code| {
+        if alerts.exit_nonzero_on_violation {
+            std::process::exit(code)
+        }
+    };
+    let run = |cfg: &AuditConfig, src: &dyn Sources, memory: &mut Memory| {
+        let r = run_once(cfg, src, memory, terms_file, state_file);
+        if let Err(e) = &r {
+            if auditor::hub_fault(e) {
+                hub_stopped(cfg, &alerts, e);
+            }
+        }
+        r
+    };
     match cli.cmd {
+        Cmd::Forget { scan } => {
+            let Some(file) = state_file else {
+                bail!("[rules] state_file is not set: there is nothing kept to forget");
+            };
+            let _held = state::lock(file).map_err(|e| anyhow!(e))?;
+            let part = if scan { "scan" } else { "audit" };
+            state::forget(file, part).map_err(|e| anyhow!(e))?;
+            println!(
+                "{file}: {}",
+                if scan {
+                    "the chain scan is forgotten; the next run reads the chain from the start"
+                } else {
+                    "what this auditor had seen of the hub is forgotten; the next run is a first one"
+                }
+            );
+        }
         Cmd::Run { accepted, json } => {
             cfg.accepted_shares = accepted;
-            let r = audit(&cfg, src.as_ref())?;
-            keep_terms(terms_file, &r);
-            src.save_state();
+            let r = match run(&cfg, src.as_ref(), &mut memory) {
+                Ok(r) => r,
+                Err(e) if auditor::hub_fault(&e) => {
+                    exit(2);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
                 print(&r);
             }
             alert(&alerts, &r);
-            if !r.ok() && alerts.exit_nonzero_on_violation {
-                std::process::exit(2);
+            if !r.ok() {
+                exit(2);
             }
         }
         Cmd::Evidence => {
-            let r = audit(&cfg, src.as_ref())?;
-            keep_terms(terms_file, &r);
-            src.save_state();
+            let r = match run(&cfg, src.as_ref(), &mut memory) {
+                Ok(r) => r,
+                Err(e) if auditor::hub_fault(&e) => {
+                    exit(2);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             for e in &r.evidence {
                 println!("{}", serde_json::to_string(e)?);
             }
-            if !r.ok() && alerts.exit_nonzero_on_violation {
-                std::process::exit(2);
+            if !r.ok() {
+                exit(2);
             }
         }
         Cmd::Watch { interval } => loop {
-            match audit(&cfg, src.as_ref()) {
+            match run(&cfg, src.as_ref(), &mut memory) {
                 Ok(r) => {
-                    keep_terms(terms_file, &r);
-                    src.save_state();
                     if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
                         cfg.known_terms = r.terms.clone();
                     }
@@ -528,6 +687,13 @@ fn main() -> Result<()> {
                         alert(&alerts, &r);
                     }
                 }
+                // A panic may have left the sources' state half changed: the next run
+                // reads with new ones.
+                Err(e) if e.is::<auditor::Panicked>() => match reload() {
+                    Ok(fresh) => src = fresh.src,
+                    Err(e) => eprintln!("reloading the sources after a panic: {e:#}"),
+                },
+                Err(e) if auditor::hub_fault(&e) => {}
                 Err(e) => eprintln!("audit failed to run: {e:#}"),
             }
             std::thread::sleep(std::time::Duration::from_secs(interval));

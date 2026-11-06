@@ -9,10 +9,14 @@ pub fn diff1_target() -> U256 {
     U256::from(0xFFFFu64) << 208
 }
 
+/// The target `bits` encodes, `mantissa · 256^(exponent − 3)`. A negative one is
+/// 0 (unreachable) and one past 256 bits saturates at `U256::MAX`; a zero
+/// mantissa is 0 at any exponent, as Bitcoin Core's `SetCompact` gives it.
+/// `fixtures/v1/scoring.json` pins it at the edges for every implementation.
 pub fn from_compact(bits: u32) -> U256 {
     let exp = bits >> 24;
     let mant = bits & 0x007f_ffff;
-    if bits & 0x0080_0000 != 0 {
+    if bits & 0x0080_0000 != 0 || mant == 0 {
         return U256::zero(); // negative targets are invalid; treat as unreachable
     }
     if exp <= 3 {
@@ -28,6 +32,33 @@ pub fn from_compact(bits: u32) -> U256 {
             m << shift
         }
     }
+}
+
+/// [`from_compact`] as Bitcoin Core's `SetCompact` reads `nBits` for proof of work:
+/// `None` for a negative target or one past 256 bits, where `from_compact`
+/// answers zero or `U256::MAX`. A zero target is `Some(0)`, which no hash meets.
+pub fn from_compact_checked(bits: u32) -> Option<U256> {
+    let size = bits >> 24;
+    let word = bits & 0x007f_ffff;
+    let (word, shift) = if size <= 3 {
+        (word >> (8 * (3 - size)), 0)
+    } else {
+        (word, 8 * (size as usize - 3))
+    };
+    if word == 0 {
+        return Some(U256::zero());
+    }
+    if bits & 0x0080_0000 != 0 {
+        return None;
+    }
+    (U256::from(word).bits() + shift <= 256).then(|| U256::from(word) << shift)
+}
+
+/// The target a block header's `nBits` sets, if it is one `chain` allows: neither
+/// negative nor overflowing, not zero, and no easier than the chain's
+/// proof-of-work limit (`CheckProofOfWork`).
+pub fn pow_target(bits: u32, chain: &str) -> Option<U256> {
+    from_compact_checked(bits).filter(|t| !t.is_zero() && *t <= from_compact(pow_limit_bits(chain)))
 }
 
 pub fn to_compact(t: U256) -> u32 {
@@ -134,6 +165,57 @@ mod tests {
         for bits in [0x207fffffu32, 0x1d00ffff, 0x1b0404cb, 0x170331db] {
             assert_eq!(to_compact(from_compact(bits)), bits);
         }
+    }
+
+    #[test]
+    fn compact_edges() {
+        // A zero mantissa is 0 past 34 bytes as below them; anything else that
+        // long saturates, and so does a mantissa pushed past 256 bits.
+        assert_eq!(from_compact(0x2300_0000), U256::zero());
+        assert_eq!(from_compact(0xff00_0000), U256::zero());
+        assert_eq!(from_compact(0x2200_0000), U256::zero());
+        assert_eq!(from_compact(0x2300_0001), U256::MAX);
+        assert_eq!(from_compact(0x2200_ffff), U256::MAX);
+        assert_eq!(from_compact(0x2200_0001), U256::one() << 248);
+        assert_eq!(from_compact(0x2100_ffff), U256::from(0xffffu64) << 240);
+        // Negative, and below three bytes.
+        assert_eq!(from_compact(0x0480_0001), U256::zero());
+        assert_eq!(from_compact(0x0212_3456), U256::from(0x1234u64));
+        assert_eq!(share_weight(0x2300_0000), u64::MAX);
+        assert_eq!(share_weight(0x2300_0001), 0);
+    }
+
+    #[test]
+    fn proof_of_work_targets_are_checked() {
+        for bits in [
+            0x1d00ffffu32,
+            0x1703_4219,
+            0x207f_ffff,
+            0x0300_8000,
+            0x0101_0000,
+        ] {
+            assert_eq!(
+                from_compact_checked(bits),
+                Some(from_compact(bits)),
+                "{bits:x}"
+            );
+        }
+        // Negative, and past 256 bits, where `from_compact` gives 0 and U256::MAX.
+        assert_eq!(from_compact_checked(0x0480_0001), None);
+        assert_eq!(from_compact_checked(0x2301_0000), None);
+        assert_eq!(from_compact_checked(0x2200_0100), None);
+        assert_eq!(from_compact(0x2301_0000), U256::MAX);
+        // A zero mantissa is zero whatever the exponent or sign, as in Core.
+        assert_eq!(from_compact_checked(0x2300_0000), Some(U256::zero()));
+        assert_eq!(from_compact_checked(0x0480_0000), Some(U256::zero()));
+        // Only what the chain's limit allows: regtest's bits are no block on mainnet.
+        assert!(pow_target(0x1d00_ffff, "mainnet").is_some());
+        assert!(pow_target(0x207f_ffff, "regtest").is_some());
+        assert!(pow_target(0x207f_ffff, "mainnet").is_none());
+        assert!(pow_target(0x1e03_77ae, "signet").is_some());
+        assert!(pow_target(0x1e03_77af, "signet").is_none());
+        assert!(pow_target(0x2300_0000, "regtest").is_none());
+        assert!(pow_target(0x2301_0000, "regtest").is_none());
     }
 
     #[test]

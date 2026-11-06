@@ -128,6 +128,26 @@ pub struct StratumCfg {
     /// 0 = no cap
     pub max_difficulty: f64,
     pub alias_usernames: bool,
+    /// Open connections this port takes at once. With that many, a new one
+    /// takes the place of the one longest without an accepted share (one
+    /// with none first), which is closed. 0 = no cap but the process's
+    /// open-file limit.
+    pub max_sessions: u32,
+    /// Open connections from one address (an IPv6 /64 counts as one); more
+    /// are refused. 0 = no cap: a farm behind NAT is one address, and so is
+    /// every miner behind rootless Docker's port forwarding or a proxy.
+    pub max_sessions_per_ip: u32,
+    /// Workers one connection may authorize (a pass-through proxy authorizes
+    /// every machine behind it). Past each connection's first, they come
+    /// from a pool of four per `max_sessions`: some 0.3 KB each. 0 = no cap.
+    pub max_workers_per_session: u32,
+    /// A connection with no authorized worker this long after it opened is
+    /// closed. 0 = never.
+    pub authorize_timeout_secs: u64,
+    /// A connection with no share accepted for this long is closed, though
+    /// never sooner than five `vardiff_target_secs`, nor while vardiff is
+    /// still lowering a slow miner's difficulty. 0 = never.
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for StratumCfg {
@@ -141,6 +161,11 @@ impl Default for StratumCfg {
             min_difficulty: 1.0 / 65536.0,
             max_difficulty: 0.0,
             alias_usernames: true,
+            max_sessions: 50_000,
+            max_sessions_per_ip: 0,
+            max_workers_per_session: 4096,
+            authorize_timeout_secs: 60,
+            idle_timeout_secs: 600,
         }
     }
 }
@@ -468,9 +493,18 @@ impl Default for WalletCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct ApiCfg {
     pub listen: String,
+    /// The API's public origin, which `/hub` announces: the origin (with a loopback one)
+    /// a NIP-98 token for a private page must name, unless its query names the hub's
+    /// key (`hub=`, `nip98`).
     pub public_base_url: String,
     pub nip98_for_miner_pages: bool,
+    /// Requests a second from one client: an IPv4 address, or an IPv6 /64.
     pub rate_limit_rps: u32,
+    /// Reverse proxies in front of the API, whose `X-Forwarded-For` names the client
+    /// the rate limit counts: addresses, CIDR blocks, or host names (looked up every
+    /// 30 s, so a container that comes up later is found). Empty, every client is
+    /// its TCP peer, and behind a proxy all of them share one limit.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ApiCfg {
@@ -480,6 +514,7 @@ impl Default for ApiCfg {
             public_base_url: "http://127.0.0.1:8080".into(),
             nip98_for_miner_pages: true,
             rate_limit_rps: 20,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -745,7 +780,34 @@ impl HubConfig {
             bail!("storage.synchronous must be full or normal");
         }
         self.storage.share_retention()?;
+        if crate::nip98::origin(&self.api.public_base_url).is_none() {
+            bail!(
+                "api.public_base_url must be an http:// or https:// URL, not {:?}",
+                self.api.public_base_url
+            );
+        }
+        for p in &self.api.trusted_proxies {
+            if let Err(e) = crate::api::TrustedProxy::parse(p) {
+                bail!("api.trusted_proxies: {p:?} is not {e}");
+            }
+        }
         Ok(())
+    }
+
+    /// The config with its secrets (RPC and node passwords, the IPC token, an inline
+    /// hub key) blanked, for printing.
+    pub fn redacted(&self) -> HubConfig {
+        let mut c = self.clone();
+        let hide = |s: &mut Option<String>| {
+            if s.is_some() {
+                *s = Some("<redacted>".into());
+            }
+        };
+        hide(&mut c.bitcoind.rpc_password);
+        hide(&mut c.sidecar.api_password);
+        hide(&mut c.sidecar.node_token);
+        hide(&mut c.identity.hub_nsec);
+        c
     }
 
     /// The script the upstream pool pays the hub: `[upstream] payout_address`,
@@ -1145,6 +1207,36 @@ mod tests {
         ))
         .unwrap_err();
         assert!(format!("{e:#}").contains("api_url"), "{e:#}");
+    }
+
+    /// `config-check` prints the config with its passwords and tokens blanked, and
+    /// the API's proxies and public origin are checked.
+    #[test]
+    fn secrets_are_redacted_and_api_settings_checked() {
+        let base = "[identity]\n\
+             hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
+             payout_script = \"00\"\n";
+        let c = HubConfig::from_toml(&format!(
+            "{base}[bitcoind]\nrpc_password = \"rpc-secret\"\n\
+             [sidecar]\nnode_url = \"node:7070\"\nnode_token = \"ipc-secret\"\n\
+             api_password = \"api-secret\"\n\
+             [api]\ntrusted_proxies = [\"caddy\", \"172.16.0.0/12\", \"::1\"]\n"
+        ))
+        .unwrap();
+        let shown = toml::to_string_pretty(&c.redacted()).unwrap();
+        for secret in ["rpc-secret", "ipc-secret", "api-secret", "0000000000000003"] {
+            assert!(!shown.contains(secret), "{secret} in\n{shown}");
+        }
+        assert!(shown.contains("<redacted>"));
+        assert_eq!(c.bitcoind.rpc_password.as_deref(), Some("rpc-secret"));
+        for (api, says) in [
+            ("trusted_proxies = [\"10.0.0.0/40\"]", "trusted_proxies"),
+            ("trusted_proxies = [\"a b\"]", "trusted_proxies"),
+            ("public_base_url = \"hub.example\"", "public_base_url"),
+        ] {
+            let e = HubConfig::from_toml(&format!("{base}[api]\n{api}\n")).unwrap_err();
+            assert!(format!("{e:#}").contains(says), "{api}: {e:#}");
+        }
     }
 
     #[test]

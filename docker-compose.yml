@@ -36,11 +36,17 @@ services:
     image: ${HB_IMAGE:-hashbridge:0.1}
     command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
     depends_on: [bitcoind]
+    # As the operator (scripts/hub-up.sh writes HB_UID), so the key, wallet and passwords
+    # in ./config stay readable by them alone; hub-up.sh hands the volume to that user.
+    user: "${HB_UID:-10001}:${HB_GID:-10001}"
+    working_dir: /data/hub
     environment:
       RUST_LOG: info
     ports:
       - "${HB_STRATUM_PORT:-3333}:3333"   # Stratum
-      - "${HB_API_BIND:-127.0.0.1}:${HB_API_PORT:-8080}:8080"   # API, /ui/ and /metrics; tls publishes it
+      # API, /ui/ and /metrics, on this machine only unless HB_API_BIND says otherwise;
+      # tls serves it publicly through Caddy, over the compose network.
+      - "${HB_API_BIND:-127.0.0.1}:${HB_API_PORT:-8080}:8080"
     volumes:
       - ./config:/etc/hashbridge:ro
       - hubdata:/data/hub
@@ -105,6 +111,8 @@ services:
       - grafana:/var/lib/grafana
     restart: unless-stopped
 
+  # It sets X-Forwarded-For, which the hub's rate limit reads from it alone
+  # (hub.toml [api] trusted_proxies = ["caddy"]).
   caddy:
     profiles: ["tls"]
     image: caddy:2.9.1-alpine

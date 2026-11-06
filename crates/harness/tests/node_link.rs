@@ -151,6 +151,27 @@ async fn a_joining_hub_mines_standalone_until_its_node_has_work() {
     })
     .await;
     assert_eq!(h.engine.lock().unwrap().hub_body()["mode"], "federated");
+    // A share on node work takes no ntime before the work's: Bitcoin takes
+    // no block before the node's template's mintime, which that is above.
+    {
+        use hub_api::engine::{SubmitError, SubmitParams};
+        let mut e = h.engine.lock().unwrap();
+        let job = e.current_job().cloned().unwrap();
+        assert!(job.node.is_some());
+        let p = SubmitParams {
+            extranonce1: vec![0; 4],
+            extranonce2: vec![0; 4],
+            job_id: job.job_id,
+            ntime: job.template.curtime - 1,
+            nonce: 0,
+            version: job.template.version,
+            target: hubledger::target::target_from_difficulty(1.0 / 65536.0),
+        };
+        assert_eq!(
+            e.submit(Key32([7; 32]), "probe", &p).unwrap_err(),
+            SubmitError::Invalid("ntime out of range".into())
+        );
+    }
     h.stop.store(true, Ordering::Relaxed);
 }
 
@@ -199,6 +220,41 @@ async fn a_standalone_block_that_left_the_chain_pays_nothing() {
         "{:?}",
         e.alerts
     );
+}
+
+/// A pruned node no longer holds a standalone block by the time it matures. Its header, which
+/// the node keeps, says whether it is still on the chain, and it is paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standalone_block_is_paid_on_a_pruned_node() {
+    let h = linked_hub(true, Duration::from_secs(60)).await;
+    let blocks = || blocks_of(&h.engine.lock().unwrap());
+    until("standalone blocks", || blocks().len() >= 2).await;
+    h.stop.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        blocks().iter().any(|(_, paid)| !paid),
+        "every block was paid before the node pruned"
+    );
+    // From now on the node keeps its newest block only, and the rest mature.
+    h.chain.prune_keeping(1);
+    let maturity = h.engine.lock().unwrap().cfg.wallet.coinbase_maturity;
+    h.chain.advance(maturity + 1);
+    until("every standalone block paid", || {
+        blocks().iter().all(|(_, paid)| *paid)
+    })
+    .await;
+    let e = h.engine.lock().unwrap();
+    for (block, _) in blocks_of(&e) {
+        assert!(e.window_paid(&block), "block {} not paid", block.short());
+    }
+}
+
+fn blocks_of(e: &Engine) -> Vec<(Key32, bool)> {
+    e.state
+        .standalone_blocks
+        .iter()
+        .map(|b| (b.block_hash, b.paid))
+        .collect()
 }
 
 /// A parameter file for this test's chain, whose node reports a genesis of all zeros.
@@ -319,6 +375,84 @@ async fn a_frame_split_across_packets_does_not_end_the_link() {
     assert!(!alerts.contains("node lost"), "{alerts}");
     assert!(e.node_live && !e.standalone_fallback);
     h.stop.store(true, Ordering::Relaxed);
+}
+
+/// Peers name their miners as they like: a legacy address, another network's. The hub
+/// reads each to its script, as the node's windows do. A payee it cannot read at all
+/// refuses the windows holding that share, and only those: the sync goes on, and so
+/// does every other block's attribution (review F-C1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payee_the_hub_cannot_read_refuses_only_its_windows() {
+    let sharechain = pool_sim::Sharechain::new(harness::devnet::p2wpkh_for(b"payees"), 0);
+    // Mainnet P2PKH and P2SH on a regtest chain, then a payee no node could name.
+    let legacy = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    let p2sh_script = [&[0xa9u8, 0x14][..], &[5; 20][..], &[0x87][..]].concat();
+    let p2sh = hubledger::btc::script_to_address(&p2sh_script, "mainnet").unwrap();
+    {
+        let mut c = sharechain.lock().unwrap();
+        for n in 0..10 {
+            c.extend(n);
+        }
+        c.extend_paying(10, legacy);
+        c.extend_paying(11, &p2sh);
+        for n in 12..20 {
+            c.extend(n);
+        }
+        c.extend_paying(20, "not an address");
+        for n in 21..30 {
+            c.extend(n);
+        }
+    }
+    let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_api = nl.local_addr().unwrap().to_string();
+    tokio::spawn(pool_sim::serve_api(nl, sharechain.clone()));
+
+    let chain = sharechain.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut api = NodeApi::new(&node_api, None, None, "regtest");
+        let mut index = ShareIndex::default();
+        assert_eq!(api.sync(&mut index, None, 0).unwrap(), Some(29));
+        let at = |h: u32| chain.lock().unwrap().at(h).cloned().unwrap();
+        let read = |h: u32| index.get(&at(h).hash).cloned().unwrap();
+        assert_eq!(
+            read(10).payee,
+            hubledger::btc::any_address_to_script(legacy).unwrap()
+        );
+        assert_eq!(read(11).payee, p2sh_script);
+        assert!(read(20).payee.is_empty(), "unreadable, and marked so");
+
+        let paying_on = |tip: u32| NodeShare {
+            hash: Key32::default(),
+            prev: at(tip).hash,
+            height: tip + 1,
+            bits: 0,
+            payee: vec![],
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: Key32::default(),
+            time: 0,
+        };
+        let p = WindowParams {
+            maturity_skip: 1,
+            window_shares: 8,
+        };
+        // Below the unreadable share, with the legacy payees in it: read, and named
+        // by the payout rule.
+        let below = window(&index, &paying_on(17), "regtest", p).unwrap();
+        assert!(below.iter().any(|w| w.0.script[0] == 0x76));
+        assert!(below.iter().any(|w| w.0.script == p2sh_script));
+        let shares: Vec<_> = below.into_iter().map(|w| w.0).collect();
+        assert!(fed_sidecar::payout::compute(&shares, 312_500_000, None, None, "regtest").is_ok());
+        // A window holding it is refused by name; one above it is not.
+        let err = window(&index, &paying_on(24), "regtest", p).unwrap_err();
+        assert_eq!(
+            err,
+            fed_sidecar::p2pool::AttributionError::Unreadable(at(20).hash)
+        );
+        assert!(window(&index, &paying_on(29), "regtest", p).is_ok());
+    })
+    .await
+    .unwrap();
 }
 
 /// A partition heals and the share chain reorganises deeper than a hub's sync overlaps.
@@ -607,6 +741,11 @@ impl AuditedHub {
                     known_terms: vec![],
                     federation_id: None,
                     split: None,
+                    max_unpaid_sats: None,
+                    max_interval_days: None,
+                    max_settle_days: None,
+                    genesis_share_hash: None,
+                    clock: Default::default(),
                 },
                 &src,
             )
@@ -765,10 +904,11 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
     })
     .await;
 
-    // 90 days after the split, by the hub's default: what came before it is gone.
+    // 90 days after the split, by the hub's default: what came before it is gone, and
+    // with receipts kept 90 days past maturity, so are the receipts from before it.
     {
         let mut e = h.engine.lock().unwrap();
-        e.cfg.storage.receipts_days_after_maturity = 100_000;
+        e.cfg.storage.receipts_days_after_maturity = 90;
         let rows = e.hub_share_rows();
         let before = rows.len() as u64;
         // If no old hub-share is prunable, say why: they were all blocks, or none was old.
@@ -784,6 +924,7 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
             first_ms - split as i64
         );
         assert_eq!(e.hub_share_rows().len() as u64, before - pruned);
+        assert!(e.metrics.receipts_pruned > 0, "no receipt was pruned");
     }
 
     // An audit that does not know how long the hub keeps them accuses it of hiding them.
@@ -799,10 +940,13 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
     h.chain.advance(1);
     let (report, _) = h.audit_keeping(None, clock, 0).await;
     assert!(report.blocks_before_retention > 0);
-    for rule in [3, 5, 7] {
+    // The receipts left start past the pruned ones, more than a credit above nothing,
+    // and the hub, which kept them as long as it said, is not accused over it.
+    for rule in [1, 2, 3, 5, 7] {
         let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
         assert!(failures.is_empty(), "rule {rule}: {failures:?}");
     }
+    assert_eq!(report.rules[&2], auditor::Status::Pass);
     assert!(report.blocks_checked > 0, "nothing was audited");
 }
 
@@ -935,6 +1079,75 @@ async fn work_mined_standalone_while_the_node_is_gone_is_not_counted_by_rule_7()
         "{:?}",
         report.fallbacks
     );
+}
+
+/// A hub-share the node never answered, the link gone or the hub stopped first, may be in
+/// the share chain all the same, and a block pay it. Retention must keep the snapshot it
+/// committed from when it was sent, not from the node's answer: without it that block's
+/// part stays unpaid ("not retained") and rule 5 fails on an honest hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_snapshot_of_a_hub_share_never_answered_is_kept() {
+    let h = audited_hub_silenced(0, 2, Duration::from_secs(10), CheatFlags::default()).await;
+    let rows = |h: &AuditedHub| h.engine.lock().unwrap().hub_share_rows();
+    wait_until("hub-shares on the chain", || {
+        rows(&h).iter().filter(|r| r.accepted == Some(true)).count() >= 4
+    })
+    .await;
+    h.stats.lock().unwrap().silent = true;
+    // Sent while the node says nothing: on disk as unanswered until an answer comes.
+    wait_until("a hub-share the node does not answer", || {
+        rows(&h).iter().any(|r| {
+            r.reason
+                .as_deref()
+                .is_some_and(|w| w.starts_with("no answer"))
+        })
+    })
+    .await;
+    wait_until("the hub to give up on its node", || {
+        h.engine.lock().unwrap().standalone_fallback
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let unanswered: Vec<_> = rows(&h)
+        .into_iter()
+        .filter(|r| {
+            r.reason
+                .as_deref()
+                .is_some_and(|w| w.starts_with("node lost"))
+        })
+        .collect();
+    assert!(!unanswered.is_empty(), "no hub-share went unanswered");
+    let ids: Vec<Key32> = unanswered.iter().map(|r| r.share_hash).collect();
+
+    let mut e = h.engine.lock().unwrap();
+    // Referenced when it was sent: the newest of them names its snapshot.
+    let newest = unanswered.last().unwrap();
+    let snap = e
+        .store()
+        .snapshot(hubledger::types::Path::Federation, newest.snapshot_seq)
+        .unwrap()
+        .expect("its snapshot");
+    assert!(
+        snap.referenced_by.is_some_and(|by| ids.contains(&by)),
+        "snapshot {} is referenced by {:?}, none of the unanswered hub-shares",
+        newest.snapshot_seq,
+        snap.referenced_by
+    );
+    // Its job set is stale, standalone jobs since: retention keeps it all the same.
+    let now = e.now();
+    e.run_retention_to_end(now + 2 * 3_600_000);
+    assert!(e.metrics.snapshots_pruned > 0, "retention pruned nothing");
+    for r in &unanswered {
+        assert!(
+            e.store()
+                .snapshot(hubledger::types::Path::Federation, r.snapshot_seq)
+                .unwrap()
+                .is_some(),
+            "snapshot {} of an unanswered hub-share was pruned",
+            r.snapshot_seq
+        );
+    }
 }
 
 /// A hub that calls its federation work standalone, so that rule 7 leaves out what it
@@ -1120,6 +1333,159 @@ async fn a_hub_restarted_after_its_branch_lost_decides_its_blocks_again() {
         let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
         assert!(failures.is_empty(), "rule {rule}: {failures:?}");
     }
+}
+
+/// One pass of a block watcher run by hand.
+async fn pass(engine: &Arc<Mutex<Engine>>, mut watch: fedwatch::Watch) -> fedwatch::Watch {
+    let e = engine.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = watch.step(&e) {
+            eprintln!("fedwatch: {err:#}");
+        }
+        watch
+    })
+    .await
+    .unwrap()
+}
+
+/// A Bitcoin reorganisation puts a block that pays the hub at a height where the block
+/// watcher read another block, with the watcher running or the hub down. The watcher must
+/// read that height again and pay the block: it read each height once, so the block stayed
+/// unpaid and rule 5 failed on an honest hub, and a restart resumed above it.
+async fn a_block_reorganised_in_where_another_was_read_is_paid(restart: bool) {
+    const MATURITY: u32 = 2;
+    let h = audited_hub(0, MATURITY).await;
+    // The watcher runs here by hand, a pass at a time.
+    h.fedwatch.lock().unwrap().abort();
+    wait_until("blocks paying the hub", || {
+        h.stats.lock().unwrap().blocks.len() >= 2
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let block = *h.stats.lock().unwrap().blocks.last().unwrap();
+    let height = h.chain.height();
+    assert_eq!(h.chain.blocks()[height as usize].hash, block, "not the tip");
+
+    // The rest of the network's block is at its height first, and one on top, past the
+    // maturity of every block before it. The watcher reads that chain.
+    let taken = h.chain.reorg(1);
+    h.chain.advance(2);
+    let mut watch = fedwatch::Watch::new(fedwatch_cfg(&h.node_api), "regtest");
+    // Every block before it is matured and settled (a block on the first share pays the
+    // share chain's genesis script, not the hub), so a restart would resume above it.
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        watch = pass(&h.engine, watch).await;
+        let (read, settled, alerts) = {
+            let e = h.engine.lock().unwrap();
+            let read = e.fedwatch_scanned().map(|r| r.0);
+            (read, e.fedwatch_scan_from(), e.alerts.clone())
+        };
+        if read == Some(height + 1) && settled == Some(height + 2) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the watcher read to {read:?} and settled below {settled:?}, not {} and {}: \
+             {alerts:?}",
+            height + 1,
+            height + 2,
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!h.engine.lock().unwrap().window_paid(&block));
+
+    // Its branch wins after all.
+    if restart {
+        drop(watch);
+        watch = fedwatch::Watch::new(fedwatch_cfg(&h.node_api), "regtest");
+    }
+    h.chain.reorg(2);
+    h.chain.reconnect(taken);
+    h.chain.advance(MATURITY);
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !h.engine.lock().unwrap().window_paid(&block) {
+        assert!(
+            std::time::Instant::now() < end,
+            "the block reorganised in was never paid (restart: {restart})"
+        );
+        watch = pass(&h.engine, watch).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Paid out, mined in, and audited from the chain.
+    let miner = hubledger::keys::address_miner_id(&h.script);
+    wait_until("the miner's payout", || {
+        h.engine.lock().unwrap().state.balance(&miner) <= 0
+    })
+    .await;
+    h.chain.advance(1);
+    let (report, _) = h.audit_keeping(None, Clock::default(), 0).await;
+    for rule in [3, 5] {
+        let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
+        assert!(failures.is_empty(), "rule {rule}: {failures:?}");
+    }
+    assert!(report.blocks_checked > 0, "rule 5 read no block");
+}
+
+/// The node prunes blocks the watcher has not read yet, as when the node's API was down longer
+/// than the node keeps blocks. A running watcher says so once, skips them, and pays the blocks
+/// found since: it asked for the first pruned block on every pass, and paid nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watcher_the_node_prunes_from_under_goes_on_paying() {
+    let h = audited_hub(0, 2).await;
+    h.fedwatch.lock().unwrap().abort();
+    let found = || h.stats.lock().unwrap().blocks.clone();
+    wait_until("blocks paying the hub", || found().len() >= 2).await;
+    let mut watch = fedwatch::Watch::new(fedwatch_cfg(&h.node_api), "regtest");
+    watch = pass(&h.engine, watch).await;
+
+    // No pass for a while; the node prunes all but its newest block.
+    let before = found().len();
+    wait_until("blocks while the watcher is away", || {
+        found().len() >= before + 2
+    })
+    .await;
+    h.chain.prune_below(h.chain.height());
+    let pruned = found().len();
+    wait_until("blocks after the prune", || found().len() >= pruned + 2).await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    h.chain.advance(3);
+    let since: Vec<Key32> = found()[pruned..].to_vec();
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !since
+        .iter()
+        .all(|b| h.engine.lock().unwrap().window_paid(b))
+    {
+        assert!(
+            std::time::Instant::now() < end,
+            "blocks found after the prune were not paid: {:?}",
+            h.engine.lock().unwrap().alerts
+        );
+        watch = pass(&h.engine, watch).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let alerts = h.engine.lock().unwrap().alerts.clone();
+    assert_eq!(
+        alerts
+            .iter()
+            .filter(|a| a.contains("pruned from the node"))
+            .count(),
+        1,
+        "{alerts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_reorganised_in_under_a_running_watcher_is_paid() {
+    a_block_reorganised_in_where_another_was_read_is_paid(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_reorganised_in_while_the_hub_was_down_is_paid() {
+    a_block_reorganised_in_where_another_was_read_is_paid(true).await;
 }
 
 /// A hub's node may be pruned (Build Spec §4). A hub restarted on one resumes its block scan

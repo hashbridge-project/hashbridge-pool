@@ -110,10 +110,15 @@ fn init(
     relay: Vec<String>,
 ) -> Result<()> {
     let base = hub_api.trim_end_matches('/').to_string();
-    let env: Envelope = ureq::get(&format!("{base}/hub"))
-        .call()
-        .context("reaching the hub")?
-        .into_json()?;
+    // `/hub` is a few kilobytes; a hub that sends more is not read to the end.
+    let env: Envelope = serde_json::from_reader(std::io::Read::take(
+        ureq::get(&format!("{base}/hub"))
+            .call()
+            .context("reaching the hub")?
+            .into_reader(),
+        1 << 20,
+    ))
+    .context("the hub's /hub answer")?;
     if !env.verify() {
         bail!("the hub's /hub response is not signed by its key");
     }
@@ -195,17 +200,132 @@ fn init(
     println!("  Password: x");
     println!();
     println!("Audit this hub with an auditor.toml like:");
-    println!(
-        "[miner]\nnpub = \"{}\"\nnsec_file = \"{}\"\npayout_script = \"{}\"\nchain = \"{chain}\"",
-        key.npub(),
-        key_path.display(),
-        hex::encode(&script)
+    print!(
+        "{}",
+        auditor_toml(&Printed {
+            npub: &key.npub(),
+            nsec_file: &key_path.display().to_string(),
+            script: &script,
+            donation_bps,
+            chain: &chain,
+            hub_api: &base,
+            hub_npub: &hubledger::keys::npub_encode(&hub),
+            relays: &relays,
+            federated: info["mode"] == "federated" || !info["federation_id"].is_null(),
+            interval_days: info["distribution"]["interval_days"].as_f64(),
+            tip: chain_tip(&base),
+        })
     );
-    if let Some(b) = donation_bps {
-        println!("donation_bps = {b}");
-    }
-    println!("[hub]\napi_base = \"{base}\"\nhub_npub = \"{}\"\n[sources]\nnetwork = \"<sharechain/chain read API>\"", hubledger::keys::npub_encode(&hub));
     Ok(())
+}
+
+/// The chain's height as the hub's `/health` last read it, for where the audit
+/// starts: blocks from before the miner mined here are none of its concern. `None`
+/// when the hub does not say.
+fn chain_tip(base: &str) -> Option<u32> {
+    let r = ureq::get(&format!("{base}/health")).call().ok()?;
+    let v: serde_json::Value =
+        serde_json::from_reader(std::io::Read::take(r.into_reader(), 1 << 16)).ok()?;
+    v["bitcoind"]["height"]
+        .as_u64()
+        .and_then(|h| u32::try_from(h).ok())
+}
+
+/// What `init` prints an auditor.toml from.
+struct Printed<'a> {
+    npub: &'a str,
+    nsec_file: &'a str,
+    script: &'a [u8],
+    donation_bps: Option<u16>,
+    chain: &'a str,
+    hub_api: &'a str,
+    hub_npub: &'a str,
+    relays: &'a [String],
+    /// The hub is on a federation (`/hub`'s `mode` or `federation_id`).
+    federated: bool,
+    /// `/hub`'s `distribution.interval_days`.
+    interval_days: Option<f64>,
+    /// The chain's height now, by the hub.
+    tip: Option<u32>,
+}
+
+/// The blocks after maturity rule 5 waits before an unpaid due fails it: the hub's
+/// distribution interval, as blocks of ten minutes (at most 30 days of them), and a
+/// day for the payment to confirm.
+fn grace_blocks(interval_days: Option<f64>) -> u32 {
+    let days = interval_days
+        .filter(|d| d.is_finite())
+        .unwrap_or(7.0)
+        .clamp(0.0, 30.0);
+    (days * 144.0).ceil() as u32 + 144
+}
+
+/// An auditor.toml that reads the chain from the miner's own node (or, commented, an
+/// Esplora), as the miner guide does: the hub is the one thing it does not trust. For
+/// a federated hub it names the node read API, which only its operator can give: an
+/// audit without it judges no federated block, so it is left to fail until set.
+fn auditor_toml(p: &Printed) -> String {
+    let (port, dir) = match p.chain {
+        "mainnet" => (8332, ""),
+        "testnet4" => (48332, "testnet4/"),
+        "signet" => (38332, "signet/"),
+        _ => (18443, "regtest/"),
+    };
+    let esplora = match p.chain {
+        "mainnet" => "https://mempool.space/api",
+        "testnet4" => "https://mempool.space/testnet4/api",
+        "signet" => "https://mempool.space/signet/api",
+        _ => "http://127.0.0.1:3002",
+    };
+    let donation = p
+        .donation_bps
+        .map_or(String::new(), |b| format!("donation_bps = {b}\n"));
+    let relays: Vec<String> = p.relays.iter().map(|r| format!("{r:?}")).collect();
+    let from = match p.tip {
+        Some(h) => format!(
+            "from_height = {h}            # the chain's tip as you ran init, by the hub (your \
+             node shows it too): blocks before you mined here are not yours to audit\n"
+        ),
+        None => "from_height = 0                 # the block you started mining at: every \
+                 block from it on is read\n"
+            .into(),
+    };
+    let node = if p.federated {
+        "p2pool_api = \"<the HashBridge node read API the operator publishes>\"   # this \
+         hub is federated: without it no federated block is audited\n"
+    } else {
+        "# p2pool_api = \"<a HashBridge node's read API>\"   # for a federated hub\n"
+    };
+    let grace = grace_blocks(p.interval_days);
+    format!(
+        "[miner]\nnpub = \"{}\"\nnsec_file = \"{}\"\npayout_script = \"{}\"\n\
+         chain = \"{}\"\n{donation}\n\
+         [hub]\napi_base = \"{}\"\nhub_npub = \"{}\"\n\n\
+         [sources]\nrelays = [{}]\n\n\
+         [sources.bitcoind]              # your own node, the strongest check\n\
+         rpc_url = \"http://127.0.0.1:{port}\"\n\
+         rpc_cookie = \"~/.bitcoin/{dir}.cookie\"\n\
+         {from}{node}\n\
+         # No node? Instead of [sources.bitcoind] (on mainnet only: elsewhere an explorer's\n\
+         # blocks cost nothing to make, and the audit takes them on its word):\n\
+         # [sources.esplora]\n\
+         # url = \"{esplora}\"\n\
+         # from_height = 0\n\
+         # anchor_height = 0             # a block you know is on the chain...\n\
+         # anchor_hash = \"\"             # ...and its hash\n\n\
+         [rules]\nstate_file = \"~/.hashbridge/audit-state.json\"\n\
+         grace_blocks = {grace}             # after maturity: the hub's distribution interval and a day\n\n\
+         [evidence]\n\
+         publish = false                 # true once a run has passed: a misconfigured auditor's\n\
+         #                                 evidence would accuse the hub falsely\n",
+        p.npub,
+        p.nsec_file,
+        hex::encode(p.script),
+        p.chain,
+        p.hub_api,
+        p.hub_npub,
+        relays.join(", "),
+    )
 }
 
 fn main() -> Result<()> {
@@ -272,5 +392,69 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `init` prints is a config the auditor reads, on the miner's own node:
+    /// not a network API that would vouch for the chain in the hub's place.
+    fn printed(federated: bool, tip: Option<u32>) -> Printed<'static> {
+        Printed {
+            npub: "npub1x",
+            nsec_file: "/m/miner.nsec",
+            script: &[0, 0x14, 1],
+            donation_bps: Some(0),
+            chain: "signet",
+            hub_api: "https://hub.example",
+            hub_npub: "npub1hub",
+            relays: &[],
+            federated,
+            interval_days: Some(7.0),
+            tip,
+        }
+    }
+
+    #[test]
+    fn the_printed_auditor_config_reads_the_chain_itself() {
+        let relays = ["wss://relay.example".to_string()];
+        let toml = auditor_toml(&Printed {
+            relays: &relays,
+            ..printed(false, Some(260_000))
+        });
+        let v: toml::Value = toml::from_str(&toml).unwrap();
+        assert!(v["sources"].get("network").is_none(), "{toml}");
+        let node = &v["sources"]["bitcoind"];
+        assert_eq!(node["rpc_url"].as_str(), Some("http://127.0.0.1:38332"));
+        assert_eq!(node["from_height"].as_integer(), Some(260_000));
+        assert!(node.get("p2pool_api").is_none(), "a standalone hub: {toml}");
+        assert_eq!(
+            v["sources"]["relays"][0].as_str(),
+            Some("wss://relay.example")
+        );
+        assert_eq!(v["miner"]["donation_bps"].as_integer(), Some(0));
+        assert!(v["rules"]["state_file"].is_str());
+    }
+
+    /// Rule 5 waits out the hub's distribution and the payment's confirmation, and
+    /// nothing is published before a run has passed. A federated hub's config names
+    /// the node read API, which the auditor refuses until the miner sets it.
+    #[test]
+    fn the_printed_config_waits_for_payments_and_publishes_nothing_yet() {
+        let v: toml::Value = toml::from_str(&auditor_toml(&printed(false, None))).unwrap();
+        assert_eq!(v["rules"]["grace_blocks"].as_integer(), Some(7 * 144 + 144));
+        assert_eq!(v["evidence"]["publish"].as_bool(), Some(false));
+        assert_eq!(
+            v["sources"]["bitcoind"]["from_height"].as_integer(),
+            Some(0)
+        );
+        let toml = auditor_toml(&printed(true, None));
+        let v: toml::Value = toml::from_str(&toml).unwrap();
+        let api = v["sources"]["bitcoind"]["p2pool_api"].as_str().unwrap();
+        assert!(api.starts_with('<'), "{toml}");
+        assert_eq!(grace_blocks(Some(0.0)), 144);
+        assert_eq!(grace_blocks(Some(1e300)), 30 * 144 + 144);
     }
 }

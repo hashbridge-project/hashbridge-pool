@@ -21,7 +21,10 @@
 //! **Upstream blocks** (TDR 06 step 1): a block found on an upstream job pays
 //! the hub and commits an upstream snapshot's root, and `/window` names its
 //! path. It is no federation hub-share, so the federation audit leaves it out;
-//! the upstream audit checks its root against the snapshot the hub names.
+//! the upstream audit checks its root against the snapshot the hub names. The
+//! hub's word alone does not move a block out of the federation audit: the
+//! upstream header it signs for that snapshot must hash to the root the coinbase
+//! commits, else the block is the federation's.
 
 use crate::sources::{hub_get, hub_post, Payment, SourceError, Sources};
 use fed_sidecar::federation::{BlockRecord, HubPaid, ShareBlock};
@@ -58,6 +61,21 @@ pub trait BlockReader: Send + Sync {
     fn reward(&self, _height: u32) -> anyhow::Result<(u64, u64)> {
         anyhow::bail!("this chain reader reads no block stats")
     }
+    /// Whether a run must keep to the blocks an earlier one read. A node that has
+    /// left a block 12 deep saw a reorganisation; an explorer that has is saying so,
+    /// against what it said before, and the audit stops rather than take its word.
+    fn holds_to_history(&self) -> bool {
+        false
+    }
+    /// A block an earlier run read, 12 deep, which this run's reads build on.
+    fn anchor(&self, _height: u32, _hash: &Key32) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// What the audit takes on this reader's word alone, if anything: the report
+    /// says so.
+    fn trusted(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: BlockReader + ?Sized> BlockReader for std::sync::Arc<T> {
@@ -75,6 +93,15 @@ impl<T: BlockReader + ?Sized> BlockReader for std::sync::Arc<T> {
     }
     fn reward(&self, height: u32) -> anyhow::Result<(u64, u64)> {
         (**self).reward(height)
+    }
+    fn holds_to_history(&self) -> bool {
+        (**self).holds_to_history()
+    }
+    fn anchor(&self, height: u32, hash: &Key32) -> anyhow::Result<()> {
+        (**self).anchor(height, hash)
+    }
+    fn trusted(&self) -> Option<String> {
+        (**self).trusted()
     }
 }
 
@@ -135,6 +162,16 @@ struct Scanned {
     left_out: bool,
     /// It pays the hub, and neither the hub nor this node's chain explains it.
     unexplained: bool,
+}
+
+/// What a coinbase pays `script`. A valid one pays less than 21 million bitcoin in
+/// all; one an explorer made up on a chain that costs nothing to mine may not, and
+/// saturates rather than stop the audit.
+fn paid_to(coinbase: &[TxOut], script: &[u8]) -> u64 {
+    coinbase
+        .iter()
+        .filter(|o| o.script == script)
+        .fold(0u64, |a, o| a.saturating_add(o.value))
 }
 
 /// A block whose coinbase pays the hub through a P2Poolv2 window: it pays the
@@ -208,6 +245,15 @@ struct SavedBlock {
 
 /// A run keeps what it scanned up to this far below the tip: the rest may yet reorganise.
 const SAVED_DEPTH: u32 = 12;
+
+/// The seconds back to which a hub that keeps hub-shares `days` days still has
+/// them, less a day's margin, for the hub's clock and its prune's own pace. As many
+/// days as the hub says, in a `u32` of seconds at most.
+fn keep_secs(days: u64) -> u32 {
+    days.saturating_sub(1)
+        .saturating_mul(86_400)
+        .min(u64::from(u32::MAX)) as u32
+}
 
 /// The lowest height in `lo..=hi` whose block is at least as new as `time`, by bisection:
 /// block times are nearly ordered, and being a block or two off here only moves where an
@@ -328,25 +374,28 @@ impl NodeSources {
     }
 
     /// Start from the state file, if it is for this audit and the chain still has its top.
-    fn load_state(&self, scan: &mut Scan) {
-        let Some(file) = &self.state_file else { return };
-        let Ok(text) = std::fs::read_to_string(file) else {
-            return;
+    fn load_state(&self, scan: &mut Scan) -> Result<(), SourceError> {
+        let Some(file) = &self.state_file else {
+            return Ok(());
         };
-        let saved: SavedState = match serde_json::from_str(&text) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("{file}: {e}; starting over");
-                return;
-            }
+        let Some(part) = crate::state::read_part(file, "scan").map_err(other)? else {
+            return Ok(());
         };
+        // The scan holds the block this explorer's chain is held to: a part that does
+        // not read is said, not dropped.
+        let saved: SavedState = serde_json::from_value(part).map_err(|e| {
+            other(format!(
+                "{file}: the chain scan it keeps does not read ({e}); `auditor forget --scan` \
+                 starts the scan over"
+            ))
+        })?;
         let same = Some(saved.hub) == scan.hub
             && Some(&saved.hub_script) == scan.hub_script.as_ref()
             && saved.miner_script == self.miner_script.as_ref().map(hex::encode)
             && saved.from_height == self.from_height;
         if !same {
             tracing::warn!("{file} is for another audit; starting over");
-            return;
+            return Ok(());
         }
         if let Some(fed) = &self.fed {
             let mut fed = fed.lock().unwrap();
@@ -355,12 +404,31 @@ impl NodeSources {
             }
         }
         let Some((height, hash)) = saved.scanned_to else {
-            return;
+            return Ok(());
         };
-        if self.block_hash_at(height).ok() != Some(hash) {
-            tracing::warn!("{file}: the chain no longer has its block {height}; rescanning");
-            return;
+        if self.rpc.holds_to_history() {
+            let tip = self.tip()?;
+            if tip < height {
+                return Err(other(format!(
+                    "the chain read has its tip at {tip}, below block {height}, which the last \
+                     run read: it is behind; try again later"
+                )));
+            }
         }
+        if self.block_hash_at(height).ok() != Some(hash) {
+            if self.rpc.holds_to_history() {
+                return Err(other(format!(
+                    "the chain read no longer holds block {height} ({}), which the last run read \
+                     {SAVED_DEPTH} blocks deep: check it against another explorer or your own \
+                     node. If the chain did change, `auditor forget --scan` starts the scan in \
+                     {file} over and keeps what it holds of the hub",
+                    btc::display_hex(&hash.0)
+                )));
+            }
+            tracing::warn!("{file}: the chain no longer has its block {height}; rescanning");
+            return Ok(());
+        }
+        self.rpc.anchor(height, &hash).map_err(other)?;
         scan.scanned_to = saved.scanned_to;
         scan.blocks = saved
             .blocks
@@ -378,6 +446,7 @@ impl NodeSources {
                 left_out: false,
             })
             .collect();
+        Ok(())
     }
 
     fn relay_query(&self, filter: &serde_json::Value) -> Vec<Event> {
@@ -421,7 +490,9 @@ impl NodeSources {
             Err(e) => return Err(e),
         };
         if &env.hub_npub != hub || !env.verify() {
-            return Err(other("/hubshare response not signed by the hub"));
+            return Err(SourceError::Hub(
+                "/hubshare response not signed by the hub".into(),
+            ));
         }
         Ok(check_proof(share, &env.body))
     }
@@ -442,7 +513,9 @@ impl NodeSources {
                 &json!({ "shares": page }),
             )?;
             if &env.hub_npub != hub || !env.verify() {
-                return Err(other("/hubshares/proofs response not signed by the hub"));
+                return Err(SourceError::Hub(
+                    "/hubshares/proofs response not signed by the hub".into(),
+                ));
             }
             self.proof_requests.fetch_add(1, Ordering::Relaxed);
             for p in env.body["proofs"].as_array().into_iter().flatten() {
@@ -583,7 +656,7 @@ impl NodeSources {
             return;
         }
         // A day's margin, as for where the scan starts.
-        let keep = (scan.hub_share_days.saturating_sub(1) * 86_400) as u32;
+        let keep = keep_secs(scan.hub_share_days);
         let cutoff = ((self.clock.now_ms() / 1000) as u32).saturating_sub(keep);
         let mut left_out = 0;
         for b in scan.blocks.iter_mut() {
@@ -614,16 +687,31 @@ impl NodeSources {
         if scan.hub_script.is_none() {
             let env = hub_get(&self.hub_api, "/hub", None)?;
             if &env.hub_npub != hub || !env.verify() {
-                return Err(other("/hub is not signed by the configured hub"));
+                return Err(SourceError::Hub(
+                    "/hub is not signed by the configured hub".into(),
+                ));
             }
             let script = env.body["payout_script"]
                 .as_str()
-                .ok_or_else(|| other("/hub has no payout_script"))?;
+                .ok_or_else(|| SourceError::Hub("/hub has no payout_script".into()))?;
             scan.hub = Some(*hub);
-            scan.hub_script = Some(hex::decode(script).map_err(other)?);
-            scan.maturity = env.body["coinbase_maturity"].as_u64().unwrap_or(100) as u32;
-            scan.hub_share_days = env.body["hub_share_days"].as_u64().unwrap_or(0);
-            self.load_state(&mut scan);
+            scan.hub_script =
+                Some(hex::decode(script).map_err(|e| SourceError::Hub(format!("/hub: {e}")))?);
+            // The hub's say on how long its blocks take to mature and how long it keeps
+            // hub-shares decides what this scan reads, so neither goes past what is
+            // true of Bitcoin and what the hub's own config allows (0, or 30 days on).
+            scan.maturity = env.body["coinbase_maturity"]
+                .as_u64()
+                .unwrap_or(100)
+                .min(u64::from(crate::COINBASE_MATURITY)) as u32;
+            scan.hub_share_days = match env.body["hub_share_days"].as_u64().unwrap_or(0) {
+                d @ 1..30 => {
+                    tracing::warn!("the hub says it keeps hub-shares {d} days; auditing 30");
+                    30
+                }
+                d => d,
+            };
+            self.load_state(&mut scan)?;
         }
         let tip = self.tip()?;
         // A block that left the chain, and everything read above it.
@@ -650,7 +738,7 @@ impl NodeSources {
         };
         let next = scan
             .scanned_to
-            .map_or(first, |(height, _)| (height + 1).max(first));
+            .map_or(first, |(height, _)| height.saturating_add(1).max(first));
         let hub_script = scan.hub_script.clone().unwrap_or_default();
         for height in next..=tip {
             let hash = self.block_hash_at(height)?;
@@ -712,7 +800,7 @@ impl NodeSources {
             return Ok(self.from_height);
         }
         let now = (self.clock.now_ms() / 1000) as u32;
-        let keep = (scan.hub_share_days.saturating_sub(1) * 86_400) as u32;
+        let keep = keep_secs(scan.hub_share_days);
         let first = first_height_from(now.saturating_sub(keep), self.from_height, tip, |h| {
             Ok(self.rpc.header_facts(h)?.time)
         })
@@ -723,8 +811,38 @@ impl NodeSources {
         Ok(first)
     }
 
+    /// The root of upstream snapshot `seq`, by the header the hub signs for it. A block
+    /// the hub calls upstream must commit exactly that, since an upstream header's root
+    /// can be no federation snapshot's: without it, a hub could take any block out of
+    /// the federation audit by calling it upstream. `None` when the hub has no such
+    /// header; any other failure is an error, for a later run to ask again: one
+    /// request that failed would otherwise make a real upstream block a federation
+    /// one, and fail rules 3 and 5 on it.
+    fn upstream_root(&self, hub: &Key32, seq: u32) -> Result<Option<[u8; 32]>, SourceError> {
+        let env = match hub_get(&self.hub_api, &format!("/ledger/{seq}?path=upstream"), None) {
+            Ok(env) => env,
+            Err(SourceError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if &env.hub_npub != hub || !env.verify() {
+            return Err(SourceError::Hub(
+                "/ledger response not signed by the hub".into(),
+            ));
+        }
+        // What the hub signed and is no upstream header of `seq` is its own answer.
+        let header = env.body["header_hex"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| hubledger::types::SnapshotHeader::from_bytes(&b).ok());
+        Ok(header
+            .filter(|h| h.path == hubledger::types::Path::Upstream && h.snapshot_seq == seq)
+            .map(|h| h.hub_ledger_root()))
+    }
+
     /// The hub's blocks: coinbases that pay its script and carry a commitment.
-    /// Asks the hub which snapshot each one committed.
+    /// Asks the hub which snapshot each one committed; one it says was found on an
+    /// upstream job must commit that upstream snapshot's root, else it is a
+    /// federation block like the rest (and rule 3 holds it to a federation one).
     fn hub_blocks(&self, hub: &Key32) -> Result<Vec<HubBlock>, SourceError> {
         let mut scan = self.refresh(hub)?;
         let script = scan.hub_script.clone().unwrap_or_default();
@@ -737,24 +855,29 @@ impl NodeSources {
             else {
                 continue;
             };
-            let value: u64 = b
-                .coinbase
-                .iter()
-                .filter(|o| o.script == script)
-                .map(|o| o.value)
-                .sum();
+            let value = paid_to(&b.coinbase, &script);
             if value == 0 {
                 continue;
             }
             if b.seq.is_none() {
                 b.seq = match hub_get(&self.hub_api, &format!("/window/{}", b.hash.hex()), None) {
                     Ok(env) if &env.hub_npub == hub && env.verify() => {
-                        b.upstream = env.body["path"] == "upstream";
-                        env.body["shares"][0]["snapshot_seq"]
+                        let seq = env.body["shares"][0]["snapshot_seq"]
                             .as_u64()
-                            .map(|s| s as u32)
+                            .map(|s| s as u32);
+                        b.upstream = match seq {
+                            Some(s) if env.body["path"] == "upstream" => {
+                                self.upstream_root(hub, s)? == Some(root)
+                            }
+                            _ => false,
+                        };
+                        seq
                     }
-                    Ok(_) => return Err(other("/window response not signed by the hub")),
+                    Ok(_) => {
+                        return Err(SourceError::Hub(
+                            "/window response not signed by the hub".into(),
+                        ))
+                    }
                     Err(SourceError::NotFound(_)) => Some(UNLISTED_SEQ),
                     Err(e) => return Err(e),
                 };
@@ -862,12 +985,7 @@ impl Sources for NodeSources {
             let fed = fed.lock().unwrap();
             for b in &scan.blocks {
                 let Some(parts) = &b.parts else { continue };
-                let value: u64 = b
-                    .coinbase
-                    .iter()
-                    .filter(|o| o.script == script)
-                    .map(|o| o.value)
-                    .sum();
+                let value = paid_to(&b.coinbase, &script);
                 fed_blocks.push(BlockRecord {
                     block_hash: b.hash,
                     height: b.height,
@@ -893,7 +1011,7 @@ impl Sources for NodeSources {
                             })
                             .collect(),
                     }],
-                    matured: b.height + maturity <= tip,
+                    matured: b.height.saturating_add(maturity) <= tip,
                 });
             }
         }
@@ -919,7 +1037,7 @@ impl Sources for NodeSources {
                         paid_on_chain: vec![],
                     }],
                 }],
-                matured: b.height + maturity <= tip,
+                matured: b.height.saturating_add(maturity) <= tip,
             })
             .chain(fed_blocks)
             .collect())
@@ -976,8 +1094,36 @@ impl Sources for NodeSources {
         self.scan.lock().unwrap().before_retention
     }
 
+    fn reads_share_chain(&self) -> bool {
+        self.fed.is_some()
+    }
+
+    fn payments_from_height(&self) -> u32 {
+        self.scan
+            .lock()
+            .unwrap()
+            .kept_from
+            .unwrap_or(self.from_height)
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut notes: Vec<String> = self.rpc.trusted().into_iter().collect();
+        // `hb-miner init` takes it from the hub's word for the tip.
+        let tip = (self.from_height > 0).then(|| self.tip().ok()).flatten();
+        if let Some(tip) = tip.filter(|t| self.from_height > *t) {
+            notes.push(format!(
+                "from_height {} is above the chain's tip, {tip}: no block is audited until the \
+                 chain reaches it",
+                self.from_height
+            ));
+        }
+        notes
+    }
+
     fn save_state(&self) {
-        let Some(file) = &self.state_file else { return };
+        let Some(file) = &self.state_file else {
+            return;
+        };
         let scan = self.scan.lock().unwrap();
         let (Some(hub), Some(hub_script)) = (scan.hub, scan.hub_script.clone()) else {
             return;
@@ -1016,11 +1162,9 @@ impl Sources for NodeSources {
                     .collect()
             }),
         };
-        let tmp = format!("{file}.tmp");
-        let written = serde_json::to_vec(&saved)
+        let written = serde_json::to_value(&saved)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
+            .and_then(|v| crate::state::write_part(file, "scan", v));
         if let Err(e) = written {
             eprintln!("keeping the audit's state in {file}: {e}");
         }
@@ -1059,15 +1203,7 @@ impl Sources for NodeSources {
         scan.blocks
             .iter()
             .filter(|b| b.unexplained)
-            .map(|b| {
-                let sats = b
-                    .coinbase
-                    .iter()
-                    .filter(|o| o.script == script)
-                    .map(|o| o.value)
-                    .sum();
-                (b.hash, sats)
-            })
+            .map(|b| (b.hash, paid_to(&b.coinbase, &script)))
             .collect()
     }
 
@@ -1154,6 +1290,177 @@ impl Sources for NodeSources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hubledger::types::{Path, SnapshotHeader};
+
+    /// Blocks by height, each its hash and transactions.
+    struct Blocks(Vec<(Key32, Vec<btc::BlockTx>)>);
+
+    impl BlockReader for Blocks {
+        fn tip(&self) -> anyhow::Result<u32> {
+            Ok(self.0.len() as u32 - 1)
+        }
+        fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+            Ok(self.0[height as usize].0)
+        }
+        fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+            Ok(self.0.iter().find(|b| &b.0 == hash).unwrap().1.clone())
+        }
+    }
+
+    /// An explorer: it keeps to what an earlier run read, and has no block above its tip.
+    struct Explorer(Blocks);
+
+    impl BlockReader for Explorer {
+        fn tip(&self) -> anyhow::Result<u32> {
+            self.0.tip()
+        }
+        fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+            anyhow::ensure!(height <= self.0.tip()?, "no block at {height}");
+            self.0.block_hash(height)
+        }
+        fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+            self.0.block_txs(hash)
+        }
+        fn holds_to_history(&self) -> bool {
+            true
+        }
+    }
+
+    /// A hub that found block 1, whose coinbase commits `root`, and says it was on an
+    /// upstream job for its upstream snapshot 4.
+    fn hub_calling_it_upstream(root: [u8; 32]) -> (NodeSources, Key32, SnapshotHeader) {
+        let (api, blocks, hub, _, header) = served_calling_it_upstream(root, 200);
+        (NodeSources::new(api, blocks, None, 0), hub, header)
+    }
+
+    /// [`hub_calling_it_upstream`]'s API, its upstream header answered with
+    /// `ledger_status`, and the chain, the hub's key and script.
+    fn served_calling_it_upstream(
+        root: [u8; 32],
+        ledger_status: u16,
+    ) -> (String, Blocks, Key32, Vec<u8>, SnapshotHeader) {
+        let key = SigningKey::from_seed("node hub");
+        let hub_script = vec![
+            0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ];
+        let header = SnapshotHeader {
+            hub_npub: key.pubkey(),
+            path: Path::Upstream,
+            snapshot_seq: 4,
+            scale_gen: 0,
+            d_at_snapshot: 1 << 64,
+            total_stored: 10,
+            leaf_count: 1,
+            tree_root: Key32([5; 32]),
+            donation_bps_committed: 100,
+            taken_at_ms: 1,
+            version: hubledger::SNAPSHOT_V2,
+        };
+        let block = Key32([0xb1; 32]);
+        let coinbase = btc::BlockTx {
+            txid: [1; 32],
+            outputs: vec![
+                TxOut {
+                    value: 5_000,
+                    script: hub_script.clone(),
+                },
+                TxOut {
+                    value: 0,
+                    script: btc::commitment_script(&root),
+                },
+            ],
+        };
+        let signed =
+            |body: serde_json::Value| serde_json::to_vec(&Envelope::sign(&key, body, 1)).unwrap();
+        let api = crate::mock::serve_status(vec![
+            (
+                "/hub".into(),
+                200,
+                signed(
+                    json!({ "payout_script": hex::encode(&hub_script), "coinbase_maturity": 100 }),
+                ),
+            ),
+            (
+                format!("/window/{}", block.hex()),
+                200,
+                signed(json!({ "path": "upstream", "shares": [{ "snapshot_seq": 4 }] })),
+            ),
+            (
+                "/ledger/4?path=upstream".into(),
+                ledger_status,
+                signed(json!({ "header_hex": hex::encode(header.to_bytes()) })),
+            ),
+        ]);
+        let blocks = Blocks(vec![
+            (
+                Key32([0xb0; 32]),
+                vec![btc::BlockTx {
+                    txid: [0; 32],
+                    outputs: vec![],
+                }],
+            ),
+            (block, vec![coinbase]),
+        ]);
+        (api, blocks, key.pubkey(), hub_script, header)
+    }
+
+    /// One failed read of the header the hub signs for an upstream block's snapshot is
+    /// no answer: it does not make the block a federation one (which rules 3 and 5 would
+    /// then fail on), and a later run asks again.
+    #[test]
+    fn a_failed_read_of_an_upstream_header_is_an_error_not_a_federation_block() {
+        let (_, _, header) = hub_calling_it_upstream([0; 32]);
+        let (api, blocks, hub, _, _) = served_calling_it_upstream(header.hub_ledger_root(), 503);
+        let src = NodeSources::new(api, blocks, None, 0);
+        let e = src.fed_hub_shares(&hub).unwrap_err();
+        assert!(e.to_string().contains("could not reach the hub"), "{e}");
+        assert!(src.upstream_blocks(&hub).is_err());
+    }
+
+    /// An explorer behind the block the last run read 12 deep is waited for; one that
+    /// holds another block there stops the audit, and the miner is told how to start the
+    /// scan over without losing what the state file holds of the hub.
+    #[test]
+    fn an_explorer_behind_the_last_run_is_waited_for() {
+        let file = std::env::temp_dir().join(format!("hb-audit-lag-{}.json", std::process::id()));
+        let file = file.to_str().unwrap().to_string();
+        for (height, says, not) in [
+            (50, "try again later", "forget"),
+            (1, "forget --scan", "remove"),
+        ] {
+            let (api, blocks, hub, hub_script, _) = served_calling_it_upstream([0; 32], 200);
+            let saved = SavedState {
+                hub,
+                hub_script,
+                miner_script: None,
+                from_height: 0,
+                proofs: vec![],
+                scanned_to: Some((height, Key32([0x99; 32]))),
+                blocks: vec![],
+            };
+            crate::state::write_part(&file, "scan", serde_json::to_value(&saved).unwrap()).unwrap();
+            let src = NodeSources::new(api, Explorer(blocks), None, 0)
+                .with_state_file(Some(file.clone()));
+            let e = src.fed_hub_shares(&hub).unwrap_err().to_string();
+            assert!(e.contains(says) && !e.contains(not), "{e}");
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_block_is_upstream_only_if_it_commits_the_upstream_snapshot() {
+        let (_, _, header) = hub_calling_it_upstream([0; 32]);
+        let (src, hub, _) = hub_calling_it_upstream(header.hub_ledger_root());
+        assert_eq!(src.upstream_blocks(&hub).unwrap().len(), 1);
+        assert!(src.fed_hub_shares(&hub).unwrap().is_empty());
+        // A federation root called upstream stays the federation's, for rule 3.
+        let (src, hub, _) = hub_calling_it_upstream([7; 32]);
+        assert!(src.upstream_blocks(&hub).unwrap().is_empty());
+        let fed = src.fed_hub_shares(&hub).unwrap();
+        assert_eq!(fed.len(), 1);
+        assert!(fed[0].is_block && fed[0].snapshot_seq == 4);
+        assert_eq!(fed[0].hub_ledger_root, Key32([7; 32]));
+    }
 
     #[test]
     fn the_first_block_of_a_time_is_found_by_bisection() {

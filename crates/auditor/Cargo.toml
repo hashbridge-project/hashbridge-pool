@@ -24,3 +24,8 @@ ureq.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# flock, so that runs sharing a state file take turns (`state::lock`); std's file
+# locks are newer than this crate's Rust. Already built for tokio and hub-api.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

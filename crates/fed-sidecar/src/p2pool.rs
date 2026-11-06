@@ -28,8 +28,8 @@
 //!
 //! No I/O: the caller fills a [`ShareIndex`] from the node's API.
 
-use crate::payee::{self, Limits, Payee};
-use crate::payout::{self, PayoutError, Uncle, WindowShare};
+use crate::payee::{self, Limits, Payee, Weights};
+use crate::payout::{self, PayoutError, ShareWeight, Uncle, WindowShare};
 use hubledger::btc::TxOut;
 use hubledger::target::p2pool_difficulty;
 use hubledger::Key32;
@@ -66,7 +66,10 @@ pub struct NodeShare {
     pub height: u32,
     /// Share target, compact.
     pub bits: u32,
-    /// Script of `miner_bitcoin_address`, the payee (the list's fallback).
+    /// Script of `miner_bitcoin_address`, the payee (the list's fallback). Empty
+    /// when the node's answer for the share could not be read: an address this
+    /// hub cannot decode, or a list breaking the list rules. Every window holding
+    /// such a share is refused ([`AttributionError::Unreadable`]), and no other.
     pub payee: Vec<u8>,
     /// The share's payee list (TDR 05), empty for a share without one.
     pub payees: Vec<Payee>,
@@ -201,6 +204,12 @@ pub enum AttributionError {
     },
     #[error("the coinbase pays the hub, but no hub share is in the window")]
     NotInWindow,
+    #[error(
+        "share {} is in the window, and the node gave a payee address or list for it \
+         this hub cannot read",
+        .0.short()
+    )]
+    Unreadable(Key32),
     #[error(transparent)]
     Payout(#[from] PayoutError),
 }
@@ -217,14 +226,42 @@ pub struct Attribution {
     pub listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
 }
 
-/// The shares the coinbase of `paying` pays, newest first, as the payout rule
-/// sees them, with each share's Bitcoin header hash and its uncles' hashes.
-pub fn window(
-    index: &ShareIndex,
+/// A share of a window, borrowed from the index, with its uncles and each one's
+/// share chain difficulty.
+#[derive(Debug, Clone)]
+pub struct InWindow<'a> {
+    pub share: &'a NodeShare,
+    pub difficulty: u128,
+    pub uncles: Vec<(&'a NodeShare, u128)>,
+}
+
+impl InWindow<'_> {
+    /// The share and its uncles as the payout rule's step 1 reads them.
+    pub fn credit(&self, w: &mut Weights) {
+        fn weight(s: &NodeShare, difficulty: u128) -> ShareWeight<'_> {
+            ShareWeight {
+                script: &s.payee,
+                difficulty,
+                payees: &s.payees,
+            }
+        }
+        payout::credit_share(
+            w,
+            weight(self.share, self.difficulty),
+            self.uncles.iter().map(|(u, d)| weight(u, *d)),
+        );
+    }
+}
+
+/// The shares the coinbase of `paying` pays, newest first, borrowed from the
+/// index: a window is up to 120,960 shares, each with a list of up to 256
+/// payees, too much to copy for every block or every tip tried.
+pub fn window_of<'a>(
+    index: &'a ShareIndex,
     paying: &NodeShare,
     chain: &str,
     p: WindowParams,
-) -> Result<Vec<(WindowShare, Key32, Vec<Key32>)>, AttributionError> {
+) -> Result<Vec<InWindow<'a>>, AttributionError> {
     if paying.height == 0 {
         return Ok(Vec::new());
     }
@@ -232,6 +269,10 @@ pub fn window(
         .maturity_skip
         .saturating_sub(1)
         .min(paying.height.saturating_sub(p.maturity_skip));
+    let readable = |s: &'a NodeShare| match s.payee.is_empty() {
+        true => Err(AttributionError::Unreadable(s.hash)),
+        false => Ok(s),
+    };
     let mut out = Vec::new();
     let mut seen = 0u32;
     let mut at = paying.prev;
@@ -239,26 +280,15 @@ pub fn window(
         let s = index.get(&at).ok_or(AttributionError::Missing(at))?;
         if seen >= skip {
             let mut uncles = Vec::with_capacity(s.uncles.len());
-            let mut uncle_hashes = Vec::with_capacity(s.uncles.len());
             for u in &s.uncles {
                 let us = index.get(u).ok_or(AttributionError::Missing(*u))?;
-                uncles.push(Uncle {
-                    payees: us.payees.clone(),
-                    script: us.payee.clone(),
-                    difficulty: p2pool_difficulty(us.bits, chain),
-                });
-                uncle_hashes.push(us.btc_hash);
+                uncles.push((readable(us)?, p2pool_difficulty(us.bits, chain)));
             }
-            out.push((
-                WindowShare {
-                    payees: s.payees.clone(),
-                    script: s.payee.clone(),
-                    difficulty: p2pool_difficulty(s.bits, chain),
-                    uncles,
-                },
-                s.btc_hash,
-                uncle_hashes,
-            ));
+            out.push(InWindow {
+                share: readable(s)?,
+                difficulty: p2pool_difficulty(s.bits, chain),
+                uncles,
+            });
         }
         seen += 1;
         if s.height == 0 {
@@ -269,6 +299,40 @@ pub fn window(
     Ok(out)
 }
 
+/// [`window_of`], copied out as the payout rule's [`WindowShare`]s, with each
+/// share's Bitcoin header hash and its uncles' hashes.
+pub fn window(
+    index: &ShareIndex,
+    paying: &NodeShare,
+    chain: &str,
+    p: WindowParams,
+) -> Result<Vec<(WindowShare, Key32, Vec<Key32>)>, AttributionError> {
+    Ok(window_of(index, paying, chain, p)?
+        .into_iter()
+        .map(|w| {
+            let uncles = w
+                .uncles
+                .iter()
+                .map(|(u, d)| Uncle {
+                    payees: u.payees.clone(),
+                    script: u.payee.clone(),
+                    difficulty: *d,
+                })
+                .collect();
+            (
+                WindowShare {
+                    payees: w.share.payees.clone(),
+                    script: w.share.payee.clone(),
+                    difficulty: w.difficulty,
+                    uncles,
+                },
+                w.share.btc_hash,
+                w.uncles.iter().map(|(u, _)| u.btc_hash).collect(),
+            )
+        })
+        .collect())
+}
+
 /// Split `total` by `weights`: `floor(total · w / W)` each, the last the rest.
 /// Zero total weight pays everything to the last entry.
 pub fn split_by_weight(total: u64, weights: &[u128]) -> Vec<u64> {
@@ -277,13 +341,14 @@ pub fn split_by_weight(total: u64, weights: &[u128]) -> Vec<u64> {
     let mut paid = 0u64;
     for (i, w) in weights.iter().enumerate() {
         let v = if i + 1 == weights.len() {
-            total - paid
+            // Only a saturated `W` can make the floors sum past `total`.
+            total.saturating_sub(paid)
         } else if sum == 0 {
             0
         } else {
             (U256::from(total) * U256::from(*w) / U256::from(sum)).low_u64()
         };
-        paid += v;
+        paid = paid.saturating_add(v);
         out.push(v);
     }
     out
@@ -420,9 +485,11 @@ pub fn attribute(
     chain: &str,
     p: WindowParams,
 ) -> Result<Attribution, AttributionError> {
-    let win = window(index, paying, chain, p)?;
-    let shares: Vec<WindowShare> = win.iter().map(|w| w.0.clone()).collect();
-    let weights = payout::window_weights(&shares);
+    let win = window_of(index, paying, chain, p)?;
+    let mut weights = Weights::default();
+    for s in &win {
+        s.credit(&mut weights);
+    }
     let paid_to = |script: &[u8]| -> Option<u64> {
         let mut v = coinbase.iter().filter(|o| o.script == script);
         let first = v.next()?.value;
@@ -431,7 +498,7 @@ pub fn attribute(
     };
     // Folded scripts have no output, so this is still the whole amount paid.
     let mut remaining = 0u64;
-    for (script, w) in &weights {
+    for (script, w) in &weights.total {
         if *w > 0 {
             remaining = remaining.saturating_add(paid_to(script).unwrap_or(0));
         }
@@ -443,23 +510,23 @@ pub fn attribute(
         .sum();
 
     // The hub's shares and uncles: whole weight and list.
-    let mut items: BTreeMap<Key32, (u128, Vec<Payee>)> = BTreeMap::new();
-    for (s, btc_hash, uncle_hashes) in &win {
-        if s.script == hub_script {
+    let mut items: BTreeMap<Key32, (u128, &[Payee])> = BTreeMap::new();
+    for s in &win {
+        if s.share.payee == hub_script {
             let bonus = s
                 .uncles
                 .iter()
-                .fold(0u128, |a, u| a.saturating_add(u.difficulty));
-            let e = items.entry(*btc_hash).or_default();
+                .fold(0u128, |a, (_, d)| a.saturating_add(*d));
+            let e = items.entry(s.share.btc_hash).or_default();
             e.0 =
                 e.0.saturating_add(s.difficulty.saturating_mul(10).saturating_add(bonus));
-            e.1 = s.payees.clone();
+            e.1 = &s.share.payees;
         }
-        for (u, h) in s.uncles.iter().zip(uncle_hashes) {
-            if u.script == hub_script {
-                let e = items.entry(*h).or_default();
-                e.0 = e.0.saturating_add(u.difficulty.saturating_mul(9));
-                e.1 = u.payees.clone();
+        for (u, d) in &s.uncles {
+            if u.payee == hub_script {
+                let e = items.entry(u.btc_hash).or_default();
+                e.0 = e.0.saturating_add(d.saturating_mul(9));
+                e.1 = &u.payees;
             }
         }
     }
@@ -475,8 +542,7 @@ pub fn attribute(
         };
     }
     let limits = Limits::for_chain(chain);
-    let (expected, folded) =
-        payee::compute_with_weights(&shares, remaining, None, None, chain, &limits)?;
+    let (expected, folded) = payee::pay_with_fold(weights, remaining, None, None, chain, &limits)?;
     for o in &expected.outputs {
         let found = paid_to(&o.script);
         if found != Some(o.value) {
@@ -1094,6 +1160,36 @@ mod tests {
         });
         let err = attribute(&idx, &v[3], &cb, &script(hub), CHAIN, p).unwrap_err();
         assert!(matches!(err, AttributionError::Mismatch { .. }), "{err}");
+    }
+
+    /// A share the node's answer for could not be read refuses the windows it is
+    /// in, by name, and only those: blocks paying other windows are attributed.
+    #[test]
+    fn an_unreadable_share_refuses_only_its_windows() {
+        let hub = 7u8;
+        let (mut idx, mut v) = chain(&[1, hub, 2, hub, 3, hub]);
+        v[1].payee = vec![];
+        idx.insert(v[1].clone());
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 3,
+        };
+        let err = window(&idx, &v[3], CHAIN, p).unwrap_err();
+        assert_eq!(err, AttributionError::Unreadable(v[1].hash));
+        assert!(matches!(
+            attribute(&idx, &v[3], &[], &script(hub), CHAIN, p),
+            Err(AttributionError::Unreadable(_))
+        ));
+        // Shares 5, 4 and 3: share 1 is out of reach.
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[5].hash,
+            height: 6,
+            ..v[5].clone()
+        };
+        let cb = coinbase_on(&idx, &v[5], p);
+        let a = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap();
+        assert_eq!(a.parts.len(), 2);
     }
 
     #[test]

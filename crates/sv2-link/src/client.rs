@@ -470,6 +470,11 @@ async fn expect<T>(
             return res;
         }
         debug!("before the session: {}", msg::name(&m));
+        if early.len() >= EARLY_MESSAGES {
+            return Err(Error::Protocol(format!(
+                "more than {EARLY_MESSAGES} messages before {what}"
+            )));
+        }
         early.push(m);
     }
 }
@@ -623,7 +628,7 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedRec
     let info_shared = Arc::new(Mutex::new(info.clone()));
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
 
     let session = Session {
         cfg,
@@ -666,19 +671,48 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedRec
     ))
 }
 
+/// The transactions a `ProvideMissingTransactions` asks for, by position in the
+/// job's template, or the code it fails the job with. Sizes add up before anything
+/// is copied, and a position asked twice is refused: one 131 KB request naming a
+/// 400 KB transaction 65,535 times would otherwise copy 26 GB.
+fn missing_txs(
+    txs: &[TemplateTx],
+    positions: impl IntoIterator<Item = u16>,
+) -> std::result::Result<Vec<Vec<u8>>, &'static str> {
+    let mut seen = HashSet::new();
+    let mut picked = Vec::new();
+    let mut size = 0usize;
+    for pos in positions {
+        let t = txs.get(pos as usize).ok_or("bad-missing-tx-position")?;
+        if !seen.insert(pos) {
+            return Err("bad-missing-tx-position");
+        }
+        size += t.data.len() + 3;
+        // One reply per request, one frame (U24 payload).
+        if size + 64 > (1 << 24) - 1 {
+            return Err("missing-txs-too-large");
+        }
+        picked.push(t);
+    }
+    Ok(picked.into_iter().map(|t| t.data.clone()).collect())
+}
+
+/// Messages read but not yet handled, per session: a peer that sends faster than
+/// the session handles them waits for it.
+const INBOUND_QUEUE: usize = 1024;
+/// Messages kept from before the session starts, while waiting for the setup
+/// replies: far more than a pool or JDS sends then.
+const EARLY_MESSAGES: usize = 256;
+
 type Inbound = (Conn, std::result::Result<AnyMessageOwned, Error>);
 
-fn spawn_reader(
-    conn: Conn,
-    mut r: NoiseReader,
-    tx: mpsc::UnboundedSender<Inbound>,
-) -> JoinHandle<()> {
+fn spawn_reader(conn: Conn, mut r: NoiseReader, tx: mpsc::Sender<Inbound>) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match r.read_frame().await {
                 Ok(f) => match msg::parse_frame(f) {
                     Ok(m) => {
-                        if tx.send((conn, Ok(m))).is_err() {
+                        if tx.send((conn, Ok(m))).await.is_err() {
                             break;
                         }
                     }
@@ -686,7 +720,7 @@ fn spawn_reader(
                     Err(e) => warn!("sv2 {conn}: skipping a message: {e}"),
                 },
                 Err(e) => {
-                    let _ = tx.send((conn, Err(e)));
+                    let _ = tx.send((conn, Err(e))).await;
                     break;
                 }
             }
@@ -755,7 +789,7 @@ impl Session {
         mut self,
         early: Vec<(Conn, AnyMessageOwned)>,
         mut cmds: mpsc::UnboundedReceiver<Command>,
-        mut inbound: mpsc::UnboundedReceiver<Inbound>,
+        mut inbound: mpsc::Receiver<Inbound>,
         readers: [JoinHandle<()>; 2],
     ) {
         let mut reason = None;
@@ -1178,24 +1212,15 @@ impl Session {
                     .jobs
                     .get_mut(&id)
                     .expect("pending declaration has a job");
-                let txs = &job.req.transactions;
-                let mut list = Vec::new();
-                let mut size = 0usize;
-                for pos in p.unknown_tx_position_list.iter() {
-                    let Some(t) = txs.get(*pos as usize) else {
+                let positions = p.unknown_tx_position_list.iter().copied();
+                let list = match missing_txs(&job.req.transactions, positions) {
+                    Ok(list) => list,
+                    Err(code) => {
                         self.declares.remove(&p.request_id);
-                        self.fail_job(id, JobStage::Declare, "bad-missing-tx-position");
+                        self.fail_job(id, JobStage::Declare, code);
                         return Ok(());
-                    };
-                    size += t.data.len() + 3;
-                    list.push(t.data.clone());
-                }
-                // One reply per request, one frame (U24 payload).
-                if size + 64 > (1 << 24) - 1 {
-                    self.declares.remove(&p.request_id);
-                    self.fail_job(id, JobStage::Declare, "missing-txs-too-large");
-                    return Ok(());
-                }
+                    }
+                };
                 job.pmt_rounds += 1;
                 let transaction_list = list
                     .into_iter()
@@ -1544,5 +1569,38 @@ impl Session {
             self.refill().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tx(n: usize) -> TemplateTx {
+        TemplateTx {
+            txid: [n as u8; 32],
+            wtxid: [n as u8; 32],
+            data: vec![n as u8; n],
+        }
+    }
+
+    #[test]
+    fn missing_transactions_are_sized_first_and_named_once() {
+        let txs = vec![tx(10), tx(20), tx(400_000)];
+        assert_eq!(
+            missing_txs(&txs, [1, 0]).unwrap(),
+            vec![txs[1].data.clone(), txs[0].data.clone()]
+        );
+        assert_eq!(missing_txs(&txs, [3]), Err("bad-missing-tx-position"));
+        // The same position twice, as a JDS out to exhaust the hub would ask.
+        assert_eq!(missing_txs(&txs, [2, 2]), Err("bad-missing-tx-position"));
+        assert_eq!(
+            missing_txs(&txs, std::iter::repeat_n(2, 65_535)),
+            Err("bad-missing-tx-position")
+        );
+        // More than one frame holds, refused before it is copied.
+        let big: Vec<TemplateTx> = (0..50).map(|_| tx(400_000)).collect();
+        assert_eq!(missing_txs(&big, 0..50u16), Err("missing-txs-too-large"));
+        assert_eq!(missing_txs(&big, 0..41u16).unwrap().len(), 41);
     }
 }

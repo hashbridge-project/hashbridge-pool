@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use hubledger::btc::{self, Header};
 use hubledger::target::{meets, target_from_difficulty, U256};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -75,6 +75,30 @@ fn hex_u32(v: &Value) -> Result<u32> {
     )?)
 }
 
+/// No Stratum message comes near this; a hub that sends a longer line is cut off.
+const MAX_LINE: usize = 1 << 20;
+
+/// Read up to a newline into `line`: `true` once it holds one whole line, `false`
+/// on a read timeout, with what came so far kept in `line` for the next call.
+fn read_line(r: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {
+    let room = (MAX_LINE + 1).saturating_sub(line.len()) as u64;
+    match Read::take(r, room).read_until(b'\n', line) {
+        Ok(0) if line.is_empty() => Err(anyhow!("hub closed the connection")),
+        Ok(_) if line.last() == Some(&b'\n') => Ok(true),
+        Ok(_) if line.len() > MAX_LINE => Err(anyhow!("hub sent a line over {MAX_LINE} bytes")),
+        Ok(_) => Err(anyhow!("hub closed the connection")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Mine until `stop` is set or the connection drops.
 pub fn mine(cfg: &MinerConfig, stop: Arc<AtomicBool>, stats: Arc<MinerStats>) -> Result<()> {
     let sock = TcpStream::connect(strip(&cfg.url))
@@ -100,26 +124,20 @@ pub fn mine(cfg: &MinerConfig, stop: Arc<AtomicBool>, stats: Arc<MinerStats>) ->
 
     let mut reader = BufReader::new(sock);
     let mut diff = 1.0f64;
-    let mut line = String::new();
+    let mut line = Vec::new();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break Err(anyhow!("hub closed the connection")),
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue
-            }
-            Err(e) => break Err(e.into()),
+        match read_line(&mut reader, &mut line) {
+            Ok(true) => {}
+            // A read timeout, the line so far kept for the next read.
+            Ok(false) => continue,
+            Err(e) => break Err(e),
         }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+        let msg = serde_json::from_slice::<Value>(&line);
+        line.clear();
+        let Ok(msg) = msg else {
             continue;
         };
         let id = msg["id"].as_u64();
@@ -284,4 +302,27 @@ pub fn check_url(url: &str) -> Result<()> {
         bail!("stratum URL must be host:port");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_whole_and_bounded() {
+        let mut r = std::io::Cursor::new(b"{\"id\":1}\n{\"id\"".to_vec());
+        let mut line = Vec::new();
+        assert!(read_line(&mut r, &mut line).unwrap());
+        assert_eq!(line, b"{\"id\":1}\n");
+        line.clear();
+        // The rest never ends in a newline: the hub went away mid-line.
+        assert!(read_line(&mut r, &mut line).is_err());
+        // A hub that never ends a line is cut off, not read into memory for ever.
+        let mut endless = std::io::repeat(b'x');
+        let mut r = BufReader::new(&mut endless);
+        let mut line = Vec::new();
+        let e = read_line(&mut r, &mut line).unwrap_err();
+        assert!(e.to_string().contains("over"), "{e}");
+        assert!(line.len() <= MAX_LINE + 1);
+    }
 }

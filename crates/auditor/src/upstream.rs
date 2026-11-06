@@ -2,36 +2,53 @@
 //! §5.7; ADR-006 U1 and U2), for a hub with an FPPS upstream (arrangement 1).
 //!
 //! - **Rule 8, upstream terms.** The hub's kind-1383 chain (`/upstream/terms`)
-//!   must be signed by the hub, numbered from 1 with each version naming the
-//!   one before it, version 1 in force no sooner than published and every later
-//!   version no sooner than 24 h after it; it must extend the chain this
-//!   auditor saw before (`AuditConfig::known_terms`). No upstream receipt may
-//!   predate version 1. Every credit the hub reports (`/upstream/days`) must be
-//!   under the version in force for the receipts it values (by their signed
-//!   time), and under a version published in time.
+//!   must be signed by the hub for the miner's chain, numbered from 1 with each
+//!   version naming the one before it, version 1 in force no sooner than
+//!   published and every later version no sooner than 24 h after it; it must
+//!   extend the chain this auditor saw before (`AuditConfig::known_terms`, and
+//!   the last read the state file keeps), and a version absent from that read
+//!   may not be dated before it: `created_at` is the hub's to choose, and a
+//!   version backdated past a read would take effect sooner than 24 h after
+//!   anyone could see it. No upstream receipt may predate version 1. Every
+//!   credit the hub reports (`/upstream/days`) must be under the version in
+//!   force for the receipts it values (by their signed time), and under a
+//!   version published in time; a day before the first receipt the hub still
+//!   serves is not judged, its receipts gone with the hub's retention.
 //! - **Rule 9, the obligation by work.** For every settled UTC day, the
 //!   auditor recomputes the miner's due per terms version from its own
 //!   receipts and the chain alone (`hubledger::fpps`: the day's blocks'
-//!   subsidy and fees, the hardest target, the pool fee, the donation rate the
-//!   miner's leaf commits in the snapshot current at the day's close, the hub
-//!   fee), and fails when the hub's figure, or the ledger entries it wrote for
-//!   the day, are lower.
+//!   subsidy and fees, the hardest target, the pool fee, the miner's donation
+//!   rate, the hub fee), and fails when the hub's figure, or the ledger entries
+//!   it wrote for the day, are lower. The rate is the one the leaf of the
+//!   snapshot current at the day's close commits, which must be one the miner's
+//!   allows (rule 5).
 //! - **Rule 5, upstream dues.** A day's due counts once the chain's median
 //!   time past is `1 + settle_days` days past the day's start plus the hub's
 //!   distribution interval, and `grace_blocks` more blocks are on top: the
-//!   miner's chain receipts must cover it with the federation dues.
+//!   miner's chain receipts must cover it with the federation dues. The settle
+//!   days and the interval count for no more than the miner allows
+//!   (`max_settle_days`, `max_interval_days`), and a day's due is the most of the
+//!   recomputed one, the one an earlier run kept (after the hub has deleted the
+//!   day's receipts) and the hub's own figure. Only days settled within the
+//!   payments counted count, so that both cover one span.
 
 use crate::sources::{SourceError, Sources};
-use crate::{load_snapshot, str_u64, verified, AuditConfig};
+use crate::state::{KeptDue, KeptDues, TermsRead};
+use crate::{dated_terms, load_snapshot, str_u64, verified, AuditConfig, Pages, Rates};
 use anyhow::{anyhow, Result};
 use hubledger::fpps::{
-    self as hf, BlockFacts, BlockSource, DayRate, Obligation, DAY_MS, DAY_S, TERMS_DELAY_S,
+    self as hf, BlockFacts, BlockSource, DayRate, Obligation, TermsVersion, DAY_MS, DAY_S,
+    TERMS_DELAY_S,
 };
 use hubledger::keyrot::HubKeys;
 use hubledger::nostr::Event;
 use hubledger::types::{LedgerLeaf, Path, Receipt};
-use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// How much earlier than a read of the terms the hub may date a version that read
+/// did not hold: the same clock signs both, so only the moment between writing a
+/// version and listing it.
+const BACKDATE_SLACK_MS: u64 = 600_000;
 
 /// The chain through the auditor's sources, read once per run.
 struct SrcChain<'a> {
@@ -97,12 +114,19 @@ struct Closing<'a> {
 }
 
 impl<'a> Closing<'a> {
-    fn load(src: &'a dyn Sources, keys: &HubKeys, npub_hex: &str) -> Result<Self> {
+    /// From the list the audit already read (the upstream path's), else read here.
+    fn load(
+        src: &'a dyn Sources,
+        keys: &HubKeys,
+        npub_hex: &str,
+        listed: Option<&[(u32, u64)]>,
+    ) -> Result<Self> {
         let current = keys.current();
         let hub = &current;
-        let mut list = Vec::new();
+        let mut list = listed.map(<[_]>::to_vec).unwrap_or_default();
         let mut after = 0u64;
-        loop {
+        let mut pages = Pages::new("/snapshots?path=upstream");
+        while listed.is_none() {
             let body = verified(
                 src.hub_get(
                     &format!("/snapshots?path=upstream&after={after}&limit=1000"),
@@ -117,9 +141,9 @@ impl<'a> Closing<'a> {
                     s["taken_at_ms"].as_u64().unwrap_or(0),
                 ));
             }
-            match body["next"].as_u64() {
-                Some(n) if !page.is_empty() => after = n,
-                _ => break,
+            match pages.next(page.len(), body["next"].as_u64())? {
+                Some(n) => after = n,
+                None => break,
             }
         }
         Ok(Self {
@@ -131,8 +155,8 @@ impl<'a> Closing<'a> {
         })
     }
 
-    /// The snapshot current at `end_ms` and the miner's leaf in it, when its
-    /// Merkle path holds.
+    /// The snapshot current at `end_ms` and the miner's leaf in it, when it is the
+    /// miner's and its Merkle path holds.
     fn at(&mut self, end_ms: u64) -> (Option<u32>, Option<LedgerLeaf>) {
         let Some(seq) = self
             .list
@@ -149,7 +173,7 @@ impl<'a> Closing<'a> {
             .entry(seq)
             .or_insert_with(
                 || match load_snapshot(src, &keys, Path::Upstream, seq, &npub) {
-                    Ok((view, true)) => view.leaf,
+                    Ok((view, true)) => view.leaf.filter(|l| l.miner_npub.hex() == npub),
                     _ => None,
                 },
             )
@@ -183,33 +207,124 @@ pub(crate) struct Upstream {
     pub settled_through: Option<u64>,
     pub rule8: Vec<(Option<u32>, String)>,
     pub rule9: Vec<(Option<u32>, String)>,
+    /// Closing leaves that commit another donation rate than the miner's.
+    pub rule5: Vec<(Option<u32>, String)>,
     /// Days rule 9 compared.
     pub checked9: usize,
     /// Rule 5: the dues past their date, and how many days they cover.
     pub dues_sats: u64,
     pub days_due: usize,
+    /// Each day's due as recomputed, now or by an earlier run, for the next run.
+    pub kept: Vec<KeptDue>,
+    /// This read of the terms chain, for the next run to hold a backdated version to.
+    pub read: Option<TermsRead>,
+    /// What these checks could not judge.
+    pub notes: Vec<String>,
+}
+
+/// What the upstream checks take from the rest of the audit.
+pub(crate) struct Given<'a> {
+    pub keys: &'a HubKeys,
+    /// The hub's distribution interval as rule 5 holds it, in seconds.
+    pub interval_s: u64,
+    /// The most days after a day that rule 5 lets a version put its settlement.
+    pub max_settle_days: u32,
+    /// The donation rates a leaf may commit for the miner.
+    pub rates: Rates,
+    /// The upstream snapshot list rules 1 to 5 read, on the upstream path.
+    pub listed: Option<&'a [(u32, u64)]>,
+    /// The terms chain at this auditor's last read, from the state file.
+    pub last_read: Option<&'a TermsRead>,
+    /// The miner's upstream dues as earlier runs recomputed them.
+    pub kept: Option<&'a KeptDues>,
+    /// The first height whose payments rule 5 counts.
+    pub payments_from: u32,
 }
 
 fn label(day: u64) -> String {
-    hub_api::sv2_upstream::day_label(day)
+    crate::day_label(day)
+}
+
+/// Rule 8 against the chain this auditor read before: it must extend that read,
+/// and every version since must be dated after it.
+fn since_last_read(up: &mut Upstream, last: &TermsRead) {
+    let ids: Vec<&String> = up.events.iter().map(|e| &e.id).collect();
+    let kept = ids.len() >= last.ids.len() && last.ids.iter().zip(&ids).all(|(a, b)| a == *b);
+    let when = label(last.signed_at_ms / DAY_MS);
+    if !kept {
+        up.rule8.push((
+            None,
+            format!(
+                "the hub's terms history differs from the {} versions it served this auditor on {when}",
+                last.ids.len()
+            ),
+        ));
+        return;
+    }
+    for (i, ev) in up.events.iter().enumerate().skip(last.ids.len()) {
+        if ev
+            .created_at
+            .saturating_mul(1000)
+            .saturating_add(BACKDATE_SLACK_MS)
+            < last.signed_at_ms
+        {
+            up.rule8.push((
+                None,
+                format!(
+                    "terms version {} is dated {} s before the hub's answer of {when} ({} ms), which did not hold it: backdated",
+                    i + 1,
+                    last.signed_at_ms / 1000 - ev.created_at.min(last.signed_at_ms / 1000),
+                    last.signed_at_ms
+                ),
+            ));
+        }
+    }
 }
 
 /// Run the upstream checks on `receipts`, the miner's verified upstream
 /// receipts. `None` when the hub publishes no terms (`/upstream/terms`
-/// answers 404): a hub without an FPPS upstream owes nothing by U2.
+/// answers 404) and never has to this auditor: a hub without an FPPS upstream
+/// owes nothing by U2. One that has cannot take its terms back: rule 8 fails, and
+/// the dues kept from earlier runs still count.
 pub(crate) fn check(
     cfg: &AuditConfig,
     src: &dyn Sources,
-    info: &Value,
+    given: &Given,
     receipts: &[Receipt],
 ) -> Result<Option<Upstream>> {
     let hub = &cfg.hub_npub;
-    let body = match src.hub_get("/upstream/terms", None) {
-        Ok(env) => verified(env, hub)?,
-        Err(SourceError::NotFound(_)) => return Ok(None),
+    let mut up = Upstream::default();
+    let env = match src.hub_get("/upstream/terms", None) {
+        Ok(env) => env,
+        Err(SourceError::NotFound(_)) => {
+            let Some(last) = given.last_read.filter(|r| !r.ids.is_empty()) else {
+                return Ok(None);
+            };
+            up.rule8.push((
+                None,
+                format!(
+                    "the hub served this auditor {} upstream terms versions on {}, and answers \
+                     now that it publishes none",
+                    last.ids.len(),
+                    label(last.signed_at_ms / DAY_MS)
+                ),
+            ));
+            let mut chain = SrcChain::new(src);
+            count_dues(
+                &mut up,
+                cfg,
+                given,
+                &mut chain,
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )?;
+            return Ok(Some(up));
+        }
         Err(e) => return Err(e.into()),
     };
-    let mut up = Upstream::default();
+    let signed_at_ms = env.signed_at_ms;
+    let body = verified(env, hub)?;
     for t in body["terms"].as_array().into_iter().flatten() {
         match serde_json::from_value::<Event>(t["event"].clone()) {
             Ok(ev) => up.events.push(ev),
@@ -218,10 +333,26 @@ pub(crate) fn check(
                 .push((None, format!("a terms version's event does not parse: {e}"))),
         }
     }
-    let keys = crate::hub_keys(hub, src)?;
-    let (versions, problems) = hf::check_terms_chain_by(&keys.all(), &up.events);
+    let keys = given.keys;
+    // A version dated past any date is no version, and only its predecessors are
+    // read as the chain: no number the hub signs may stop the audit.
+    let (dated, undated) = dated_terms(&up.events);
+    if let Some(why) = undated {
+        up.rule8.push((None, why));
+    }
+    let (versions, problems) = hf::check_terms_chain_on(&keys.all(), dated, &cfg.chain);
     for (seq, why) in problems {
         up.rule8.push((None, format!("terms version {seq} {why}")));
+    }
+    for v in versions
+        .iter()
+        .filter(|v| v.terms.settle_days > given.max_settle_days)
+    {
+        up.notes.push(format!(
+            "terms version {} settles a day {} days after it, more than [rules] \
+             max_settle_days ({}): rule 5 counts its dues as though it settled after {}",
+            v.terms.seq, v.terms.settle_days, given.max_settle_days, given.max_settle_days
+        ));
     }
     for (i, k) in cfg.known_terms.iter().enumerate() {
         if up.events.get(i).map(|e| &e.id) != Some(&k.id) {
@@ -235,6 +366,16 @@ pub(crate) fn check(
             break;
         }
     }
+    match given.last_read {
+        Some(last) => since_last_read(&mut up, last),
+        None => up.notes.push(
+            "a first read of the hub's upstream terms: a version it publishes later, dated \
+             before now, can be told only against this read (audit daily, with [rules] \
+             state_file)"
+                .into(),
+        ),
+    }
+    up.read = Some(TermsRead::of(signed_at_ms, &up.events));
     let Some(first_day) = hf::first_day(&versions) else {
         if !receipts.is_empty() {
             up.rule8.push((
@@ -242,6 +383,16 @@ pub(crate) fn check(
                 format!("{} upstream receipts, but no terms", receipts.len()),
             ));
         }
+        let mut chain = SrcChain::new(src);
+        count_dues(
+            &mut up,
+            cfg,
+            given,
+            &mut chain,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )?;
         return Ok(Some(up));
     };
     let (groups, early) = hf::group_work(
@@ -256,11 +407,18 @@ pub(crate) fn check(
     }
 
     // The hub's figures for the miner, by day and version, and what its
-    // ledger entries credit each day.
+    // ledger entries credit each day. Private, as the miner's page is: the
+    // request is signed by the miner's key (NIP-98), and its query names the
+    // hub audited, so the hub takes it whatever address this auditor reaches it
+    // at, and no other hub would.
     let days = verified(
         src.hub_get(
-            &format!("/upstream/days/{}?from=0", cfg.miner_npub.hex()),
-            None,
+            &format!(
+                "/upstream/days/{}?from=0&hub={}",
+                cfg.miner_npub.hex(),
+                cfg.hub_npub.hex()
+            ),
+            cfg.miner_key.as_ref(),
         )?,
         hub,
     )?;
@@ -275,11 +433,15 @@ pub(crate) fn check(
             let seq = o["terms_seq"].as_u64().unwrap_or(0) as u32;
             let net = str_u64(o, "net_sats");
             hub_rows.insert((day, seq), net);
-            c.1 += net;
+            c.1 = c.1.saturating_add(net);
         }
     }
     // Rule 8 on each credit: under a published version, published in time,
-    // in force for the receipts it values.
+    // in force for the receipts it values. The hub's retention deletes receipts
+    // oldest first, so a day before the first one it still serves may have had
+    // receipts it no longer can: that day is not judged.
+    let first_receipt_day = receipts.iter().map(|r| r.unix_ms / DAY_MS).min();
+    let mut past_retention = HashSet::new();
     for &(day, seq) in hub_rows.keys() {
         match versions.iter().find(|v| v.terms.seq == seq) {
             None => up.rule8.push((
@@ -297,46 +459,78 @@ pub(crate) fn check(
                         format!(
                             "the hub credits {} under terms version {seq}, which took effect {} s after it was published ({delay} s needed)",
                             label(day),
-                            v.terms.effective_from as i64 - v.event.created_at as i64
+                            i128::from(v.terms.effective_from) - i128::from(v.event.created_at)
                         ),
                     ));
                 }
-                if !groups.contains_key(&(day, seq)) {
-                    up.rule8.push((
-                        None,
-                        format!(
-                            "the hub credits {} under terms version {seq}, in force for none of the miner's receipts that day",
-                            label(day)
-                        ),
-                    ));
+                if groups.contains_key(&(day, seq)) {
+                    continue;
                 }
+                if first_receipt_day.is_none_or(|first| day <= first) {
+                    past_retention.insert(day);
+                    continue;
+                }
+                up.rule8.push((
+                    None,
+                    format!(
+                        "the hub credits {} under terms version {seq}, in force for none of the miner's receipts that day",
+                        label(day)
+                    ),
+                ));
             }
         }
+    }
+    if !past_retention.is_empty() {
+        up.notes.push(format!(
+            "{} days the hub credits come before the first upstream receipt it still serves: \
+             their receipts may be gone with its retention, and rules 8 and 9 leave them out",
+            past_retention.len()
+        ));
     }
 
     // Recompute each day (rule 9) and count what is past due (rule 5).
     let mut chain = SrcChain::new(src);
     let mut memo = BTreeMap::new();
-    let mut closing = Closing::load(src, &keys, &cfg.miner_npub.hex())?;
-    let interval_s = (info["distribution"]["interval_days"]
-        .as_f64()
-        .unwrap_or(0.0)
-        .max(0.0)
-        * DAY_S as f64)
-        .ceil() as u64;
-    let tip = chain.tip().map_err(|e| anyhow!(e))?;
+    let mut closing = Closing::load(src, keys, &cfg.miner_npub.hex(), given.listed)?;
+    let mut rate_reported = HashSet::new();
+    let mut recomputed: BTreeMap<(u64, u32), (u64, u32)> = BTreeMap::new();
+    let mut unrated: Vec<u64> = Vec::new();
     for (&(day, seq), &(work, n)) in &groups {
         let Some(v) = versions.iter().find(|v| v.terms.seq == seq) else {
             continue;
         };
         let rate = hf::rate_for(&mut chain, day, first_day, &mut memo)
             .map_err(|e| anyhow!("the chain's rate for {}: {e}", label(day)))?;
-        let end_ms = (day + 1) * DAY_MS;
+        let end_ms = day.saturating_add(1).saturating_mul(DAY_MS);
         let (snapshot_seq, leaf) = closing.at(end_ms);
-        let bps = leaf
-            .as_ref()
-            .and_then(|l| l.donation_bps)
-            .unwrap_or(v.terms.donation_bps);
+        // A leaf that commits a rate must commit one the miner's allows (amendment
+        // 15), and the due is at such a rate whatever it commits: a leaf at 10,000
+        // bps would owe nothing. Without one the hub takes the terms' rate, and so
+        // does this, but no more than the hub's default first seen: the hub could
+        // otherwise leave the leaf out and owe nothing.
+        let bps = match leaf.as_ref().and_then(|l| l.donation_bps) {
+            Some(b) => {
+                if !given.rates.allows(b)
+                    && cfg.path == Path::Federation
+                    && rate_reported.insert(snapshot_seq)
+                {
+                    up.rule5.push((
+                        snapshot_seq,
+                        format!(
+                            "upstream snapshot {}, which closes {}: {}",
+                            snapshot_seq.unwrap_or(0),
+                            label(day),
+                            given.rates.refusal(b)
+                        ),
+                    ));
+                }
+                given.rates.priced(Some(b))
+            }
+            None => {
+                unrated.push(day);
+                v.terms.donation_bps.min(given.rates.default)
+            }
+        };
         let due = rate
             .as_ref()
             .map(|r| hf::day_obligation(work, r, &v.terms, bps));
@@ -366,15 +560,7 @@ pub(crate) fn check(
             }
         }
         if let Some(o) = due {
-            let settle = hf::in_force(&versions, end_ms - 1)
-                .map_or(v.terms.settle_days, |t| t.terms.settle_days);
-            let due_s = (day + 1 + settle as u64) * DAY_S + interval_s;
-            if let Some(h) = hf::first_mtp_at_least(&mut chain, due_s).map_err(|e| anyhow!(e))? {
-                if h.saturating_add(cfg.grace_blocks) <= tip {
-                    up.dues_sats += o.net;
-                    up.days_due += 1;
-                }
-            }
+            recomputed.insert((day, seq), (o.net, n));
         }
         up.days.push(UpDay {
             day,
@@ -388,9 +574,20 @@ pub(crate) fn check(
             hub_net,
         });
     }
+    if !unrated.is_empty() {
+        unrated.dedup();
+        up.notes.push(format!(
+            "{} upstream days ({} to {}) close on no snapshot that holds a leaf committing this \
+             miner's donation rate: their dues are at the terms' rate, and no more than the \
+             hub's default first seen",
+            unrated.len(),
+            label(unrated[0]),
+            label(unrated[unrated.len() - 1])
+        ));
+    }
     // The ledger entries the hub wrote for a day credit what its rows say.
     for (day, (entries, rows)) in credited {
-        if entries < rows as i64 {
+        if i128::from(entries) < i128::from(rows) {
             up.rule9.push((
                 None,
                 format!(
@@ -400,5 +597,92 @@ pub(crate) fn check(
             ));
         }
     }
+    count_dues(
+        &mut up,
+        cfg,
+        given,
+        &mut chain,
+        &versions,
+        &recomputed,
+        &hub_rows,
+    )?;
     Ok(Some(up))
+}
+
+/// Rule 5's upstream dues past their date (TDR 06 §5.7). A `(day, version)` is owed
+/// the most of what this run recomputed from the receipts, what an earlier run did
+/// from at least as many (`kept`: the hub's retention deletes receipts, and a day
+/// whose receipts are gone is still owed), and the hub's own figure. It counts once
+/// the chain's median time past is `1 + settle_days` days past the day's start plus
+/// the distribution interval, `grace_blocks` deep, and only where its payment can
+/// be among those counted: settled no earlier than `payments_from`.
+fn count_dues(
+    up: &mut Upstream,
+    cfg: &AuditConfig,
+    given: &Given,
+    chain: &mut SrcChain,
+    versions: &[TermsVersion],
+    recomputed: &BTreeMap<(u64, u32), (u64, u32)>,
+    hub_rows: &BTreeMap<(u64, u32), u64>,
+) -> Result<()> {
+    let mut kept: BTreeMap<(u64, u32), KeptDue> = given
+        .kept
+        .into_iter()
+        .flat_map(|k| &k.days)
+        .map(|d| ((d.day, d.terms_seq), *d))
+        .collect();
+    for (&(day, terms_seq), &(net_sats, receipts)) in recomputed {
+        let now = KeptDue {
+            day,
+            terms_seq,
+            net_sats,
+            receipts,
+        };
+        let k = kept.entry((day, terms_seq)).or_insert(now);
+        // More receipts than before: this run's figure. As many: the larger, for
+        // a chain that moved under the day. Fewer: the hub has deleted some, and
+        // the figure from all of them stands.
+        if receipts > k.receipts {
+            *k = now;
+        } else if receipts == k.receipts {
+            k.net_sats = k.net_sats.max(net_sats);
+        }
+    }
+    let mut dues: BTreeMap<(u64, u32), u64> =
+        kept.iter().map(|(at, k)| (*at, k.net_sats)).collect();
+    for (at, &h) in hub_rows {
+        let d = dues.entry(*at).or_default();
+        *d = (*d).max(h);
+    }
+    up.kept = kept.into_values().collect();
+    let tip = chain.tip().map_err(|e| anyhow!(e))?;
+    for ((day, seq), net) in dues {
+        if net == 0 {
+            continue;
+        }
+        let end_ms = day.saturating_add(1).saturating_mul(DAY_MS);
+        let settle = hf::in_force(versions, end_ms - 1)
+            .or_else(|| versions.iter().find(|v| v.terms.seq == seq))
+            .map_or(given.max_settle_days, |v| {
+                v.terms.settle_days.min(given.max_settle_days)
+            });
+        let settled_s = day
+            .saturating_add(1)
+            .saturating_add(u64::from(settle))
+            .saturating_mul(DAY_S);
+        if given.payments_from > 0 {
+            match hf::first_mtp_at_least(chain, settled_s).map_err(|e| anyhow!(e))? {
+                Some(h) if h >= given.payments_from => {}
+                _ => continue,
+            }
+        }
+        let due_s = settled_s.saturating_add(given.interval_s);
+        if let Some(h) = hf::first_mtp_at_least(chain, due_s).map_err(|e| anyhow!(e))? {
+            if h.saturating_add(cfg.grace_blocks) <= tip {
+                up.dues_sats = up.dues_sats.saturating_add(net);
+                up.days_due += 1;
+            }
+        }
+    }
+    Ok(())
 }

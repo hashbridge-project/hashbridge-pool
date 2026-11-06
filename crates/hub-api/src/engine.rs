@@ -43,7 +43,7 @@ use crate::config::HubConfig;
 use crate::sidecar::SidecarLink;
 use crate::split::{DayWork, Split};
 use crate::state::*;
-use crate::store::{DistributionTx, Meta, ShareWrite, Store, UnconfirmedDistribution};
+use crate::store::{DistributionTx, HeaderRow, Meta, ShareWrite, Store, UnconfirmedDistribution};
 use crate::sv2_upstream::{self, Declaring, LinkState, OnFailure, Outgoing, MINER_EXTRANONCE};
 use fed_sidecar::ipc::{Msg, PaidShare};
 use fed_sidecar::network::{node_network_is, NetworkParams};
@@ -65,6 +65,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use sv2_link::client::{ChannelInfo, Event as Sv2Event, JobRequest, JobStage};
 
+pub mod bindings;
 pub mod fpps;
 pub mod relay;
 pub mod split_auto;
@@ -253,6 +254,32 @@ pub struct JobNotify {
     /// difficulty would over-credit it (audit rule 7 sees it). `None` for
     /// standalone jobs.
     pub max_difficulty: Option<f64>,
+    /// The job's header space ([`header_space`]): two jobs with the same one
+    /// are one job to a miner, whatever their ids.
+    pub space: u64,
+}
+
+/// What fixes a share's header apart from what a miner rolls (extranonce2,
+/// ntime, nonce, the version bits under [`VERSION_ROLLING_MASK`]) and its
+/// session's extranonce1: two jobs with the same are the same work, so a
+/// session credits every share in it at one difficulty (`stratum`). The first
+/// 8 bytes of a SHA-256: two spaces that collided would only share one.
+pub fn header_space(job: &Job) -> u64 {
+    let mut b =
+        Vec::with_capacity(48 + job.coinb1.len() + job.coinb2.len() + 32 * job.branch.len());
+    b.extend_from_slice(&job.template.prev_hash);
+    b.extend_from_slice(&job.template.bits.to_le_bytes());
+    b.extend_from_slice(&(job.template.version & !VERSION_ROLLING_MASK).to_le_bytes());
+    for part in [&job.coinb1, &job.coinb2] {
+        b.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        b.extend_from_slice(part);
+    }
+    b.extend_from_slice(&(job.branch.len() as u64).to_le_bytes());
+    for h in &job.branch {
+        b.extend_from_slice(h);
+    }
+    let h = hubledger::hash::sha256(&b);
+    u64::from_le_bytes(h[..8].try_into().expect("8 bytes"))
 }
 
 impl JobNotify {
@@ -280,8 +307,10 @@ pub struct SubmitParams {
     pub nonce: u32,
     /// Final header version (after version rolling).
     pub version: u32,
-    /// Targets the session will credit at, most preferred first (current, previous).
-    pub targets: Vec<U256>,
+    /// The target of the one difficulty the session credits the job's header
+    /// space at (`stratum`): the share must meet it and is credited at it (and
+    /// no more than the job's ceiling), whichever of the space's job ids it names.
+    pub target: U256,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,7 +366,8 @@ pub struct Accepted {
 }
 
 /// Dedupe sets for one live job. A share for an evicted job is `JobNotFound`, so
-/// these go when the job does; the store's UNIQUE keys back them up.
+/// these go when the job does; a share hash an evicted job saw is found in
+/// the store ([`Store::share_known`]).
 #[derive(Debug, Default)]
 struct JobSeen {
     keys: HashSet<String>,
@@ -460,8 +490,12 @@ pub struct Engine {
     seen: BTreeMap<u64, JobSeen>,
     retention: Retention,
     chain: Arc<dyn ChainBackend>,
+    /// The node's tip `(height, hash)` as the driver last read it.
+    tip: Option<(u32, Hash32)>,
     sidecar: Option<Arc<dyn SidecarLink>>,
-    jobs: BTreeMap<u64, Job>,
+    /// Shared, so a share takes its job without copying the template's
+    /// transactions under the lock.
+    jobs: BTreeMap<u64, Arc<Job>>,
     next_job_id: u64,
     missed_refreshes: u32,
     pub standalone_fallback: bool,
@@ -477,10 +511,17 @@ pub struct Engine {
     /// The height at which distributions were last followed, and those alerted as stuck.
     distributions_followed_at: Option<u32>,
     stuck_distributions: HashSet<Key32>,
+    /// The height at which `bitcoind`'s wallet last failed to sign a distribution: it is
+    /// asked again at the next block, not at every tick.
+    distribution_failed_at: Option<u32>,
+    /// Payout scripts no wallet can pay, alerted once each.
+    unpayable_scripts: HashSet<Vec<u8>>,
     last_tip: Option<Hash32>,
     last_refresh_ms: u64,
     pub last_snapshot_ms: u64,
     pub last_hub_share_ms: u64,
+    /// When an invalid share was last logged at `info`.
+    invalid_logged_ms: u64,
     force_refresh: bool,
     share_counter: u64,
     pub metrics: Metrics,
@@ -526,6 +567,30 @@ pub struct Engine {
     fpps: fpps::FppsState,
     /// `split=auto`'s daily federation fraction (TDR 06 §5.4).
     auto: split_auto::AutoState,
+    /// Bounds on payout bindings, which anyone may send (`engine::bindings`).
+    bind: bindings::BindingGuard,
+    /// The chain tip as `tick` last read it.
+    tip_seen: TipSeen,
+}
+
+/// The chain tip as the engine last read it: its height (the last one read, if the
+/// newest read failed), when, and whether that read failed. `/health` and a binding go
+/// by it, so no API request waits on bitcoind under the engine lock.
+#[derive(Debug, Default, Clone, Copy)]
+struct TipSeen {
+    height: Option<u32>,
+    at_ms: u64,
+    failed: bool,
+}
+
+impl TipSeen {
+    fn read(&mut self, chain: &dyn ChainBackend, now: u64) -> anyhow::Result<(u32, Hash32)> {
+        let tip = chain.tip();
+        self.height = tip.as_ref().ok().map(|t| t.0).or(self.height);
+        self.at_ms = now;
+        self.failed = tip.is_err();
+        tip
+    }
 }
 
 /// Ledger account of the project donation. All zeros is not a valid x-only key,
@@ -566,6 +631,30 @@ fn load_network_params(file: &str, cfg: &HubConfig) -> anyhow::Result<NetworkPar
 
 fn u32_hex(v: u32) -> String {
     format!("{v:08x}")
+}
+
+/// The index of the output paying each of `scripts` in the signed transaction `raw`, when
+/// each is paid by exactly one output and no two are the same: `None` otherwise.
+fn output_indexes(raw: &[u8], scripts: &[&[u8]]) -> Option<Vec<u32>> {
+    if scripts.iter().collect::<HashSet<_>>().len() != scripts.len() {
+        return None;
+    }
+    // The block parser reads the transaction, witness and all, as a block's only one.
+    let mut block = vec![0u8; 80];
+    block.push(1);
+    block.extend_from_slice(raw);
+    let (_, txs) = btc::parse_block(&block).ok()?;
+    let outputs = &txs.first()?.outputs;
+    scripts
+        .iter()
+        .map(|s| {
+            let mut paying = outputs.iter().enumerate().filter(|(_, o)| o.script == *s);
+            match (paying.next(), paying.next()) {
+                (Some((i, _)), None) => Some(i as u32),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 impl Engine {
@@ -678,6 +767,8 @@ impl Engine {
         }
         // So does a fallback: the next standalone job opens another.
         store.close_fallback(None, clock.now_ms())?;
+        let mut tip_seen = TipSeen::default();
+        let _ = tip_seen.read(&*chain, clock.now_ms());
         let mut engine = Self {
             hub: key.pubkey(),
             key,
@@ -688,6 +779,7 @@ impl Engine {
             seen: BTreeMap::new(),
             retention: Retention::default(),
             chain,
+            tip: None,
             sidecar,
             jobs: BTreeMap::new(),
             next_job_id: meta.next_job_id,
@@ -700,10 +792,13 @@ impl Engine {
             missing_snapshots: HashSet::new(),
             distributions_followed_at: None,
             stuck_distributions: HashSet::new(),
+            distribution_failed_at: None,
+            unpayable_scripts: HashSet::new(),
             last_tip: None,
             last_refresh_ms: 0,
             last_snapshot_ms: 0,
             last_hub_share_ms: 0,
+            invalid_logged_ms: 0,
             force_refresh: false,
             share_counter: 0,
             metrics: Metrics::default(),
@@ -729,10 +824,13 @@ impl Engine {
             terms: Vec::new(),
             fpps: fpps::FppsState::default(),
             auto: split_auto::AutoState::default(),
+            bind: Default::default(),
+            tip_seen,
             cfg,
         };
         engine.load_upstream_accounting()?;
         engine.auto.latest = engine.store.split_auto_latest()?;
+        engine.load_binding_guard();
         Ok(engine)
     }
 
@@ -760,7 +858,27 @@ impl Engine {
 
     /// The newest job on `path`.
     pub fn current_job_on(&self, path: Path) -> Option<&Job> {
-        self.jobs.values().rev().find(|j| j.path == path)
+        self.jobs
+            .values()
+            .rev()
+            .find(|j| j.path == path)
+            .map(Arc::as_ref)
+    }
+
+    /// The node's tip `(height, hash)` as the driver last read it (`None`
+    /// before its first tick), so work under the engine lock need not wait
+    /// on the node.
+    pub fn cached_tip(&self) -> Option<(u32, Hash32)> {
+        self.tip
+    }
+
+    /// Read the node's tip, and keep it for [`Self::cached_tip`] and for what
+    /// `/health` and bindings go by (`tip_seen`, which also notes a failed read).
+    fn read_tip(&mut self) -> anyhow::Result<(u32, Hash32)> {
+        let now = self.now();
+        let t = self.tip_seen.read(&*self.chain, now)?;
+        self.tip = Some(t);
+        Ok(t)
     }
 
     /// Whether the hub serves the upstream path: a `[[stratum]]` listener has
@@ -842,7 +960,7 @@ impl Engine {
     }
 
     pub fn job(&self, id: u64) -> Option<&Job> {
-        self.jobs.get(&id)
+        self.jobs.get(&id).map(Arc::as_ref)
     }
 
     pub fn alert(&mut self, msg: String) {
@@ -895,16 +1013,20 @@ impl Engine {
             ntime: u32_hex(job.template.curtime),
             clean: job.clean,
             max_difficulty: None,
+            space: header_space(job),
         }
     }
 
     /// The payee list a share committing snapshot `seq` carries (TDR 05 §4,
     /// audit check F1): each bound miner's part net of its donation and the hub
     /// fee, the project's donations as one payee, the largest `max_payees`
-    /// kept. A leaf without a standard payout script stays with the hub's
-    /// fallback output, and the hub pays it from its ledger. Each miner's
-    /// donation rate is the one its leaf commits (amendment 15). Federation
-    /// snapshots only: no share chain share commits an upstream one.
+    /// kept. Only scripts the node takes in a list are listed (P2PKH, P2SH,
+    /// P2WPKH, P2WSH or P2TR: its `check_payees` refuses the whole `SetRoot`
+    /// otherwise, and the hub would mine standalone): a leaf with any other
+    /// script stays with the hub's fallback output and the hub pays it from its
+    /// ledger, and so do the donations when the project's script is another.
+    /// Each miner's donation rate is the one its leaf commits (amendment 15).
+    /// Federation snapshots only: no share chain share commits an upstream one.
     pub fn payee_list(&self, seq: u32) -> anyhow::Result<Vec<payee::Payee>> {
         let snap = self
             .state
@@ -912,27 +1034,26 @@ impl Engine {
             .snapshots
             .get(&seq)
             .ok_or_else(|| anyhow::anyhow!("snapshot {seq} is not held"))?;
-        let chain = &self.cfg.network.chain;
         let leaves: Vec<payee::Leaf> = snap
             .leaves
             .iter()
-            .filter(|l| {
-                !l.payout_script.is_empty()
-                    && l.payout_script.len() <= payee::MAX_SCRIPT_LEN
-                    && btc::script_to_address(&l.payout_script, chain).is_ok()
-            })
+            .filter(|l| btc::is_standard_payout_script(&l.payout_script))
             .map(|l| payee::Leaf {
                 script: l.payout_script.clone(),
                 score: l.stored_score,
                 donation_bps: self.leaf_bps(l),
             })
             .collect();
-        let limits = payee::Limits::for_chain(chain);
+        let project = self
+            .project_script
+            .as_deref()
+            .filter(|s| btc::is_standard_payout_script(s));
+        let limits = payee::Limits::for_chain(&self.cfg.network.chain);
         let mut list = payee::derive_list(
             &leaves,
             snap.header.total_stored,
             self.cfg.identity.fee_bps,
-            self.project_script.as_deref(),
+            project,
             limits.max_payees,
         )?;
         if self.cfg.cheats.short_list {
@@ -1061,7 +1182,7 @@ impl Engine {
     /// the dedupe sets and cached snapshots of the jobs that go.
     fn insert_job(&mut self, job: Job) {
         let path = job.path;
-        self.jobs.insert(job.job_id, job);
+        self.jobs.insert(job.job_id, Arc::new(job));
         let on_path: Vec<u64> = self
             .jobs
             .values()
@@ -1277,7 +1398,7 @@ impl Engine {
                 return Ok(None);
             }
         }
-        let (_, tip) = self.chain.tip()?;
+        let (_, tip) = self.read_tip()?;
         let due = self.now().saturating_sub(self.upstream_refresh_ms)
             >= self.cfg.bitcoind.template_refresh_secs * 1000;
         if self.current_job_on(Path::Upstream).is_none() || Some(tip) != self.upstream_tip || due {
@@ -1299,7 +1420,7 @@ impl Engine {
         if self.node_live && self.node_has_work {
             return Ok(None);
         }
-        let (_, tip) = self.chain.tip()?;
+        let (_, tip) = self.read_tip()?;
         let due = self.now().saturating_sub(self.last_refresh_ms)
             >= self.cfg.bitcoind.template_refresh_secs * 1000;
         if self.current_job().is_none() || Some(tip) != self.last_tip || due || self.force_refresh {
@@ -1376,7 +1497,11 @@ impl Engine {
             version: hexu32(&n.version, "version")?,
             bits: hexu32(&n.nbits, "nbits")?,
             curtime,
-            mintime: curtime.saturating_sub(3600),
+            // The node sends its template's time, not its `mintime`; that is at
+            // least `mintime`, so a block with no earlier time is one Bitcoin
+            // takes. The share chain does not read a share's ntime: the time it
+            // checks is the one the node commits when it builds the work.
+            mintime: curtime,
             coinbase_value: 0,
             txids: vec![],
             wtxids: vec![],
@@ -1578,12 +1703,9 @@ impl Engine {
             return;
         };
         row.accepted = Some(accepted);
-        // A hub-share's snapshot is referenced by the sharechain once the node
-        // has it (the sidecar's `SnapshotReferenced`): retention must keep it, or
-        // the hub could not serve the root its coinbase committed. That holds for
-        // a share the node first refused too, since one can still enter the
-        // chain later, as an uncle (lab, 2026-10-31).
-        self.mark_referenced(Path::Federation, row.snapshot_seq, share_hash);
+        // Its snapshot was marked referenced when it was sent, and stays so for a share
+        // the node refused too: one can still enter the chain later, as an uncle (lab,
+        // 2026-10-31).
         if !accepted {
             self.metrics.hub_shares_rejected += 1;
             tracing::warn!(share = %share_hash.short(), ?reason, "node rejected hub-share");
@@ -1660,12 +1782,15 @@ impl Engine {
         ))
     }
 
-    /// `mining.authorize`: resolve the username and, the first time an address
-    /// mines, give it its implicit binding. Returns the miner id and worker.
+    /// Resolve the username and give an address its implicit binding at
+    /// once, for callers with no Stratum session (tools, tests). Returns the
+    /// miner id and worker. A Stratum session only resolves the name, and the
+    /// binding comes with the address's first accepted share
+    /// ([`Engine::submit_as`]), so a name that never mines leaves nothing.
     pub fn authorize(&mut self, user: &str) -> Result<(Key32, String), String> {
         let u = self.resolve_username(user)?;
         if let Some(script) = u.address_script {
-            self.bind_address(u.miner, script)?;
+            self.bind_address(u.miner, &script)?;
         }
         Ok((u.miner, u.worker))
     }
@@ -1673,7 +1798,7 @@ impl Engine {
     /// The implicit binding of an address miner (ADR-006 §6): active at once,
     /// the hub's default donation, public, and persisted like an event binding
     /// but without an event. Its id is the script's hash, so it never changes.
-    fn bind_address(&mut self, miner: Key32, script: Vec<u8>) -> Result<(), String> {
+    fn bind_address(&mut self, miner: Key32, script: &[u8]) -> Result<(), String> {
         let st = self.state.bindings.get(&miner);
         if st.and_then(|b| b.active.as_ref()).is_some() {
             return Ok(());
@@ -1684,12 +1809,16 @@ impl Engine {
         let now = self.now();
         let b = Binding {
             event_id: miner.hex(),
-            payout_script: script,
+            payout_script: script.to_vec(),
             donation_bps: None,
             alias: None,
             public: true,
             created_at: now / 1000,
-            effective_block: self.chain.tip().map(|t| t.0).unwrap_or(0),
+            // The driver's tip; before its first tick (tests, tools) the node's.
+            effective_block: self
+                .tip
+                .or_else(|| self.chain.tip().ok())
+                .map_or(0, |t| t.0),
             raw_event: None,
         };
         let row = self.state.miners.get(&miner).cloned().unwrap_or(MinerRow {
@@ -1721,26 +1850,34 @@ impl Engine {
         }
     }
 
-    /// Count a rejected share against the worker on `path` (the path of the
-    /// job it named, or of the port it came in on), and by why. An invalid one,
-    /// rare unless a miner or the hub is at fault, is logged at `info`.
+    /// Count a rejected share by why, and against its worker on `path` (the
+    /// path of the job it named, or of the port it came in on) if the worker
+    /// has had a share accepted: a worker row is made by work, not by
+    /// rejections. An invalid one, rare unless a miner or the hub is at
+    /// fault, is logged at `info` once a minute and at `debug` otherwise.
     pub fn note_rejected(&mut self, npub: &Key32, worker: &str, path: Path, e: &SubmitError) {
         self.metrics.shares_rejected += 1;
         *self.metrics.share_rejections.entry(e.reason()).or_default() += 1;
         let detail = e.stratum().1;
-        if let SubmitError::Invalid(_) = e {
+        let now = self.now();
+        if matches!(e, SubmitError::Invalid(_))
+            && now.saturating_sub(self.invalid_logged_ms) >= 60_000
+        {
+            self.invalid_logged_ms = now;
             tracing::info!(miner = %npub.short(), worker, "share rejected: {detail}");
         } else {
             tracing::debug!(miner = %npub.short(), worker, "share rejected: {detail}");
         }
         let id = Self::worker_id(npub, worker, path);
-        self.store.note_worker(&id);
-        let w = self.state.workers.entry(id).or_default();
+        let Some(w) = self.state.workers.get_mut(&id) else {
+            return;
+        };
         if e.is_stale() {
             w.stale += 1;
         } else {
             w.rejected += 1;
         }
+        self.store.note_worker(&id);
     }
 
     pub fn submit(
@@ -1749,7 +1886,24 @@ impl Engine {
         worker: &str,
         p: &SubmitParams,
     ) -> Result<Accepted, SubmitError> {
-        let r = self.submit_inner(npub, worker, p);
+        self.submit_by(npub, worker, None, p)
+    }
+
+    /// A share from a Stratum session's worker, as its username resolved
+    /// ([`Engine::resolve_username`]). An address miner is bound to its
+    /// address with its first accepted share.
+    pub fn submit_as(&mut self, who: &Username, p: &SubmitParams) -> Result<Accepted, SubmitError> {
+        self.submit_by(who.miner, &who.worker, who.address_script.as_deref(), p)
+    }
+
+    fn submit_by(
+        &mut self,
+        npub: Key32,
+        worker: &str,
+        address: Option<&[u8]>,
+        p: &SubmitParams,
+    ) -> Result<Accepted, SubmitError> {
+        let r = self.submit_inner(npub, worker, address, p);
         if let Err(e) = &r {
             let path = self.job(p.job_id).map_or(Path::Federation, |j| j.path);
             self.note_rejected(&npub, worker, path, e);
@@ -1757,10 +1911,42 @@ impl Engine {
         r
     }
 
+    /// The ntime range a share on `job` may carry: that of whoever takes it.
+    /// From the job's `mintime`: Bitcoin's on the hub's own template, the
+    /// node's template time on node work, the job set's `min_ntime` on an
+    /// upstream custom job. To two hours past now, Bitcoin's limit for a
+    /// block; on a custom job also two hours past its `min_ntime`, the pool's
+    /// limit for a share (TDR 06a §4.3).
+    fn ntime_range(&self, job: &Job) -> (u32, u32) {
+        let now_s = (self.now() / 1000) as u32;
+        let mut hi = now_s.saturating_add(7200);
+        if let Some(s) = &job.sv2 {
+            hi = hi.min(s.min_ntime.saturating_add(7200));
+        }
+        (job.template.mintime, hi)
+    }
+
+    /// An upstream custom job the pool has staled: SRI stales a channel's
+    /// earlier jobs when a job set moves its `min_ntime`
+    /// ([`sv2_upstream::min_ntime`]), so a newer custom job of the same
+    /// session on the same tip with another `min_ntime` stales this one.
+    fn sv2_superseded(&self, job: &Job) -> bool {
+        let Some(s) = &job.sv2 else {
+            return false;
+        };
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.jobs
+            .range((Excluded(job.job_id), Unbounded))
+            .filter(|(_, j)| j.template.prev_hash == job.template.prev_hash)
+            .filter_map(|(_, j)| j.sv2.as_ref())
+            .any(|n| n.session == s.session && n.min_ntime != s.min_ntime)
+    }
+
     fn submit_inner(
         &mut self,
         npub: Key32,
         worker: &str,
+        address: Option<&[u8]>,
         p: &SubmitParams,
     ) -> Result<Accepted, SubmitError> {
         if self.storage_error.is_some() {
@@ -1776,8 +1962,8 @@ impl Engine {
         {
             return Err(SubmitError::Invalid("bad extranonce size".into()));
         }
-        let now_s = (self.now() / 1000) as u32;
-        if p.ntime < job.template.mintime || p.ntime > now_s + 7200 {
+        let (lo, hi) = self.ntime_range(&job);
+        if p.ntime < lo || p.ntime > hi {
             return Err(SubmitError::Invalid("ntime out of range".into()));
         }
         let dedupe = format!(
@@ -1809,20 +1995,33 @@ impl Engine {
         };
         let hash = header.hash();
         let share_hash = Key32(hash);
-        let credited = p
-            .targets
-            .iter()
-            .map(|t| normalize(*t))
-            .find(|t| meets(&hash, *t))
-            .ok_or(SubmitError::LowDifficulty)?;
+        // The share is credited at the difficulty its session holds the job's
+        // header space at, which its hash must meet.
+        let credited = normalize(p.target);
+        if !meets(&hash, credited) {
+            return Err(SubmitError::LowDifficulty);
+        }
+        // A share seen before, on its job or on another with the same header,
+        // is a duplicate. A job's dedupe set goes with the job, and an
+        // upstream custom job without the root output repeats its coinbase
+        // while the template stays, so the store is asked too: its UNIQUE
+        // keys would otherwise refuse the write and stop the hub.
+        if self.seen.values().any(|s| s.hashes.contains(&share_hash)) {
+            return Err(SubmitError::Duplicate);
+        }
+        match self.store.share_known(&share_hash) {
+            Ok(false) => {}
+            Ok(true) => return Err(SubmitError::Duplicate),
+            Err(e) => {
+                self.storage_failed("share lookup", e);
+                return Err(SubmitError::Invalid("hub storage unavailable".into()));
+            }
+        }
         // A share is credited at no more than its job's ceiling, the share
         // chain difficulty for work from the node (amendment 14), the pool's
-        // for an upstream custom job (TDR 06 §5.2): on a split port a share
-        // for an earlier job can arrive after the session's difficulty
-        // followed the other path's (TDR 06 §5.3).
-        // A session held at its port's floor above the pool's difficulty
-        // mines shares the pool credits at its own: count them for a
-        // re-target (`upstream_retarget_due`).
+        // for an upstream custom job (TDR 06 §5.2): a session held at its
+        // port's floor mines above a lower ceiling. Above the pool's, such
+        // shares are counted for a re-target (`upstream_retarget_due`).
         let credited = match (&job.node, &job.sv2) {
             (Some(_), _) => credited.max(from_compact(job.fed_bits)),
             (None, Some(s)) => {
@@ -1838,9 +2037,6 @@ impl Engine {
             }
             (None, None) => credited,
         };
-        if self.seen.values().any(|s| s.hashes.contains(&share_hash)) {
-            return Err(SubmitError::Duplicate);
-        }
         let credited_compact = to_compact(credited);
         let meets_bitcoin = meets(&hash, from_compact(job.template.bits));
         // Only a federation job has a share chain to send hub-shares to.
@@ -1892,10 +2088,11 @@ impl Engine {
         // would not pay for it (it stales the channel's older jobs when it
         // takes a job set on a new tip), so it earns no receipt and no
         // credit, and the obligation (U2) covers only work a pool could pay.
-        // A block the hub's node took is no stale share.
+        // So is one on a custom job a newer one's `min_ntime` staled at the
+        // pool. A block the hub's node took is no stale share.
         if job.path == Path::Upstream
             && !matches!(block_result, Some(None))
-            && self.upstream_stale(&job)
+            && (self.upstream_stale(&job) || self.sv2_superseded(&job))
         {
             self.metrics.upstream_stale_shares += 1;
             return Err(SubmitError::Stale);
@@ -1951,6 +2148,10 @@ impl Engine {
                     version: p.version,
                 });
                 self.node_pending.insert(share_hash, row.clone());
+                // Retention keeps its snapshot from now on: the share may enter the chain,
+                // and a block pay it, whether or not the node answers before a crash or
+                // the link drops. The hub must then still serve the root it committed.
+                self.mark_referenced(Path::Federation, job.snapshot_seq, &share_hash);
                 // The node's API shows the share's header but not its coinbase:
                 // keep both so auditors can read the committed root (/hubshare).
                 let r = self.store.put_hub_share_proof(
@@ -2022,7 +2223,12 @@ impl Engine {
             }
         }
 
-        // 3. Local accounting and the receipt.
+        // 3. Local accounting and the receipt. An address miner's first
+        // accepted share binds it, before the credit any snapshot can see.
+        if let Some(script) = address {
+            self.bind_address(npub, script)
+                .map_err(SubmitError::Invalid)?;
+        }
         self.account(
             npub,
             worker,
@@ -2220,7 +2426,12 @@ impl Engine {
         w.accepted += 1;
         w.last_share_ms = now;
         w.recent.push_back((now, share_weight(compact)));
-        while w.recent.front().is_some_and(|(t, _)| now - t > 86_400_000) {
+        // A clock stepped back leaves entries newer than now: kept, not a panic.
+        while w
+            .recent
+            .front()
+            .is_some_and(|(t, _)| now.saturating_sub(*t) > 86_400_000)
+        {
             w.recent.pop_front();
         }
         // The day's work by path, which a split port routes by: the credited
@@ -2265,7 +2476,7 @@ impl Engine {
                 }
             }
         }
-        let tip_height = self.chain.tip().map(|t| t.0).unwrap_or(0);
+        let tip_height = self.read_tip().map(|t| t.0).unwrap_or(0);
         let mut activated = Vec::new();
         for (npub, b) in self.state.bindings.iter_mut() {
             if b.pending
@@ -2280,6 +2491,7 @@ impl Engine {
             let r = self.store.put_binding_state(&npub, &b);
             self.check_store("binding activation", r);
         }
+        self.sweep_bindings();
         let maturity = self.cfg.wallet.coinbase_maturity;
         let ready: Vec<StandaloneBlock> = self
             .state
@@ -2337,9 +2549,9 @@ impl Engine {
         if self.cfg.wallet.descriptor_file.is_none() {
             if self.distributions_followed_at != Some(tip_height) {
                 self.distributions_followed_at = Some(tip_height);
-                self.follow_distributions();
+                self.follow_distributions(DISTRIBUTIONS_FOLLOWED_PER_BLOCK);
             }
-            self.distribute();
+            self.distribute(tip_height);
         }
         self.run_retention(self.now());
     }
@@ -2796,13 +3008,20 @@ impl Engine {
             now,
             ..
         } = split;
+        // What it credited before, from the store's index by block: not a walk over every
+        // ledger entry under the lock.
+        let stored = match self.store.block_sums(&block_hash) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("reading block {}'s entries: {e:#}", block_hash.short());
+                return 0;
+            }
+        };
         let mut before: BTreeMap<(Key32, u8), i64> = BTreeMap::new();
-        for e in self.state.ledger_entries.iter().filter(|e| {
-            e.block_hash == Some(block_hash)
-                && e.path == Path::Federation
-                && ENTRY_ORDER.contains(&e.kind)
-        }) {
-            *before.entry((e.npub, entry_order(e.kind))).or_default() += e.sats;
+        for (npub, kind, sats) in stored {
+            if ENTRY_ORDER.contains(&kind) {
+                *before.entry((npub, entry_order(kind))).or_default() += sats;
+            }
         }
         let accounts: BTreeSet<(Key32, u8)> = before.keys().chain(sums.keys()).copied().collect();
         let entries: Vec<LedgerEntry> = accounts
@@ -2911,8 +3130,16 @@ impl Engine {
         })
     }
 
-    pub fn set_fedwatch_scan_from(&mut self, height: u32) {
-        let r = self.store.put_fedwatch_scan_from(height);
+    /// The newest block the block watcher read ([`Store::fedwatch_scanned`]).
+    pub fn fedwatch_scanned(&self) -> Option<(u32, Key32)> {
+        self.store.fedwatch_scanned().unwrap_or_else(|e| {
+            tracing::error!("reading the block watcher's position: {e:#}");
+            None
+        })
+    }
+
+    pub fn set_fedwatch_position(&mut self, from: u32, scanned: Option<(u32, Key32)>) {
+        let r = self.store.put_fedwatch_position(from, scanned);
         self.check_store("block watcher position", r);
     }
 
@@ -2939,13 +3166,23 @@ impl Engine {
     /// path's part, so no path's part is paid twice.
     ///
     /// Through `bitcoind`'s wallet: signed, recorded with its ledger entries, and only then
-    /// sent, so that a crash can delay a payment and cannot make a second one.
-    pub fn distribute(&mut self) {
+    /// sent, so that a crash can delay a payment and cannot make a second one. `tip` is the
+    /// chain's height: one the wallet could not sign is tried again at the next block.
+    pub fn distribute(&mut self, tip: u32) {
+        if self.distribution_failed_at == Some(tip) {
+            return;
+        }
         let Some(plan) = self.plan_distribution() else {
             return;
         };
-        // One recorded and not sent goes first, at the next block: once `bitcoind` has
-        // restarted and forgotten the locks on its coins, another could spend them.
+        // Every distribution no block has yet goes to `bitcoind` first. Its wallet keeps
+        // the locks on their coins in memory only: restarted, and having lost one it was
+        // sent, it would fund this one from that one's coins, and only one of the two
+        // could confirm. Sent again, it holds them as spent.
+        if !self.follow_distributions(usize::MAX) {
+            return;
+        }
+        // One recorded and still not sent goes first.
         match self.store.unsent_distribution() {
             Ok(false) => {}
             Ok(true) => return,
@@ -2957,10 +3194,12 @@ impl Engine {
         let (txid, raw) = match self.chain.sign_payments(&self.payout_script, &plan.txouts) {
             Ok((txid, raw)) => (Key32(txid), raw),
             Err(e) => {
-                self.alert(format!("distribution failed: {e}"));
+                self.distribution_failed_at = Some(tip);
+                self.alert_once(format!("distribution not sent: {e:#}"));
                 return;
             }
         };
+        self.distribution_failed_at = None;
         if !self.record_distribution(plan, txid, DistributionTx::Bitcoind(&raw)) {
             if let Err(e) = self.chain.release_payment(&raw) {
                 tracing::warn!("giving back the coins of a distribution not recorded: {e:#}");
@@ -2983,20 +3222,20 @@ impl Engine {
     /// Mode A through `bitcoind`'s wallet, at each new block: see each distribution onto the
     /// chain. One in no block yet is sent again; one that a transaction spending its coins
     /// replaced is alerted, since the ledger has paid what it held and its miners have not
-    /// been. A few each block, oldest first, so that a hub's first block on a build that
-    /// follows them reads its earlier ones a few at a time.
-    fn follow_distributions(&mut self) {
-        let pending = match self
-            .store
-            .unconfirmed_distributions(DISTRIBUTIONS_FOLLOWED_PER_BLOCK)
-        {
+    /// been. Up to `limit` each block, oldest first, so that a hub's first block on a build
+    /// that follows them reads its earlier ones a few at a time; all of them before a new
+    /// one is signed. Whether each one read was found or sent: if not, `bitcoind` may not
+    /// know its coins are spent.
+    fn follow_distributions(&mut self, limit: usize) -> bool {
+        let pending = match self.store.unconfirmed_distributions(limit) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!("reading distributions: {e:#}");
-                return;
+                return false;
             }
         };
         let now = self.now();
+        let mut all = true;
         for d in pending {
             let txid = d.txid;
             // As Bitcoin Core and block explorers show it.
@@ -3023,7 +3262,14 @@ impl Engine {
                     tracing::info!(txid = %shown, "distribution sent");
                 }
                 Ok(PaymentState::Pending) => {}
-                Err(e) => tracing::warn!(tx = %shown, "following a distribution: {e:#}"),
+                Err(e) => {
+                    tracing::warn!(tx = %shown, "following a distribution: {e:#}");
+                    // One sent with `sendmany` before the hub kept transactions has none
+                    // to send again. One that has failed to go for an hour is alerted below
+                    // and holds up no other: its coins are most likely spent elsewhere.
+                    all &= d.raw.is_none()
+                        || now.saturating_sub(d.created_ms) >= DISTRIBUTION_STUCK_MS;
+                }
             }
             if now.saturating_sub(d.created_ms) >= DISTRIBUTION_STUCK_MS
                 && self.stuck_distributions.insert(txid)
@@ -3034,6 +3280,7 @@ impl Engine {
                 ));
             }
         }
+        all
     }
 
     /// Distributions `bitcoind`'s wallet signed that no block is known to have yet.
@@ -3047,8 +3294,9 @@ impl Engine {
     }
 
     /// What is due now, for whichever wallet will pay it. Nothing while the database has
-    /// failed: what could not be recorded is not paid.
-    pub fn plan_distribution(&self) -> Option<DistributionPlan> {
+    /// failed: what could not be recorded is not paid. A payout script no wallet can pay,
+    /// one with no address, stays owed and is alerted once: it must not hold up the rest.
+    pub fn plan_distribution(&mut self) -> Option<DistributionPlan> {
         if self.storage_error.is_some() {
             return None;
         }
@@ -3056,9 +3304,14 @@ impl Engine {
         let interval_ms = (self.cfg.wallet.distribution_interval_days * 86_400_000.0) as u64;
         let interval_due = now.saturating_sub(self.state.last_distribution_ms) >= interval_ms;
         let mut outs = Vec::new();
+        let mut unpayable = Vec::new();
         for (npub, script) in &self.state.pay_scripts {
             if script.0.is_empty() {
                 continue; // unbound: credited, not paid
+            }
+            if btc::script_to_address(&script.0, &self.cfg.network.chain).is_err() {
+                unpayable.push((*npub, script.0.clone()));
+                continue;
             }
             let bal = self.state.balance(npub);
             let bal_u = bal.max(0) as u64;
@@ -3077,6 +3330,17 @@ impl Engine {
                     script: script.0.clone(),
                     parts,
                 });
+            }
+        }
+        for (npub, script) in unpayable {
+            if self.state.balance(&npub) > 0 && self.unpayable_scripts.insert(script.clone()) {
+                self.alert(format!(
+                    "miner {} is owed {} sats to a payout script no wallet can pay ({}): \
+                     it stays owed until the miner binds another",
+                    npub_encode(&npub),
+                    self.state.balance(&npub),
+                    hex::encode(&script[..script.len().min(40)])
+                ));
             }
         }
         if outs.is_empty() {
@@ -3114,7 +3378,19 @@ impl Engine {
         txid: Key32,
         signed: DistributionTx<'_>,
     ) -> bool {
-        let (d, entries) = self.distribution_rows(plan, txid);
+        let (mut d, entries) = self.distribution_rows(plan, txid);
+        // `bitcoind`'s wallet orders the outputs its own way and puts the change anywhere:
+        // each output's index is where its script is. Two miners on one script share one
+        // output there, and keep their places in the plan, as `distribution_outputs` holds
+        // one miner per index. The BDK wallet keeps the plan's order.
+        if let DistributionTx::Bitcoind(raw) = signed {
+            let scripts: Vec<&[u8]> = d.outputs.iter().map(|o| &o.script[..]).collect();
+            if let Some(found) = output_indexes(raw, &scripts) {
+                for (o, vout) in d.outputs.iter_mut().zip(found) {
+                    o.vout = vout;
+                }
+            }
+        }
         let meta = Meta {
             last_distribution_ms: d.created_ms,
             ..self.meta()
@@ -3175,11 +3451,15 @@ impl Engine {
         (d, entries)
     }
 
-    /// Note a transaction the wallet signed, before it leaves.
-    pub fn record_wallet_tx(&mut self, txid: &Key32, raw: &[u8], kind: &str) {
+    /// Note a transaction the wallet signed, before it leaves. Whether it was written: if
+    /// not, it must not be sent, since nothing would follow it.
+    #[must_use]
+    pub fn record_wallet_tx(&mut self, txid: &Key32, raw: &[u8], kind: &str) -> bool {
         let at = self.now();
         let r = self.store.put_wallet_tx(txid, raw, kind, at);
+        let written = r.is_ok();
         self.check_store("wallet transaction", r);
+        written
     }
 
     /// What the wallet signed that the chain has not confirmed.
@@ -3190,18 +3470,35 @@ impl Engine {
         })
     }
 
-    pub fn wallet_tx_confirmed(&mut self, txid: &Key32) {
-        let r = self.store.set_wallet_tx_confirmed(txid);
+    /// A transaction the wallet signed is in a block, at `height` when known.
+    pub fn wallet_tx_confirmed(&mut self, txid: &Key32, height: Option<u32>) {
+        let r = self.store.set_wallet_tx_confirmed(txid, height);
         self.check_store("wallet transaction", r);
     }
 
-    /// All the ledger's accounts are owed: what no sweep may touch.
+    /// What the ledger's accounts are owed.
     pub fn total_owed_sats(&self) -> u64 {
         self.state
             .balances
             .values()
             .map(|b| (*b).max(0) as u64)
             .sum()
+    }
+
+    /// What no sweep may touch: what the ledger owes, and what the upstream pool paid for
+    /// days not settled yet. Those days' obligations are credited only when they settle, a
+    /// day or more after the pool's payment arrives, and meanwhile it looks like money
+    /// nobody is owed.
+    pub fn sweep_reserve_sats(&self) -> u64 {
+        let unsettled = self
+            .store
+            .upstream_payments_sats_after(self.fpps.last_settled)
+            .unwrap_or_else(|e| {
+                tracing::error!("reading the pool's payments: {e:#}");
+                // Not knowing, keep everything.
+                u64::MAX / 2
+            });
+        self.total_owed_sats().saturating_add(unsettled)
     }
 
     /// [`Self::alert`], once for each message in a row: the wallet retries every cycle.
@@ -3212,14 +3509,19 @@ impl Engine {
     }
 
     /// Validate and apply a 38380 payout-binding event (from a relay or POST /binding).
+    /// Anyone can send one, so it is bounded (`engine::bindings`): its size, its date,
+    /// how often a key rebinds, and how many keys that never mined hold one.
     pub fn apply_binding(&mut self, ev: &Event) -> Result<(), String> {
         if ev.kind != kinds::PAYOUT_BINDING {
             return Err(format!("expected kind {}", kinds::PAYOUT_BINDING));
         }
+        // The cheap checks first: a flood is refused before its signatures are.
+        self.binding_shape(ev)?;
+        let npub = parse_pubkey(&ev.pubkey).map_err(|e| e.to_string())?;
+        self.binding_allowed(&npub)?;
         if !ev.verify() {
             return Err("bad event id or signature".into());
         }
-        let npub = parse_pubkey(&ev.pubkey).map_err(|e| e.to_string())?;
         match ev.tag("d") {
             Some("any") => {}
             // A binding made before a key rotation names the key it knew.
@@ -3235,6 +3537,14 @@ impl Engine {
             Some(s) => hex::decode(s).map_err(|_| "script tag must be hex".to_string())?,
             None => return Err("missing script tag".into()),
         };
+        // What a payee list can carry and the node takes (TDR 05): any other script
+        // would be refused in the share chain's payee list, or by the wallet paying it.
+        if !btc::is_standard_payout_script(&script) {
+            return Err(
+                "script must be a standard payout script: P2PKH, P2SH, P2WPKH, P2WSH or P2TR"
+                    .into(),
+            );
+        }
         if let Some(addr) = ev.tag("addr") {
             let s2 = btc::address_to_script(addr, Some(&self.cfg.network.chain))
                 .map_err(|e| e.to_string())?;
@@ -3284,11 +3594,24 @@ impl Engine {
         if ev.created_at <= newest {
             return Err("older than an applied binding".into());
         }
-        let tip = self.chain.tip().map(|t| t.0).unwrap_or(0);
+        // The tip `tick` last read: a request never waits on bitcoind under the lock.
         let script_changes = existing
             .active
             .as_ref()
             .is_some_and(|a| a.payout_script != script);
+        let tip = match self.tip_seen.height {
+            Some(h) => h,
+            // A change counted from block 0 would take effect at once, and the delay
+            // is what slows a thief with the miner's key.
+            None if script_changes => {
+                return Err(
+                    "the hub has not read the chain's tip yet, which a change of payout \
+                     script waits from: try again in a minute"
+                        .into(),
+                )
+            }
+            None => 0,
+        };
         let effective_block = if script_changes {
             tip + self.cfg.identity.payout_change_delay_blocks
         } else {
@@ -3304,9 +3627,16 @@ impl Engine {
             effective_block,
             raw_event: Some(ev.clone()),
         };
+        // A new alias takes the old one's place, which stays the miner's a while
+        // (`ALIAS_HOLD_MS`): its rigs still using it go on crediting it, and no one
+        // else takes it at once. A binding with no alias keeps the one it had.
         if let Some(a) = &alias {
-            self.state.aliases.retain(|k, v| !(*v == npub && k != a));
+            let previous = self.state.miners.get(&npub).and_then(|m| m.alias.clone());
+            if let Some(p) = previous.filter(|p| p != a) {
+                self.release_alias(&p);
+            }
             self.state.aliases.insert(a.clone(), npub);
+            self.claim_alias(a);
         }
         let now = self.now();
         let m = self.state.miners.entry(npub).or_insert(MinerRow {
@@ -3314,7 +3644,11 @@ impl Engine {
             first_seen_ms: now,
             last_seen_ms: now,
         });
-        m.alias = alias;
+        if alias.is_some() {
+            m.alias = alias;
+        }
+        // A key that has not mined keeps its binding this long from here.
+        m.last_seen_ms = now;
         let miner = m.clone();
         let st = self.state.bindings.entry(npub).or_default();
         if script_changes {
@@ -3331,6 +3665,7 @@ impl Engine {
             self.storage_failed("binding", e);
             return Err("hub storage unavailable".into());
         }
+        self.binding_applied(&npub);
         Ok(())
     }
 
@@ -3390,6 +3725,8 @@ impl Engine {
             "upstream": upstream,
             "upstream_pool": self.cfg.upstream.as_ref().map(|u| u.pool.clone()),
             "relays": self.cfg.identity.relays,
+            // The origin a NIP-98 token without `hub=` must name (`nip98`).
+            "public_base_url": self.cfg.api.public_base_url,
             "seeds": [],
             "mint_url": null,
             "receipts_retention_days": self.cfg.storage.receipts_days_after_maturity,
@@ -3488,6 +3825,17 @@ impl Engine {
     /// deterministic signatures, so the same snapshot always gives the same
     /// event and the hub need not store it.
     pub fn snapshot_event(&self, h: &SnapshotHeader, referenced_by: Option<Key32>) -> Event {
+        Self::snapshot_event_by(&self.key, &self.cfg.network.chain, h, referenced_by)
+    }
+
+    /// [`Self::snapshot_event`] by `key` on `chain`, for a caller that has let go of
+    /// the engine.
+    pub fn snapshot_event_by(
+        key: &SigningKey,
+        chain: &str,
+        h: &SnapshotHeader,
+        referenced_by: Option<Key32>,
+    ) -> Event {
         use hubledger::nostr::tag;
         let mut tags = vec![
             tag("d", format!("{}:{}", h.path.as_str(), h.snapshot_seq)),
@@ -3498,13 +3846,13 @@ impl Engine {
             tag("tree_root", h.tree_root.hex()),
             tag("total_stored", h.total_stored.to_string()),
             tag("leaf_count", h.leaf_count.to_string()),
-            tag("chain", self.cfg.network.chain.clone()),
+            tag("chain", chain),
         ];
         if let Some(s) = referenced_by {
             tags.push(tag("share", s.hex()));
         }
         Event::new_signed(
-            &self.key,
+            key,
             kinds::SNAPSHOT_HEADER,
             tags,
             hex::encode(h.to_bytes()),
@@ -3512,13 +3860,18 @@ impl Engine {
         )
     }
 
-    /// The snapshots the hub keeps on `path` after `after`, oldest first, each
-    /// with its kind-38381 event: on the upstream path, the auditor's list of
-    /// what to check (rules 1, 3 and 4; TDR 06 §5.9).
-    pub fn snapshots_body(&self, path: Path, after: u32, limit: usize) -> Value {
+    /// The snapshots the hub keeps on `path` after `after`, oldest first, at most
+    /// `limit` (1 to 1000), and whether there are more: what `/snapshots` lists. A read
+    /// of the store alone, which the API makes on its own connection, off the engine
+    /// lock.
+    pub fn snapshot_rows(
+        store: &Store,
+        path: Path,
+        after: u32,
+        limit: usize,
+    ) -> (Vec<HeaderRow>, bool) {
         let limit = limit.clamp(1, 1000);
-        let mut rows = self
-            .store
+        let mut rows = store
             .snapshot_headers(path, after, limit + 1)
             .unwrap_or_else(|e| {
                 tracing::error!("reading {} snapshots: {e:#}", path.as_str());
@@ -3526,6 +3879,20 @@ impl Engine {
             });
         let more = rows.len() > limit;
         rows.truncate(limit);
+        (rows, more)
+    }
+
+    /// `/snapshots`: [`Self::snapshot_rows`], each with its kind-38381 event: on the
+    /// upstream path, the auditor's list of what to check (rules 1, 3 and 4; TDR 06
+    /// §5.9). A thousand signatures take a while, so the API makes them with the key
+    /// and chain it copied out of the engine.
+    pub fn snapshots_body(
+        key: &SigningKey,
+        chain: &str,
+        path: Path,
+        rows: &[HeaderRow],
+        more: bool,
+    ) -> Value {
         let list: Vec<Value> = rows
             .iter()
             .map(|(h, by)| {
@@ -3534,7 +3901,7 @@ impl Engine {
                     "taken_at_ms": h.taken_at_ms,
                     "hub_ledger_root": hex::encode(h.hub_ledger_root()),
                     "referenced_by": by,
-                    "event": self.snapshot_event(h, *by),
+                    "event": Self::snapshot_event_by(key, chain, h, *by),
                 })
             })
             .collect();
@@ -3642,24 +4009,37 @@ impl Engine {
         }))
     }
 
-    /// A hub-share sent to the P2Poolv2 node: the snapshot it committed, and the
-    /// header, coinbase and merkle branch that prove the commitment.
     /// The hub-shares that committed a snapshot in `from..=to`, oldest first,
-    /// at most `limit`, whatever the node made of them. Each has its proof at
-    /// `/hubshare`: audit rule 7 counts the proven work of those the sharechain
-    /// does not show, since a share the node refused (past median time in a
-    /// burst) or the chain orphaned was still mined, and still credited.
+    /// at most `limit`, whatever the node made of them: those after the
+    /// hub-share `after` (the last answer's `next`), else from `offset` rows in.
+    /// Each has its proof at `/hubshare`: audit rule 7 counts the proven work of
+    /// those the sharechain does not show, since a share the node refused (past
+    /// median time in a burst) or the chain orphaned was still mined, and still
+    /// credited. A read of the store alone, which the API makes on its own
+    /// connection, off the engine lock.
     pub fn hub_shares_body(
-        &self,
+        store: &Store,
         from: u32,
         to: u32,
+        after: Option<&Key32>,
         offset: usize,
         limit: usize,
     ) -> Result<Value, ApiError> {
-        let page = self
-            .store
-            .hub_shares_page(from, to, offset, limit)
-            .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+        let page = match after {
+            Some(a) => store
+                .hub_shares_after(from, to, a, limit)
+                .map_err(|e| ApiError::Internal(format!("{e:#}")))?
+                .ok_or_else(|| {
+                    ApiError::Gone(format!(
+                        "no hub-share {a} to page from: it was pruned, start again"
+                    ))
+                })?,
+            None => store
+                .hub_shares_page(from, to, offset, limit)
+                .map_err(|e| ApiError::Internal(format!("{e:#}")))?,
+        };
+        let truncated = page.len() == limit;
+        let next = page.last().filter(|_| truncated).map(|r| r.share_hash);
         let rows: Vec<Value> = page
             .iter()
             .map(|r| {
@@ -3674,40 +4054,64 @@ impl Engine {
         Ok(json!({
             "from_seq": from,
             "to_seq": to,
-            "truncated": rows.len() == limit,
+            "truncated": truncated,
+            "next": next,
             "hub_shares": rows,
         }))
     }
 
-    pub fn hubshare_body(&self, share: &Key32) -> Result<Value, ApiError> {
-        self.hub_share_proof_json(share)
+    /// Those of `shares` in flight to the node, with what the engine knows of them: in
+    /// the store, their row still says what a restart would have to assume.
+    pub fn hub_shares_in_flight(&self, shares: &[Key32]) -> HashMap<Key32, HubShareRow> {
+        shares
+            .iter()
+            .filter_map(|s| self.node_pending.get(s).map(|r| (*s, r.clone())))
+            .collect()
+    }
+
+    /// A hub-share sent to the P2Poolv2 node: the snapshot it committed, and the
+    /// header, coinbase and merkle branch that prove the commitment. `in_flight`
+    /// is [`Self::hub_shares_in_flight`]; the rest is read from `store`, off the
+    /// engine lock.
+    pub fn hubshare_body(
+        store: &Store,
+        in_flight: &HashMap<Key32, HubShareRow>,
+        share: &Key32,
+    ) -> Result<Value, ApiError> {
+        Self::hub_share_proof_json(store, in_flight, share)
             .map_err(|e| ApiError::Internal(format!("{e:#}")))?
             .ok_or_else(|| ApiError::NotFound("no hub-share with that hash".into()))
     }
 
     /// `hubshare_body`'s answer for each of `shares` the hub still has, to spare an
     /// auditor a request per share.
-    pub fn hub_share_proofs_body(&self, shares: &[Key32]) -> Result<Value, ApiError> {
+    pub fn hub_share_proofs_body(
+        store: &Store,
+        in_flight: &HashMap<Key32, HubShareRow>,
+        shares: &[Key32],
+    ) -> Result<Value, ApiError> {
         let mut proofs = Vec::with_capacity(shares.len());
         for share in shares {
-            let proof = self
-                .hub_share_proof_json(share)
+            let proof = Self::hub_share_proof_json(store, in_flight, share)
                 .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
             proofs.extend(proof);
         }
         Ok(json!({ "proofs": proofs }))
     }
 
-    fn hub_share_proof_json(&self, share: &Key32) -> anyhow::Result<Option<Value>> {
-        // In flight, the row in the store still says what a restart would have to assume.
-        let row = match self.node_pending.get(share) {
+    fn hub_share_proof_json(
+        store: &Store,
+        in_flight: &HashMap<Key32, HubShareRow>,
+        share: &Key32,
+    ) -> anyhow::Result<Option<Value>> {
+        let row = match in_flight.get(share) {
             Some(row) => Some(row.clone()),
-            None => self.store.hub_share(share)?,
+            None => store.hub_share(share)?,
         };
         let Some(row) = row else {
             return Ok(None);
         };
-        let Some((header, coinbase, branch)) = self.store.hub_share_proof(share)? else {
+        let Some((header, coinbase, branch)) = store.hub_share_proof(share)? else {
             return Ok(None);
         };
         Ok(Some(json!({
@@ -3832,17 +4236,25 @@ impl Engine {
                 })
             })
             .collect();
+        // The miner's own entries and payouts, from the store's indexes by account: not a
+        // walk over every ledger entry and distribution under the lock, on a public page.
         let mut by_block: BTreeMap<(String, Path), i64> = BTreeMap::new();
-        for e in self.state.ledger_entries.iter().filter(|e| &e.npub == npub) {
-            if let Some(b) = e.block_hash {
-                *by_block.entry((b.hex(), e.path)).or_default() += e.sats;
-            }
+        for (b, p, sats) in self.store.miner_block_sums(npub).unwrap_or_else(|e| {
+            tracing::error!("reading a miner's entries: {e:#}");
+            vec![]
+        }) {
+            *by_block.entry((b.hex(), p)).or_default() += sats;
         }
         let payouts: Vec<Value> = self
-            .state
-            .distributions
-            .iter()
-            .flat_map(|d| d.outputs.iter().filter(|o| &o.npub == npub).map(move |o| json!({"txid": d.txid, "vout": o.vout, "sats": o.sats, "confirmed_height": null})))
+            .store
+            .miner_payouts(npub)
+            .unwrap_or_else(|e| {
+                tracing::error!("reading a miner's payouts: {e:#}");
+                vec![]
+            })
+            .into_iter()
+            // The txid as Bitcoin Core and block explorers show it.
+            .map(|(txid, vout, sats, height)| json!({"txid": btc::display_hex(&txid.0), "vout": vout, "sats": sats, "confirmed_height": height}))
             .collect();
         let recent: Vec<Value> = self
             .store
@@ -3883,15 +4295,20 @@ impl Engine {
         })
     }
 
+    /// What `/health` answers. bitcoind is as `tick` last read it, which it does every
+    /// `tip_poll_ms`: the request never waits on it.
     pub fn health_body(&self) -> Value {
-        let tip = self.chain.tip().ok();
+        let now = self.now();
+        let t = self.tip_seen;
+        let fresh_ms = (10 * self.cfg.bitcoind.tip_poll_ms).max(30_000);
+        let reachable = !t.failed && t.height.is_some() && now.saturating_sub(t.at_ms) <= fresh_ms;
         json!({
-            "ok": tip.is_some() && !self.jobs.is_empty() && self.storage_error.is_none(),
-            "bitcoind": { "reachable": tip.is_some(), "height": tip.map(|t| t.0) },
+            "ok": reachable && !self.jobs.is_empty() && self.storage_error.is_none(),
+            "bitcoind": { "reachable": reachable, "height": t.height, "read_ms_ago": now.saturating_sub(t.at_ms) },
             "sidecar": { "configured": self.sidecar.is_some(), "standalone_fallback": self.standalone_fallback, "missed_refreshes": self.missed_refreshes },
             "last_snapshot_ms": self.last_snapshot_ms,
             "last_hub_share_ms": self.last_hub_share_ms,
-            "uptime_ms": self.now() - self.started_ms,
+            "uptime_ms": now.saturating_sub(self.started_ms),
             "upstream": self.cfg.upstream.as_ref().map(|_| json!({
                 "link": if self.sv2.channel.is_some() { "up" } else { "down" },
                 "outage": self.sv2.outage.as_ref().map(|o| json!({ "since_ms": o.start_ms, "reason": o.reason, "routed_ms": o.routed_ms })),
@@ -4158,7 +4575,7 @@ impl Engine {
             return Ok(None);
         }
         let now = self.now();
-        let (_, tip) = self.chain.tip()?;
+        let (_, tip) = self.read_tip()?;
         if self.sv2.declared_tip == Some(tip) && !self.sv2.redeclare && now < self.sv2.next_ms {
             return Ok(None);
         }
@@ -4752,10 +5169,9 @@ impl Engine {
                 "dropped_by_reason": {},
             })
         };
-        let counts = self
-            .store
-            .pool_share_counts(from_ms, to_ms)
-            .map_err(internal)?;
+        // Public, and over every day by default: the days that can no longer change are
+        // summed once and kept ([`fpps::StatementCache`]).
+        let counts = self.pool_share_counts(from_ms, to_ms).map_err(internal)?;
         let outages = self.store.outages(from_ms, to_ms).map_err(internal)?;
         let mut days: BTreeMap<u64, Value> = BTreeMap::new();
         let mut work: BTreeMap<u64, u128> = BTreeMap::new();
@@ -4777,10 +5193,12 @@ impl Engine {
                 *work.entry(c.day).or_default() += c.count as u128 * share_weight(c.target) as u128;
             }
         }
+        // The window is the caller's: its days are reckoned so that none can
+        // overflow, which would panic with the engine's lock held.
         for o in &outages {
             let first = o.start_ms.max(from_ms) / DAY_MS;
             let last = o.end_ms.unwrap_or(self.now()).min(to_ms.saturating_sub(1)) / DAY_MS;
-            for day in first..=last.max(first) {
+            for day in first..=last {
                 days.entry(day).or_insert_with(empty);
             }
         }
@@ -4788,7 +5206,7 @@ impl Engine {
         // the pool's accepted work of every day up to the window's end.
         let (from_day, to_day) = (from_ms / DAY_MS, to_ms.saturating_sub(1) / DAY_MS);
         let mut all_work: BTreeMap<u64, u128> = BTreeMap::new();
-        for c in self.store.pool_share_counts(0, to_ms).map_err(internal)? {
+        for c in self.pool_share_counts(0, to_ms).map_err(internal)? {
             if c.verdict == PoolVerdict::Accepted {
                 *all_work.entry(c.day).or_default() +=
                     c.count as u128 * share_weight(c.target) as u128;
@@ -4804,7 +5222,8 @@ impl Engine {
         let list: Vec<Value> = days
             .into_iter()
             .map(|(day, mut d)| {
-                let (start, end) = (day * DAY_MS, (day + 1) * DAY_MS);
+                let start = day.saturating_mul(DAY_MS);
+                let end = start.saturating_add(DAY_MS);
                 d["day"] = json!(sv2_upstream::day_label(day));
                 d["accepted_work"] = json!(work.get(&day).copied().unwrap_or(0).to_string());
                 d["outages"] = json!(outages
@@ -4905,4 +5324,191 @@ fn outage_json(o: &OutageRow) -> Value {
         "routed_ms": o.routed_ms,
         "reason": o.reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A public window reaching to `u64::MAX`, with an upstream outage open:
+    /// a normal answer, and the engine's lock stays whole. The statement's
+    /// last day overflowed with the lock held, and every later request
+    /// panicked on the poisoned lock while the process stayed up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_far_window_is_answered_and_leaves_the_lock_whole() {
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let mut e = split_auto::test_engine(clock, Default::default());
+        e.upstream_outage_begin("test");
+        let engine: crate::SharedEngine = Arc::new(std::sync::Mutex::new(e));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(crate::api::serve(engine.clone(), l));
+        let far = [
+            "/upstream/statements?from=18446744073700000000&to=18446744073709551615",
+            "/upstream/statements?to=18446744073709551615",
+            "/upstream/outages?from=18446744073700000000&to=18446744073709551615",
+            "/split/auto?from=18446744073700000000&to=18446744073709551615",
+        ];
+        for path in far {
+            let url = format!("{base}{path}");
+            let status =
+                tokio::task::spawn_blocking(move || match crate::http().get(&url).call() {
+                    Ok(r) => r.status(),
+                    Err(ureq::Error::Status(c, _)) => c,
+                    Err(e) => panic!("{e}"),
+                })
+                .await
+                .unwrap();
+            assert_eq!(status, 200, "{path}");
+            assert!(!engine.is_poisoned(), "{path}");
+        }
+        // And by itself, the body reckons such a window's days without overflow.
+        let e = engine.lock().unwrap();
+        let body = e.upstream_statements_body(u64::MAX - 5, u64::MAX).unwrap();
+        assert!(body["days"].as_array().is_some());
+    }
+
+    /// A change of payout script takes effect `payout_change_delay_blocks`
+    /// after the tip, the time a miner has to see a thief's: with no tip read
+    /// yet, it is refused rather than counted from block 0. A first binding,
+    /// or one keeping the script, is taken.
+    #[test]
+    fn a_script_change_waits_for_a_tip() {
+        struct NoNode;
+        impl ChainBackend for NoNode {
+            fn template(&self) -> anyhow::Result<Template> {
+                anyhow::bail!("down")
+            }
+            fn tip(&self) -> anyhow::Result<(u32, Hash32)> {
+                anyhow::bail!("down")
+            }
+            fn submit_block(&self, _: &[u8]) -> anyhow::Result<Option<String>> {
+                anyhow::bail!("down")
+            }
+            fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<(Hash32, Vec<u8>)> {
+                anyhow::bail!("down")
+            }
+            fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>> {
+                anyhow::bail!("down")
+            }
+        }
+        let cfg = HubConfig::from_toml(
+            "[identity]\n\
+             hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
+             payout_script = \"51\"\n",
+        )
+        .unwrap();
+        let mut e = Engine::new(
+            cfg,
+            SigningKey::from_seed("no node"),
+            Arc::new(NoNode),
+            None,
+            None,
+        )
+        .unwrap();
+        let miner = SigningKey::from_seed("binding miner");
+        let at = e.now() / 1000;
+        let bind = |script: u8, at: u64| {
+            let script = hex::encode([[0x00, 0x14].as_slice(), &[script; 20]].concat());
+            Event::new_signed(
+                &miner,
+                kinds::PAYOUT_BINDING,
+                vec![
+                    vec!["d".into(), "any".into()],
+                    vec!["script".into(), script],
+                ],
+                String::new(),
+                at,
+            )
+        };
+        e.apply_binding(&bind(1, at - 2)).unwrap();
+        e.apply_binding(&bind(1, at - 1)).unwrap();
+        let err = e.apply_binding(&bind(2, at)).unwrap_err();
+        assert!(err.contains("tip"), "{err}");
+        let b = &e.state.bindings[&miner.pubkey()];
+        assert!(b.pending.is_none());
+    }
+
+    /// Two jobs are one header space when only what a miner rolls, or what
+    /// the header does not carry, tells them apart.
+    #[test]
+    fn a_header_space_is_what_the_miner_cannot_roll() {
+        let job = Job {
+            job_id: 1,
+            path: Path::Upstream,
+            template_id: 1,
+            template: Template {
+                height: 10,
+                prev_hash: [1; 32],
+                version: 0x2000_0000,
+                bits: 0x207f_ffff,
+                curtime: 1_000,
+                mintime: 900,
+                coinbase_value: 50,
+                txids: vec![],
+                wtxids: vec![],
+                txs: vec![],
+                witness_commitment: None,
+            },
+            snapshot_seq: 1,
+            coinb1: vec![1, 2],
+            coinb2: vec![3],
+            branch: vec![[4; 32]],
+            fed_bits: 0x207f_ffff,
+            federated: false,
+            clean: true,
+            node: None,
+            sv2: None,
+        };
+        let space = header_space(&job);
+        let same = |f: &dyn Fn(&mut Job)| {
+            let mut j = job.clone();
+            f(&mut j);
+            header_space(&j) == space
+        };
+        assert!(same(&|j| j.job_id = 2));
+        assert!(same(&|j| j.template.curtime = 2_000));
+        assert!(same(&|j| j.template.version |= 0x0000_e000));
+        assert!(same(&|j| j.snapshot_seq = 9));
+        assert!(!same(&|j| j.template.prev_hash = [2; 32]));
+        assert!(!same(&|j| j.template.bits = 0x1d00_ffff));
+        assert!(!same(&|j| j.template.version = 0x2000_0004));
+        assert!(!same(&|j| j.coinb1 = vec![1, 2, 3]));
+        // The same bytes split another way are another coinbase around the
+        // extranonces.
+        assert!(!same(&|j| {
+            j.coinb1 = vec![1];
+            j.coinb2 = vec![2, 3];
+        }));
+        assert!(!same(&|j| j.branch = vec![[4; 32], [5; 32]]));
+        assert_eq!(Engine::notify_for(&job).space, space);
+    }
+
+    /// A segwit transaction paying `outs`, as a wallet signs one.
+    fn tx(outs: &[(&[u8], u64)]) -> Vec<u8> {
+        let mut t = vec![2, 0, 0, 0, 0, 1, 1];
+        t.extend([0x11; 36]);
+        t.extend([0, 0xff, 0xff, 0xff, 0xff]);
+        t.push(outs.len() as u8);
+        for (script, sats) in outs {
+            t.extend(sats.to_le_bytes());
+            t.push(script.len() as u8);
+            t.extend(*script);
+        }
+        t.extend([1, 2, 0xaa, 0xbb]);
+        t.extend([0; 4]);
+        t
+    }
+
+    /// `bitcoind` puts the change anywhere and orders the rest its own way: each payout's
+    /// index is where its script is. Two on one script share an output, and keep the plan's.
+    #[test]
+    fn a_payout_is_recorded_at_its_output() {
+        let (a, b, change): (&[u8], &[u8], &[u8]) = (&[0x51, 1], &[0x51, 2], &[0x51, 3]);
+        let raw = tx(&[(b, 2), (change, 9), (a, 1)]);
+        assert_eq!(output_indexes(&raw, &[a, b]), Some(vec![2, 0]));
+        assert_eq!(output_indexes(&raw, &[a, a]), None);
+        assert_eq!(output_indexes(&raw, &[a, &[0x51, 4]]), None);
+        assert_eq!(output_indexes(b"not a transaction", &[a]), None);
+    }
 }

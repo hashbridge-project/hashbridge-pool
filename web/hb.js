@@ -687,6 +687,38 @@
 
   const nip98Header = (ev) => 'Nostr ' + btoa(JSON.stringify(ev));
 
+  /**
+   * `path` with `hub=<pubkey>` added to its query: a private page's request names the
+   * hub it is for. The token signs the query, so the hub takes it whatever address it
+   * was reached at, and another hub it is shown to refuses it (nip98.rs).
+   */
+  const forHub = (path, pubkey) =>
+    path + (path.includes('?') ? '&' : '?') + 'hub=' + encodeURIComponent(pubkey);
+
+  /** A TOML basic string of `s`: what the hub sends is quoted, never TOML of its own. */
+  const tomlString = (s) =>
+    '"' +
+    String(s).replace(/[\\"\u0000-\u001f\u007f]/g, (c) =>
+      ({ '\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t' })[c] ||
+      '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'),
+    ) +
+    '"';
+
+  /**
+   * Spaces requests `perSecond` a second at most: await the returned function before
+   * each. A page that checks many snapshots then keeps under the hub's per-client limit
+   * by itself (`[api] rate_limit_rps`, 20 by default).
+   */
+  function pacer(perSecond, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
+    let next = 0;
+    return async function slot() {
+      const t = now();
+      const at = Math.max(t, next);
+      next = at + 1000 / perSecond;
+      if (at > t) await sleep(at - t);
+    };
+  }
+
   const HB = {
     hex, unhex, concat, eq, utf8,
     sha256, sha256d, taggedHash, TAGS,
@@ -695,7 +727,8 @@
     looksLikeAddress, addressToScript, addressMinerId,
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     parseRaw, canonicalOf, verifyEnvelope,
-    eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, HTTP_AUTH,
+    eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
+    tomlString, pacer,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;
   else root.HB = HB;

@@ -6,7 +6,8 @@
 //! key rotations (1382).
 //!
 //! Each relay has its own cursor in `hub_meta`, so one that was down catches up.
-//! Publishing an event twice is harmless: relays key them by id or `d` tag.
+//! Publishing an event twice is harmless: relays key them by id or `d` tag. The
+//! bindings taken from a relay have a cursor per relay too.
 
 use super::{Engine, Path};
 use hubledger::keys::parse_pubkey;
@@ -21,6 +22,10 @@ use std::collections::HashSet;
 const REFERENCE_GRACE_MS: u64 = 10 * 60 * 1000;
 /// An announcement is repeated this often, since relays may drop old events.
 const ANNOUNCE_EVERY_SECS: u64 = 24 * 3600;
+/// A reconnect asks a relay for bindings from this long before the newest it gave: one
+/// dated a little earlier by a slow clock, or published late, is not skipped. Those
+/// already applied are refused again, cheaply.
+const RELAY_BINDINGS_MARGIN_SECS: u64 = 24 * 3600;
 
 /// How far one relay has got.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,9 +181,18 @@ impl Engine {
         tags
     }
 
-    /// The bindings a relay holds for this hub: those naming it, and `any`.
-    pub fn relay_binding_filter(&self) -> Value {
-        let since = self.store.relay_bindings_since().unwrap_or(0);
+    /// The bindings the relay at `url` holds for this hub: those naming it, and `any`,
+    /// from a little before the newest it has given the hub. Never from later than now:
+    /// a binding is refused if dated ahead of the hub's clock, but a cursor written
+    /// before that rule may be.
+    pub fn relay_binding_filter(&self, url: &str) -> Value {
+        let now_s = self.now() / 1000;
+        let since = self
+            .store
+            .relay_bindings_since(url)
+            .unwrap_or(0)
+            .min(now_s)
+            .saturating_sub(RELAY_BINDINGS_MARGIN_SECS);
         let mut d = vec!["any".to_string()];
         for k in self.store.keys().all() {
             d.push(k.hex());
@@ -191,13 +205,14 @@ impl Engine {
         })
     }
 
-    /// A binding from a relay. The same checks as `POST /binding`.
-    pub fn apply_relay_binding(&mut self, ev: &Event) -> Result<(), String> {
+    /// A binding from the relay at `url`. The same checks as `POST /binding`.
+    pub fn apply_relay_binding(&mut self, url: &str, ev: &Event) -> Result<(), String> {
         parse_pubkey(&ev.pubkey).map_err(|e| e.to_string())?;
         self.apply_binding(ev)?;
         self.relay_stats.bindings += 1;
-        if let Err(e) = self.store.put_relay_bindings_since(ev.created_at) {
-            tracing::error!("recording the binding time: {e:#}");
+        let at = ev.created_at.min(self.now() / 1000);
+        if let Err(e) = self.store.put_relay_bindings_since(url, at) {
+            tracing::error!(relay = %url, "recording the binding time: {e:#}");
         }
         Ok(())
     }

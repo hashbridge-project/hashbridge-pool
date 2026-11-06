@@ -264,12 +264,22 @@ impl Hub {
     }
 
     async fn audit(&self, path: Path, m: &Miner, grace_blocks: u32) -> auditor::Report {
+        let accepted = m.stats.accepted.load(Ordering::Relaxed);
+        self.audit_counting(path, m, grace_blocks, Some(accepted))
+            .await
+    }
+
+    /// [`Self::audit`], with the miner's count of accepted shares for receipt parity,
+    /// if any.
+    async fn audit_counting(
+        &self,
+        path: Path,
+        m: &Miner,
+        grace_blocks: u32,
+        accepted: Option<u64>,
+    ) -> auditor::Report {
         let (chain, api_url, hub_npub) = (self.chain.clone(), self.api_url.clone(), self.hub_npub);
-        let (id, script, accepted) = (
-            m.id,
-            m.script.clone(),
-            m.stats.accepted.load(Ordering::Relaxed),
-        );
+        let (id, script, clock) = (m.id, m.script.clone(), self.clock.clone());
         tokio::task::spawn_blocking(move || {
             let src = auditor::NodeSources::new(api_url, chain, Some(script.clone()), 0);
             auditor::audit(
@@ -279,7 +289,7 @@ impl Hub {
                     hub_npub,
                     expected_script: Some(script),
                     donation_bps: None,
-                    accepted_shares: Some(accepted),
+                    accepted_shares: accepted,
                     grace_blocks,
                     credit_tolerance_ppm: 0,
                     chain: "regtest".into(),
@@ -287,6 +297,12 @@ impl Hub {
                     known_terms: vec![],
                     federation_id: None,
                     split: None,
+                    max_unpaid_sats: None,
+                    max_interval_days: None,
+                    max_settle_days: None,
+                    genesis_share_hash: None,
+                    // The hub's clock, which these tests move across UTC days.
+                    clock,
                 },
                 &src,
             )
@@ -304,10 +320,13 @@ fn next_day() -> u64 {
 
 /// Start a hub 20 s before midnight starts day `d0`, and mine with a
 /// `split=50` and a `path=upstream` worker until both have upstream
-/// receipts on both days.
+/// receipts on both days. The hub's node prunes, keeping its newest 16
+/// blocks: when the days settle it no longer has their blocks, and the
+/// rewards are those the payment scan recorded. The auditor's node has them.
 async fn two_days(cheats: CheatFlags) -> (Hub, Miner, Miner, u64) {
     let d0 = next_day();
     let hub = start(cheats, d0 * DAY_MS - 20_000).await;
+    hub.chain.prune_keeping(16);
     let half = hub.miner(b"fpps-split-miner", "split=50");
     let up = hub.miner(b"fpps-upstream-miner", "path=upstream");
     hub.wait(120, "upstream receipts on both days", |h| {
@@ -325,6 +344,10 @@ async fn two_days(cheats: CheatFlags) -> (Hub, Miner, Miner, u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_honest_hub_passes_rules_1_to_9_over_two_days() {
     let (hub, half, up, d0) = two_days(CheatFlags::default()).await;
+    assert!(
+        hub_api::chain::ChainBackend::reward_at(&*hub.chain, 1).is_err(),
+        "the hub's node still has the first day's blocks: the test proves nothing"
+    );
     let owed = hub.pool_pays(&[&half, &up]).await;
 
     // The terms: one version, in force since the hub started.
@@ -374,7 +397,7 @@ async fn an_honest_hub_passes_rules_1_to_9_over_two_days() {
         let s = by_day(d);
         assert_eq!(s["settled"], true);
         assert_eq!(s["obligation"]["miners"], 2);
-        assert!(s["pool_value_sats"].as_u64().unwrap() > 0);
+        assert!(s["pool_value_sats"].as_u64().unwrap() > 0, "{d}: {s}");
     }
     let pay_day = by_day(d0 + 1);
     assert_eq!(pay_day["payments_sats"], owed);
@@ -421,6 +444,44 @@ async fn an_honest_hub_passes_rules_1_to_9_over_two_days() {
     assert_eq!(r.rules[&5], auditor::Status::Pass);
     assert!(r.upstream_due_sats > 0);
     assert_eq!(r.rules[&8], auditor::Status::NotApplicable);
+}
+
+/// The hub's retention deletes a settled day's upstream receipts once
+/// `receipts_days_after_maturity` have passed. Its credits for that day stay, and the
+/// audit, which can no longer recompute the day, does not hold them against it: no
+/// rule 8 failure for a credit with no receipt left, no rule 2 failure for the first
+/// receipt left being more than one credit above nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_after_the_hub_pruned_a_days_receipts_passes() {
+    let (hub, half, up, d0) = two_days(CheatFlags::default()).await;
+    hub.pool_pays(&[&half, &up]).await;
+    // Kept three days, three days after d0 starts: day d0 - 1's receipts go, and d0's
+    // stay. (The retention's daily job last ran as the clock passed d0's end, so it
+    // runs again only a day after that.)
+    {
+        let mut e = hub.engine.lock().unwrap();
+        e.cfg.storage.receipts_days_after_maturity = 3;
+        e.run_retention_to_end((d0 + 3) * DAY_MS);
+    }
+    for (who, m) in [("split=50", &half), ("path=upstream", &up)] {
+        assert_eq!(hub.upstream_receipts(m, 0, d0 * DAY_MS), 0, "{who}");
+        assert!(
+            hub.upstream_receipts(m, d0 * DAY_MS, u64::MAX / 2) > 0,
+            "{who}"
+        );
+        // The miner's own count of accepted shares still holds the pruned ones.
+        let r = hub.audit_counting(Path::Upstream, m, 0, None).await;
+        assert!(r.ok(), "{who}: {:?}", r.failures);
+        for rule in [2u8, 5, 8, 9] {
+            assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
+        }
+        assert_eq!(r.upstream_days_checked, 1, "{who}: day d0 alone");
+        assert!(
+            r.notes.iter().any(|n| n.contains("retention")),
+            "{who}: {:?}",
+            r.notes
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

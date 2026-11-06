@@ -67,8 +67,9 @@ pub trait ChainBackend: Send + Sync {
     /// Returns `Ok(None)` when accepted, `Ok(Some(reason))` when rejected.
     fn submit_block(&self, block: &[u8]) -> anyhow::Result<Option<String>>;
     /// Fund and sign a payment of `outputs` from the hub's matured coinbase funds, its coins
-    /// held back from any other payment; returns its txid and the signed transaction. Nothing
-    /// leaves until [`Self::broadcast_payment`], so that the hub can record it first.
+    /// held back from any other payment while the node runs; returns its txid and the
+    /// signed transaction. Nothing leaves until [`Self::broadcast_payment`], so that the hub
+    /// can record it first.
     fn sign_payments(
         &self,
         from_script: &[u8],
@@ -90,7 +91,8 @@ pub trait ChainBackend: Send + Sync {
     /// Hash and coinbase outputs of the main-chain block at `height`, `None` above the tip.
     fn coinbase_at(&self, height: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>>;
     /// The lowest height whose block the node still holds, if it prunes: below it only
-    /// headers are left (`header_at` still answers, `coinbase_at` and `block_txs_at` fail).
+    /// headers are left (`header_at` still answers; `coinbase_at`, `block_txs_at` and
+    /// `reward_at`, which is `getblockstats`, fail).
     fn prune_height(&self) -> anyhow::Result<Option<u32>> {
         Ok(None)
     }
@@ -116,7 +118,8 @@ pub trait ChainBackend: Send + Sync {
 #[derive(Debug, Default)]
 pub struct RateCache {
     day: Option<u64>,
-    headers: HashMap<u32, BlockFacts>,
+    /// Each header with its block's hash.
+    headers: HashMap<u32, (Hash32, BlockFacts)>,
     rewards: HashMap<u32, (u64, u64)>,
     pub rates: BTreeMap<u64, DayRate>,
 }
@@ -139,11 +142,13 @@ impl RateCache {
 }
 
 /// The chain as the FPPS rate reads it ([`BlockSource`]): the tip read once
-/// per use, headers and block stats through a [`RateCache`].
+/// per use, headers and block stats through a [`RateCache`], and the stats the
+/// payment scan recorded first, for blocks a pruned node no longer holds.
 pub struct RateChain<'a> {
     chain: &'a dyn ChainBackend,
     tip: Option<u32>,
     cache: &'a mut RateCache,
+    recorded: HashMap<u32, (Hash32, u64, u64)>,
 }
 
 impl<'a> RateChain<'a> {
@@ -152,7 +157,31 @@ impl<'a> RateChain<'a> {
             chain,
             tip: None,
             cache,
+            recorded: HashMap::new(),
         }
+    }
+
+    /// Block stats recorded while the node held the blocks; each counts only for the
+    /// block whose hash it names.
+    pub fn with_rewards(mut self, rewards: &[crate::store::BlockReward]) -> Self {
+        self.recorded = rewards
+            .iter()
+            .map(|r| (r.height, (r.hash.0, r.subsidy, r.totalfee)))
+            .collect();
+        self
+    }
+
+    fn header_info(&mut self, height: u32) -> Result<(Hash32, BlockFacts), String> {
+        if let Some(h) = self.cache.headers.get(&height) {
+            return Ok(*h);
+        }
+        let h = self
+            .chain
+            .header_at(height)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| format!("no block at height {height}"))?;
+        self.cache.headers.insert(height, (h.hash, h.facts));
+        Ok((h.hash, h.facts))
     }
 }
 
@@ -167,24 +196,21 @@ impl BlockSource for RateChain<'_> {
     }
 
     fn header(&mut self, height: u32) -> Result<BlockFacts, String> {
-        if let Some(f) = self.cache.headers.get(&height) {
-            return Ok(*f);
-        }
-        let f = self
-            .chain
-            .header_at(height)
-            .map_err(|e| format!("{e:#}"))?
-            .ok_or_else(|| format!("no block at height {height}"))?
-            .facts;
-        self.cache.headers.insert(height, f);
-        Ok(f)
+        Ok(self.header_info(height)?.1)
     }
 
     fn reward(&mut self, height: u32) -> Result<(u64, u64), String> {
         if let Some(r) = self.cache.rewards.get(&height) {
             return Ok(*r);
         }
-        let r = self.chain.reward_at(height).map_err(|e| format!("{e:#}"))?;
+        let r = match self.recorded.get(&height).copied() {
+            Some((hash, subsidy, totalfee)) if self.header_info(height)?.0 == hash => {
+                (subsidy, totalfee)
+            }
+            _ => self.chain.reward_at(height).map_err(|e| {
+                format!("block {height}'s getblockstats, which the scan did not record: {e:#}")
+            })?,
+        };
         self.cache.rewards.insert(height, r);
         Ok(r)
     }

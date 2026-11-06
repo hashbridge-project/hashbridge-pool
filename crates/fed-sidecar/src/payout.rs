@@ -13,9 +13,12 @@
 //!    `floor(remaining · bps / 10000)` and only when its bps is non-zero, taken
 //!    off the top in that order. A cut whose `remaining · bps` overflows u64 is
 //!    skipped, as upstream's `checked_mul` does.
-//! 3. **Split.** What remains goes to the payees sorted by address string: every
-//!    payee but the last gets `floor(remaining · w / W)`, the last gets the rest.
-//!    Every payee gets an output, even of 0 sats.
+//! 3. **Split.** What remains goes to the payees sorted by address string, each
+//!    script named on the federation's chain as rust-bitcoin prints it (base58
+//!    for P2PKH and P2SH, bech32 or bech32m for a witness program; a peer's
+//!    own network prefix plays no part): every payee but the last gets
+//!    `floor(remaining · w / W)`, the last gets the rest. Every payee gets an
+//!    output, even of 0 sats.
 //! 4. **Outputs:** `[donation] [fee] [payees in address order]`.
 //!
 //! Upstream's producer emits no payee outputs when the cuts leave nothing; its
@@ -98,22 +101,51 @@ pub fn window_weights(window: &[WindowShare]) -> BTreeMap<Vec<u8>, u128> {
 pub fn window_weights_by_list(window: &[WindowShare]) -> Weights {
     let mut w = Weights::default();
     for s in window {
-        let mut bonus: u128 = 0;
-        for u in &s.uncles {
-            w.split(
-                u.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT),
-                &u.script,
-                &u.payees,
-            );
-            bonus = bonus.saturating_add(u.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
-        }
-        let own = s
-            .difficulty
-            .saturating_mul(DIFFICULTY_SCALE)
-            .saturating_add(bonus);
-        w.split(own, &s.script, &s.payees);
+        credit_share(
+            &mut w,
+            ShareWeight {
+                script: &s.script,
+                difficulty: s.difficulty,
+                payees: &s.payees,
+            },
+            s.uncles.iter().map(|u| ShareWeight {
+                script: &u.script,
+                difficulty: u.difficulty,
+                payees: &u.payees,
+            }),
+        );
     }
     w
+}
+
+/// A share or uncle as step 1 reads it, borrowed from wherever it is held.
+#[derive(Debug, Clone, Copy)]
+pub struct ShareWeight<'a> {
+    pub script: &'a [u8],
+    pub difficulty: u128,
+    pub payees: &'a [Payee],
+}
+
+/// Step 1 for one window share and the uncles it includes.
+pub fn credit_share<'a>(
+    w: &mut Weights,
+    share: ShareWeight<'_>,
+    uncles: impl IntoIterator<Item = ShareWeight<'a>>,
+) {
+    let mut bonus: u128 = 0;
+    for u in uncles {
+        w.split(
+            u.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT),
+            u.script,
+            u.payees,
+        );
+        bonus = bonus.saturating_add(u.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
+    }
+    let own = share
+        .difficulty
+        .saturating_mul(DIFFICULTY_SCALE)
+        .saturating_add(bonus);
+    w.split(own, share.script, share.payees);
 }
 
 /// Step 2 for one cut: returns the cut amount, or `None` when no output is made.
@@ -188,7 +220,8 @@ pub fn pay(
         } else {
             (U256::from(remaining) * U256::from(w) / U256::from(total_w)).low_u64()
         };
-        paid += value;
+        // Only a saturated total weight can make the floors sum past `remaining`.
+        paid = paid.saturating_add(value);
         outputs.push(TxOut { value, script });
     }
     Ok(PayoutResult {
@@ -246,15 +279,93 @@ pub(crate) fn case_script(rng: &mut XorShift, case: usize, payee: u64) -> Vec<u8
     }
 }
 
-/// The synthetic windows of `fixtures/v1/payout.json`.
+/// A standard script from the case and payee number, any of the five kinds a
+/// payee list can name: P2PKH, P2SH, P2WPKH, P2WSH or P2TR.
+pub(crate) fn standard_case_script(rng: &mut XorShift, case: usize, payee: u64) -> Vec<u8> {
+    let h =
+        hubledger::sha256(&[(case as u32).to_le_bytes(), (payee as u32).to_le_bytes()].concat());
+    match rng.below(5) {
+        0 => [&[0x76, 0xa9, 0x14][..], &h[..20], &[0x88, 0xac]].concat(),
+        1 => [&[0xa9, 0x14][..], &h[..20], &[0x87]].concat(),
+        2 => [&[0x00, 0x14][..], &h[..20]].concat(),
+        3 => [&[0x00, 0x20][..], &h[..]].concat(),
+        _ => [&[0x51, 0x20][..], &h[..]].concat(),
+    }
+}
+
+/// Any script a share's miner address can be (the node's
+/// `Address::from_script`): a standard one, or a witness program of another
+/// version or length (2 to 40 bytes; version 0 only 20 or 32).
+pub(crate) fn address_case_script(rng: &mut XorShift, case: usize, payee: u64) -> Vec<u8> {
+    if rng.below(4) != 0 {
+        return standard_case_script(rng, case, payee);
+    }
+    let h =
+        hubledger::sha256(&[(case as u32).to_le_bytes(), (payee as u32).to_le_bytes()].concat());
+    let program = [&h[..], &hubledger::sha256(&h)[..]].concat();
+    let version = 1 + rng.below(16) as u8;
+    let len = 2 + rng.below(39) as usize;
+    [&[0x50 + version, len as u8][..], &program[..len]].concat()
+}
+
+/// The synthetic windows of `fixtures/v1/payout.json`: segwit payees, cuts to P2WPKH.
 pub fn fixture_cases(seed: u64, n: usize) -> Vec<PayoutCase> {
+    cases_with(seed, n, case_script, |tag| {
+        [&[0x00, 0x14][..], &[tag; 20][..]].concat()
+    })
+}
+
+/// More windows of `fixtures/v1/payout.json`, over every script a share's miner
+/// address can be, legacy ones among them, and cuts to legacy scripts: the
+/// payees' order is their address strings', base58 and bech32 together.
+pub fn address_cases(seed: u64, n: usize) -> Vec<PayoutCase> {
+    cases_with(seed, n, address_case_script, |tag| match tag {
+        0xAB => [&[0x76, 0xa9, 0x14][..], &[tag; 20][..], &[0x88, 0xac]].concat(),
+        _ => [&[0xa9, 0x14][..], &[tag; 20][..], &[0x87]].concat(),
+    })
+}
+
+/// Windows both implementations refuse, and with the same words: a script with
+/// no address form among the payees (the first in byte order is named), a
+/// version 0 program that is neither P2WPKH's nor P2WSH's.
+pub fn refusal_cases() -> Vec<PayoutCase> {
+    let share = |script: Vec<u8>| WindowShare {
+        script,
+        difficulty: 1000,
+        uncles: vec![],
+        payees: vec![],
+    };
+    let wpkh = [&[0x00, 0x14][..], &[7; 20][..]].concat();
+    let p2pk = [&[0x21][..], &[2; 33][..], &[0xac]].concat();
+    let v0_25 = [&[0x00, 0x19][..], &[7; 25][..]].concat();
+    [
+        vec![share(wpkh.clone()), share(vec![0x6a, 0x01, 0x07])],
+        vec![share(vec![0x51]), share(wpkh.clone()), share(p2pk)],
+        vec![share(v0_25), share(wpkh)],
+    ]
+    .into_iter()
+    .map(|window| PayoutCase {
+        chain: "signet".into(),
+        total_sats: 312_500_000,
+        donation: None,
+        fee: None,
+        window,
+    })
+    .collect()
+}
+
+fn cases_with(
+    seed: u64,
+    n: usize,
+    script: fn(&mut XorShift, usize, u64) -> Vec<u8>,
+    cut_script: fn(u8) -> Vec<u8>,
+) -> Vec<PayoutCase> {
     let mut rng = XorShift(seed);
     (0..n)
         .map(|i| {
             let chain = CHAINS[rng.below(4) as usize].to_string();
             let n_payees = 1 + rng.below(if i % 10 == 0 { 300 } else { 30 });
-            let scripts: Vec<Vec<u8>> =
-                (0..n_payees).map(|j| case_script(&mut rng, i, j)).collect();
+            let scripts: Vec<Vec<u8>> = (0..n_payees).map(|j| script(&mut rng, i, j)).collect();
             let pick = |rng: &mut XorShift| scripts[rng.below(n_payees) as usize].clone();
             let difficulty = |rng: &mut XorShift| -> u128 {
                 match rng.below(5) {
@@ -294,7 +405,7 @@ pub fn fixture_cases(seed: u64, n: usize) -> Vec<PayoutCase> {
                     _ => 100,
                 };
                 Some(Cut {
-                    script: [&[0x00, 0x14][..], &[tag; 20][..]].concat(),
+                    script: cut_script(tag),
                     bps,
                 })
             };
@@ -435,9 +546,9 @@ mod tests {
             compute(&[share(wpkh(1), 0)], 1, None, None, "signet"),
             Err(PayoutError::EmptyWindow)
         );
-        let p2pkh = vec![0x76, 0xa9, 0x14];
+        let cut_short = vec![0x76, 0xa9, 0x14];
         assert!(matches!(
-            compute(&[share(p2pkh, 1)], 1, None, None, "signet"),
+            compute(&[share(cut_short, 1)], 1, None, None, "signet"),
             Err(PayoutError::NoAddress(_))
         ));
         let big = Cut {
@@ -448,6 +559,34 @@ mod tests {
             compute(&[share(wpkh(1), 1)], 1, Some(&big), None, "signet"),
             Err(PayoutError::CutTooLarge(10_001))
         );
+    }
+
+    /// A share's miner address can be legacy (the node pays any address): it is
+    /// named in base58, with its network's prefix, and sorted among the bech32
+    /// ones by that string, so on mainnet before them and on regtest after.
+    #[test]
+    fn legacy_payees_sort_by_their_base58_address() {
+        let p2pkh = [&[0x76, 0xa9, 0x14][..], &[9; 20][..], &[0x88, 0xac]].concat();
+        let p2sh = [&[0xa9, 0x14][..], &[9; 20][..], &[0x87]].concat();
+        let window = vec![
+            share(wpkh(1), 1),
+            share(p2pkh.clone(), 1),
+            share(p2sh.clone(), 1),
+        ];
+        let order = |chain: &str| -> Vec<Vec<u8>> {
+            compute(&window, 3_000, None, None, chain)
+                .unwrap()
+                .outputs
+                .into_iter()
+                .map(|o| o.script)
+                .collect()
+        };
+        // "1…" < "3…" < "bc1…"
+        assert_eq!(order("mainnet"), vec![p2pkh.clone(), p2sh.clone(), wpkh(1)]);
+        // "2…" < "bcrt1…" < "m…" or "n…"
+        assert_eq!(order("regtest"), vec![p2sh.clone(), wpkh(1), p2pkh.clone()]);
+        // "2…" < "m…" or "n…" < "tb1…"
+        assert_eq!(order("signet"), vec![p2sh, p2pkh, wpkh(1)]);
     }
 
     #[test]

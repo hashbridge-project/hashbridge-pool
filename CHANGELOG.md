@@ -7,6 +7,13 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Added
 
+- `[api] trusted_proxies`: proxies whose `X-Forwarded-For` names the client the rate limit counts;
+  `scripts/hub-up.sh --tls` sets it to its Caddy. `GET /hubshares` returns `next` and takes `after`,
+  which pages without walking an offset.
+- For the auditor: `[rules] max_unpaid_sats` (10,000,000 sats), `max_interval_days` and
+  `max_settle_days` (7 and 7), and `[sources.esplora] anchor_height`/`anchor_hash` (see Fixed);
+  `auditor forget` clears what the state file holds of the hub, and `forget --scan` its chain scan,
+  keeping the other.
 - **Launch parameters.** `networks/<chain>.toml`, `[network] params_file`, `GET /network`, a federation
   id, and `scripts/new-network.sh` to start a chain at a time of its own. A hub refuses a node on
   another share chain, and an auditor a hub on another federation.
@@ -40,6 +47,14 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Changed
 
+- Release builds check integer overflow, as the tests always have: an arithmetic bug on a money or
+  audit path stops the process instead of paying or signing a wrapped number.
+- `hb-miner init` prints an `auditor.toml` that reads the miner's own node, with Esplora commented in,
+  `p2pool_api` to fill in for a federated hub, `grace_blocks` from the hub's interval, `from_height` at
+  the chain's tip and `publish = false` until a clean run; the one it printed before trusted a network
+  API for the chain, judged no federated block and published false failures.
+- `GET /upstream/days/:miner` takes a NIP-98 token, as `/miner/:miner` does, and `/miner` gives payout
+  txids as explorers show them, with their confirmation height.
 - Hub-shares live in the database, not in memory, and are pruned after `[storage] hub_share_days`.
   An auditor starts there.
 - A window payout writes one ledger entry per account per block, not one per snapshot, and a hub splits
@@ -48,6 +63,174 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Fixed
 
+The entries down to the pruned node come from a review of the whole MVP (amendments 37 to 42).
+
+- A miner's shares could be credited at a difficulty it chose: the hub took a share at the session's
+  current or previous difficulty and credited the higher one it met, about 1.75 times the work at
+  vardiff's fourfold step, and a session could repeat it. A session now credits every share in one
+  header space (what fixes the header but for what the miner rolls) at one difficulty, whichever job id
+  it names. That difficulty can fall, at once, with the job sent again under a new id, but never rises:
+  a higher difficulty comes with the next job, so shares held back for it gain nothing. Vardiff
+  measures the work credited.
+- One client could take a hub's Stratum port down or exhaust its memory: a line with no newline was
+  buffered without limit, the port closed for good on its first failed accept (out of file descriptors)
+  while the process stayed up, and nothing limited connections, workers per connection, or connections
+  that never authorized or went quiet. Lines are cut off at 16 KiB, a failed accept is logged and the
+  port keeps listening, and new `[[stratum]]` keys cap connections (`max_sessions`, 50,000, held under
+  the open-file limit, which the hub raises at start), connections per address (`max_sessions_per_ip`,
+  off by default: behind NAT, rootless Docker or a proxy every miner has one address) and workers per
+  connection (`max_workers_per_session`, 4,096 for pass-through proxies; past each connection's first
+  they come from a pool of four per `max_sessions`). Connections that authorize no worker within
+  `authorize_timeout_secs` (60), or have no share accepted for `idle_timeout_secs` (600), are closed:
+  any other line no longer keeps one open. A full port closes the connection longest without an
+  accepted share to take a new one, rather than refusing the newcomer.
+- A miner on an upstream custom job could earn receipts and FPPS credit for shares the SV2 pool refuses:
+  the hub took an ntime up to two hours past now, the pool only two hours past the job set's
+  `min_ntime`. The hub now uses the pool's range, and refuses as stale a share on a custom job a later
+  job set on the same tip staled by moving `min_ntime`. On the node's work the floor is the work's own
+  ntime, not an hour before it.
+- A share replayed onto a later upstream custom job with the same coinbase, after its own job was gone,
+  hit the store's unique key and stopped the hub until a restart. It is found in the store first and
+  refused as a duplicate.
+- `mining.authorize` with a new address wrote a permanent binding and miner row and read the node's tip
+  under the engine lock; a connection could authorize any number of workers, each authorize reporting
+  all of them again; and a rejected share created a worker row. An address is now bound by its first
+  accepted share, a rejected share counts only against a worker that has a row, and new worker rows are
+  written in one transaction.
+- Every share copied its job, with the template's transactions (megabytes on mainnet), under the engine
+  lock; jobs are shared now. A share naming a job its connection was never sent, such as the other
+  path's on a single-path port, was credited to that path; it is refused. Invalid shares are logged at
+  `info` at most once a minute.
+
+- A Bitcoin reorganisation that put a block paying the hub at a height its block watcher had already
+  read left that block unpaid, and an honest hub failing rule 5; after a restart the watcher resumed
+  above it for good. The watcher now keeps the hashes of the heights it read, as deep as coinbase
+  maturity, and reads again from the fork, whether running or after a restart.
+- With `synchronous = normal`, a power cut could take back a distribution or cold sweep the hub had
+  already sent, so that its balances were owed again and paid a second time. Those two commits are now
+  synced to disk before the transaction leaves.
+- With Bitcoin Core's wallet, a node restarted after losing a distribution forgot the locks on its
+  coins, and a new distribution signed before the next block could spend them: only one could confirm,
+  and the other's miners were debited and never paid. The hub now sends again every distribution no
+  block has before it signs another.
+- A federated hub stopped paying federated blocks once any peer mined a share to a legacy (P2PKH or
+  P2SH) address, or to an address on another network: its read of the node's share chain failed on
+  it, and its payout rule had no name for legacy scripts, so no hub or auditor could rebuild a window
+  holding one, for about two weeks of blocks. The hub now reads any address the node prints and names
+  legacy scripts in base58, as the node does. A share it still cannot read refuses only the windows
+  holding it, with an alert.
+- A miner could stop its hub's payouts with its binding: a script no wallet can pay (`ff`, a witness
+  v2 program, a 1 MB script) failed every distribution, and one the node does not list got every
+  payee list refused, leaving the hub standalone. A binding's script must now be P2PKH, P2SH, P2WPKH,
+  P2WSH or P2TR; the hub lists only those, and a stored script no wallet can pay is left out of
+  distributions, its balance kept, with an alert.
+- Payout bindings had no bounds: anyone could send events of megabytes, with any content or date, from
+  any number of keys, over `POST /binding` or a relay, and every rebinding added a row the hub kept,
+  until the disk or memory filled and the hub stopped. A binding is now at most 4 KB with an empty
+  content, dated at most 10 minutes ahead, six an hour per key; the hub keeps only a miner's active and
+  pending binding; and keys that have not mined hold at most 5,000 bindings, dropped 30 days after
+  their last unless the key mines; with 5,000 held, a new one takes the place of the one the hub bound
+  longest ago. A change of payout script waits until the hub has read a tip.
+- One binding dated years ahead moved the hub's relay cursor past every honest binding, so relays never
+  sent it another. Bindings dated ahead are refused, and each relay has its own cursor, never past the
+  hub's clock.
+- An auditor took the hub's own `/hub` figures for what rule 5 checks: a distribution minimum of any
+  size excused any underpayment, a coinbase maturity of a billion blocks left every block unjudged, a
+  `hub_share_days` of 1 left the scan nothing to read, a hub that left `upstream` out of `paths` took
+  its upstream dues out of rule 5 and the split out of rule 10, and a fee raised today re-priced every
+  block. Rule 5 now waits no longer than Bitcoin's 100 blocks, lets a hub hold back no more than
+  `[rules] max_unpaid_sats` (10,000,000 sats by default), counts a `hub_share_days` under 30 as 30,
+  and holds the fee, default donation rate and payout minimum to what it first saw (kept in `[rules]
+  state_file`): a fee raised since fails rule 5, one lowered is noted. A hub that once served an
+  upstream path, lists one, or publishes upstream terms can no longer answer its upstream receipts or
+  terms away with a 404, and a declared split on a hub with no upstream path fails rule 10.
+- Rule 5's upstream dues were still the hub's to scope: a ten-year distribution interval or settle
+  delay kept every due out of reach, and a day's due went with its receipts when the hub pruned them.
+  Both delays now count for no more than the miner's `[rules] max_interval_days` and
+  `max_settle_days` (7 each), and each day's due is kept in the state file, floored by the hub's own
+  figure.
+- A hub could crash the auditor with numbers no hub could mean (two obligations of 2^63 sats on a
+  day, a receipt dated past `u64`, a terms version dated near 2^63): exit 101, no webhook, and `watch`
+  gone. They saturate now, such receipts and terms fail rules 2 and 8, and a panic in a run is
+  reported as the hub stopping the audit. A 401 (the miner's key, clock or `api_base`) or a hub
+  restarting (5xx) is exit 1 with what to fix, not the hub's fault. One failed read of an upstream
+  header no longer makes a genuine upstream block a federation one. Two runs sharing a state file take
+  turns under a lock, and a file that does not read stops the run instead of silently starting over.
+- A snapshot one scale generation ahead of its published rescales could carry a leaf of 1, since rule
+  1 passed over receipts it could not lift. Such a snapshot now fails rule 1.
+- A hub could take any block out of the federation audit by saying it was found on an upstream job.
+  The auditor accepts that only if the block commits that upstream snapshot's root.
+- A hub could serve another miner's leaf as the audited miner's; that fails rule 4 now. Upstream dues
+  took the closing leaf's donation rate, so a leaf at 10,000 bps zeroed them; they use the miner's
+  rate, and such a leaf fails rule 5. Rule 8 accepted a terms version backdated to yesterday; one
+  absent from the auditor's last read and dated before it fails.
+- The Esplora source checked less than its docs said: any bits passed, headers were not linked, a
+  duplicated transaction counted a payment twice, and times and rewards came from unverified JSON.
+  Headers are now rebuilt, linked and held to the chain's proof-of-work limit and retarget rules from an
+  anchor, mutated blocks are refused, and the reward is proven to the block's merkle root. Rule 9
+  through Esplora also failed on every real chain, since a coinbase with its witness did not parse.
+  Off mainnet, where proof of work is cheap and signet's signatures are not checked, the report says
+  the explorer is trusted, and the miner guide says what an explorer can still do.
+- An honest hub failed its audits once its own retention deleted receipts: rule 2 read the first
+  receipt left as "a receipt is missing", and rule 8 failed every pruned day. After a key rotation, the
+  federation audit also dropped the upstream receipts signed by the old key, and failed rule 10. Both
+  are read as they should be now.
+- A hub could make an audit run forever (a page cursor that never moved, an endless body, any
+  `Retry-After`), and a bad signature made the auditor exit 1 with no alert. Paging and bodies are
+  bounded, and the auditor reports a hub that stops the audit with exit 2 and its webhook.
+- Behind the shipped Caddy every client shared one rate limit, so one client, or the web UI's own audit
+  page, could lock everyone out, and `--tls` also published the plain API on 0.0.0.0:8080. The hub now
+  counts the client a trusted proxy names, an IPv6 client by its /64, and keeps the plain API on
+  127.0.0.1; the web UI paces its requests and waits out a 429 instead of showing a failed rule 4.
+- Public requests and stuck nodes could stall mining for everyone: `/snapshots` signed a thousand
+  events, `/hubshares` walked an offset the caller chose, `/upstream/statements` summed every pool
+  share since the first day, all under the engine's lock, `/health` and bindings asked bitcoind under
+  it, and Bitcoin Core's RPCs and the node's API had no timeout. Those lists are read on a second
+  database connection and signed outside the lock, statements keep the sums of days that cannot
+  change, the tip is the one the hub last read, and calls give up after 10 s connecting or 120 s
+  waiting.
+- A running hub whose node pruned blocks its block watcher had not read yet, or a block still waiting
+  for maturity, failed on every pass and paid no federated block again. On a pruned node, upstream days
+  could not be settled at all, since settlement asked the node about blocks it had dropped. The watcher
+  now checks maturity by header and skips what was pruned with an alert, and the payment scan records
+  each block's subsidy and fees as it reads it for settlement to use.
+- Retention could delete a hub-share's snapshot after a crash or a lost link before the node answered,
+  and a block paying that share then left its part unpaid. The snapshot is kept from the moment the
+  hub-share is sent. A BDK cold sweep took what the pool had paid for days not yet settled, and the
+  day's distribution then found the money gone; that is now held back.
+- `GET /upstream/statements` with a window ending near `u64::MAX` while an upstream outage was open
+  overflowed with the engine's lock held: the lock was poisoned, every later request and share failed,
+  and the process stayed up, so compose never restarted it. Windows are held to a day past the hub's
+  clock, day arithmetic saturates, and a panic with the engine's lock held now ends `hb-hub` (exit 70)
+  for its restart policy to bring it back.
+- A miner's own auditor or browser reaching a hub at another address than its `public_base_url` (an
+  IP, or the default left unchanged) got 401 on private pages. The auditor and web UI now name the
+  hub's key in the signed query (`hub=`), which the hub accepts whatever origin it was reached at and
+  refuses when it names another hub. `/hub` announces `public_base_url`, a 401 says which origin is
+  expected, and the hub warns at start when `public_base_url` is a loopback address on a public
+  listener.
+- Under rootless Docker the installer ran the hub as a user that could not read its own 0600 files.
+  `scripts/hub-up.sh` detects rootless Docker and Podman (or `HB_ROOTLESS=1`) and runs the hub as root
+  in its container, which is the operator.
+- `scripts/hub-up.sh` left the hub key, the BDK wallet's descriptors and the configs holding the RPC
+  password and node token readable by every user on the host, passed the RPC password on
+  `bitcoin-cli`'s command line, let `config/` and `.env` into image build layers, and evaluated a
+  parameter file's `genesis_time` in shell arithmetic, so a crafted file ran commands. The hub's
+  container now runs as the operator, those files are the operator's alone, the password goes in on
+  stdin, `.dockerignore` keeps secrets out, and every value the installer writes is checked. Running it
+  again tightens an older install.
+- The hub's SV2 client copied every transaction a JDS named before checking the total size, and took
+  the same position twice: one 131 KB request could make it copy gigabytes. It refuses both now.
+- Smaller fixes: a NIP-98 token signed for one hub opened the same page on another within its minute;
+  a freed alias could be taken by anyone at once; `hb-hub config-check` printed passwords; the web UI
+  copied the hub's relay and chain names into the auditor config unescaped and could be framed; a
+  relay message could be 64 MiB; a panic ended the block watcher, `split=auto` or upstream accounting
+  silently, and the block watcher, restarted, panicked again at every poll (it now backs off from 30 s
+  to 10 minutes); Python named version 0 witness programs of any length; `from_compact` disagreed between
+  Rust and Python past exponent 34; a parameter file in capital hex named another federation; a Core
+  distribution that could not be funded was retried and alerted at every tick; a BDK sweep that could
+  not be recorded was sent anyway. Rebuilding a block's window no longer copies every share's payee
+  list twice (4.3 s instead of 9.4 s on 10,000 shares of full lists, with no extra memory).
 - A hub restarted on a pruned node stopped paying federated blocks: its block watcher read every
   block from the first hub-share, which the node no longer held. It now resumes where it had
   settled every block, and skips what the node has pruned with an alert. The upstream payment scan

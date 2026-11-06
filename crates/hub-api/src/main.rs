@@ -32,7 +32,7 @@ enum Cmd {
     },
     /// Run the hub (default).
     Run,
-    /// Validate the config and print it resolved.
+    /// Validate the config and print it resolved, its passwords and tokens blanked.
     ConfigCheck,
     /// Hand the hub to a new signing key (kind 1382). Stop the hub first; it then
     /// runs on the new key, and from each path's next snapshot on only that key signs.
@@ -59,7 +59,7 @@ async fn main() -> Result<()> {
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::ConfigCheck => {
             let key = cfg.hub_key()?;
-            println!("{}", toml::to_string_pretty(&cfg)?);
+            println!("{}", toml::to_string_pretty(&cfg.redacted())?);
             println!("# hub npub: {}", key.npub());
             println!("# payout script: {}", hex::encode(cfg.payout_script()?));
             Ok(())
@@ -245,9 +245,12 @@ async fn run(cfg: HubConfig) -> Result<()> {
             cfg.bitcoind.tip_poll_ms.max(1_000),
         ));
     }
-    for s in &cfg.stratum {
+    // Each connection is a file descriptor: the listeners' caps are held to
+    // what the process may open, less what the hub needs besides.
+    let ports = stratum::fit_to_open_files(&cfg.stratum);
+    for s in &ports {
         let l = tokio::net::TcpListener::bind(&s.listen).await?;
-        tracing::info!(listen = %s.listen, path = %s.path, "stratum listening");
+        tracing::info!(listen = %s.listen, path = %s.path, max_sessions = s.max_sessions, "stratum listening");
         let feeds = stratum::Feeds::for_listener(s, &rx, &up_rx);
         tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), feeds));
     }
@@ -258,11 +261,21 @@ async fn run(cfg: HubConfig) -> Result<()> {
             .spawn(move || hub_api::relay::run(engine, url))?;
     }
     let l = tokio::net::TcpListener::bind(&cfg.api.listen).await?;
-    tracing::info!(listen = %cfg.api.listen, "api listening");
+    tracing::info!(listen = %cfg.api.listen, public_base_url = %cfg.api.public_base_url, "api listening");
+    if let Some(warning) = api::origin_warning(&cfg.api) {
+        tracing::warn!("{warning}");
+    }
     let api = tokio::spawn(api::serve(engine.clone(), l));
     tokio::select! {
         r = api => { r??; }
         _ = tokio::signal::ctrl_c() => { tracing::info!("shutting down"); }
+        _ = hub_api::poisoned(engine.clone(), std::time::Duration::from_secs(1)) => {
+            // A panic under the engine's lock: every task that takes it now
+            // panics too. Exit, so that the restart policy brings the hub back
+            // from its database, which has every share and payout already.
+            tracing::error!("a task panicked holding the engine's lock: exiting, to be restarted");
+            std::process::exit(70);
+        }
     }
     engine.lock().unwrap().persist();
     Ok(())

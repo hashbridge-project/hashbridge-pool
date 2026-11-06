@@ -31,6 +31,7 @@
 use super::*;
 use crate::chain::{RateCache, RateChain};
 use crate::state::{UpstreamDayRow, UpstreamPaymentRow};
+use crate::store::{BlockReward, PoolShareCount};
 use crate::SharedEngine;
 use hubledger::fpps::{self as hf, PoolTerms, Terms, TermsVersion, METHOD, TERMS_DELAY_S};
 
@@ -53,6 +54,23 @@ pub(super) struct FppsState {
     pub scan: Option<(u32, Option<Key32>)>,
     /// The last settlement error alerted, so a stuck day alerts once.
     pub last_error: Option<String>,
+    /// What `/upstream/statements` sums, for the days that can no longer change.
+    pub statements: std::cell::RefCell<StatementCache>,
+}
+
+/// Per-day sums `/upstream/statements` reads, kept for the days that can no longer change,
+/// so that a request reads only the newest days' rows and not every row since the first
+/// day, under the engine's lock.
+#[derive(Debug, Default)]
+pub(super) struct StatementCache {
+    /// The pool shares of each day, by verdict, code and target, through `pool_through`:
+    /// days every one of whose shares has its final verdict.
+    pool: BTreeMap<u64, Vec<PoolShareCount>>,
+    pool_through: Option<u64>,
+    /// The obligations of each settled day, summed over miners and terms versions
+    /// (`[value, gross, donation, fee, net, rows]`), through `owed_through`.
+    owed: BTreeMap<u64, [u64; 6]>,
+    owed_through: Option<u64>,
 }
 
 impl Engine {
@@ -215,6 +233,10 @@ impl Engine {
             Ok(Some(script)) => Some(ScanPlan {
                 script,
                 position: self.fpps.scan,
+                // A first scan starts with the blocks of the first day to settle, so that
+                // it has their rewards: a pruned node has dropped them by settlement.
+                start_s: hf::first_day(&self.terms)
+                    .map(|d| (d * hf::DAY_S).saturating_sub(hf::PAST_SLACK_S)),
             }),
             _ => None,
         };
@@ -230,10 +252,23 @@ impl Engine {
                         Err(e) => tracing::warn!("reading the upstream rates: {e:#}"),
                     }
                 }
+                // The rewards the scan recorded for blocks that may count on the day, the
+                // day before included for a first day with none of its own.
+                let rewards = self
+                    .store
+                    .block_rewards(
+                        day.saturating_sub(1) * hf::DAY_S,
+                        (day + 1) * hf::DAY_S + hf::PAST_SLACK_S,
+                    )
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("reading the recorded block rewards: {e:#}");
+                        Vec::new()
+                    });
                 SettlePlan {
                     day,
                     first_day: first,
                     previous,
+                    rewards,
                 }
             });
         if scan.is_none() && settle.is_none() {
@@ -276,17 +311,18 @@ impl Engine {
             ScanStep::Idle => {}
             ScanStep::Error(e) => tracing::warn!("reading blocks for the pool's payments: {e}"),
             ScanStep::Start(next) => {
-                let r = self.store.put_upstream_payments(&[], next, None);
+                let r = self.store.put_upstream_payments(&[], &[], next, None);
                 self.check_store("upstream payments", r);
                 self.fpps.scan = Some((next, None));
             }
             ScanStep::Pruned { from, to } => {
                 self.alert(format!(
                     "blocks {from} to {} are pruned from the node, so the pool's payments in \
-                     them, if any, are not counted",
+                     them, if any, are not counted, and a day they are dated in cannot be \
+                     settled from this node",
                     to - 1
                 ));
-                let r = self.store.put_upstream_payments(&[], to, None);
+                let r = self.store.put_upstream_payments(&[], &[], to, None);
                 self.check_store("upstream payments", r);
                 self.fpps.scan = Some((to, None));
             }
@@ -298,7 +334,12 @@ impl Engine {
                 self.check_store("upstream payments", r);
                 self.fpps.scan = Some((from, None));
             }
-            ScanStep::Blocks { found, next, last } => {
+            ScanStep::Blocks {
+                found,
+                rewards,
+                next,
+                last,
+            } => {
                 let rows: Vec<UpstreamPaymentRow> = found
                     .into_iter()
                     .map(
@@ -314,7 +355,10 @@ impl Engine {
                         },
                     )
                     .collect();
-                if let Err(e) = self.store.put_upstream_payments(&rows, next, last.as_ref()) {
+                if let Err(e) =
+                    self.store
+                        .put_upstream_payments(&rows, &rewards, next, last.as_ref())
+                {
                     self.storage_failed("upstream payments", e);
                     return;
                 }
@@ -356,6 +400,13 @@ impl Engine {
         }
         self.fpps.last_error = None;
         self.fpps.last_settled = Some(day);
+        // No day left to settle counts a block dated before the day before this one's.
+        if let Err(e) = self
+            .store
+            .prune_block_rewards(day.saturating_sub(1) * hf::DAY_S)
+        {
+            tracing::warn!("pruning the recorded block rewards: {e:#}");
+        }
         // The next day, if it is due too, on the next round.
         self.fpps.next_try_ms = now;
     }
@@ -579,13 +630,13 @@ impl Engine {
             .into_iter()
             .map(|(r, _)| (r.day, r))
             .collect();
+        // The miner's own entries, from the store's index by account.
+        let stored = self
+            .store
+            .upstream_entries(npub, from_day, to_day)
+            .map_err(internal)?;
         let mut entries: BTreeMap<u64, Vec<&LedgerEntry>> = BTreeMap::new();
-        for e in self.state.ledger_entries.iter().filter(|e| {
-            &e.npub == npub
-                && e.path == Path::Upstream
-                && e.period_day
-                    .is_some_and(|d| (from_day..=to_day).contains(&d))
-        }) {
+        for e in &stored {
             entries
                 .entry(e.period_day.unwrap_or_default())
                 .or_default()
@@ -659,23 +710,19 @@ impl Engine {
             .into_iter()
             .map(|(r, _)| (r.day, r))
             .collect();
-        let mut owed: BTreeMap<u64, [u64; 6]> = BTreeMap::new();
-        for r in self.store.upstream_days(None, 0, to_day)? {
-            let t = owed.entry(r.day).or_default();
-            for (i, v) in [
-                r.value_sats,
-                r.gross_sats,
-                r.donation_sats,
-                r.fee_sats,
-                r.net_sats,
-                1,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                t[i] += v;
+        // A settled day's obligations never change: summed once, and kept.
+        if let Some(last) = self.fpps.last_settled {
+            let mut c = self.fpps.statements.borrow_mut();
+            if c.owed_through.is_none_or(|t| t < last) {
+                let from = c.owed_through.map_or(0, |t| t + 1);
+                for (day, t) in self.store.upstream_day_totals(from, last)? {
+                    c.owed.insert(day, t);
+                }
+                c.owed_through = Some(last);
             }
         }
+        let cache = self.fpps.statements.borrow();
+        let owed = &cache.owed;
         let mut paid: BTreeMap<u64, Vec<UpstreamPaymentRow>> = BTreeMap::new();
         for p in self.store.upstream_payments(0, to_day)? {
             paid.entry(p.day).or_default().push(p);
@@ -737,6 +784,64 @@ impl Engine {
         Ok(out)
     }
 
+    /// `pool_shares` counted per day, by verdict, code and target, for those created in
+    /// `[from_ms, to_ms)` ([`Store::pool_share_counts`]). Whole days whose every share has
+    /// its final verdict come from [`StatementCache`]; only the rest is read.
+    pub(super) fn pool_share_counts(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> anyhow::Result<Vec<PoolShareCount>> {
+        // Days ended a day ago at the least, a pool's verdicts long in, are kept once read.
+        let today = self.now() / DAY_MS;
+        let ripe = today.checked_sub(2);
+        let mut c = self.fpps.statements.borrow_mut();
+        if let Some(ripe) = ripe.filter(|r| c.pool_through.is_none_or(|t| t < *r)) {
+            let from = match c.pool_through {
+                Some(t) => t + 1,
+                None => self
+                    .store
+                    .first_pool_share_ms()?
+                    .map_or(ripe + 1, |ms| ms / DAY_MS),
+            };
+            let mut days: BTreeMap<u64, Vec<PoolShareCount>> = BTreeMap::new();
+            if from <= ripe {
+                for r in self
+                    .store
+                    .pool_share_counts(from * DAY_MS, (ripe + 1) * DAY_MS)?
+                {
+                    days.entry(r.day).or_default().push(r);
+                }
+            }
+            // A share still waiting for its verdict keeps its day, and every later one, out;
+            // for a week at most, since a crash leaves a share sent and never answered.
+            let mut through = from.checked_sub(1).or(c.pool_through);
+            for day in from..=ripe {
+                let rows = days.remove(&day).unwrap_or_default();
+                if day + 7 > today && rows.iter().any(|r| !r.verdict.is_final()) {
+                    break;
+                }
+                if !rows.is_empty() {
+                    c.pool.insert(day, rows);
+                }
+                through = Some(day);
+            }
+            c.pool_through = through.or(c.pool_through);
+        }
+        // Whole days in the window that the cache has; the edges are read.
+        let first = from_ms.div_ceil(DAY_MS);
+        let end = (to_ms / DAY_MS).min(c.pool_through.map_or(0, |t| t + 1));
+        if first >= end {
+            return self.store.pool_share_counts(from_ms, to_ms);
+        }
+        let mut out = self.store.pool_share_counts(from_ms, first * DAY_MS)?;
+        for rows in c.pool.range(first..end).map(|(_, r)| r) {
+            out.extend(rows.iter().cloned());
+        }
+        out.extend(self.store.pool_share_counts(end * DAY_MS, to_ms)?);
+        Ok(out)
+    }
+
     /// The FPPS metrics.
     pub(super) fn fpps_metrics(&self) -> String {
         let m = &self.metrics;
@@ -769,18 +874,22 @@ pub struct AccountingPlan {
 }
 
 /// The payment scan's script and position (next height to read, hash of the
-/// block below it); no position before the first scan.
+/// block below it); no position before the first scan, which starts at the first
+/// block whose median time past reaches `start_s`, or after the tip.
 pub struct ScanPlan {
     pub script: Vec<u8>,
     pub position: Option<(u32, Option<Key32>)>,
+    pub start_s: Option<u64>,
 }
 
-/// The day to settle, the terms' first day, and the previous day's stored
-/// rate (a day without blocks takes it).
+/// The day to settle, the terms' first day, the previous day's stored rate (a
+/// day without blocks takes it), and the rewards the scan recorded for blocks
+/// around the day, which a pruned node can no longer give.
 pub struct SettlePlan {
     pub day: u64,
     pub first_day: u64,
     pub previous: Option<hf::DayRate>,
+    pub rewards: Vec<BlockReward>,
 }
 
 /// What the payment scan read.
@@ -795,9 +904,11 @@ pub enum ScanStep {
     /// forget the payments from this height and read again from it.
     Rewind(u32),
     /// Blocks read: the outputs paying the script, `(txid, vout, sats,
-    /// height, block hash, block time)`, and the new position.
+    /// height, block hash, block time)`, the blocks' rewards as `getblockstats`
+    /// gave them, and the new position.
     Blocks {
         found: Vec<FoundPayment>,
+        rewards: Vec<BlockReward>,
         next: u32,
         last: Option<Key32>,
     },
@@ -837,7 +948,7 @@ pub fn read_accounting(plan: &AccountingPlan, cache: &mut RateCache) -> Accounti
             memo.insert(p.day, p.clone());
         }
         let r = hf::rate_for(
-            &mut RateChain::new(chain, cache),
+            &mut RateChain::new(chain, cache).with_rewards(&st.rewards),
             st.day,
             st.first_day,
             &mut memo,
@@ -862,23 +973,34 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
         Err(e) => return ScanStep::Error(format!("the tip: {e:#}")),
     };
     let Some((mut next, mut last)) = sp.position else {
-        return ScanStep::Start(tip + 1);
+        let Some(t) = sp.start_s else {
+            return ScanStep::Start(tip + 1);
+        };
+        let mut cache = RateCache::default();
+        return match hf::first_mtp_at_least(&mut RateChain::new(chain, &mut cache), t) {
+            Ok(Some(h)) => ScanStep::Start(h),
+            Ok(None) => ScanStep::Start(tip + 1),
+            Err(e) => ScanStep::Error(format!("where to start: {e}")),
+        };
     };
     // Nothing new. A reorg at the tip shows when the next block comes: the
     // block below it is then not the one scanned.
     if next > tip {
         return ScanStep::Idle;
     }
+    // Pruned from under the scan: as when the hub was down longer than the node keeps
+    // blocks. Asked when the scan is that far behind, or a block would not read.
+    let pruned = |next: u32| match chain.prune_height() {
+        Ok(Some(low)) if next < low => Some(ScanStep::Pruned {
+            from: next,
+            to: low,
+        }),
+        Ok(_) => None,
+        Err(e) => Some(ScanStep::Error(format!("the node's prune height: {e:#}"))),
+    };
     if tip.saturating_sub(next) >= PRUNE_KEEPS {
-        match chain.prune_height() {
-            Ok(Some(low)) if next < low => {
-                return ScanStep::Pruned {
-                    from: next,
-                    to: low,
-                }
-            }
-            Ok(_) => {}
-            Err(e) => return ScanStep::Error(format!("the node's prune height: {e:#}")),
+        if let Some(step) = pruned(next) {
+            return step;
         }
     }
     if let (Some(h), true) = (last, next > 0) {
@@ -890,12 +1012,18 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
     }
     let start = next;
     let mut found = Vec::new();
+    let mut rewards = Vec::new();
     let mut error = None;
     while next <= tip && next - start < SCAN_BATCH {
         let (hash, txs) = match chain.block_txs_at(next) {
             Ok(Some(b)) => b,
             Ok(None) => break,
             Err(e) => {
+                if next == start {
+                    if let Some(step) = pruned(next) {
+                        return step;
+                    }
+                }
                 error = Some(format!("block {next}: {e:#}"));
                 break;
             }
@@ -908,6 +1036,18 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
                 break;
             }
         };
+        // Its reward, for the day it is dated in: the node holds the block now, and may
+        // not when that day is settled. Without it the settlement asks the node then.
+        match chain.reward_at(next) {
+            Ok((subsidy, totalfee)) => rewards.push(BlockReward {
+                height: next,
+                hash: Key32(hash),
+                time,
+                subsidy,
+                totalfee,
+            }),
+            Err(e) => tracing::debug!("block {next}'s reward: {e:#}"),
+        }
         for tx in txs.iter().skip(1) {
             for (vout, o) in tx.outputs.iter().enumerate() {
                 if o.script == sp.script && o.value > 0 {
@@ -928,7 +1068,12 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
     match (next == start, error) {
         (true, Some(e)) => ScanStep::Error(e),
         (true, None) => ScanStep::Idle,
-        (false, _) => ScanStep::Blocks { found, next, last },
+        (false, _) => ScanStep::Blocks {
+            found,
+            rewards,
+            next,
+            last,
+        },
     }
 }
 
@@ -944,14 +1089,20 @@ pub async fn run(engine: SharedEngine, poll_ms: u64) {
         let plan = engine.lock().unwrap().accounting_plan();
         if let Some(plan) = plan {
             let mut c = cache.take().unwrap_or_default();
-            let (plan, c, reads) = tokio::task::spawn_blocking(move || {
+            let read = tokio::task::spawn_blocking(move || {
                 let r = read_accounting(&plan, &mut c);
                 (plan, c, r)
             })
-            .await
-            .expect("the upstream accounting read panicked");
-            cache = Some(c);
-            engine.lock().unwrap().apply_accounting(&plan, reads);
+            .await;
+            match read {
+                Ok((plan, c, reads)) => {
+                    cache = Some(c);
+                    engine.lock().unwrap().apply_accounting(&plan, reads);
+                }
+                // A bug in one read must not end upstream accounting, unseen, for good:
+                // the next round plans again with an empty cache.
+                Err(err) => tracing::error!("upstream accounting read panicked: {err}"),
+            }
         }
         tokio::time::sleep(poll).await;
     }
@@ -968,15 +1119,32 @@ mod tests {
     type Pay = (u32, Hash32, Vec<u8>, u64);
 
     /// A chain for the engine: `MemChain`'s blocks, a payment table and a
-    /// template on its tip.
+    /// template on its tip. Its node may prune: below `pruned_below` only
+    /// headers are left, as in Bitcoin Core.
     struct Chain {
         mem: Mutex<MemChain>,
         pays: Mutex<Vec<Pay>>,
+        pruned_below: Mutex<u32>,
     }
 
     impl Chain {
+        fn new(blocks: &[(u32, u32, u64, u64)]) -> Self {
+            Self {
+                mem: Mutex::new(MemChain::from_times(blocks)),
+                pays: Mutex::new(vec![]),
+                pruned_below: Mutex::new(0),
+            }
+        }
+
         fn hash(h: u32) -> Hash32 {
             hubledger::sha256(&h.to_le_bytes())
+        }
+
+        fn held(&self, height: u32) -> anyhow::Result<()> {
+            if height < *self.pruned_below.lock().unwrap() {
+                anyhow::bail!("Block not available (pruned data)");
+            }
+            Ok(())
         }
     }
 
@@ -1019,13 +1187,19 @@ mod tests {
             }))
         }
         fn reward_at(&self, height: u32) -> anyhow::Result<(u64, u64)> {
+            self.held(height)?;
             let b = self.mem.lock().unwrap().blocks[height as usize];
             Ok((b.subsidy, b.totalfee))
+        }
+        fn prune_height(&self) -> anyhow::Result<Option<u32>> {
+            let p = *self.pruned_below.lock().unwrap();
+            Ok((p > 0).then_some(p))
         }
         fn block_txs_at(&self, height: u32) -> anyhow::Result<Option<(Hash32, Vec<btc::BlockTx>)>> {
             if height as usize >= self.mem.lock().unwrap().blocks.len() {
                 return Ok(None);
             }
+            self.held(height)?;
             let mut txs = vec![btc::BlockTx {
                 txid: [0xcb; 32],
                 outputs: vec![],
@@ -1090,10 +1264,7 @@ mod tests {
             blocks.push((s as u32, 0x1d00_ffff, SUB, 1_000));
             s += 600;
         }
-        let chain = Arc::new(Chain {
-            mem: Mutex::new(MemChain::from_times(&blocks)),
-            pays: Mutex::new(vec![]),
-        });
+        let chain = Arc::new(Chain::new(&blocks));
         let hub_script = vec![
             0x00, 0x14, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
         ];
@@ -1189,11 +1360,17 @@ mod tests {
         receipt(&mut e, 3, v2.effective_ms() + 10, d1);
 
         // Day0 is not over: nothing to settle; the first round starts the
-        // payment scan after the tip.
+        // payment scan with the blocks of the first day, for their rewards.
         step(&mut e);
         assert_eq!(e.fpps.last_settled, None);
-        let tip0 = chain.tip().unwrap().0;
-        assert_eq!(e.fpps.scan, Some((tip0 + 1, None)));
+        let first = hf::first_mtp_at_least(
+            &mut *chain.mem.lock().unwrap(),
+            day0 * 86_400 - hf::PAST_SLACK_S,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(first > 0);
+        assert_eq!(e.fpps.scan, Some((first, None)));
         // After it, it is due (settle_days = 0, the chain is past its end).
         // `tick` reads no chain for it: the accounting loop does.
         clock.advance_ms(DAY_MS as i64);
@@ -1287,8 +1464,8 @@ mod tests {
             .push((tip, [0xaa; 32], hub_script.clone(), 777_000));
         let scanned_from = e.fpps.scan.unwrap().0;
         assert!(scanned_from <= tip + 1);
-        // The scan started at the block after the tip of the first round,
-        // and has caught up; rewind to read the paying block.
+        // The scan started at the first day's blocks and reads 20 a round;
+        // rewind to read the paying block.
         e.store.rewind_upstream_payments(tip).unwrap();
         e.fpps.scan = Some((tip, None));
         step(&mut e);
@@ -1307,14 +1484,73 @@ mod tests {
         );
     }
 
+    /// A pruned node no longer has a day's blocks when the day is settled, and Core
+    /// refuses `getblockstats` for them: the day is settled from the rewards the payment
+    /// scan recorded while it read them. A scan the node pruned from under, far behind or
+    /// not, says so once and goes on from the oldest block the node holds.
+    #[test]
+    fn a_pruned_node_settles_from_the_rewards_the_scan_recorded() {
+        let day0 = 20_000u64;
+        let mut blocks = Vec::new();
+        let mut s = (day0 - 1) * 86_400;
+        while s < (day0 + 1) * 86_400 + 79_200 {
+            blocks.push((s as u32, 0x1d00_ffff, SUB, 2_500));
+            s += 600;
+        }
+        let chain = Arc::new(Chain::new(&blocks));
+        let tip = chain.tip().unwrap().0;
+        let clock = Clock::starting_at(day0 * DAY_MS + 3_600_000);
+        let mut e = Engine::with_clock(
+            cfg(&[
+                0x00, 0x14, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+            ]),
+            SigningKey::from_seed("fpps-pruned"),
+            chain.clone(),
+            None,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+        // The scan reads the first day's blocks and records their rewards.
+        for _ in 0..100 {
+            step(&mut e);
+            if e.fpps.scan.is_some_and(|(next, _)| next > tip) {
+                break;
+            }
+        }
+        assert_eq!(e.fpps.scan.map(|s| s.0), Some(tip + 1));
+        // The node prunes them all but the tip; the day ends, and is settled.
+        *chain.pruned_below.lock().unwrap() = tip;
+        assert!(chain.reward_at(tip - 200).is_err());
+        clock.advance_ms(DAY_MS as i64);
+        e.fpps.next_try_ms = 0;
+        step(&mut e);
+        assert_eq!(e.fpps.last_settled, Some(day0), "{:?}", e.alerts);
+        let rate = &e.store.upstream_rates(day0, day0).unwrap()[0].0;
+        assert_eq!(
+            (rate.source, rate.blocks, rate.reward_sats),
+            (RateSource::Day, 144, SUB + 2_500)
+        );
+
+        // Pruned from under the scan: far behind, and near the tip.
+        for behind in [tip - 5, 5] {
+            e.store.rewind_upstream_payments(tip - behind).unwrap();
+            e.fpps.scan = Some((tip - behind, None));
+            let alerts = e.alerts.len();
+            step(&mut e);
+            assert_eq!(e.fpps.scan, Some((tip, None)), "{behind} behind");
+            assert_eq!(e.alerts.len(), alerts + 1);
+            assert!(e.alerts.last().unwrap().contains("pruned from the node"));
+            step(&mut e);
+            assert_eq!(e.fpps.scan.map(|s| s.0), Some(tip + 1));
+        }
+    }
+
     /// An upstream job is stale once the path has a job, or (a custom job)
     /// a declaration, on another tip; a path switch on one tip is not.
     #[test]
     fn upstream_staleness() {
-        let chain = Arc::new(Chain {
-            mem: Mutex::new(MemChain::from_times(&[(1_000, 0x207f_ffff, SUB, 0)])),
-            pays: Mutex::new(vec![]),
-        });
+        let chain = Arc::new(Chain::new(&[(1_000, 0x207f_ffff, SUB, 0)]));
         let mut e = Engine::new(
             cfg(&[0x51]),
             SigningKey::from_seed("stale"),

@@ -231,8 +231,9 @@ pub fn target_le(t: U256) -> Hash32 {
 /// `(year, month, day)` of a day number since 1970-01-01 (UTC), for the
 /// statements' dates.
 pub fn civil_date(days: u64) -> (i64, u32, u32) {
-    // Howard Hinnant's civil_from_days.
-    let z = days as i64 + 719_468;
+    // Howard Hinnant's civil_from_days. A day no calendar reaches (a hub's number, say)
+    // is held where the arithmetic still fits, not left to overflow.
+    let z = days.min(i64::MAX as u64 - 719_468) as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;

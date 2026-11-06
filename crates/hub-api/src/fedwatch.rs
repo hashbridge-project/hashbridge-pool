@@ -8,9 +8,17 @@
 //! to [`Engine::apply_node_payout`]. HTTP and RPC calls run outside the
 //! engine lock.
 //!
-//! Only the scan position is kept (`hub_meta.fedwatch_scan_from`): a restart scans again
-//! from the oldest block it was still waiting on, payouts the engine already recorded are
-//! skipped, and on a pruned node it starts no lower than the oldest block the node holds.
+//! A Bitcoin reorganisation can put a block that pays the hub at a height the watcher has
+//! read already. It keeps the hashes of the heights it read, as deep as coinbase maturity,
+//! sees at each pass whether the chain still has the newest, and if not reads again from
+//! where the chains part.
+//!
+//! Only the scan position is kept (`hub_meta.fedwatch_scan_from`, and the newest block read,
+//! `fedwatch_scanned`): a restart scans again from the oldest block it was still waiting
+//! on, payouts the engine already recorded are skipped, a chain that changed while the hub
+//! was down is read again as deep as maturity, and on a pruned node it starts no lower than
+//! the oldest block the node holds. A node that prunes past a height the watcher has yet to
+//! read, while it runs, is said once and skipped too.
 //!
 //! A block is decided at maturity from the share chain as it is then. If the chain then
 //! changes under it, as when a partition that outlasted maturity ends on the other side's
@@ -82,13 +90,16 @@ pub struct Watch {
     indexed_from: u32,
     /// Next Bitcoin height to scan.
     next_height: Option<u32>,
+    /// Hashes of the newest heights scanned, coinbase maturity deep: where the chain no
+    /// longer has them, a reorganisation is read again.
+    scanned: BTreeMap<u32, Key32>,
     pending: BTreeMap<u32, Pending>,
     /// Paid blocks to decide again, the share chain having changed under them.
     redo: BTreeMap<u32, Key32>,
     /// Of the current round of those: blocks corrected, and the sats credited anew.
     redone: (usize, u64),
     /// The scan position last written for a restart to resume from.
-    saved_from: Option<u32>,
+    saved: Option<(u32, Option<(u32, Key32)>)>,
     /// Blocks already alerted on, so a persistent problem alerts once.
     warned: HashSet<Key32>,
 }
@@ -108,10 +119,11 @@ impl Watch {
             synced: None,
             indexed_from: 0,
             next_height: None,
+            scanned: BTreeMap::new(),
             pending: BTreeMap::new(),
             redo: BTreeMap::new(),
             redone: (0, 0),
-            saved_from: None,
+            saved: None,
             warned: HashSet::new(),
         }
     }
@@ -138,6 +150,10 @@ impl Watch {
                 .iter()
                 .map(|b| b.block_hash)
                 .collect();
+            let resume = match self.next_height {
+                Some(_) => None,
+                None => Some((e.fedwatch_scan_from(), e.fedwatch_scanned())),
+            };
             (
                 e.chain(),
                 e.payout_script().to_vec(),
@@ -145,9 +161,12 @@ impl Watch {
                 e.cfg.wallet.coinbase_maturity,
                 first,
                 standalone,
-                e.fedwatch_scan_from(),
+                resume,
             )
         };
+        // As deep as a block that pays the hub waits to be paid: a reorganisation that
+        // brings one in where another was read is no deeper, or it would be paid already.
+        let depth_kept = maturity.max(1) + 1;
         // No hub-share accepted yet: no federated block can owe the hub anything.
         let Some(first_height) = first_height else {
             return Ok(());
@@ -180,32 +199,68 @@ impl Watch {
             self.redo.extend(paid);
         }
 
-        let (tip, _) = chain.tip()?;
-        let mut h = match self.next_height {
-            Some(h) => h,
+        let (tip, tip_hash) = chain.tip()?;
+        let tip_hash = Key32(tip_hash);
+        let mut h = match (self.next_height, resume) {
+            (Some(next), _) => match self.fork_point(&*chain, tip, tip_hash)? {
+                Some(from) => {
+                    tracing::warn!(
+                        from,
+                        "the chain left blocks the block watcher read: reading them again"
+                    );
+                    self.scanned.retain(|height, _| *height < from);
+                    self.pending.retain(|height, _| *height < from);
+                    from
+                }
+                None => next,
+            },
             // After a start: where the last run had settled everything below, not the
             // first hub-share, which on a long-running hub is far back.
-            None => {
-                let from = resume.unwrap_or(first_height).max(first_height);
+            (None, resume) => {
+                let (saved, last) = resume.unwrap_or_default();
+                let settled = saved.unwrap_or(first_height).max(first_height);
+                let mut from = settled;
+                // The chain changed while the hub was down: what it read last is gone, and
+                // a block paying the hub may now be where it read another.
+                if let Some((height, hash)) = last {
+                    if chain.header_at(height)?.map(|x| Key32(x.hash)) != Some(hash) {
+                        from = from
+                            .min((height + 1).saturating_sub(depth_kept))
+                            .max(first_height);
+                        tracing::warn!(
+                            from,
+                            "the chain changed while the hub was down: reading it again"
+                        );
+                    }
+                }
                 // A pruned node holds no block below its prune height, and asking for one
                 // fails every pass: start there, and say once what could not be read.
                 match chain.prune_height()? {
                     Some(low) if from < low => {
-                        engine.lock().unwrap().alert(format!(
-                            "blocks {from} to {} are pruned from the node, so the block watcher \
-                             could not read them: one that paid the hub and was not paid \
-                             before stays unpaid",
-                            low - 1
-                        ));
+                        if settled < low {
+                            Self::pruned_alert(engine, settled, low);
+                        }
                         low
                     }
                     _ => from,
                 }
             }
         };
+        let pass_from = h;
         while h <= tip {
-            let Some((hash, outs)) = chain.coinbase_at(h)? else {
-                break;
+            let (hash, outs) = match chain.coinbase_at(h) {
+                Ok(Some(b)) => b,
+                Ok(None) => break,
+                // Pruned from under the watcher, as when the node's API was down longer
+                // than the node keeps blocks: skipped, and said.
+                Err(e) => match chain.prune_height()? {
+                    Some(low) if h < low => {
+                        Self::pruned_alert(engine, h, low);
+                        h = low;
+                        continue;
+                    }
+                    _ => return Err(e),
+                },
             };
             let hash = Key32(hash);
             if outs.iter().any(|o| o.script == hub_script && o.value > 0)
@@ -219,7 +274,17 @@ impl Watch {
                     },
                 );
             }
+            self.scanned.insert(h, hash);
             h += 1;
+        }
+        // Read across a reorganisation: what was read is not one chain. Read it again.
+        if h > tip && h > pass_from && self.scanned.get(&tip) != Some(&tip_hash) {
+            self.scanned.retain(|height, _| *height < pass_from);
+            self.pending.retain(|height, _| *height < pass_from);
+            h = pass_from;
+        }
+        while self.scanned.len() > depth_kept as usize {
+            self.scanned.pop_first();
         }
         self.next_height = Some(h);
 
@@ -240,8 +305,10 @@ impl Watch {
             if tip < height + maturity {
                 continue;
             }
-            match chain.coinbase_at(height)? {
-                Some((hash, _)) if Key32(hash) == p.hash => {}
+            // Its header says whether it is still there, and a pruned node keeps every
+            // header: the coinbase was read when the block was.
+            match chain.header_at(height)? {
+                Some(hd) if Key32(hd.hash) == p.hash => {}
                 _ => {
                     tracing::warn!(block = %p.hash.short(), height, "federated block left the chain");
                     self.pending.remove(&height);
@@ -299,11 +366,16 @@ impl Watch {
             .map(|(h, k)| (*h, *k))
             .collect();
         for (height, hash) in redo {
-            let coinbase = match chain.coinbase_at(height)? {
-                Some((h, outs)) if Key32(h) == hash => outs,
-                _ => {
+            let coinbase = match chain.coinbase_at(height) {
+                Ok(Some((h, outs))) if Key32(h) == hash => outs,
+                Ok(_) => {
                     self.redo.remove(&height);
                     continue;
+                }
+                // Pruned since, or the node did not answer: the next pass sees which.
+                Err(e) => {
+                    tracing::warn!(block = %hash.short(), height, "deciding a block again: {e:#}");
+                    break;
                 }
             };
             let p = Pending { hash, coinbase };
@@ -335,15 +407,57 @@ impl Watch {
             ));
         }
 
-        // Everything below the oldest block still waiting is settled: a restart resumes there.
+        // Everything below the oldest block still waiting is settled: a restart resumes there,
+        // and further back if the block read last is no longer on the chain.
         if let Some(next) = self.next_height {
             let from = self.pending.keys().next().copied().unwrap_or(next);
-            if self.saved_from != Some(from) {
-                engine.lock().unwrap().set_fedwatch_scan_from(from);
-                self.saved_from = Some(from);
+            let last = self.scanned.last_key_value().map(|(h, k)| (*h, *k));
+            if self.saved != Some((from, last)) {
+                engine.lock().unwrap().set_fedwatch_position(from, last);
+                self.saved = Some((from, last));
             }
         }
         Ok(())
+    }
+
+    /// Where the chain parted from what this watcher read, if it has: the first height to
+    /// read again. A block's hash commits to every block under it, so the newest height
+    /// read still holding the block read means nothing under it changed either.
+    fn fork_point(
+        &self,
+        chain: &dyn ChainBackend,
+        tip: u32,
+        tip_hash: Key32,
+    ) -> Result<Option<u32>> {
+        let at = |height: u32| -> Result<Option<Key32>> {
+            if height == tip {
+                return Ok(Some(tip_hash));
+            }
+            Ok(chain.header_at(height)?.map(|x| Key32(x.hash)))
+        };
+        let Some((&newest, &hash)) = self.scanned.last_key_value() else {
+            return Ok(None);
+        };
+        if at(newest)? == Some(hash) {
+            return Ok(None);
+        }
+        for (&height, &hash) in self.scanned.iter().rev().skip(1) {
+            if at(height)? == Some(hash) {
+                return Ok(Some(height + 1));
+            }
+        }
+        // Deeper than the hashes kept: all of them again.
+        Ok(self.scanned.keys().next().copied())
+    }
+
+    /// Blocks `from` to `low - 1` are pruned and were not read: one of them that paid the
+    /// hub, and was not paid before, stays unpaid.
+    fn pruned_alert(engine: &SharedEngine, from: u32, low: u32) {
+        engine.lock().unwrap().alert(format!(
+            "blocks {from} to {} are pruned from the node, so the block watcher could not \
+             read them: one that paid the hub and was not paid before stays unpaid",
+            low - 1
+        ));
     }
 
     /// What the share chain now says block `p`, matured at `height`, paid. A share that has
@@ -420,20 +534,64 @@ impl Watch {
 pub async fn run(engine: SharedEngine, cfg: FedWatchCfg) {
     let chain = engine.lock().unwrap().cfg.network.chain.clone();
     let poll = Duration::from_millis(cfg.poll_ms.max(100));
-    let mut watch = Some(Watch::new(cfg, &chain));
+    let mut wait = poll;
+    let mut watch = Some(Watch::new(cfg.clone(), &chain));
     loop {
         let e = engine.clone();
         let mut w = watch.take().unwrap();
-        let (w, r) = tokio::task::spawn_blocking(move || {
+        let step = tokio::task::spawn_blocking(move || {
             let r = w.step(&e);
             (w, r)
         })
-        .await
-        .expect("fedwatch step panicked");
-        if let Err(err) = r {
-            tracing::warn!("fedwatch: {err:#}");
+        .await;
+        match step {
+            Ok((w, r)) => {
+                if let Err(err) = r {
+                    tracing::warn!("fedwatch: {err:#}");
+                }
+                watch = Some(w);
+                wait = poll;
+            }
+            // A bug in one step must not end the watcher, unseen, for good: it starts
+            // over from the saved scan position. Starting over indexes the whole
+            // window again, so a step that panics every time is tried less often.
+            Err(err) => {
+                wait = after_panic(wait, poll);
+                tracing::error!(
+                    "fedwatch step panicked, starting over in {} s: {err}",
+                    wait.as_secs()
+                );
+                watch = Some(Watch::new(cfg.clone(), &chain));
+            }
         }
-        watch = Some(w);
-        tokio::time::sleep(poll).await;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The wait after a step panicked: double the last, from 30 s, to 10 minutes.
+fn after_panic(last: Duration, poll: Duration) -> Duration {
+    (last * 2)
+        .max(Duration::from_secs(30))
+        .max(poll)
+        .min(Duration::from_secs(600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::after_panic;
+    use std::time::Duration;
+
+    /// A step that panics every time is retried at 30 s, then each wait doubled,
+    /// to 10 minutes.
+    #[test]
+    fn a_step_that_panics_is_retried_less_often() {
+        let poll = Duration::from_secs(5);
+        let mut wait = poll;
+        let mut waits = vec![];
+        for _ in 0..7 {
+            wait = after_panic(wait, poll);
+            waits.push(wait.as_secs());
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 480, 600, 600]);
     }
 }

@@ -34,6 +34,22 @@ start_difficulty = 1024.0
 min_difficulty = 1.0
 max_difficulty = 0.0                 # 0 = no cap
 alias_usernames = true
+# Connection limits. Each cap is per port; 0 turns it off.
+max_sessions = 50000                 # open connections; also held to the process's open-file
+                                     # limit (raised to its hard limit at start). When full, a
+                                     # new one takes the place of the one longest without an
+                                     # accepted share, which is closed
+max_sessions_per_ip = 0              # from one address, an IPv6 /64 counting as one; more are
+                                     # refused. Leave it 0 behind rootless Docker or a proxy
+                                     # (every miner has one address there) and for a farm
+                                     # behind NAT
+max_workers_per_session = 4096       # workers one connection may authorize (a pass-through
+                                     # proxy authorizes every machine); past each one's first,
+                                     # from a pool of 4 x max_sessions, some 0.3 KB each
+authorize_timeout_secs = 60          # closed with no worker authorized by then
+idle_timeout_secs = 600              # closed after this long with no share accepted, but
+                                     # never sooner than 5 x vardiff_target_secs, nor while
+                                     # vardiff is still lowering a slow miner's difficulty
 
 # The per-worker split on "split" ports (TDR 06 sections 5.3 and 5.4). A worker's password
 # names it: split=<0..100> (upstream percent), split=auto, path=federation (0),
@@ -114,9 +130,10 @@ coinbase_maturity = 100
 
 [api]
 listen = "0.0.0.0:8080"              # put Caddy in front for TLS
-public_base_url = "https://hub.example"
+public_base_url = "https://hub.example"   # what miners use, in /hub; a NIP-98 token names it or hub=<key>
 nip98_for_miner_pages = true
-rate_limit_rps = 20
+rate_limit_rps = 20                  # per client: an IPv4 address or an IPv6 /64
+trusted_proxies = []                 # proxies whose X-Forwarded-For names the client: ["caddy"] behind compose's
 
 [storage]
 db_path = "/data/hub/hub.sqlite"     # SQLite, WAL mode; back up with `sqlite3 hub.sqlite ".backup ..."`

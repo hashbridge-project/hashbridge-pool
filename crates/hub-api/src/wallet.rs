@@ -197,6 +197,9 @@ pub struct HubWallet {
     cold_script: Option<ScriptBuf>,
     /// Whether [`cycle`] has run since this wallet was opened.
     cycled: bool,
+    /// The node's tip when what the hub recorded was last sent again while the wallet
+    /// could not read the chain.
+    resent_at: Option<u32>,
 }
 
 impl HubWallet {
@@ -288,6 +291,7 @@ impl HubWallet {
             cfg: cfg.clone(),
             cold_script,
             cycled: false,
+            resent_at: None,
         })
     }
 
@@ -427,6 +431,14 @@ impl HubWallet {
             .is_some_and(|t| t.chain_position.is_confirmed())
     }
 
+    /// The height of the block that has `txid`, if one does.
+    fn confirmed_height(&self, txid: Txid) -> Option<u32> {
+        match self.wallet.get_tx(txid)?.chain_position {
+            ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.height),
+            ChainPosition::Unconfirmed { .. } => None,
+        }
+    }
+
     /// Mature coinbases the ledger may not have credited yet.
     fn recently_matured(&self) -> u64 {
         let tip = self.wallet.latest_checkpoint().height();
@@ -451,7 +463,8 @@ impl HubWallet {
             .sum()
     }
 
-    /// How much [`cycle`] would sweep now, with `owed` owed to the ledger's accounts.
+    /// How much [`cycle`] would sweep now, with `owed` held for the ledger's accounts and the
+    /// days not settled yet ([`Engine::sweep_reserve_sats`]).
     fn sweep(&self, owed: u64) -> Option<(ScriptBuf, u64)> {
         let script = self.cold_script.clone()?;
         let amount = sweep_amount(
@@ -494,7 +507,15 @@ impl HubWallet {
 pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     // With no new block, what was sent is still sent and what can be spent has not changed:
     // only a distribution that has come due is worth the wallet's walk over its coins.
-    let new_blocks = wallet.sync()?;
+    let new_blocks = match wallet.sync() {
+        Ok(n) => n,
+        Err(e) => {
+            // It cannot pay until it reads the chain, as behind a pruned node, but what it
+            // recorded is signed: the network should have it, as at each new block.
+            resend_recorded(engine, wallet);
+            return Err(e);
+        }
+    };
     let first = !std::mem::replace(&mut wallet.cycled, true);
     let moved = new_blocks > 0 || first;
 
@@ -504,7 +525,8 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
             let tx: Transaction = deserialize(&raw).context("a recorded wallet transaction")?;
             let id = Txid::from_byte_array(txid.0);
             if wallet.is_confirmed(id) {
-                engine.lock().unwrap().wallet_tx_confirmed(&txid);
+                let height = wallet.confirmed_height(id);
+                engine.lock().unwrap().wallet_tx_confirmed(&txid, height);
                 continue;
             }
             wallet.sent(&tx)?;
@@ -539,7 +561,7 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     let (owed, ledger_current) = {
         let e = engine.lock().unwrap();
         (
-            e.total_owed_sats(),
+            e.sweep_reserve_sats(),
             e.cfg.sidecar.node_url.is_none() || e.node_live,
         )
     };
@@ -550,10 +572,14 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
         Ok(None) => {}
         Ok(Some((tx, sats))) => {
             let txid = hubledger::Key32(tx.compute_txid().to_byte_array());
-            engine
+            let recorded = engine
                 .lock()
                 .unwrap()
                 .record_wallet_tx(&txid, &serialize(&tx), "sweep");
+            // Not recorded, not sent: nothing would follow it onto the chain.
+            if !recorded {
+                return Ok(());
+            }
             wallet.sent(&tx)?;
             if let Err(e) = wallet.broadcast(&tx) {
                 tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
@@ -566,6 +592,28 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
             .alert_once(format!("cold sweep not sent: {e:#}")),
     }
     Ok(())
+}
+
+/// Send again what the hub recorded and the chain has not confirmed, once for each tip the
+/// node reaches while the wallet cannot read the chain.
+fn resend_recorded(engine: &Mutex<Engine>, wallet: &mut HubWallet) {
+    let tip = wallet.node.tip().ok();
+    if tip.is_none() || wallet.resent_at == tip {
+        return;
+    }
+    wallet.resent_at = tip;
+    let pending = engine.lock().unwrap().unconfirmed_wallet_txs();
+    for (txid, raw) in pending {
+        let id = Txid::from_byte_array(txid.0);
+        match deserialize::<Transaction>(&raw) {
+            Ok(tx) => {
+                if let Err(e) = wallet.broadcast(&tx) {
+                    tracing::warn!(tx = %id, "broadcast: {e:#}");
+                }
+            }
+            Err(e) => tracing::warn!(tx = %id, "a recorded wallet transaction: {e:#}"),
+        }
+    }
 }
 
 fn send_distribution(

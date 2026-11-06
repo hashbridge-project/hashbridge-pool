@@ -56,11 +56,25 @@
     return HB.nip98Header(ev);
   }
 
+  // Below the hub's per-client limit (20 a second by default), so the audit page's
+  // many checks never trip it by themselves; a refusal (429) is waited out and retried.
+  const pace = HB.pacer(8);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
   /** GET a signed endpoint; throws unless the envelope verifies against the pinned hub key. */
   async function api(path, { auth = false } = {}) {
-    const headers = {};
-    if (auth) headers.Authorization = await nip98(location.origin + path);
-    const res = await fetch(path, { headers, cache: 'no-store' });
+    // A private page names the hub in its signed query, so this page signs one token
+    // whatever address the hub is reached at, and only this hub takes it.
+    if (auth && hub) path = HB.forHub(path, hub.pubkey);
+    let res;
+    for (let attempt = 0; ; attempt++) {
+      await pace();
+      const headers = {};
+      if (auth) headers.Authorization = await nip98(location.origin + path);
+      res = await fetch(path, { headers, cache: 'no-store' });
+      if (res.status !== 429 || attempt >= 4) break;
+      await sleep(1000 * Math.min(10, Number(res.headers.get('Retry-After')) || 1));
+    }
     const text = await res.text();
     if (!res.ok) {
       let code = 'http_' + res.status;
@@ -568,6 +582,8 @@
       }
     } catch (e) {
       if (e.status === 404) out.notes.push('no leaf for you in this snapshot');
+      // A busy hub proves nothing either way: the check is not run, not failed.
+      else if (e.status === 429) out.notes.push('the hub was busy (429): refresh to check again');
       else {
         out.rule4 = 'fail';
         out.notes.push(e.message);
@@ -599,20 +615,23 @@
     const hubRules = Object.entries(m.audit.rules || {});
     const parityGap = rc.accepted - rc.total;
     const payTo = m.binding && m.binding.addr ? m.binding.addr : '…';
+    // The hub's values are quoted as TOML strings: a relay or chain name it sends
+    // cannot add a line to the config a miner copies.
+    const q = HB.tomlString;
     const identity = session.address
-      ? `payout_address = "${session.npub}"`
-      : `npub = "${session.npub}"
+      ? `payout_address = ${q(session.npub)}`
+      : `npub = ${q(session.npub)}
 nsec_file = "~/.hashbridge/miner.nsec"
-payout_address = "${payTo}"
-donation_bps = ${m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : hub.donation_bps}`;
-    const relays = (hub.relays || []).map((r) => `"${r}"`).join(', ');
+payout_address = ${q(payTo)}
+donation_bps = ${Math.trunc(Number(minerRate(m))) || 0}`;
+    const relays = (hub.relays || []).map(q).join(', ');
     const auditorToml = `[miner]
 ${identity}
-chain = "${hub.chain}"
+chain = ${q(hub.chain)}
 
 [hub]
-api_base = "${location.origin}"
-hub_npub = "${hub.npub}"
+api_base = ${q(location.origin)}
+hub_npub = ${q(hub.npub)}
 
 [sources]
 relays = [${relays}]
@@ -677,7 +696,7 @@ auditor -c auditor.toml evidence</pre>
     const bind = b
       ? `<table>
           <tr><td>Address</td><td class="mono">${esc(b.addr || '—')}</td></tr>
-          <tr><td>Script</td><td class="mono" style="word-break:break-all">${esc(b.script)}</td></tr>
+          <tr><td>Script</td><td class="mono wrap">${esc(b.script)}</td></tr>
           <tr><td>Donation</td><td>${donation(b)}</td></tr>
           <tr><td>Effective from block</td><td>${esc(b.effective_block)}</td></tr>
           <tr><td>Binding event</td><td class="mono"><span class="trunc" title="${esc(b.event_id)}">${esc(b.event_id)}</span></td></tr>

@@ -13,9 +13,10 @@
 //! Every product is computed in 256 bits.
 
 use crate::payout::{
-    self, case_script, CaseOutcome, Cut, PayoutError, PayoutResult, Uncle, WindowShare, XorShift,
-    CHAINS,
+    self, address_case_script, case_script, standard_case_script, CaseOutcome, Cut, PayoutError,
+    PayoutResult, Uncle, WindowShare, XorShift, CHAINS,
 };
+use hubledger::btc::is_standard_payout_script;
 use hubledger::ser::write_compact_size;
 use hubledger::Hash32;
 use primitive_types::U256;
@@ -72,23 +73,26 @@ pub enum ListError {
     TooMany(usize, usize),
     #[error("payee scripts are not sorted and unique")]
     NotSorted,
-    #[error("payee script of {0} bytes")]
-    BadScript(usize),
+    #[error("payee script {0} is not P2PKH, P2SH, P2WPKH, P2WSH or P2TR")]
+    BadScript(String),
     #[error("a payee with no part")]
     ZeroPart,
     #[error("parts sum to more than the share")]
     Overfull,
 }
 
-/// The rules a list must meet before its share is valid.
+/// The rules a list must meet before its share is valid: exactly those of the
+/// node's `check_payees`, which refuses every share, and every `SetRoot`, whose
+/// list breaks one. Each script must be a standard one
+/// ([`is_standard_payout_script`]).
 pub fn check_list(list: &[Payee], limits: &Limits) -> Result<(), ListError> {
     if list.len() > limits.max_payees {
         return Err(ListError::TooMany(list.len(), limits.max_payees));
     }
     let mut sum = 0u64;
     for (i, p) in list.iter().enumerate() {
-        if p.script.is_empty() || p.script.len() > MAX_SCRIPT_LEN {
-            return Err(ListError::BadScript(p.script.len()));
+        if !is_standard_payout_script(&p.script) {
+            return Err(ListError::BadScript(hex::encode(&p.script)));
         }
         if p.part == 0 {
             return Err(ListError::ZeroPart);
@@ -132,28 +136,42 @@ pub struct Weights {
 }
 
 impl Weights {
-    /// Credit `w` of a share with this fallback and list.
+    /// Credit `w` of a share with this fallback and list. A list that keeps the
+    /// rules ([`check_list`]) never gives away more than `w`; one that breaks
+    /// them leaves the fallback nothing rather than wrapping.
     pub fn split(&mut self, w: u128, fallback: &[u8], list: &[Payee]) {
         let mut rest = w;
         for p in list {
             let x = part_of(w, p.part);
-            rest -= x;
+            rest = rest.saturating_sub(x);
             self.add(&p.script, fallback, x);
         }
         self.add(fallback, fallback, rest);
-        self.fallbacks.insert(fallback.to_vec());
+        if !self.fallbacks.contains(fallback) {
+            self.fallbacks.insert(fallback.to_vec());
+        }
     }
 
+    /// A script is credited once for each share that pays it, so its key is
+    /// copied only the first time: over a full window of full lists, copying
+    /// it every time was most of the work.
     fn add(&mut self, script: &[u8], fallback: &[u8], x: u128) {
-        let t = self.total.entry(script.to_vec()).or_default();
-        *t = t.saturating_add(x);
-        let v = self
-            .via
-            .entry(script.to_vec())
-            .or_default()
-            .entry(fallback.to_vec())
-            .or_default();
-        *v = v.saturating_add(x);
+        match self.total.get_mut(script) {
+            Some(t) => *t = t.saturating_add(x),
+            None => {
+                self.total.insert(script.to_vec(), x);
+            }
+        }
+        if !self.via.contains_key(script) {
+            self.via.insert(script.to_vec(), BTreeMap::new());
+        }
+        let via = self.via.get_mut(script).expect("inserted above");
+        match via.get_mut(fallback) {
+            Some(v) => *v = v.saturating_add(x),
+            None => {
+                via.insert(fallback.to_vec(), x);
+            }
+        }
     }
 
     /// Move a payee-only script's weight to the fallbacks it came through.
@@ -188,7 +206,25 @@ pub fn compute_with_weights(
     chain: &str,
     limits: &Limits,
 ) -> Result<(PayoutResult, Weights), PayoutError> {
-    let mut w = payout::window_weights_by_list(window);
+    pay_with_fold(
+        payout::window_weights_by_list(window),
+        total_sats,
+        donation,
+        fee,
+        chain,
+        limits,
+    )
+}
+
+/// [`compute_with_weights`] over a window's weights, summed already.
+pub fn pay_with_fold(
+    mut w: Weights,
+    total_sats: u64,
+    donation: Option<&Cut>,
+    fee: Option<&Cut>,
+    chain: &str,
+    limits: &Limits,
+) -> Result<(PayoutResult, Weights), PayoutError> {
     let first = payout::pay(&w.total, total_sats, donation, fee, chain)?;
     let cuts = first.cut_outputs;
     let amounts: BTreeMap<&[u8], u64> = first.outputs[cuts..]
@@ -344,15 +380,27 @@ fn random_list(rng: &mut XorShift, scripts: &[Vec<u8>], max: u64) -> Vec<Payee> 
 /// as payees, uncles with lists of their own, and limits small enough that the
 /// dust fold and the cap both fire.
 pub fn list_cases(seed: u64, n: usize) -> Vec<ListCase> {
+    list_cases_with(seed, n, case_script, case_script)
+}
+
+/// More window cases for `fixtures/v1/payout-lists.json`: hubs at any address a
+/// share can name, miners at any script a list can, legacy ones among both.
+pub fn address_list_cases(seed: u64, n: usize) -> Vec<ListCase> {
+    list_cases_with(seed, n, address_case_script, standard_case_script)
+}
+
+type CaseScript = fn(&mut XorShift, usize, u64) -> Vec<u8>;
+
+fn list_cases_with(seed: u64, n: usize, hub: CaseScript, miner: CaseScript) -> Vec<ListCase> {
     let mut rng = XorShift(seed);
     (0..n)
         .map(|i| {
             let chain = CHAINS[rng.below(4) as usize].to_string();
             let hubs: Vec<Vec<u8>> = (0..1 + rng.below(5))
-                .map(|j| case_script(&mut rng, i, 1000 + j))
+                .map(|j| hub(&mut rng, i, 1000 + j))
                 .collect();
             let miners: Vec<Vec<u8>> = (0..1 + rng.below(if i % 10 == 0 { 400 } else { 30 }))
-                .map(|j| case_script(&mut rng, i, j))
+                .map(|j| miner(&mut rng, i, j))
                 .collect();
             let difficulty = |rng: &mut XorShift| -> u128 {
                 match rng.below(5) {
@@ -460,6 +508,100 @@ pub fn derive_cases(seed: u64, n: usize) -> Vec<DeriveCase> {
             }
         })
         .collect()
+}
+
+/// A list check of `fixtures/v1/payout-lists.json`: a list, which [`check_list`]
+/// takes or refuses as the node's `check_payees` does.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckCase {
+    pub list: Vec<Payee>,
+    pub max_payees: usize,
+}
+
+impl CheckCase {
+    pub fn run(&self) -> Result<(), ListError> {
+        check_list(
+            &self.list,
+            &Limits {
+                max_payees: self.max_payees,
+                ..Limits::TEST
+            },
+        )
+    }
+}
+
+/// The list checks of `fixtures/v1/payout-lists.json`: every script kind a list
+/// may name, scripts the node refuses in one (other witness versions and
+/// lengths, P2PK, bare multisig, OP_RETURN, near misses of P2PKH and P2SH), and
+/// each other rule at its bound.
+pub fn check_cases() -> Vec<CheckCase> {
+    let h = |tag: u8| [tag; 32];
+    let standard = vec![
+        [&[0x00, 0x14][..], &h(1)[..20]].concat(),
+        [&[0x00, 0x20][..], &h(2)[..]].concat(),
+        [&[0x51, 0x20][..], &h(3)[..]].concat(),
+        [&[0x76, 0xa9, 0x14][..], &h(4)[..20], &[0x88, 0xac]].concat(),
+        [&[0xa9, 0x14][..], &h(5)[..20], &[0x87]].concat(),
+    ];
+    let refused = vec![
+        vec![],
+        [&[0x51, 0x14][..], &h(6)[..20]].concat(),
+        [&[0x52, 0x20][..], &h(6)[..]].concat(),
+        [&[0x60, 0x02][..], &h(6)[..2]].concat(),
+        [&[0x00, 0x19][..], &h(6)[..25]].concat(),
+        [&[0x00, 0x20][..], &h(6)[..], &[0x00]].concat(),
+        [&[0x21, 0x02][..], &h(6)[..], &[0xac][..]].concat(),
+        [&[0x51, 0x21, 0x02][..], &h(6)[..], &[0x51, 0xae][..]].concat(),
+        vec![0x6a, 0x04, 1, 2, 3, 4],
+        [&[0x76, 0xa9, 0x14][..], &h(6)[..20], &[0x88, 0xad]].concat(),
+        [&[0xa9, 0x14][..], &h(6)[..20], &[0x88]].concat(),
+    ];
+    let entries = |scripts: &[Vec<u8>], part: u32| -> Vec<Payee> {
+        let mut list: Vec<Payee> = scripts
+            .iter()
+            .map(|script| Payee {
+                script: script.clone(),
+                part,
+            })
+            .collect();
+        list.sort();
+        list
+    };
+    let case = |list: Vec<Payee>| CheckCase {
+        list,
+        max_payees: 256,
+    };
+    let mut cases = vec![case(vec![])];
+    // Every kind, the parts a whole share between them, then one part over.
+    let mut whole = entries(&standard, (PART_ONE / 5) as u32);
+    whole[0].part += (PART_ONE % 5) as u32;
+    cases.push(case(whole.clone()));
+    whole[1].part += 1;
+    cases.push(case(whole));
+    for s in &refused {
+        cases.push(case(entries(&[standard[0].clone(), s.clone()], 1)));
+    }
+    let many: Vec<Vec<u8>> = (0..257u32)
+        .map(|i| {
+            [
+                &[0x00, 0x14][..],
+                &hubledger::sha256(&i.to_le_bytes())[..20],
+            ]
+            .concat()
+        })
+        .collect();
+    cases.push(case(entries(&many[..256], 1)));
+    cases.push(case(entries(&many, 1)));
+    let mut unsorted = entries(&standard, 1);
+    unsorted.swap(0, 1);
+    cases.push(case(unsorted));
+    let mut repeated = entries(&standard, 1);
+    repeated[1].script = repeated[0].script.clone();
+    cases.push(case(repeated));
+    let mut zero = entries(&standard, 1);
+    zero[2].part = 0;
+    cases.push(case(zero));
+    cases
 }
 
 #[cfg(test)]
@@ -599,9 +741,25 @@ mod tests {
                 }],
                 &l
             ),
-            Err(ListError::BadScript(35))
+            Err(ListError::BadScript("00".repeat(35)))
         );
         assert_ne!(payee_root(&[]), payee_root(&[payee(1, 1)]));
+    }
+
+    /// The node's `check_payees` takes only standard scripts: a witness program of
+    /// another version or length would have every share and `SetRoot` refused.
+    #[test]
+    fn a_list_names_only_scripts_the_node_takes() {
+        let verdicts: Vec<bool> = check_cases().iter().map(|c| c.run().is_ok()).collect();
+        // The empty list, a whole share over every kind, then refused: one part over,
+        // the eleven scripts the node refuses, ...
+        assert_eq!(&verdicts[..3], &[true, true, false]);
+        assert!(verdicts[3..14].iter().all(|ok| !ok), "{verdicts:?}");
+        // ... 256 entries but not 257, unsorted, repeated, a zero part.
+        assert_eq!(&verdicts[14..], &[true, false, false, false, false]);
+        for c in &check_cases()[3..14] {
+            assert!(matches!(c.run(), Err(ListError::BadScript(_))), "{c:?}");
+        }
         assert_eq!(payee_root(&[]), hubledger::sha256d(&[0]));
     }
 

@@ -34,14 +34,15 @@
 #   --no-start            write the configs and stop
 #
 # Environment: HB_STRATUM_PORT, HB_API_PORT, HB_API_BIND, HB_NODE_P2P_PORT, HB_GRAFANA_PORT,
-# HB_PROMETHEUS_PORT, HB_RELAY_PORT, NODE_SRC (the node's source, ../hashbridge-node).
+# HB_PROMETHEUS_PORT, HB_RELAY_PORT, NODE_SRC (the node's source, ../hashbridge-node),
+# HB_ROOTLESS=1 (a rootless container engine the script does not detect).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
 SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
-usage() { sed -n '/^#   scripts/,/^# HB_PROMETHEUS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
+usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 die() { echo "$*" >&2; exit 1; }
 [ $# -gt 0 ] || [ ! -t 0 ] || WIZARD=true
 while [ $# -gt 0 ]; do
@@ -163,13 +164,28 @@ if [ "$PRIVATE" = true ]; then
   SHARE_INTERVAL="${SHARE_INTERVAL:-60}"
   RECEIPT_DAYS="${RECEIPT_DAYS:-3}"
 fi
-[ -z "$SHARE_INTERVAL" ] || [[ "$SHARE_INTERVAL" =~ ^[1-9][0-9]*$ ]] ||
-  die "--share-interval takes whole seconds, at least 1"
-[ -z "$RECEIPT_DAYS" ] || [[ "$RECEIPT_DAYS" =~ ^[0-9]+$ ]] ||
+[ -z "$SHARE_INTERVAL" ] || { [[ "$SHARE_INTERVAL" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$SHARE_INTERVAL" -le 600 ]; } ||
+  die "--share-interval takes whole seconds, 1 to 600"
+[ -z "$RECEIPT_DAYS" ] || [[ "$RECEIPT_DAYS" =~ ^[0-9]{1,5}$ ]] ||
   die "--receipt-days takes whole days, 0 or more"
+# What follows goes into TOML strings, .env and URLs: no spaces, quotes or backslashes.
+plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do
-  [[ "$r" =~ ^wss?:// ]] || die "a relay is a ws:// or wss:// URL, not $r"
+  { [[ "$r" =~ ^wss?://. ]] && plain "$r"; } || die "a relay is a ws:// or wss:// URL, not $r"
 done
+for p in "${PEERS[@]+"${PEERS[@]}"}"; do
+  [[ "$p" =~ ^/[A-Za-z0-9./:_-]+$ ]] || die "a peer is a multiaddr such as /dns4/seed.example/tcp/6884, not $p"
+done
+[ -z "$HOST" ] || [[ "$HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] ||
+  die "--host is a DNS name or an IPv4 address, not $HOST"
+for a in "$PROJECT" "$COLD"; do
+  [ -z "$a" ] || [[ "$a" =~ ^[A-Za-z0-9]{14,90}$ ]] || die "not a bitcoin address: $a"
+done
+[ -z "$CHALLENGE" ] || [[ "$CHALLENGE" =~ ^[0-9a-fA-F]+$ ]] || die "--signet-challenge is hex"
+for v in HB_STRATUM_PORT HB_API_PORT HB_NODE_P2P_PORT HB_GRAFANA_PORT HB_PROMETHEUS_PORT HB_RELAY_PORT; do
+  [ -z "${!v:-}" ] || [[ "${!v}" =~ ^[0-9]{1,5}$ ]] || die "$v is a port number, not ${!v}"
+done
+[ -z "${HB_API_BIND:-}" ] || [[ "$HB_API_BIND" =~ ^[0-9A-Fa-f.:]+$ ]] || die "HB_API_BIND is an address, not $HB_API_BIND"
 [ -z "$PRUNE" ] || [ "$PRUNE" = 0 ] || { [[ "$PRUNE" =~ ^[0-9]+$ ]] && [ "$PRUNE" -ge 550 ]; } ||
   die "--prune takes MB, 550 or more (Bitcoin Core's least), or 0 to keep the whole chain"
 [ "$PRUNE" != 0 ] || PRUNE=""
@@ -199,6 +215,11 @@ esac
 [ -f "$PARAMS" ] || { echo "no parameter file $PARAMS" >&2; exit 1; }
 grep -q "^chain = \"$CHAIN\"" "$PARAMS" || { echo "$PARAMS is not for $CHAIN" >&2; exit 1; }
 param() { sed -n "s/^$1 = \"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$PARAMS" | tr -d '\r'; }
+# Checked before use: a value is used in arithmetic, which would run a command in it.
+GENESIS_TIME="$(param genesis_time)"
+FLOOR_BITS="$(param floor_bits)"
+[[ "$GENESIS_TIME" =~ ^[0-9]{1,12}$ ]] || die "$PARAMS: genesis_time must be whole seconds, not $GENESIS_TIME"
+[[ "$FLOOR_BITS" =~ ^[0-9a-f]{8}$ ]] || die "$PARAMS: floor_bits must be 8 lowercase hex digits, not $FLOOR_BITS"
 if [ "$STANDALONE" = false ]; then
   # The seeds are one quoted multiaddr after another on one line.
   while read -r s; do [ -z "$s" ] || PEERS+=("$s"); done \
@@ -210,8 +231,8 @@ if [ "$STANDALONE" = false ] && [ "$FIRST" = false ] && [ ${#PEERS[@]} -eq 0 ]; 
 fi
 
 # A chain started long after its genesis time stays at the floor until its height catches up.
-if [ "$FIRST" = true ] && [ $(( $(date +%s) - $(param genesis_time) )) -gt 3600 ]; then
-  echo "Warning: $PARAMS starts its chain at $(param genesis_time), long ago. To start a new one" >&2
+if [ "$FIRST" = true ] && [ $(( $(date +%s) - 10#$GENESIS_TIME )) -gt 3600 ]; then
+  echo "Warning: $PARAMS starts its chain at $GENESIS_TIME, long ago. To start a new one" >&2
   echo "now, run scripts/new-network.sh and pass its file with --params." >&2
 fi
 
@@ -228,12 +249,11 @@ if [ ! -f .env ]; then
     printf "RPCPASS='%s'\n" "$PASS"
     printf "GRAFANA_PASSWORD='%s'\n" "$GRAFANA"
     printf "HB_HOST='%s'\n" "$HOST"
-    if [ "$TLS" = true ]; then printf "HB_API_BIND='0.0.0.0'\n"; fi
     if [ -n "${NODE_SRC:-}" ]; then printf "NODE_SRC='%s'\n" "$NODE_SRC"; fi
     # The node's build must match the file. The real floor is its default: setting it
     # would change the genesis target as well, which a test network's floor does.
-    printf "HB_GENESIS_TIME='%s'\n" "$(param genesis_time)"
-    if [ "$(param floor_bits)" != 1b384bd7 ]; then printf "HB_SHARE_FLOOR_BITS='%s'\n" "$(param floor_bits)"; fi
+    printf "HB_GENESIS_TIME='%s'\n" "$GENESIS_TIME"
+    if [ "$FLOOR_BITS" != 1b384bd7 ]; then printf "HB_SHARE_FLOOR_BITS='%s'\n" "$FLOOR_BITS"; fi
     if [ -n "${HB_STRATUM_PORT:-}" ]; then printf "HB_STRATUM_PORT='%s'\n" "$HB_STRATUM_PORT"; fi
     if [ -n "${HB_API_PORT:-}" ]; then printf "HB_API_PORT='%s'\n" "$HB_API_PORT"; fi
     if [ -n "${HB_API_BIND:-}" ] && [ "$TLS" = false ]; then printf "HB_API_BIND='%s'\n" "$HB_API_BIND"; fi
@@ -245,6 +265,39 @@ if [ ! -f .env ]; then
   chmod 600 .env
 fi
 RPCPASS="$(grep '^RPCPASS=' .env | cut -d"'" -f2)"
+# The hub's container runs as you (compose's user:), so the files holding its key, its
+# wallet and the RPC password can be yours alone. Run as root, it is the image's user,
+# 10001, which then owns them. Under rootless Docker your files are root's in a container
+# (root there is you), and any other user there is one of your subordinate ids, which
+# cannot read them: the hub runs as root in its container. A .env from before this has no
+# HB_UID: it gains one here, and the files below are tightened.
+# Docker lists rootless in its security options, Podman answers .Host.Security.Rootless;
+# HB_ROOTLESS=1 says so where neither does.
+ROOTLESS=false
+case "$(docker info --format '{{.SecurityOptions}}' 2>/dev/null || true)" in
+  *rootless*) ROOTLESS=true ;;
+esac
+[ "$(docker info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" != true ] || ROOTLESS=true
+[ "${HB_ROOTLESS:-}" != 1 ] || ROOTLESS=true
+if ! grep -q '^HB_UID=' .env; then
+  if [ "$ROOTLESS" = true ]; then
+    printf "HB_UID='0'\nHB_GID='0'\n" >> .env
+  elif [ "$(id -u)" = 0 ]; then
+    printf "HB_UID='10001'\nHB_GID='10001'\n" >> .env
+  else
+    printf "HB_UID='%s'\nHB_GID='%s'\n" "$(id -u)" "$(id -g)" >> .env
+  fi
+fi
+HB_UID="$(grep '^HB_UID=' .env | cut -d"'" -f2)"
+HB_GID="$(grep '^HB_GID=' .env | cut -d"'" -f2)"
+if [ "$ROOTLESS" = true ] && [ "$HB_UID" != 0 ]; then
+  echo "Note: Docker is rootless here, and .env runs the hub as $HB_UID, which cannot read" >&2
+  echo "your files in config/: set HB_UID='0' and HB_GID='0' in .env (docs/operator.md)." >&2
+fi
+# A one-off container that writes into config/ runs as you: root, under rootless Docker.
+WRITER="$(id -u):$(id -g)"
+[ "$ROOTLESS" = false ] || WRITER=0:0
+secret() { [ ! -f "$1" ] || { chmod 600 "$1"; [ "$(id -u)" != 0 ] || chown "$HB_UID:$HB_GID" "$1"; }; }
 
 if [ ! -f config/bitcoin.conf ]; then
   {
@@ -272,10 +325,10 @@ CONF
 fi
 
 if [ ! -f config/hub.nsec ]; then
-  (umask 022; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > config/hub.nsec)
-  chmod 644 config/hub.nsec   # read by the container's user; the host is the hub's boundary
+  (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > config/hub.nsec)
   echo "Wrote the hub's key to config/hub.nsec. Back it up with the database (docs/operator.md)."
 fi
+secret config/hub.nsec
 
 if [ "$STANDALONE" = false ] && [ ! -s config/hub-ipc-token ]; then
   (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > config/hub-ipc-token)
@@ -288,17 +341,22 @@ compose() {
   [ "$TLS" = false ] || args+=(--profile tls)
   docker compose "${args[@]}" "$@"
 }
-cli() { docker compose --profile hub exec -T bitcoind bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcuser=hb -rpcpassword="$RPCPASS" "$@" | tr -d '\r'; }
+# The password goes in on stdin: on the command line every process list would show it.
+cli() {
+  printf '%s\n' "$RPCPASS" |
+    docker compose --profile hub exec -T bitcoind bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcuser=hb -stdinrpcpass "$@" |
+    tr -d '\r'
+}
 
 if [ ! -f config/hub.toml ]; then
   docker compose --profile hub up -d bitcoind
   for _ in $(seq 1 90); do cli getblockcount >/dev/null 2>&1 && break; sleep 1; done
   cli -named createwallet wallet_name=hub load_on_startup=true >/dev/null 2>&1 || cli loadwallet hub >/dev/null 2>&1 || true
   if [ "$BDK" = true ]; then
-    # The image's user reads the file, as it does the hub's key: the host is the boundary.
+    # Written as you, readable by you alone (and so by the hub, which runs as you).
     [ -f config/wallet.desc ] || docker compose --profile hub run --rm --no-deps -v "$PWD/config:/out" \
-      --user "$(id -u)" hub hb-hub new-wallet --chain "$CHAIN" --out /out/wallet.desc > config/.wallet.out
-    chmod 644 config/wallet.desc
+      --user "$WRITER" hub hb-hub new-wallet --chain "$CHAIN" --out /out/wallet.desc > config/.wallet.out
+    secret config/wallet.desc
     ADDR="$(awk '/^First address/ {print $3}' config/.wallet.out)"
     [ -n "$ADDR" ] || { echo "no address from new-wallet; see config/.wallet.out" >&2; exit 1; }
     rm -f config/.wallet.out
@@ -310,6 +368,7 @@ if [ ! -f config/hub.toml ]; then
   [ "$TLS" = false ] || API_URL="https://$HOST"
   ALL_RELAYS=("${RELAYS[@]+"${RELAYS[@]}"}")
   [ "$OWN_RELAY" = false ] || ALL_RELAYS+=("ws://relay:8080")
+  (umask 077; : > config/hub.toml)
   {
     cat <<CONF
 # Written by scripts/hub-up.sh. Every key: examples/hub.toml.
@@ -348,6 +407,8 @@ $( [ -z "$COLD" ] || echo "cold_sweep_address = \"$COLD\"" )
 [api]
 listen = "0.0.0.0:8080"
 public_base_url = "$API_URL"
+$( [ "$TLS" = false ] || echo '# Caddy in front: the client is who it says it heard from, for the rate limit.' )
+$( [ "$TLS" = false ] || echo 'trusted_proxies = ["caddy"]' )
 
 [storage]
 db_path = "/data/hub/hub.sqlite"
@@ -365,7 +426,6 @@ api_url = "node:46884"
 CONF
     fi
   } > config/hub.toml
-  chmod 644 config/hub.toml
 fi
 
 if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
@@ -373,6 +433,7 @@ if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
   for p in "${PEERS[@]+"${PEERS[@]}"}"; do DIAL="$DIAL\"$p\", "; done
   DIAL="${DIAL%, }"
   SYNC=true; [ "$FIRST" = false ] || SYNC=false
+  (umask 077; : > config/node.toml)
   cat > config/node.toml <<CONF
 # Written by scripts/hub-up.sh: this hub's HashBridge node.
 [network]
@@ -422,8 +483,10 @@ listen = "tcp://0.0.0.0:7070"
 token = "$(cat config/hub-ipc-token)"
 wait_for_chain_sync = $SYNC
 CONF
-  chmod 644 config/node.toml
 fi
+# The RPC password and the node's token are in these: yours alone (the node runs as root
+# in its container), on a first run as on an older install's.
+for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token; do secret "$f"; done
 
 if [ "$START" = false ]; then
   if [ -n "${SAME:-}" ]; then
@@ -433,6 +496,9 @@ if [ "$START" = false ]; then
   fi
   exit 0
 fi
+# The hub runs as HB_UID, and its database volume must be that user's: the image made it
+# 10001's. A root one-off does it, so you need no sudo.
+docker compose --profile hub run --rm --no-deps --user 0:0 --entrypoint chown hub -R "$HB_UID:$HB_GID" /data/hub
 compose up -d
 
 API_PORT="${HB_API_PORT:-8080}"

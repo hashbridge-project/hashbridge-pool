@@ -141,7 +141,7 @@ _BECH32M = 0x2BC830A3
 
 
 def segwit_address(script: bytes, chain: str) -> str:
-    """scriptPubKey -> address as rust-bitcoin prints it (BIP-173 / BIP-350)."""
+    """Witness program -> address as rust-bitcoin prints it (BIP-173 / BIP-350)."""
     if len(script) < 4 or len(script) > 42 or script[1] != len(script) - 2:
         raise ValueError("not a segwit script")
     if script[0] == 0:
@@ -149,6 +149,9 @@ def segwit_address(script: bytes, chain: str) -> str:
     elif 0x51 <= script[0] <= 0x60:
         ver = script[0] - 0x50
     else:
+        raise ValueError("not a segwit script")
+    # Version 0 has two programs, P2WPKH's and P2WSH's (BIP-141).
+    if ver == 0 and len(script) not in (22, 34):
         raise ValueError("not a segwit script")
     hrp = {"mainnet": "bc", "main": "bc", "bitcoin": "bc", "regtest": "bcrt"}.get(chain, "tb")
     acc, bits, five = 0, 0, [ver]
@@ -165,6 +168,40 @@ def segwit_address(script: bytes, chain: str) -> str:
     pm = _polymod(exp + five + [0] * 6) ^ const
     chk = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
     return hrp + "1" + "".join(_CHARSET[d] for d in five + chk)
+
+
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def base58check(payload: bytes) -> str:
+    """Base58 of payload || SHA256d(payload)[:4], a '1' for each leading zero byte."""
+    data = payload + sha256d(payload)[:4]
+    n, out = int.from_bytes(data, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        out = _B58[r] + out
+    return "1" * (len(data) - len(data.lstrip(b"\0"))) + out
+
+
+def script_address(script: bytes, chain: str) -> str:
+    """scriptPubKey -> address as rust-bitcoin's Address::from_script prints it, the
+    string the payout rule sorts by: base58check for P2PKH and P2SH (versions
+    0x00/0x05 on mainnet, 0x6f/0xc4 on every test network), else a witness program."""
+    main = chain in ("mainnet", "main", "bitcoin")
+    if len(script) == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac":
+        return base58check(bytes([0x00 if main else 0x6F]) + script[3:23])
+    if len(script) == 23 and script[:2] == b"\xa9\x14" and script[22] == 0x87:
+        return base58check(bytes([0x05 if main else 0xC4]) + script[2:22])
+    return segwit_address(script, chain)
+
+
+def standard_script(s: bytes) -> bool:
+    """P2PKH, P2SH, P2WPKH, P2WSH or P2TR: what a payee list may name (TDR 05)."""
+    n = len(s)
+    return ((n == 25 and s[:3] == b"\x76\xa9\x14" and s[23:] == b"\x88\xac")
+            or (n == 23 and s[:2] == b"\xa9\x14" and s[22] == 0x87)
+            or (n == 22 and s[:2] == b"\x00\x14")
+            or (n == 34 and s[:2] in (b"\x00\x20", b"\x51\x20")))
 
 # ---------------------------------------------------------------- serialization
 
@@ -334,7 +371,7 @@ def window_weights_by_list(window):
         rest = w
         for script, part in payees:
             x = w * part >> 32
-            rest -= x
+            rest = max(rest - x, 0)
             add(script, fallback, x)
         add(fallback, fallback, rest)
         fallbacks.add(fallback)
@@ -409,17 +446,35 @@ def payee_root(lst):
     return sha256d(b)
 
 
+def check_list(lst, max_payees):
+    """TDR 05 section 1, as the node's check_payees: None, or why the list is refused."""
+    if len(lst) > max_payees:
+        return "%d payees, more than %d" % (len(lst), max_payees)
+    total = 0
+    for i, (sc, pt) in enumerate(lst):
+        if not standard_script(sc):
+            return "payee script %s is not P2PKH, P2SH, P2WPKH, P2WSH or P2TR" % sc.hex()
+        if pt == 0:
+            return "a payee with no part"
+        if i and lst[i - 1][0] >= sc:
+            return "payee scripts are not sorted and unique"
+        total += pt
+    if total > PART_ONE:
+        return "parts sum to more than the share"
+    return None
+
+
 def pay(weights, total, donation, fee, chain):
     """ADR-004 steps 2-4 over weights by script: (outputs, donation, fee, cut outputs)."""
     for c in (donation, fee):
         if c is not None and c["bps"] > BPS:
             return "cut of %d bps exceeds 10000" % c["bps"]
     payees = []
-    for script, wt in weights.items():
+    for script, wt in sorted(weights.items()):
         if wt == 0:
             continue
         try:
-            payees.append((segwit_address(script, chain), script, wt))
+            payees.append((script_address(script, chain), script, wt))
         except ValueError:
             return "payout script %s has no address form" % script.hex()
     if not payees:
@@ -879,7 +934,7 @@ def main(d):
         check(pubkey(H(m["secret"])).hex() == m["pubkey"], f"miner {i} pubkey")
     # ADR-006 section 6: an address miner's ledger id is the tagged hash of its script.
     for i, a in enumerate(keys["address_miners"]):
-        check(segwit_address(H(a["script"]), "signet") == a["address"], f"address miner {i} address")
+        check(script_address(H(a["script"]), "signet") == a["address"], f"address miner {i} address")
         check(tagged_hash("hashbridge/address-miner", H(a["script"])).hex() == a["miner_id"],
               f"address miner {i} id")
 
@@ -951,6 +1006,9 @@ def main(d):
         if not ok:
             break
     check(rescales >= 1, "trace exercises a rescale")
+    for c in sc["compact"]:
+        check(from_compact(c["bits"]) == int(c["target"], 16), f"compact {c['bits']:#010x} target")
+        check(share_weight(c["bits"]) == c["weight"], f"compact {c['bits']:#010x} weight")
     check(str(led.total) == sc["final_total"] and str(led.d) == sc["final_d_fp"], "final ledger state")
     check(sorted([k, str(v)] for k, v in led.scores.items()) == sorted(sc["final_scores"]), "final scores")
 
@@ -1005,6 +1063,9 @@ def main(d):
             continue
         check([{"script": sc.hex(), "part": pt} for sc, pt in r] == out.get("list"), f"derive case {i} list")
         check(payee_root(r).hex() == out.get("payee_root"), f"derive case {i} payee_root")
+    for i, case in enumerate(pl["checks"]):
+        inp, out = case["input"], case["output"]
+        check(check_list(payees(inp["list"]), inp["max_payees"]) == out.get("error"), f"list check {i}")
 
     n_rates, n_obligations = check_upstream(load("upstream-fpps.json"), hub_sk)
     n_auto_days, n_auto_fractions, n_auto_filters = check_split_auto(load("split-auto.json"), hub_sk)
@@ -1018,8 +1079,9 @@ def main(d):
         return 1
     n_receipts = len(load("receipts.json")["receipts"])
     print(f"OK: keys, {len(keys['address_miners'])} address miner ids, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots (versions 1 and 2), "
-          f"1 rescale, {len(sc['trace'])}-share trace, {len(po['cases'])} payout windows, {len(pl['windows'])} payee-list windows, "
-          f"{len(pl['derive'])} hub lists, {len(lab['cases'])} P2Poolv2 lab coinbases, an upstream terms chain, "
+          f"1 rescale, {len(sc['trace'])}-share trace, {len(sc['compact'])} compact targets, {len(po['cases'])} payout windows, "
+          f"{len(pl['windows'])} payee-list windows, {len(pl['derive'])} hub lists, {len(pl['checks'])} list checks, "
+          f"{len(lab['cases'])} P2Poolv2 lab coinbases, an upstream terms chain, "
           f"{n_rates} daily FPPS rates, {n_obligations} upstream obligations, {n_auto_days} split=auto days"
           f", {n_auto_fractions} auto fractions and {n_auto_filters} Bitcoin-target filters reproduced bit-for-bit")
     return 0

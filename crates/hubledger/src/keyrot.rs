@@ -56,6 +56,17 @@ pub fn confirmation_event(new: &SigningKey, rotation: &Event, now_s: u64) -> Eve
     )
 }
 
+/// Whether a hub's event (a rotation, a terms version) names `chain` in its `chain` tag.
+/// A key a hub uses on two chains signs for each, and what it signed for one must not
+/// count on the other. `main` and `bitcoin` are `mainnet`, as for addresses.
+pub fn names_chain(ev: &Event, chain: &str) -> bool {
+    let canon = |c: &str| match c {
+        "main" | "bitcoin" => "mainnet".to_string(),
+        c => c.to_string(),
+    };
+    ev.tag("chain").is_some_and(|c| canon(c) == canon(chain))
+}
+
 /// Check a rotation against its confirmation.
 pub fn parse_rotation(rotation: &Event, confirmation: &Event) -> Result<Rotation, String> {
     if rotation.kind != kinds::KEY_ROTATION || confirmation.kind != kinds::KEY_ROTATION {
@@ -146,6 +157,22 @@ impl HubKeys {
             return Err(format!("the chain does not hold the key {anchor}"));
         }
         Ok(Self { spans })
+    }
+
+    /// [`Self::from_pairs`] for a hub on `chain`: every rotation must name it.
+    pub fn from_pairs_on(
+        anchor: &Key32,
+        pairs: &[(Event, Event)],
+        chain: &str,
+    ) -> Result<Self, String> {
+        if let Some(i) = pairs.iter().position(|(r, _)| !names_chain(r, chain)) {
+            return Err(format!(
+                "version {} is for chain {:?}, not {chain}",
+                i + 1,
+                pairs[i].0.tag("chain").unwrap_or("none")
+            ));
+        }
+        Self::from_pairs(anchor, pairs)
     }
 
     /// The key the hub signs with now.
@@ -279,6 +306,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("comes back"), "{e}");
+    }
+
+    #[test]
+    fn a_rotation_counts_only_on_its_chain() {
+        let (a, b) = (key("a"), key("b"));
+        let pairs = [pair(&a, &b, [3, 3])];
+        assert_eq!(
+            HubKeys::from_pairs_on(&a.pubkey(), &pairs, "signet")
+                .unwrap()
+                .current(),
+            b.pubkey()
+        );
+        let e = HubKeys::from_pairs_on(&a.pubkey(), &pairs, "mainnet").unwrap_err();
+        assert!(e.contains("for chain \"signet\""), "{e}");
+        let r = rotation_event(&a, &b.pubkey(), [3, 3], "mainnet", 1);
+        assert!(names_chain(&r, "main") && names_chain(&r, "bitcoin"));
+        assert!(!names_chain(&r, "testnet4"));
     }
 
     #[test]

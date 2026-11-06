@@ -168,6 +168,21 @@ impl Sharechain {
         self.push(other_address(), header, 0x207f_ffff, vec![]);
     }
 
+    /// `extend`, by a peer naming its miner `address`: on any network and in any
+    /// form, as a share from the network can. One the node could not hold (not an
+    /// address at all) stands for a node answer the hub cannot read.
+    pub fn extend_paying(&mut self, nonce: u32, address: &str) {
+        let header = Header {
+            version: 0x2000_0000,
+            prev_hash: [0; 32],
+            merkle_root: [0; 32],
+            time: 1_700_000_000 + self.shares.len() as u32,
+            bits: 0x207f_ffff,
+            nonce,
+        };
+        self.push(address.to_string(), header, 0x207f_ffff, vec![]);
+    }
+
     /// Reorganise: the top `depth` shares leave the chain, as for a partition's loser.
     pub fn rewind(&mut self, depth: usize) {
         for _ in 0..depth {
@@ -223,7 +238,8 @@ impl Sharechain {
             prev,
             height,
             bits,
-            payee: btc::address_to_script(&address, Some(CHAIN)).expect("payee address"),
+            // The node's own windows name it from the script, on its network.
+            payee: btc::any_address_to_script(&address).unwrap_or_default(),
             payees,
             uncles: vec![],
             btc_hash,

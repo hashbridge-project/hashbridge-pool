@@ -285,11 +285,18 @@ fn a_distribution_pays_the_ledger_once_whatever_a_crash_does() {
         w.spendable()
     );
 
-    // Mined, it is done with.
+    // Mined, it is done with. The miner's page shows it as Core and explorers do, and where.
     h.node.mine(&ScriptBuf::new(), 0, vec![tx.clone()]);
     wallet::cycle(&h.engine, &mut w).unwrap();
     assert_eq!(h.node.sent().len(), 3, "not sent again once confirmed");
-    assert!(h.engine.lock().unwrap().unconfirmed_wallet_txs().is_empty());
+    let e = h.engine.lock().unwrap();
+    assert!(e.unconfirmed_wallet_txs().is_empty());
+    let page = e.miner_body(Path::Federation, &a);
+    assert_eq!(page["payouts"][0]["txid"], tx.compute_txid().to_string());
+    assert_eq!(
+        page["payouts"][0]["confirmed_height"],
+        h.node.tip().unwrap()
+    );
 }
 
 /// From now on the hub's database refuses to write a distribution, as a full disk would.
@@ -412,6 +419,84 @@ fn what_is_not_owed_goes_to_cold_storage_and_what_is_owed_does_not() {
         .map(|t| t.compute_txid())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(sweeps.len(), 1, "one sweep");
+}
+
+/// What the upstream pool paid for a day not settled yet is owed to miners, though the ledger
+/// credits it only when the day settles, a day or more after the payment arrives: no sweep may
+/// take it meanwhile, or the day's distribution would find the money gone.
+#[test]
+fn what_the_pool_paid_for_a_day_not_settled_is_not_swept() {
+    let cold = hubledger::btc::script_to_address(&script_of(9), "regtest").unwrap();
+    let h = hub("pool-paid", 5_000_000, Some(&cold));
+    // The pool pays the hub 2,000,000, and the hub's scan has recorded the payment.
+    let pool_tx = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bdk_wallet::bitcoin::Txid::from_byte_array([7; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![bdk_wallet::bitcoin::TxOut {
+            value: Amount::from_sat(2_000_000),
+            script_pubkey: h.payout.clone(),
+        }],
+    };
+    h.node.mine(&ScriptBuf::new(), 0, vec![pool_tx.clone()]);
+    h.engine
+        .lock()
+        .unwrap()
+        .store()
+        .conn()
+        .execute(
+            "INSERT INTO upstream_payments (txid, vout, sats, height, block_hash, block_time,
+               day, seen_ms) VALUES (?1, 0, 2000000, ?2, ?3, 0, 20000, 0)",
+            (
+                &pool_tx.compute_txid().to_byte_array()[..],
+                h.node.tip().unwrap(),
+                &[0u8; 32][..],
+            ),
+        )
+        .unwrap();
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 1, "a sweep");
+    let swept: u64 = sent[0]
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey.as_bytes() == &script_of(9)[..])
+        .map(|o| o.value.to_sat())
+        .sum();
+    // Of 7,000,000: the pool's 2,000,000 is kept, and 50,000 for fees.
+    assert_eq!(swept, 4_950_000);
+}
+
+/// From now on the hub's database refuses to write a wallet transaction.
+fn fail_wallet_tx_writes(e: &Engine) {
+    e.store()
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER full_disk BEFORE INSERT ON wallet_txs
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+}
+
+/// A sweep the hub cannot record is not sent: nothing would follow it onto the chain.
+#[test]
+fn a_sweep_it_cannot_record_is_not_sent() {
+    let cold = hubledger::btc::script_to_address(&script_of(9), "regtest").unwrap();
+    let h = hub("sweep-unrecorded", 5_000_000, Some(&cold));
+    fail_wallet_tx_writes(&h.engine.lock().unwrap());
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.node.sent().is_empty(), "sent unrecorded");
+    assert!(h.engine.lock().unwrap().storage_error.is_some());
 }
 
 /// Its ticks must not pay as well, through `bitcoind`'s wallet.
@@ -537,10 +622,29 @@ fn cleanup(db: &str) {
     }
 }
 
+/// Credit `id` with `sats` in the ledger's memory, payable to [`script_of`] `id`.
+fn credit(e: &mut Engine, id: u8, sats: i64) -> Key32 {
+    let npub = Key32([id; 32]);
+    e.state.pay_scripts.insert(npub, ScriptHex(script_of(id)));
+    let created_ms = e.now();
+    e.state.push_entries([LedgerEntry {
+        npub,
+        path: Path::Federation,
+        kind: EntryKind::Credit,
+        sats,
+        block_hash: None,
+        snapshot_seq: None,
+        txid: None,
+        created_ms,
+        period_day: None,
+    }]);
+    npub
+}
+
 /// Without `descriptor_file`, `bitcoind`'s wallet signs a distribution, the hub records it with its
 /// ledger entries, and only then is it sent. A hub that dies before it is sent, or after and before
 /// it hears that it was, finds it recorded when it starts again: it sends that one and pays nothing
-/// twice. While one is recorded and not sent, the hub signs no other.
+/// twice. It sends it before it signs another.
 #[test]
 fn with_bitcoind_a_distribution_is_recorded_before_it_is_sent() {
     for how in [BroadcastFailure::Unsent, BroadcastFailure::ReplyLost] {
@@ -557,52 +661,163 @@ fn with_bitcoind_a_distribution_is_recorded_before_it_is_sent() {
         assert_eq!(e.state.balance(&npub), 0);
         let reached = how == BroadcastFailure::ReplyLost;
         assert_eq!(chain.payments_to(&script_of(1)).len(), usize::from(reached));
+        drop(e); // a crash
 
-        // Owed to another miner now, and not paid until the first is sent.
-        let other = Key32([2; 32]);
-        e.state.pay_scripts.insert(other, ScriptHex(script_of(2)));
-        let created_ms = e.now();
-        e.state.push_entries([LedgerEntry {
-            npub: other,
-            path: Path::Federation,
-            kind: EntryKind::Credit,
-            sats: 500_000,
-            block_hash: None,
-            snapshot_seq: None,
-            txid: None,
-            created_ms,
-            period_day: None,
-        }]);
-        e.tick();
-        assert_eq!(
-            e.state.distributions.len(),
-            1,
-            "{how:?}: waits for the first"
-        );
-        assert!(chain.payments_to(&script_of(2)).is_empty());
-        drop(e); // a crash: the credit to miner 2 was never written
-
-        // Started again, it sends what it recorded, once.
+        // Started again, it sends what it recorded, once, and only then signs another.
         let mut e = Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap();
         assert_eq!(e.state.distributions.len(), 1, "{how:?}");
         assert_eq!(e.state.balance(&npub), 0);
+        let other = credit(&mut e, 2, 500_000);
         e.tick();
         let paid = chain.payments_to(&script_of(1));
         assert_eq!(paid.len(), 1, "{how:?}: sent once");
         assert_eq!(paid[0].txid, e.state.distributions[0].txid);
         assert_eq!(paid[0].sats, 1_000_000);
+        assert_eq!(e.state.distributions.len(), 2, "{how:?}: then the next");
+        assert_eq!(chain.payments_to(&script_of(2)).len(), 1);
+        assert_eq!(e.state.balance(&other), 0);
         chain.advance(1);
         e.tick();
         assert!(
             e.unconfirmed_distributions().is_empty(),
             "{how:?}: confirmed"
         );
-        assert_eq!(e.state.distributions.len(), 1, "{how:?}: paid once");
+        assert_eq!(e.state.distributions.len(), 2, "{how:?}: paid once");
         assert_eq!(chain.payments_to(&script_of(1)).len(), 1);
         assert!(e.storage_error.is_none());
         drop(e);
         cleanup(&db);
     }
+}
+
+/// `bitcoind` holds a distribution's coins back from other payments in memory only. Restarted,
+/// having lost one it was sent, its wallet sees those coins free, and at the same height no new
+/// block makes the hub follow its distributions: a new one signed then could spend them, and only
+/// one of the two could confirm, the other's miners debited and never paid. The hub sends every
+/// distribution no block has before it signs another. One the wallet cannot fund is tried again
+/// at the next block, not at every tick, and alerted once.
+#[test]
+fn with_bitcoind_a_lost_distribution_is_sent_again_before_another_is_signed() {
+    let mut cfg = hub_config(None, "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.validate().unwrap();
+    let payout = cfg.payout_script().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&payout, 5_000_000);
+    chain.advance(1);
+    let key = cfg.hub_key().unwrap();
+    let mut e = Engine::new(cfg, key, chain.clone(), None, None).unwrap();
+    credit(&mut e, 1, 3_000_000);
+    chain.lose_next_payment();
+    e.tick();
+    assert_eq!(e.state.distributions.len(), 1);
+    assert!(chain.payments_to(&script_of(1)).is_empty(), "lost");
+
+    // The node restarts: its wallet has forgotten the payment, and its coins are free again.
+    chain.restart_node();
+    let second = credit(&mut e, 2, 3_000_000);
+    let signs = chain.sign_calls();
+    e.tick();
+    assert_eq!(
+        chain.payments_to(&script_of(1)).len(),
+        1,
+        "the lost one is sent again first"
+    );
+    assert_eq!(chain.sign_calls(), signs + 1);
+    assert!(
+        chain.payments_to(&script_of(2)).is_empty(),
+        "another paid from its coins"
+    );
+    assert_eq!(e.state.distributions.len(), 1);
+    assert_eq!(e.state.balance(&second), 3_000_000, "still owed");
+    for _ in 0..3 {
+        e.tick();
+    }
+    assert_eq!(
+        chain.sign_calls(),
+        signs + 1,
+        "asked again before a new block"
+    );
+    let alerts: Vec<_> = e.alerts.iter().filter(|a| a.contains("not sent")).collect();
+    assert_eq!(alerts.len(), 1, "{:?}", e.alerts);
+
+    // More money, and a block: the second is paid, and the first confirmed.
+    chain.pay_external(&payout, 5_000_000);
+    chain.advance(1);
+    e.tick();
+    assert_eq!(chain.payments_to(&script_of(2)).len(), 1);
+    assert_eq!(e.state.balance(&second), 0);
+    chain.advance(1);
+    e.tick();
+    assert!(e.unconfirmed_distributions().is_empty());
+    assert_eq!(chain.payments_to(&script_of(1)).len(), 1);
+}
+
+/// A stored payout script no wallet can pay, one with no address, must not hold up everyone
+/// else's payout: it is left out, stays owed, and is alerted once. `bitcoind`'s wallet failed
+/// the whole distribution on it, every tick.
+#[test]
+fn a_payout_script_no_wallet_can_pay_holds_up_no_one_else() {
+    let unpayable = |e: &mut Engine| {
+        let npub = Key32([3; 32]);
+        e.state.pay_scripts.insert(npub, ScriptHex(vec![0xff]));
+        let created_ms = e.now();
+        e.state.push_entries([LedgerEntry {
+            npub,
+            path: Path::Federation,
+            kind: EntryKind::Credit,
+            sats: 700_000,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms,
+            period_day: None,
+        }]);
+        npub
+    };
+    let alerted = |e: &Engine| {
+        e.alerts
+            .iter()
+            .filter(|a| a.contains("no wallet can pay"))
+            .count()
+    };
+
+    // Through `bitcoind`'s wallet.
+    let mut cfg = hub_config(None, "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.validate().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&cfg.payout_script().unwrap(), 5_000_000);
+    chain.advance(1);
+    let key = cfg.hub_key().unwrap();
+    let mut e = Engine::new(cfg, key, chain.clone(), None, None).unwrap();
+    let good = credit(&mut e, 1, 1_000_000);
+    let bad = unpayable(&mut e);
+    e.tick();
+    assert_eq!(chain.payments_to(&script_of(1)).len(), 1);
+    assert_eq!(e.state.balance(&good), 0);
+    assert_eq!(e.state.balance(&bad), 700_000, "still owed");
+    chain.advance(1);
+    e.tick();
+    assert_eq!(alerted(&e), 1, "{:?}", e.alerts);
+    assert!(e.storage_error.is_none());
+
+    // Through the BDK wallet.
+    let h = hub("unpayable", 5_000_000, None);
+    let good = h.credit(1, 1_000_000);
+    let bad = unpayable(&mut h.engine.lock().unwrap());
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]
+        .output
+        .iter()
+        .all(|o| o.script_pubkey.as_bytes() != [0xff]));
+    assert_eq!((h.balance(&good), h.balance(&bad)), (0, 700_000));
+    h.node.mine(&ScriptBuf::new(), 0, vec![]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(alerted(&h.engine.lock().unwrap()), 1);
 }
 
 /// A distribution the hub cannot record is not sent, its coins go back to the wallet, and the
@@ -642,12 +857,14 @@ fn with_bitcoind_a_distribution_it_cannot_record_is_not_sent() {
 
 /// The node prunes blocks the wallet has not read, as when the hub was down longer than the
 /// prune target covers. The wallet cannot skip them, and says why rather than failing on
-/// each block read.
+/// each block read. What it recorded and sent is still sent again, once for each new block.
 #[test]
 fn a_wallet_behind_a_pruned_node_says_so() {
     let h = hub("pruned", 5_000_000, None);
+    h.credit(1, 1_000_000);
     let mut w = h.wallet();
     wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(h.node.sent().len(), 1, "a distribution");
     let read_to = h.node.tip().unwrap();
     for _ in 0..5 {
         h.node.mine(&ScriptBuf::new(), 0, vec![]);
@@ -661,4 +878,9 @@ fn a_wallet_behind_a_pruned_node_says_so() {
         (pruned.height, pruned.pruned_to),
         (read_to + 1, read_to + 3)
     );
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 2, "the distribution sent again");
+    assert_eq!(sent[1].compute_txid(), sent[0].compute_txid());
+    assert!(wallet::cycle(&h.engine, &mut w).is_err());
+    assert_eq!(h.node.sent().len(), 2, "not again before a new block");
 }

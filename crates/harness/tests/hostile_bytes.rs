@@ -68,6 +68,7 @@ fn try_all_text(s: &str) {
     let _ = parse_pubkey(s);
     let _ = parse_miner_id(s);
     let _ = btc::address_to_script(s, Some("signet"));
+    let _ = btc::any_address_to_script(s);
     let _ = btc::from_display_hex(s);
     for port in ["federation", "upstream", "split"] {
         let serves = hub_api::split::Serves::parse(port).unwrap();

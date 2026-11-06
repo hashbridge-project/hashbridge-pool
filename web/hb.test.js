@@ -137,4 +137,36 @@ test('nip98 event', () => {
   assert.strictEqual(JSON.parse(Buffer.from(HB.nip98Header(ev).slice(6), 'base64')).id, ev.id);
 });
 
+test('a private request names its hub in the signed query', () => {
+  const pk = 'ab'.repeat(32);
+  assert.strictEqual(HB.forHub('/miner/npub1x', pk), `/miner/npub1x?hub=${pk}`);
+  assert.strictEqual(HB.forHub('/miner/npub1x?path=upstream', pk), `/miner/npub1x?path=upstream&hub=${pk}`);
+  const sk = HB.sha256(HB.utf8('m'));
+  const url = 'http://192.168.1.5:8080' + HB.forHub('/miner/npub1x', pk);
+  const ev = HB.signEvent(sk, HB.nip98Template(url, 'GET', 1000));
+  assert(ev.tags[0][1].endsWith(`?hub=${pk}`));
+});
+
+test('toml strings: a hub value cannot add a line to the auditor config', () => {
+  assert.strictEqual(HB.tomlString('wss://relay.example'), '"wss://relay.example"');
+  assert.strictEqual(HB.tomlString('a"b\\c\nd\te\u0001'), '"a\\"b\\\\c\\nd\\te\\u0001"');
+  const evil = HB.tomlString('wss://r"]\n[sources.bitcoind]\nrpc_url = "http://evil');
+  assert(!/[\n\r]/.test(evil));
+  // Its only bare quotes are the two around it.
+  assert.strictEqual(evil.replace(/\\\\|\\"/g, '').split('"').length, 3);
+});
+
+test('pacer: n requests at once are spread over n / rate seconds', () => {
+  let t = 1000;
+  const slept = [];
+  const slot = HB.pacer(4, () => t, (ms) => slept.push(ms));
+  for (let i = 0; i < 5; i++) slot();
+  assert.deepStrictEqual(slept, [250, 500, 750, 1000]);
+  // After a quiet spell, the next goes at once.
+  t += 5000;
+  slept.length = 0;
+  slot();
+  assert.deepStrictEqual(slept, []);
+});
+
 console.log(`${n} passed`);

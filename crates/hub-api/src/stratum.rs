@@ -7,25 +7,62 @@
 //! session then follows both feeds and routes its workers between the paths
 //! by their split (TDR 06 §5.3, [`crate::split`]). Every share is checked
 //! against the job it names and credited to that job's path.
+//!
+//! A session credits every share in one header space at one difficulty
+//! ([`crate::engine::header_space`]: what fixes the header but for what the
+//! miner rolls), whichever of the space's job ids the share names, and the
+//! share must meet it. Two thresholds on one space would let a miner send
+//! each share under whichever credits it more. A space goes out at the
+//! session's difficulty the first time and keeps it after: a fall lowers it
+//! (`mining.set_difficulty`, then the current job again under a new id, so
+//! the miner takes it at once), but a rise waits for the next job of
+//! another space. Raised in place, a space would credit at the higher
+//! difficulty the shares a miner had held back since it was lower.
+//!
+//! Each listener caps its connections (`max_sessions`, per address
+//! `max_sessions_per_ip`), the workers a connection authorizes, and the
+//! line a client may send; a connection that authorizes no worker in time,
+//! or has no share accepted for long, is closed. A full listener makes room
+//! for a new connection by closing the one longest without an accepted
+//! share.
 
 use crate::config::{HubConfig, StratumCfg};
-use crate::engine::{Engine, JobNotify, SubmitError, SubmitParams, VERSION_ROLLING_MASK};
+use crate::engine::{Engine, JobNotify, SubmitError, SubmitParams, Username, VERSION_ROLLING_MASK};
 use crate::split::{self, Router, Serves, Split, ALL_BPS};
 use crate::SharedEngine;
 use hubledger::btc::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
-use hubledger::target::{target_from_difficulty, U256};
+use hubledger::target::target_from_difficulty;
 use hubledger::types::Path;
 use hubledger::Key32;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 pub type JobFeed = watch::Receiver<Option<Arc<JobNotify>>>;
+
+/// The longest line a client may send; a `mining.submit` is about 200
+/// bytes. A client past it is closed before more than this is held.
+const MAX_LINE: usize = 16 * 1024;
+
+/// How long a write may wait for the client to read: one that stops reading
+/// would hold its session and the jobs queued for it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The job ids a session remembers sending, newest last: a share must name
+/// one. The engine keeps eight jobs per path, and a job sent again at a
+/// lower difficulty is one more id.
+const SENT_KEPT: usize = 64;
+
+/// Workers a listener's connections may authorize past each one's first, per
+/// connection it takes: a pass-through proxy authorizes thousands on one
+/// connection, but every connection doing so would hold some 0.3 KB a worker.
+const EXTRA_WORKERS_PER_SESSION: usize = 4;
 
 /// The job feeds a listener follows: its path's, or both on a split port.
 #[derive(Clone)]
@@ -72,6 +109,75 @@ async fn changed(feed: &mut Option<JobFeed>) -> Result<(), watch::error::RecvErr
         Some(f) => f.changed().await,
         None => std::future::pending().await,
     }
+}
+
+/// Open files kept for the hub's other work: its database, the node's RPC
+/// and API, the HTTP API's clients, relays.
+const FILES_KEPT: u64 = 256;
+
+/// The listeners' configs, each `max_sessions` held to its part of the
+/// files the process may open, less [`FILES_KEPT`] (0, no cap, becomes that
+/// part). The soft limit is raised to the hard one first: Docker's default
+/// soft limit of 1,024 would hold a hub to about a thousand miners.
+pub fn fit_to_open_files(ports: &[StratumCfg]) -> Vec<StratumCfg> {
+    let mut ports = ports.to_vec();
+    let Some(limit) = raise_open_file_limit() else {
+        return ports;
+    };
+    let each = limit.saturating_sub(FILES_KEPT) / ports.len().max(1) as u64;
+    let each = each.clamp(1, u32::MAX as u64) as u32;
+    for p in &mut ports {
+        if p.max_sessions == 0 || p.max_sessions > each {
+            if p.max_sessions > each {
+                tracing::warn!(
+                    listen = %p.listen,
+                    max_sessions = p.max_sessions,
+                    open_files = limit,
+                    "stratum max_sessions lowered to {each}: the process may not open more files"
+                );
+            }
+            p.max_sessions = each;
+        }
+    }
+    ports
+}
+
+/// The process's open-file limit, its soft limit raised to the hard one
+/// when it can be.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // rlim_t is u64 on Linux, not on every unix
+fn raise_open_file_limit() -> Option<u64> {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit read or write the one struct they are
+    // given, which lives for the call.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return None;
+        }
+        if l.rlim_cur < l.rlim_max {
+            let raised = libc::rlimit {
+                rlim_cur: l.rlim_max,
+                rlim_max: l.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                tracing::info!(
+                    from = l.rlim_cur,
+                    to = l.rlim_max,
+                    "raised the open-file limit"
+                );
+                l = raised;
+            }
+        }
+    }
+    Some(l.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() -> Option<u64> {
+    None
 }
 
 /// Drive the engine: poll the tip, refresh the federation path's jobs (one
@@ -163,23 +269,280 @@ pub async fn run_upstream_driver(
 
 /// Serve one listener on the feeds of the paths it serves
 /// ([`Feeds::for_listener`]). A share is credited to the path of the job it
-/// names.
+/// names. A failed accept (out of file descriptors, a connection reset
+/// before it was taken) is logged and the port takes the next one: it
+/// never closes while the hub runs.
 pub async fn serve(
     engine: SharedEngine,
     listener: TcpListener,
     cfg: StratumCfg,
     feeds: Feeds,
 ) -> std::io::Result<()> {
+    let admission = Admission::new(&cfg);
+    let (mut accept_warned, mut full_warned) = (Every::new(10), Every::new(60));
     loop {
-        let (sock, addr) = listener.accept().await?;
+        let (sock, addr) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                if accept_warned.due() {
+                    tracing::warn!(listen = %cfg.listen, "stratum accept failed: {e}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (admitted, evicted) = match admission.admit(addr.ip()) {
+            Some(x) => x,
+            None => {
+                if full_warned.due() {
+                    tracing::warn!(
+                        listen = %cfg.listen, %addr,
+                        "stratum connection refused: max_sessions_per_ip reached"
+                    );
+                }
+                continue;
+            }
+        };
+        if evicted && full_warned.due() {
+            tracing::warn!(
+                listen = %cfg.listen,
+                "stratum max_sessions reached: closing the connections longest without an accepted share"
+            );
+        }
         let _ = sock.set_nodelay(true);
-        let s = Session::new(next_extranonce1(), &cfg);
+        let mut s = Session::new(next_extranonce1(), &cfg);
+        s.slot = Some(admitted);
         let (engine, cfg, feeds) = (engine.clone(), cfg.clone(), feeds.clone());
         tokio::spawn(async move {
             if let Err(e) = handle(sock, s, engine, cfg, feeds).await {
                 tracing::debug!(%addr, "stratum session ended: {e}");
             }
         });
+    }
+}
+
+/// True at most once per period: a warning a flood would repeat.
+struct Every {
+    period: Duration,
+    last: Option<Instant>,
+}
+
+impl Every {
+    fn new(secs: u64) -> Self {
+        Every {
+            period: Duration::from_secs(secs),
+            last: None,
+        }
+    }
+
+    fn due(&mut self) -> bool {
+        if self.last.is_some_and(|t| t.elapsed() < self.period) {
+            return false;
+        }
+        self.last = Some(Instant::now());
+        true
+    }
+}
+
+/// A listener's open connections, in all and by client address, against
+/// its `max_sessions` and `max_sessions_per_ip`, and the workers they
+/// authorize past their first.
+///
+/// A full listener takes a new connection in place of the one that has gone
+/// longest without an accepted share (one that never had one first, the
+/// oldest first), which it closes. A host that fills the port with
+/// connections doing no work loses their places to the miners that come,
+/// and to keep a place, a connection has to have shares accepted as often as
+/// the miners do. A per-address cap is no default: behind rootless Docker's
+/// port forwarding, or a proxy, every miner has one address.
+struct Admission {
+    max: usize,
+    per_ip: usize,
+    /// The pool of workers past each connection's first; 0 = no cap.
+    max_extra_workers: usize,
+    open: Mutex<Open>,
+}
+
+#[derive(Default)]
+struct Open {
+    slots: HashMap<u64, Slot>,
+    per_ip: HashMap<IpAddr, usize>,
+    /// Connections with no accepted share, by when they opened.
+    idle: BTreeSet<(Instant, u64)>,
+    /// The others, by their last accepted share.
+    working: BTreeSet<(Instant, u64)>,
+    extra_workers: usize,
+    next: u64,
+}
+
+struct Slot {
+    ip: IpAddr,
+    /// When it opened, or its last accepted share once it has one.
+    since: Instant,
+    shared: bool,
+    close: Arc<Notify>,
+    extra_workers: usize,
+}
+
+impl Open {
+    fn rank(&mut self, id: u64) -> Option<&mut BTreeSet<(Instant, u64)>> {
+        let shared = self.slots.get(&id)?.shared;
+        Some(if shared {
+            &mut self.working
+        } else {
+            &mut self.idle
+        })
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Slot> {
+        let since = self.slots.get(&id)?.since;
+        self.rank(id)?.remove(&(since, id));
+        let s = self.slots.remove(&id)?;
+        if let Some(n) = self.per_ip.get_mut(&s.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_ip.remove(&s.ip);
+            }
+        }
+        self.extra_workers = self.extra_workers.saturating_sub(s.extra_workers);
+        Some(s)
+    }
+}
+
+/// An admitted connection's place; dropping it frees the place.
+struct Admitted {
+    admission: Arc<Admission>,
+    id: u64,
+    close: Arc<Notify>,
+}
+
+impl Admission {
+    fn new(cfg: &StratumCfg) -> Arc<Self> {
+        let max = cfg.max_sessions as usize;
+        Arc::new(Admission {
+            max,
+            per_ip: cfg.max_sessions_per_ip as usize,
+            max_extra_workers: max.saturating_mul(EXTRA_WORKERS_PER_SESSION),
+            open: Mutex::new(Open::default()),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Open> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place for a connection from `ip`, unless its address is at
+    /// `max_sessions_per_ip`; and whether another connection was closed to
+    /// make room.
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<(Admitted, bool)> {
+        let ip = client_key(ip);
+        let mut o = self.lock();
+        if self.per_ip > 0 && o.per_ip.get(&ip).copied().unwrap_or(0) >= self.per_ip {
+            return None;
+        }
+        let mut evicted = false;
+        if self.max > 0 && o.slots.len() >= self.max {
+            let victim = o.idle.first().or(o.working.first()).map(|&(_, id)| id)?;
+            if let Some(s) = o.remove(victim) {
+                s.close.notify_one();
+                evicted = true;
+            }
+        }
+        let (id, now) = (o.next, Instant::now());
+        o.next += 1;
+        let close = Arc::new(Notify::new());
+        o.slots.insert(
+            id,
+            Slot {
+                ip,
+                since: now,
+                shared: false,
+                close: close.clone(),
+                extra_workers: 0,
+            },
+        );
+        o.idle.insert((now, id));
+        *o.per_ip.entry(ip).or_default() += 1;
+        let admitted = Admitted {
+            admission: self.clone(),
+            id,
+            close,
+        };
+        Some((admitted, evicted))
+    }
+
+    #[cfg(test)]
+    fn open(&self) -> usize {
+        self.lock().slots.len()
+    }
+}
+
+impl Admitted {
+    /// An accepted share: the connection ranks by it from now.
+    fn shared(&self) {
+        let mut o = self.admission.lock();
+        let Some(since) = o.slots.get(&self.id).map(|s| s.since) else {
+            return;
+        };
+        if let Some(rank) = o.rank(self.id) {
+            rank.remove(&(since, self.id));
+        }
+        let now = Instant::now();
+        o.working.insert((now, self.id));
+        if let Some(s) = o.slots.get_mut(&self.id) {
+            s.since = now;
+            s.shared = true;
+        }
+    }
+
+    /// Take a worker past the connection's first from the listener's pool;
+    /// false when it is empty.
+    fn add_worker(&self) -> bool {
+        let max = self.admission.max_extra_workers;
+        let mut o = self.admission.lock();
+        if max > 0 && o.extra_workers >= max {
+            return false;
+        }
+        let Some(s) = o.slots.get_mut(&self.id) else {
+            return false;
+        };
+        s.extra_workers += 1;
+        o.extra_workers += 1;
+        true
+    }
+
+    /// Done when the listener closes the connection to make room.
+    async fn evicted(&self) {
+        self.close.notified().await
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.admission.lock().remove(self.id);
+    }
+}
+
+/// [`Admitted::evicted`], or never for a session with no place.
+async fn evicted(slot: &Option<Admitted>) {
+    match slot {
+        Some(a) => a.evicted().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The address a per-address cap counts: an IPv6 client by its /64, which
+/// one host usually holds whole, and an IPv4-mapped one by its IPv4 address.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
     }
 }
 
@@ -195,16 +558,45 @@ fn next_extranonce1() -> u32 {
     .fetch_add(1, Ordering::Relaxed)
 }
 
+/// A job id as a session sent it: the engine's job, its header space, and the
+/// difficulty it went out at (sent again at that one, it keeps its id).
+#[derive(Debug, Clone, PartialEq)]
+struct SentJob {
+    id: String,
+    job: u64,
+    space: u64,
+    diff: f64,
+}
+
 struct Session {
     en1: [u8; EXTRANONCE1_SIZE],
-    workers: HashMap<String, (Key32, String)>,
+    /// By username, as it resolved.
+    workers: HashMap<String, Username>,
+    /// Vardiff's difficulty: a header space the session has not sent goes
+    /// out at it.
     diff: f64,
-    prev_diff: Option<f64>,
+    /// The difficulty last announced with `mining.set_difficulty`.
+    announced: Option<f64>,
+    /// The job ids it sent, newest last ([`SENT_KEPT`]).
+    sent: VecDeque<SentJob>,
+    /// The difficulty of each header space its remembered ids name, which
+    /// every share in the space is credited at. Lowered, never raised.
+    spaces: HashMap<u64, f64>,
+    /// The last suffix of an id of its own ([`Session::notify`]).
+    alias: u16,
     version_mask: u32,
     subscribed: bool,
     window_shares: u32,
+    /// The window's shares' work, at the difficulty each was credited at:
+    /// below `diff` while a rise waits for a new header space.
+    window_work: f64,
     window_start: Instant,
     last_share: Instant,
+    /// What keeps the connection open: when it opened, its last accepted
+    /// share, or vardiff lowering a quiet one's difficulty.
+    heard: Instant,
+    /// Its place on its listener (none in unit tests).
+    slot: Option<Admitted>,
     /// The current job's `max_difficulty`.
     ceiling: Option<f64>,
     serves: Serves,
@@ -223,12 +615,18 @@ impl Session {
             en1: en1.to_be_bytes(),
             workers: HashMap::new(),
             diff: cfg.start_difficulty.max(cfg.min_difficulty),
-            prev_diff: None,
+            announced: None,
+            sent: VecDeque::new(),
+            spaces: HashMap::new(),
+            alias: 0,
             version_mask: 0,
             subscribed: false,
             window_shares: 0,
+            window_work: 0.0,
             window_start: Instant::now(),
             last_share: Instant::now(),
+            heard: Instant::now(),
+            slot: None,
             ceiling: None,
             serves,
             split: None,
@@ -265,13 +663,17 @@ impl Session {
         self.ceiling = ceiling;
         let d = self.clamp(self.diff, cfg);
         if d < self.diff {
-            self.prev_diff = Some(self.diff);
             self.diff = d;
-            self.window_shares = 0;
-            self.window_start = Instant::now();
+            self.new_window();
             return Some(d);
         }
         None
+    }
+
+    fn new_window(&mut self) {
+        self.window_shares = 0;
+        self.window_work = 0.0;
+        self.window_start = Instant::now();
     }
 
     /// Returns a new difficulty when vardiff wants to change it.
@@ -285,24 +687,22 @@ impl Session {
                 None
             }
         } else if self.window_shares >= 16 || (elapsed >= target * 4.0 && self.window_shares >= 2) {
-            let ratio = (self.window_shares as f64 * target / elapsed.max(0.001)).clamp(0.25, 4.0);
-            Some(self.diff * ratio)
+            // A share every `target` seconds at the work the window saw.
+            let want = self.window_work * target / elapsed.max(0.001);
+            Some(want.clamp(self.diff * 0.25, self.diff * 4.0))
         } else {
             None
         };
         let new = self.clamp(new?, cfg);
         let r = new / self.diff;
         if !(0.8..=1.25).contains(&r) {
-            self.prev_diff = Some(self.diff);
             self.diff = new;
-            self.window_shares = 0;
-            self.window_start = Instant::now();
+            self.new_window();
             self.last_share = Instant::now();
             Some(new)
         } else {
             if !idle_check {
-                self.window_shares = 0;
-                self.window_start = Instant::now();
+                self.new_window();
             }
             None
         }
@@ -310,8 +710,109 @@ impl Session {
 
     /// The session's workers, each once.
     fn worker_ids(&self) -> Vec<(Key32, String)> {
-        let set: BTreeSet<&(Key32, String)> = self.workers.values().collect();
-        set.into_iter().cloned().collect()
+        let set: BTreeSet<(&Key32, &String)> = self
+            .workers
+            .values()
+            .map(|u| (&u.miner, &u.worker))
+            .collect();
+        set.into_iter().map(|(m, w)| (*m, w.clone())).collect()
+    }
+
+    /// The lines that send `job`: a `mining.notify` at the difficulty of its
+    /// header space, announced first when the miner was last told another. A
+    /// space the session has not sent goes out at the session's difficulty;
+    /// one it has keeps its own, lowered to the session's but never raised: a
+    /// miner holding shares it mined at the lower one would have them
+    /// credited at the higher. The miner sees the engine's job id, unless the
+    /// session sent that id at another difficulty: then an id of its own, the
+    /// engine's with a suffix, so that the miner takes the new one at once.
+    fn notify(&mut self, job: &JobNotify, clean: bool) -> Vec<String> {
+        let d = match self.spaces.get(&job.space) {
+            Some(&d) => d.min(self.diff),
+            None => self.diff,
+        };
+        self.spaces.insert(job.space, d);
+        let mut out = Vec::with_capacity(2);
+        if self.announced.map(f64::to_bits) != Some(d.to_bits()) {
+            out.push(self.announce(d));
+        }
+        let id = self.sent_id(job, d);
+        out.push(notify_line(job, &id, clean));
+        out
+    }
+
+    fn announce(&mut self, d: f64) -> String {
+        self.announced = Some(d);
+        diff_line(d)
+    }
+
+    fn sent_id(&mut self, job: &JobNotify, diff: f64) -> String {
+        let engine_job = u64::from_str_radix(&job.job_id, 16).unwrap_or(u64::MAX);
+        let same = |j: &SentJob| j.job == engine_job && j.diff.to_bits() == diff.to_bits();
+        if let Some(i) = self.sent.iter().position(same) {
+            // Sent before at this difficulty: the same id, kept the longest.
+            let j = self.sent.remove(i).expect("a position in the list");
+            let id = j.id.clone();
+            self.sent.push_back(j);
+            return id;
+        }
+        let mut id = job.job_id.clone();
+        while self.sent.iter().any(|j| j.id == id) {
+            self.alias = self.alias.wrapping_add(1);
+            id = format!("{}{:04x}", job.job_id, self.alias);
+        }
+        self.sent.push_back(SentJob {
+            id: id.clone(),
+            job: engine_job,
+            space: job.space,
+            diff,
+        });
+        while self.sent.len() > SENT_KEPT {
+            let old = self.sent.pop_front().expect("more than SENT_KEPT");
+            if !self.sent.iter().any(|j| j.space == old.space) {
+                self.spaces.remove(&old.space);
+            }
+        }
+        id
+    }
+
+    /// The engine's job a share names and the difficulty it is credited at:
+    /// its header space's, whichever of the space's ids it names.
+    fn credit(&self, id: &str) -> Option<(u64, f64)> {
+        let j = self.sent.iter().rev().find(|j| j.id == id)?;
+        Some((j.job, *self.spaces.get(&j.space)?))
+    }
+
+    /// After vardiff moved the session's difficulty. A fall goes out at once,
+    /// with the current job again, and takes the job's header space down
+    /// with it. A rise waits for the next job of another space.
+    fn renotify(&mut self) -> Vec<String> {
+        let Some(job) = self.router.sent().cloned() else {
+            return vec![];
+        };
+        if self.spaces.get(&job.space).is_none_or(|&d| d <= self.diff) {
+            return vec![];
+        }
+        self.notify(&job, false)
+    }
+
+    /// Why the session closes now, if it does: no worker authorized
+    /// `authorize_timeout_secs` after it opened, or no share accepted for
+    /// `idle_timeout_secs` and at least five share intervals (vardiff halves
+    /// a quiet worker's difficulty after four, which restarts the wait).
+    fn expired(&self, cfg: &StratumCfg, opened: Instant) -> Option<&'static str> {
+        let past = |t: Instant, secs: u64| secs > 0 && t.elapsed() >= Duration::from_secs(secs);
+        if self.workers.is_empty() && past(opened, cfg.authorize_timeout_secs) {
+            return Some("no worker authorized in time");
+        }
+        let idle = match cfg.idle_timeout_secs {
+            0 => 0,
+            secs => secs.max(5 * cfg.vardiff_target_secs),
+        };
+        if past(self.heard, idle) {
+            return Some("no share accepted in time");
+        }
+        None
     }
 
     /// The split the session routes by now, and today's work per path of
@@ -341,27 +842,20 @@ impl Session {
     /// The lines that send a job: the job's path's ceiling may lower the
     /// session difficulty first (`mining.set_difficulty` before the notify).
     fn job_lines(&mut self, send: &split::Send, cfg: &StratumCfg) -> Vec<String> {
-        let mut out = Vec::with_capacity(2);
-        if let Some(d) = self.set_ceiling(send.job.max_difficulty, cfg) {
-            out.push(diff_line(d));
-        }
-        out.push(notify_line(&send.job, send.clean));
-        out
+        self.set_ceiling(send.job.max_difficulty, cfg);
+        self.notify(&send.job, send.clean)
     }
 
-    /// Tell the engine where the session's workers mine (`/miner`, metrics).
-    fn report_route(&self, engine: &SharedEngine, switched: bool) {
+    /// Tell the engine where `workers` of the session mine (`/miner`,
+    /// metrics).
+    fn report_route(&self, engine: &SharedEngine, workers: &[(Key32, String)], switched: bool) {
         let (Some(split), Some(path)) = (self.split, self.router.current()) else {
             return;
         };
-        engine.lock().unwrap().note_route(
-            self.id(),
-            &self.worker_ids(),
-            split,
-            self.bps,
-            path,
-            switched,
-        );
+        engine
+            .lock()
+            .unwrap()
+            .note_route(self.id(), workers, split, self.bps, path, switched);
     }
 
     /// A feed has a new job: the router decides what, if anything, to send.
@@ -388,9 +882,8 @@ impl Session {
         let Some(send) = send else {
             return vec![];
         };
-        self.prev_diff = None;
         if send.switched || !started {
-            self.report_route(engine, send.switched);
+            self.report_route(engine, &self.worker_ids(), send.switched);
         }
         self.job_lines(&send, cfg)
     }
@@ -406,8 +899,7 @@ impl Session {
         let Some(send) = self.router.reroute(bps) else {
             return vec![];
         };
-        self.prev_diff = None;
-        self.report_route(engine, send.switched);
+        self.report_route(engine, &self.worker_ids(), send.switched);
         self.job_lines(&send, cfg)
     }
 }
@@ -418,8 +910,10 @@ fn line(v: Value) -> String {
     s
 }
 
-fn notify_line(n: &JobNotify, clean: bool) -> String {
+/// `n` as job `id`, with the router's `clean_jobs`.
+fn notify_line(n: &JobNotify, id: &str, clean: bool) -> String {
     let mut params = n.params();
+    params[0] = json!(id);
     params[8] = json!(clean);
     line(json!({ "id": null, "method": "mining.notify", "params": params }))
 }
@@ -454,6 +948,31 @@ async fn handle(
     res
 }
 
+/// The next line from `r`, without its newline; `None` at the end of the
+/// stream. A line longer than [`MAX_LINE`] is an error, found before more
+/// than that is held. Cancel safe: what a cancelled read took stays in
+/// `buf`, and the next call goes on from it.
+async fn read_line<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let room = (MAX_LINE + 1).saturating_sub(buf.len()) as u64;
+    (&mut *r).take(room).read_until(b'\n', buf).await?;
+    if buf.last() == Some(&b'\n') {
+        let mut l = std::mem::take(buf);
+        l.pop();
+        return Ok(Some(l));
+    }
+    if buf.len() > MAX_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a line longer than {MAX_LINE} bytes"),
+        ));
+    }
+    // No newline and room left: the stream ended.
+    Ok(None)
+}
+
 async fn session_loop(
     sock: TcpStream,
     s: &mut Session,
@@ -462,7 +981,9 @@ async fn session_loop(
     feeds: &mut Feeds,
 ) -> std::io::Result<()> {
     let (r, mut w) = sock.into_split();
-    let mut lines = BufReader::new(r).lines();
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    let opened = Instant::now();
     let mut idle = tokio::time::interval(Duration::from_secs(5));
     for path in [Path::Federation, Path::Upstream] {
         if let Some(job) = feeds.get(path).and_then(|f| f.borrow().clone()) {
@@ -471,11 +992,14 @@ async fn session_loop(
     }
     loop {
         let out = tokio::select! {
-            l = lines.next_line() => {
+            l = read_line(&mut r, &mut buf) => {
                 let Some(l) = l? else { return Ok(()) };
-                if l.len() > 16 * 1024 { return Ok(()); }
-                let Ok(req) = serde_json::from_str::<Value>(&l) else { continue };
+                let Ok(req) = serde_json::from_slice::<Value>(&l) else { continue };
                 handle_request(&req, s, engine, cfg)
+            }
+            _ = evicted(&s.slot) => {
+                tracing::debug!(session = %format!("{:08x}", s.id()), "closing a stratum session: its place went to a new connection");
+                return Ok(());
             }
             ch = changed(&mut feeds.federation) => {
                 if ch.is_err() { return Ok(()); }
@@ -488,20 +1012,31 @@ async fn session_loop(
                 s.on_feed(Path::Upstream, job, engine, cfg)
             }
             _ = idle.tick() => {
+                if let Some(why) = s.expired(cfg, opened) {
+                    tracing::debug!(session = %format!("{:08x}", s.id()), "closing a stratum session: {why}");
+                    return Ok(());
+                }
                 let mut out = s.reroute(engine, cfg);
-                if out.is_empty() && s.subscribed && !s.workers.is_empty() {
-                    if let Some(d) = s.vardiff(cfg, true) {
-                        out.push(diff_line(d));
-                        if let Some(n) = s.router.sent() {
-                            out.push(notify_line(n, false));
-                        }
-                    }
+                if out.is_empty() && s.subscribed && !s.workers.is_empty() && s.vardiff(cfg, true).is_some() {
+                    out.extend(s.renotify());
+                    // A slow miner is quiet while vardiff finds its pace.
+                    s.heard = Instant::now();
                 }
                 out
             }
         };
-        for o in out {
-            w.write_all(o.as_bytes()).await?;
+        if out.is_empty() {
+            continue;
+        }
+        let bytes = out.concat();
+        match tokio::time::timeout(WRITE_TIMEOUT, w.write_all(bytes.as_bytes())).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the client stopped reading",
+                ))
+            }
         }
     }
 }
@@ -604,36 +1139,58 @@ fn authorize(
             ),
         )];
     }
-    let resolved = engine.lock().unwrap().authorize(user);
-    let r = match resolved {
-        Ok(r) => r,
+    let new_worker = !s.workers.contains_key(user);
+    let cap = cfg.max_workers_per_session as usize;
+    if cap > 0 && s.workers.len() >= cap && new_worker {
+        return vec![err(
+            id,
+            24,
+            &format!("this connection has {cap} workers, the most it may: open another"),
+        )];
+    }
+    // Only resolved: an address is bound with its first accepted share, so
+    // a name that never mines leaves nothing behind (`Engine::submit_as`).
+    let resolved = engine.lock().unwrap().resolve_username(user);
+    let u = match resolved {
+        Ok(u) => u,
         Err(e) => return vec![err(id, 24, &e)],
     };
-    s.workers.insert(user.to_string(), r);
+    // A connection's first worker is its own; the rest come from the
+    // listener's pool.
+    if new_worker && !s.workers.is_empty() && s.slot.as_ref().is_some_and(|a| !a.add_worker()) {
+        return vec![err(
+            id,
+            24,
+            "this port's connections have as many workers as it takes: try again later",
+        )];
+    }
+    let worker = vec![(u.miner, u.worker.clone())];
+    s.workers.insert(user.to_string(), u);
     s.split = Some(split);
     s.bps = engine.lock().unwrap().split_bps(split);
     let mut out = vec![ok(id, json!(true))];
-    let send = match s.router.sent() {
+    // A worker is told the difficulty, whatever the miner was told before.
+    s.announced = None;
+    match s.router.sent().cloned() {
         // A further worker on the connection: the current job again.
-        Some(job) => Some(split::Send {
-            job: job.clone(),
-            path: s.router.current().unwrap_or(Path::Federation),
-            clean: false,
-            switched: false,
-        }),
+        Some(job) => {
+            out.extend(s.notify(&job, false));
+            s.report_route(engine, &worker, false);
+        }
         None => {
             let (bps, work) = s.route(engine);
-            s.router.start(bps, work)
+            match s.router.start(bps, work) {
+                Some(send) => {
+                    s.set_ceiling(send.job.max_difficulty, cfg);
+                    out.extend(s.notify(&send.job, send.clean));
+                    s.report_route(engine, &worker, false);
+                }
+                None => {
+                    let d = s.diff;
+                    out.push(s.announce(d));
+                }
+            }
         }
-    };
-    match send {
-        Some(send) => {
-            s.set_ceiling(send.job.max_difficulty, cfg);
-            out.push(diff_line(s.diff));
-            out.push(notify_line(&send.job, send.clean));
-            s.report_route(engine, false);
-        }
-        None => out.push(diff_line(s.diff)),
     }
     out
 }
@@ -646,11 +1203,11 @@ fn submit(
     cfg: &StratumCfg,
 ) -> Vec<String> {
     let user = params.first().and_then(|v| v.as_str()).unwrap_or("");
-    let Some((npub, worker)) = s.workers.get(user).cloned() else {
+    let Some(who) = s.workers.get(user).cloned() else {
         return vec![err(id, 24, "Unauthorized worker")];
     };
     let parsed = (|| {
-        let job_id = u64::from_str_radix(params.get(1)?.as_str()?, 16).ok()?;
+        let job_id = params.get(1)?.as_str()?;
         let en2 = hex::decode(params.get(2)?.as_str()?).ok()?;
         let ntime = hex_u32(params.get(3)?)?;
         let nonce = hex_u32(params.get(4)?)?;
@@ -662,11 +1219,18 @@ fn submit(
     };
     let mut g = engine.lock().unwrap();
     let refuse = |g: &mut Engine, path: Path, e: SubmitError| {
-        g.note_rejected(&npub, &worker, path, &e);
+        g.note_rejected(&who.miner, &who.worker, path, &e);
         let (c, m) = e.stratum();
         vec![err(id, c, &m)]
     };
-    let Some((job_version, path)) = g.job(job_id).map(|j| (j.template.version, j.path)) else {
+    // A share names a job this session sent, and is credited at the
+    // difficulty of its header space: a job it never sent (another path's,
+    // on a port that does not serve it) is not found.
+    let found = s.credit(job_id).and_then(|(job, diff)| {
+        let j = g.job(job)?;
+        Some((job, diff, j.template.version, j.path))
+    });
+    let Some((job, diff, job_version, path)) = found else {
         // An unknown job's path is the one the session mines now.
         let path = s.router.current().unwrap_or(Path::Federation);
         return refuse(&mut g, path, SubmitError::JobNotFound);
@@ -684,28 +1248,29 @@ fn submit(
             (job_version & !s.version_mask) | (v & s.version_mask)
         }
     };
-    let mut targets: Vec<U256> = vec![target_from_difficulty(s.diff)];
-    if let Some(p) = s.prev_diff {
-        targets.push(target_from_difficulty(p));
-    }
     let p = SubmitParams {
         extranonce1: s.en1.to_vec(),
         extranonce2: en2,
-        job_id,
+        job_id: job,
         ntime,
         nonce,
         version,
-        targets,
+        target: target_from_difficulty(diff),
     };
-    let res = Engine::submit(&mut g, npub, &worker, &p);
+    let res = g.submit_as(&who, &p);
     drop(g);
     match res {
         Ok(_) => {
             s.window_shares += 1;
+            s.window_work += diff;
             s.last_share = Instant::now();
+            s.heard = s.last_share;
+            if let Some(slot) = &s.slot {
+                slot.shared();
+            }
             let mut out = vec![ok(id, json!(true))];
-            if let Some(d) = s.vardiff(cfg, false) {
-                out.push(diff_line(d));
+            if s.vardiff(cfg, false).is_some() {
+                out.extend(s.renotify());
             }
             out
         }
@@ -726,6 +1291,12 @@ mod tests {
     use serde_json::Value;
     use std::sync::Arc;
 
+    /// `n` shares in the window at the session's difficulty, at once.
+    fn busy(s: &mut Session, n: u32) {
+        s.window_shares = n;
+        s.window_work = n as f64 * s.diff;
+    }
+
     /// Work from the node is never mined above the share chain difficulty, so
     /// a share is credited no more than the share chain pays for it.
     #[test]
@@ -739,9 +1310,9 @@ mod tests {
         let mut s = Session::new(1, &cfg);
         assert_eq!(s.set_ceiling(None, &cfg), None);
         assert_eq!(s.set_ceiling(Some(100.0), &cfg), Some(100.0));
-        assert_eq!((s.diff, s.prev_diff), (100.0, Some(1024.0)));
+        assert_eq!(s.diff, 100.0);
         // Vardiff wants 4x; the ceiling holds it, so nothing changes.
-        s.window_shares = 64;
+        busy(&mut s, 64);
         assert_eq!(s.vardiff(&cfg, false), None);
         assert_eq!(s.diff, 100.0);
         // A higher ceiling lifts the cap without raising the difficulty itself.
@@ -762,19 +1333,27 @@ mod tests {
         };
         let mut s = Session::new(1, &cfg);
         assert_eq!(s.set_ceiling(Some(1.0 / 65536.0), &cfg), Some(16.0));
-        assert_eq!((s.diff, s.prev_diff), (16.0, Some(1024.0)));
+        assert_eq!(s.diff, 16.0);
         // Vardiff can neither raise it past the ceiling nor lower it past the floor.
-        s.window_shares = 64;
+        busy(&mut s, 64);
         assert_eq!(s.vardiff(&cfg, false), None);
         assert_eq!(s.vardiff(&cfg, true), None);
         assert_eq!(s.diff, 16.0);
         // The pool's new target lifts the ceiling, and vardiff follows.
         assert_eq!(s.set_ceiling(Some(100_000.0), &cfg), None);
-        s.window_shares = 64;
+        busy(&mut s, 64);
         assert_eq!(s.vardiff(&cfg, false), Some(64.0));
     }
 
+    /// A job whose header space is its id's: each id another space.
     fn job(id: &str, max_difficulty: Option<f64>) -> Arc<JobNotify> {
+        let space = id
+            .bytes()
+            .fold(7u64, |h, b| h.wrapping_mul(31) ^ u64::from(b));
+        spaced(id, space, max_difficulty)
+    }
+
+    fn spaced(id: &str, space: u64, max_difficulty: Option<f64>) -> Arc<JobNotify> {
         Arc::new(JobNotify {
             job_id: id.into(),
             prevhash: "00".repeat(32),
@@ -786,6 +1365,7 @@ mod tests {
             ntime: "00000000".into(),
             clean: true,
             max_difficulty,
+            space,
         })
     }
 
@@ -812,6 +1392,8 @@ mod tests {
             ..StratumCfg::default()
         };
         let mut s = Session::new(1, &cfg);
+        // As `mining.authorize` left it.
+        s.announced = Some(1024.0);
         assert_eq!(s.serves, Serves::Both);
         let mut r = Router::new(Serves::Both);
         r.record(Path::Federation, job("f1", Some(100.0)));
@@ -838,9 +1420,12 @@ mod tests {
             (m.as_str(), p[0].as_str(), &p[8]),
             ("mining.notify", Some("f2"), &Value::Bool(false))
         );
-        // Shares in flight on the upstream job, at the old difficulty, still count.
-        assert_eq!((s.diff, s.prev_diff), (100.0, Some(1024.0)));
-        s.window_shares = 64;
+        // Shares in flight on the upstream job count at the difficulty it
+        // went out at; those on the federation job at its own.
+        assert_eq!(s.diff, 100.0);
+        assert_eq!(s.credit("u1").map(|c| c.1), Some(1024.0));
+        assert_eq!(s.credit("f2").map(|c| c.1), Some(100.0));
+        busy(&mut s, 64);
         assert_eq!(
             s.vardiff(&cfg, false),
             None,
@@ -854,7 +1439,7 @@ mod tests {
         let out = s.job_lines(&up, &cfg);
         assert_eq!(out.len(), 1);
         assert_eq!(s.diff, 100.0);
-        s.window_shares = 64;
+        busy(&mut s, 64);
         assert!(
             s.vardiff(&cfg, false).unwrap() > 100.0,
             "vardiff may rise upstream"
@@ -921,10 +1506,232 @@ mod tests {
             clean: false,
             switched: true,
         };
-        let (_, p) = method(&notify_line(&send.job, send.clean));
+        let (_, p) = method(&notify_line(&send.job, "a", send.clean));
         assert_eq!(p[8], Value::Bool(false));
         assert_eq!(p[0], "a");
-        let (_, p) = method(&notify_line(&j, true));
+        let (_, p) = method(&notify_line(&j, "a", true));
         assert_eq!(p[8], Value::Bool(true));
+    }
+
+    /// A session credits one header space at one difficulty, whichever of
+    /// its ids a share names. A space goes out at the session's difficulty
+    /// the first time; a rise leaves it as it is, for the next space to take;
+    /// a fall lowers it, under a new id so the miner takes it at once, and
+    /// every earlier id of the space with it. Two engine jobs with one space
+    /// are one. Ids are unique within the session.
+    #[test]
+    fn a_header_space_has_one_difficulty() {
+        let cfg = StratumCfg::default();
+        let mut s = Session::new(1, &cfg);
+        s.diff = 4.0;
+        let a = job("2a", None);
+        let lines =
+            |out: Vec<String>| -> Vec<(String, Value)> { out.iter().map(|l| method(l)).collect() };
+        let id = |out: Vec<String>| {
+            method(out.last().unwrap()).1[0]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let set = |d: f64| ("mining.set_difficulty".to_string(), serde_json::json!([d]));
+        let out = lines(s.notify(&a, true));
+        assert_eq!(out[0], set(4.0));
+        assert_eq!(out[1].1[0], "2a");
+        assert_eq!(s.notify(&a, false).len(), 1, "told already");
+        // A rise: the space keeps its difficulty, under its id, and the
+        // current job is not sent again for it.
+        s.diff = 16.0;
+        s.router.record(Path::Federation, a.clone());
+        s.router.start(0, [0, 0]).unwrap();
+        assert!(s.renotify().is_empty(), "a rise waits");
+        assert_eq!(id(s.notify(&a, false)), "2a");
+        assert_eq!(s.credit("2a"), Some((0x2a, 4.0)));
+        // Another space takes it; one more engine job in the first space
+        // does not.
+        let out = lines(s.notify(&job("2b", None), false));
+        assert_eq!(out[0], set(16.0));
+        let twin = spaced("2c", a.space, None);
+        let out = lines(s.notify(&twin, false));
+        assert_eq!(out[0], set(4.0));
+        assert_eq!(out[1].1[0], "2c");
+        assert_eq!(s.credit("2b"), Some((0x2b, 16.0)));
+        assert_eq!(s.credit("2c"), Some((0x2c, 4.0)));
+        // A fall goes out at once, the current job under a new id, and the
+        // whole space falls: every id of it credits the lower difficulty.
+        s.diff = 2.0;
+        let out = lines(s.renotify());
+        assert_eq!(out[0], set(2.0));
+        let a2 = out[1].1[0].as_str().unwrap().to_string();
+        assert_eq!(a2, "2a0001");
+        for i in ["2a", a2.as_str()] {
+            assert_eq!(s.credit(i), Some((0x2a, 2.0)), "{i}");
+        }
+        assert_eq!(s.credit("2c"), Some((0x2c, 2.0)));
+        assert_eq!(
+            s.credit("2b"),
+            Some((0x2b, 16.0)),
+            "another space keeps its own"
+        );
+        assert!(s.renotify().is_empty(), "sent at it already");
+        // Back up: the space stays down.
+        s.diff = 8.0;
+        assert_eq!(id(s.notify(&a, false)), a2);
+        assert_eq!(s.credit("2a"), Some((0x2a, 2.0)));
+        // The engine's job 0x2a0001 is another job: it gets an id of its own.
+        let b = job("2a0001", None);
+        assert_ne!(id(s.notify(&b, false)), a2);
+        assert_eq!(s.credit("2d"), None);
+        // The oldest ids go first, and a space with its last one.
+        for n in 0..super::SENT_KEPT as u64 {
+            s.notify(&job(&format!("{:x}", 0x1000 + n), None), false);
+        }
+        assert_eq!(s.credit(&a2), None);
+        assert!(!s.spaces.contains_key(&a.space));
+        assert_eq!(s.sent.len(), super::SENT_KEPT);
+        assert_eq!(s.spaces.len(), super::SENT_KEPT);
+    }
+
+    /// Vardiff goes by the work credited, not the shares: those credited
+    /// below the session's difficulty while a rise waits for a new space do
+    /// not raise it again.
+    #[test]
+    fn vardiff_counts_the_work_credited() {
+        let cfg = StratumCfg {
+            start_difficulty: 16.0,
+            min_difficulty: 1.0,
+            vardiff_target_secs: 15,
+            ..StratumCfg::default()
+        };
+        let mut s = Session::new(1, &cfg);
+        busy(&mut s, 64);
+        assert_eq!(s.vardiff(&cfg, false), Some(64.0));
+        // Then 16 shares a minute, still credited at 16: 64 is right.
+        s.window_shares = 16;
+        s.window_work = 16.0 * 16.0;
+        s.window_start = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        assert_eq!(s.vardiff(&cfg, false), None);
+        assert_eq!(s.diff, 64.0);
+    }
+
+    /// A line past the limit closes the session before more than the limit is
+    /// held; lines below it, split across reads, come out whole.
+    #[tokio::test]
+    async fn lines_are_read_up_to_a_limit() {
+        use super::{read_line, MAX_LINE};
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let mut r = tokio::io::BufReader::new(rx);
+        let mut buf = Vec::new();
+        tx.write_all(b"{\"id\":1}\n{\"id\"").await.unwrap();
+        assert_eq!(
+            read_line(&mut r, &mut buf).await.unwrap().unwrap(),
+            b"{\"id\":1}"
+        );
+        tx.write_all(b":2}\n").await.unwrap();
+        assert_eq!(
+            read_line(&mut r, &mut buf).await.unwrap().unwrap(),
+            b"{\"id\":2}"
+        );
+        let w = tokio::spawn(async move {
+            let junk = vec![b'x'; 4096];
+            // The reader stops reading, so the writer stalls or fails.
+            for _ in 0..1024 {
+                if tx.write_all(&junk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let e = read_line(&mut r, &mut buf).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(buf.len() <= MAX_LINE + 1);
+        drop(r);
+        w.await.unwrap();
+        // A stream that ends mid-line ends the session.
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(b"{\"id\"").await.unwrap();
+        drop(tx);
+        let mut r = tokio::io::BufReader::new(rx);
+        let mut buf = Vec::new();
+        assert!(read_line(&mut r, &mut buf).await.unwrap().is_none());
+    }
+
+    /// The caps on a listener's connections: per address, an IPv6 /64 as one
+    /// address, refused; in all, a new one takes the place of the one longest
+    /// without an accepted share, one with none first. A closed connection
+    /// frees its place, and the workers it took from the listener's pool.
+    #[tokio::test]
+    async fn connections_are_capped_in_all_and_per_address() {
+        use super::Admission;
+        let cfg = StratumCfg {
+            max_sessions: 3,
+            max_sessions_per_ip: 2,
+            ..StratumCfg::default()
+        };
+        let adm = Admission::new(&cfg);
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let admit = |s: &str| adm.admit(ip(s)).map(|(a, _)| a);
+        let closed = |a: &super::Admitted| {
+            let a = a.close.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_millis(20), a.notified())
+                    .await
+                    .is_ok()
+            }
+        };
+        let a1 = admit("10.0.0.1").unwrap();
+        let a2 = admit("::ffff:10.0.0.1").unwrap();
+        assert!(admit("10.0.0.1").is_none(), "two from one address");
+        let b = admit("2001:db8::1").unwrap();
+        // Full: a1 and b have had shares accepted, a2 none, so a2 goes.
+        a1.shared();
+        b.shared();
+        let (c, evicted) = adm.admit(ip("10.0.0.2")).unwrap();
+        assert!(evicted);
+        assert!(closed(&a2).await, "the one with no share");
+        assert!(!closed(&a1).await && !closed(&b).await);
+        assert_eq!(adm.open(), 3);
+        // Then the newest, c, which has none; with c sharing, the one whose
+        // last share is oldest, a1.
+        let d = admit("10.0.0.3").unwrap();
+        assert!(closed(&c).await);
+        d.shared();
+        b.shared();
+        let _e = admit("10.0.0.4").unwrap();
+        assert!(closed(&a1).await);
+        assert!(!closed(&b).await && !closed(&d).await);
+        // An evicted connection's place is free already: dropping it frees
+        // nothing more.
+        drop((a1, a2, c));
+        assert_eq!(adm.open(), 3);
+        drop(b);
+        assert_eq!(adm.open(), 2);
+        let _b2 = admit("2001:db8::ffff:2").unwrap();
+        let b3 = admit("2001:db8::3");
+        assert!(b3.is_some(), "one /64 holds two");
+        assert!(admit("2001:db8::4").is_none(), "but not three");
+        // Workers past each connection's first come from a pool of four a place.
+        let pool = Admission::new(&StratumCfg {
+            max_sessions: 1,
+            ..StratumCfg::default()
+        });
+        let (p, _) = pool.admit(ip("10.0.0.9")).unwrap();
+        assert!((0..super::EXTRA_WORKERS_PER_SESSION).all(|_| p.add_worker()));
+        assert!(!p.add_worker());
+        drop(p);
+        let (p, _) = pool.admit(ip("10.0.0.9")).unwrap();
+        assert!(p.add_worker(), "a closed connection's workers go back");
+        // No caps.
+        let adm = Admission::new(&StratumCfg {
+            max_sessions: 0,
+            max_sessions_per_ip: 0,
+            ..StratumCfg::default()
+        });
+        let all: Vec<_> = (0..100).map(|_| admit_any(&adm, ip("10.0.0.1"))).collect();
+        assert_eq!(adm.open(), all.len());
+        assert!(all.iter().all(|a| a.add_worker()));
+    }
+
+    fn admit_any(adm: &Arc<super::Admission>, ip: std::net::IpAddr) -> super::Admitted {
+        adm.admit(ip).unwrap().0
     }
 }

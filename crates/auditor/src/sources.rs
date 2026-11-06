@@ -16,6 +16,16 @@ use std::collections::HashMap;
 pub enum SourceError {
     #[error("not found: {0}")]
     NotFound(String),
+    /// The hub answered, and not with an answer: a body too large, one that is not
+    /// JSON or not signed by it, rate limiting without end. What a hub that wants an
+    /// audit to come to nothing would do, so `auditor` reports it as the hub's doing
+    /// rather than its own.
+    #[error("the hub: {0}")]
+    Hub(String),
+    /// The hub refused the request's signature, or its lack of one (401, 403): the
+    /// auditor's configuration, which the message says how to put right.
+    #[error("{0}")]
+    Auth(String),
     #[error("{0}")]
     Other(String),
 }
@@ -118,6 +128,20 @@ pub trait Sources {
             "this source reads no share chain headers (set p2pool_api)".into(),
         ))
     }
+    /// Whether this source reads the hub's share chain: without it, a federated
+    /// hub's blocks pay through windows no rule here sees.
+    fn reads_share_chain(&self) -> bool {
+        true
+    }
+    /// The first height whose payments [`Self::chain_payments`] counts. Rule 5
+    /// counts no upstream due whose payment could come before it.
+    fn payments_from_height(&self) -> u32 {
+        0
+    }
+    /// What the report should say of what this source cannot vouch for.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// One block as the devnet's `/chain/header/:height` serves it.
@@ -138,13 +162,65 @@ pub struct HttpSources {
     pub publish: bool,
 }
 
-/// Attempts per request while the hub answers 429 (its API is rate limited per client).
+/// Attempts per request while the hub answers 429 (its API is rate limited per client)...
 const RATE_LIMIT_RETRIES: u32 = 30;
+/// ...each waiting what its `Retry-After` says, up to this...
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+/// ...and all of them together no longer than this.
+const MAX_RATE_LIMIT_WAIT_SECS: u64 = 600;
+/// No answer the auditor asks for comes near this; a larger one is not read.
+pub const MAX_BODY_BYTES: u64 = 64 << 20;
 
-fn get_json<T: serde::de::DeserializeOwned>(
-    url: &str,
-    auth: Option<String>,
-) -> Result<T, SourceError> {
+/// How a request went wrong.
+#[derive(Debug)]
+enum Fetch {
+    NotFound(String),
+    /// 401 or 403: the request's signature, or its lack of one, refused.
+    Unauthorized(String),
+    /// An answer too large or not JSON, or rate limiting without end: a server that
+    /// answers, and so as to stop the audit.
+    Bad(String),
+    /// A 5xx, or no answer at all: the server down or restarting, or the way to it.
+    Unreachable(String),
+    /// Any other refusal: a request this server does not take.
+    Refused(String),
+}
+
+impl Fetch {
+    /// As an error of a source that is not the hub.
+    fn other(self) -> SourceError {
+        match self {
+            Fetch::NotFound(b) => SourceError::NotFound(b),
+            Fetch::Unauthorized(e) | Fetch::Bad(e) | Fetch::Unreachable(e) | Fetch::Refused(e) => {
+                SourceError::Other(e)
+            }
+        }
+    }
+
+    /// As an error of the hub's API, for a request `signed` with the miner's key or
+    /// not. Only what no hub that means to be audited would answer is its doing: a
+    /// hub restarting is not, and a refused signature is this auditor's settings.
+    fn hub(self, signed: bool) -> SourceError {
+        match self {
+            Fetch::NotFound(b) => SourceError::NotFound(b),
+            Fetch::Bad(e) => SourceError::Hub(e),
+            Fetch::Unauthorized(e) if signed => SourceError::Auth(format!(
+                "{e}. The hub refused this auditor's signed request (NIP-98): [miner] \
+                 nsec_file must hold the miner's key, this machine's clock must be within \
+                 60 s of the hub's, and [hub] api_base must be the origin the hub announces \
+                 (its public_base_url, which its answer above may name)"
+            )),
+            Fetch::Unauthorized(e) => SourceError::Auth(format!(
+                "{e}. The hub keeps this miner's pages private: set [miner] nsec_file to the \
+                 miner's key, which signs the auditor's requests for them (NIP-98)"
+            )),
+            Fetch::Unreachable(e) => SourceError::Other(format!("could not reach the hub: {e}")),
+            Fetch::Refused(e) => SourceError::Other(format!("the hub refused a request: {e}")),
+        }
+    }
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(url: &str, auth: Option<String>) -> Result<T, Fetch> {
     let call = || {
         let mut req = hub_api::http()
             .get(url)
@@ -157,12 +233,15 @@ fn get_json<T: serde::de::DeserializeOwned>(
     retrying(url, call)
 }
 
-/// `call`, waited out when the hub says to slow down, and its answer as JSON.
+/// `call`, waited out when the server says to slow down (within bounds: a hub
+/// that says so for ever is refusing), and its answer as JSON, read only up to
+/// [`MAX_BODY_BYTES`].
 fn retrying<T: serde::de::DeserializeOwned>(
     url: &str,
     call: impl Fn() -> Result<ureq::Response, ureq::Error>,
-) -> Result<T, SourceError> {
+) -> Result<T, Fetch> {
     let mut res = call();
+    let mut waited = 0u64;
     for _ in 1..RATE_LIMIT_RETRIES {
         let Err(ureq::Error::Status(429, r)) = &res else {
             break;
@@ -170,22 +249,52 @@ fn retrying<T: serde::de::DeserializeOwned>(
         let wait = r
             .header("Retry-After")
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .clamp(1, MAX_RETRY_AFTER_SECS);
+        if waited + wait > MAX_RATE_LIMIT_WAIT_SECS {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_secs(wait));
+        waited += wait;
         res = call();
     }
     match res {
-        Ok(r) => r
-            .into_json()
-            .map_err(|e| SourceError::Other(format!("{url}: {e}"))),
-        Err(ureq::Error::Status(404, r)) | Err(ureq::Error::Status(410, r)) => {
-            Err(SourceError::NotFound(r.into_string().unwrap_or_default()))
+        Ok(r) => {
+            use std::io::Read;
+            let mut body = Vec::new();
+            r.into_reader()
+                .take(MAX_BODY_BYTES + 1)
+                .read_to_end(&mut body)
+                .map_err(|e| Fetch::Unreachable(format!("{url}: {e}")))?;
+            if body.len() as u64 > MAX_BODY_BYTES {
+                return Err(Fetch::Bad(format!(
+                    "{url}: an answer larger than {MAX_BODY_BYTES} bytes"
+                )));
+            }
+            serde_json::from_slice(&body).map_err(|e| Fetch::Bad(format!("{url}: {e}")))
         }
-        Err(ureq::Error::Status(code, r)) => Err(SourceError::Other(format!(
-            "{url}: HTTP {code}: {}",
-            r.into_string().unwrap_or_default()
+        Err(ureq::Error::Status(404, r)) | Err(ureq::Error::Status(410, r)) => {
+            Err(Fetch::NotFound(r.into_string().unwrap_or_default()))
+        }
+        Err(ureq::Error::Status(429, _)) => Err(Fetch::Bad(format!(
+            "{url}: still rate limited after {waited} s of waiting"
         ))),
-        Err(e) => Err(SourceError::Other(format!("{url}: {e}"))),
+        Err(ureq::Error::Status(code, r)) => {
+            // An error's body is a message: no more than a short one is shown.
+            let body: String = r
+                .into_string()
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect();
+            let what = format!("{url}: HTTP {code}: {body}");
+            Err(match code {
+                401 | 403 => Fetch::Unauthorized(what),
+                500.. => Fetch::Unreachable(what),
+                _ => Fetch::Refused(what),
+            })
+        }
+        Err(e) => Err(Fetch::Unreachable(format!("{url}: {e}"))),
     }
 }
 
@@ -198,6 +307,7 @@ pub fn hub_post(base: &str, path: &str, body: &serde_json::Value) -> Result<Enve
             .timeout(std::time::Duration::from_secs(60))
             .send_json(body)
     })
+    .map_err(|e| e.hub(false))
 }
 
 /// GET a signed hub endpoint under `base`; `auth` signs a NIP-98 header.
@@ -205,7 +315,12 @@ pub fn hub_get(base: &str, path: &str, auth: Option<&SigningKey>) -> Result<Enve
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let header =
         auth.map(|k| hub_api::nip98::auth_header(k, "GET", &url, hubledger::util::now_ms() / 1000));
-    get_json(&url, header)
+    get_json(&url, header).map_err(|e| e.hub(auth.is_some()))
+}
+
+/// GET from a read API that is not the hub's.
+fn net_get<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, SourceError> {
+    get_json(url, None).map_err(Fetch::other)
 }
 
 impl Sources for HttpSources {
@@ -214,28 +329,25 @@ impl Sources for HttpSources {
     }
 
     fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
-        get_json(
-            &format!(
-                "{}/fed/shares?hub={}",
-                self.network_api.trim_end_matches('/'),
-                hub.hex()
-            ),
-            None,
-        )
+        net_get(&format!(
+            "{}/fed/shares?hub={}",
+            self.network_api.trim_end_matches('/'),
+            hub.hex()
+        ))
     }
 
     fn fed_blocks(&self) -> Result<Vec<BlockRecord>, SourceError> {
-        get_json(
-            &format!("{}/fed/blocks", self.network_api.trim_end_matches('/')),
-            None,
-        )
+        net_get(&format!(
+            "{}/fed/blocks",
+            self.network_api.trim_end_matches('/')
+        ))
     }
 
     fn chain_tip(&self) -> Result<u32, SourceError> {
-        let v: serde_json::Value = get_json(
-            &format!("{}/chain/tip", self.network_api.trim_end_matches('/')),
-            None,
-        )?;
+        let v: serde_json::Value = net_get(&format!(
+            "{}/chain/tip",
+            self.network_api.trim_end_matches('/')
+        ))?;
         v["height"]
             .as_u64()
             .map(|h| h as u32)
@@ -243,24 +355,18 @@ impl Sources for HttpSources {
     }
 
     fn chain_payments(&self, script: &[u8]) -> Result<Vec<Payment>, SourceError> {
-        get_json(
-            &format!(
-                "{}/chain/payments/{}",
-                self.network_api.trim_end_matches('/'),
-                hex::encode(script)
-            ),
-            None,
-        )
+        net_get(&format!(
+            "{}/chain/payments/{}",
+            self.network_api.trim_end_matches('/'),
+            hex::encode(script)
+        ))
     }
 
     fn chain_header(&self, height: u32) -> Result<BlockFacts, SourceError> {
-        let h: HeaderJson = get_json(
-            &format!(
-                "{}/chain/header/{height}",
-                self.network_api.trim_end_matches('/')
-            ),
-            None,
-        )?;
+        let h: HeaderJson = net_get(&format!(
+            "{}/chain/header/{height}",
+            self.network_api.trim_end_matches('/')
+        ))?;
         Ok(BlockFacts {
             height: h.height,
             time: h.time,
@@ -270,13 +376,10 @@ impl Sources for HttpSources {
     }
 
     fn chain_reward(&self, height: u32) -> Result<(u64, u64), SourceError> {
-        let h: HeaderJson = get_json(
-            &format!(
-                "{}/chain/header/{height}",
-                self.network_api.trim_end_matches('/')
-            ),
-            None,
-        )?;
+        let h: HeaderJson = net_get(&format!(
+            "{}/chain/header/{height}",
+            self.network_api.trim_end_matches('/')
+        ))?;
         Ok((h.subsidy, h.totalfee))
     }
 
@@ -289,5 +392,52 @@ impl Sources for HttpSources {
             .send_json(serde_json::to_value(ev).unwrap())
             .map(|_| ())
             .map_err(|e| SourceError::Other(format!("{url}: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::serve_status;
+
+    /// Only an answer no hub that means to be audited would give stops the audit as
+    /// the hub's doing (exit 2, the webhook): not a hub restarting, not a signature it
+    /// refuses because of this auditor's settings.
+    #[test]
+    fn only_what_the_hub_answers_to_stop_an_audit_is_its_doing() {
+        let refused = br#"{"error":{"code":"unauthorized","message":"the token's u names http://127.0.0.1:8080; this hub is https://hub.example"}}"#;
+        let api = serve_status(vec![
+            ("/private".into(), 401, refused.to_vec()),
+            (
+                "/restarting".into(),
+                503,
+                b"upstream connect error".to_vec(),
+            ),
+            ("/garbage".into(), 200, b"<html>".to_vec()),
+            ("/unknown".into(), 400, b"unknown query".to_vec()),
+        ]);
+        let fault = |e: SourceError| crate::hub_fault(&anyhow::Error::new(e));
+        let key = SigningKey::from_seed("miner");
+
+        let e = hub_get(&api, "/private", Some(&key)).unwrap_err();
+        let text = e.to_string();
+        assert!(matches!(e, SourceError::Auth(_)), "{text}");
+        for says in ["nsec_file", "clock", "api_base", "https://hub.example"] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+        assert!(!fault(e));
+        let e = hub_get(&api, "/private", None).unwrap_err();
+        assert!(e.to_string().contains("set [miner] nsec_file"), "{e}");
+        assert!(!fault(e));
+
+        let e = hub_get(&api, "/restarting", None).unwrap_err();
+        assert!(e.to_string().contains("could not reach the hub"), "{e}");
+        assert!(!fault(e));
+        let e = hub_get("http://127.0.0.1:1", "/hub", None).unwrap_err();
+        assert!(e.to_string().contains("could not reach the hub"), "{e}");
+        assert!(!fault(e));
+        assert!(!fault(hub_get(&api, "/unknown", None).unwrap_err()));
+
+        assert!(fault(hub_get(&api, "/garbage", None).unwrap_err()));
     }
 }

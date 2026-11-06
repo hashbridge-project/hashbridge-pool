@@ -23,6 +23,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the hub's loop listens before it looks for new events to publish.
 const POLL: Duration = Duration::from_secs(2);
 const BATCH: usize = 50;
+/// The largest message read from a relay.
+const MAX_MESSAGE: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayMsg {
@@ -102,7 +104,11 @@ impl RelayConn {
             .with_context(|| format!("relay {url}"))?;
         tcp.set_read_timeout(Some(CONNECT_TIMEOUT))?;
         tcp.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-        let (ws, _) = tungstenite::client_tls(url, tcp)
+        // Relays take events of 64 to 512 KB at most; tungstenite would buffer 64 MiB.
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (ws, _) = tungstenite::client_tls_with_config(url, tcp, Some(config), None)
             .map_err(|e| anyhow!("relay {url}: websocket: {e}"))?;
         Ok(Self {
             ws,
@@ -254,7 +260,7 @@ pub fn run(engine: Arc<Mutex<Engine>>, url: String) {
 }
 
 fn session(engine: &Arc<Mutex<Engine>>, url: &str, mut conn: RelayConn) -> Result<()> {
-    let filter = engine.lock().unwrap().relay_binding_filter();
+    let filter = engine.lock().unwrap().relay_binding_filter(url);
     conn.subscribe("bindings", &filter)?;
     loop {
         let batch: RelayBatch = engine.lock().unwrap().relay_batch(url, BATCH);
@@ -308,7 +314,7 @@ fn session(engine: &Arc<Mutex<Engine>>, url: &str, mut conn: RelayConn) -> Resul
 fn take_binding(engine: &Arc<Mutex<Engine>>, url: &str, msg: RelayMsg) {
     match msg {
         RelayMsg::Event { event, .. } if event.kind == kinds::PAYOUT_BINDING => {
-            if let Err(e) = engine.lock().unwrap().apply_relay_binding(&event) {
+            if let Err(e) = engine.lock().unwrap().apply_relay_binding(url, &event) {
                 tracing::debug!(relay = %url, event = %event.id, "binding not applied: {e}");
             }
         }

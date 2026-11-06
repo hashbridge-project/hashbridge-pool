@@ -390,7 +390,7 @@ async fn run(cheat: Cheat, ident: Ident) {
             .expect("the bound miner has a leaf");
         assert_eq!(leaf.miner_npub, miner_id);
         if ident == Ident::Address {
-            // Bound at authorize, by the username alone.
+            // Bound by its first share, by the username alone.
             let b = e.state.bindings[&miner_id].active.clone().unwrap();
             assert!(b.raw_event.is_none() && b.payout_script == miner_script);
         }
@@ -467,6 +467,11 @@ async fn run(cheat: Cheat, ident: Ident) {
                     known_terms: vec![],
                     federation_id: None,
                     split: None,
+                    max_unpaid_sats: None,
+                    max_interval_days: None,
+                    max_settle_days: None,
+                    genesis_share_hash: None,
+                    clock: Default::default(),
                 },
                 &src,
             )

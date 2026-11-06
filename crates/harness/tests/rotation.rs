@@ -178,6 +178,19 @@ async fn audit(
     seed: &str,
     relays: Vec<String>,
 ) -> anyhow::Result<auditor::Report> {
+    audit_split(chain, api_url, known, path, seed, relays, None).await
+}
+
+/// [`audit`] for a miner that declares its split (rule 10).
+async fn audit_split(
+    chain: &Arc<SimChain>,
+    api_url: &str,
+    known: Key32,
+    path: Path,
+    seed: &str,
+    relays: Vec<String>,
+    split: Option<hub_api::split::Split>,
+) -> anyhow::Result<auditor::Report> {
     let script = p2wpkh_for(seed.as_bytes());
     let (chain, api_url) = (chain.clone(), api_url.to_string());
     tokio::task::spawn_blocking(move || {
@@ -197,7 +210,12 @@ async fn audit(
                 path,
                 known_terms: vec![],
                 federation_id: None,
-                split: None,
+                split,
+                max_unpaid_sats: None,
+                max_interval_days: None,
+                max_settle_days: None,
+                genesis_share_hash: None,
+                clock: Default::default(),
             },
             &src,
         )
@@ -308,6 +326,39 @@ async fn a_hub_rotates_its_key_and_every_audit_still_passes() {
             }
         }
     }
+
+    // Rule 10 reads the upstream receipts in the federation audit: those under the
+    // old key count too, or a miner all upstream would look to have sent a share of
+    // its work nowhere for a month.
+    let upstream = audit(
+        &chain,
+        &api_url,
+        new.pubkey(),
+        Path::Upstream,
+        miners[1],
+        vec![],
+    )
+    .await
+    .unwrap();
+    let r = audit_split(
+        &chain,
+        &api_url,
+        new.pubkey(),
+        Path::Federation,
+        miners[1],
+        vec![],
+        Some(hub_api::split::Split::Fixed(10_000)),
+    )
+    .await
+    .unwrap();
+    let split = r.split.expect("rule 10 ran");
+    let counted: usize = split
+        .days
+        .iter()
+        .map(|d| (d.receipts + d.left_out) as usize)
+        .sum();
+    assert_eq!(counted, upstream.receipts, "{:?}", split.notes);
+    assert!(split.days.iter().all(|d| d.work_federation == 0));
 
     // A miner trusting some other key is told so, rather than following the chain.
     let stranger = SigningKey::from_seed("rotation-stranger").pubkey();

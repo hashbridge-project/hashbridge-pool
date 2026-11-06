@@ -229,7 +229,7 @@ pub fn check_terms_chain_by(
                 t.seq,
                 format!(
                     "took effect {} s after it was published; a {} needs {delay} s",
-                    t.effective_from as i64 - ev.created_at as i64,
+                    i128::from(t.effective_from) - i128::from(ev.created_at),
                     if t.seq == 1 {
                         "first version"
                     } else {
@@ -254,6 +254,28 @@ pub fn check_terms_chain_by(
             event: ev.clone(),
             terms: t,
         });
+    }
+    (versions, problems)
+}
+
+/// As [`check_terms_chain_by`], for a hub on `chain`: a version whose `chain` tag
+/// names another chain is a problem too (the same key may publish terms on both).
+pub fn check_terms_chain_on(
+    keys: &[Key32],
+    events: &[Event],
+    chain: &str,
+) -> (Vec<TermsVersion>, Vec<(u32, String)>) {
+    let (versions, mut problems) = check_terms_chain_by(keys, events);
+    for (i, ev) in events.iter().enumerate() {
+        if !crate::keyrot::names_chain(ev, chain) {
+            problems.push((
+                i as u32 + 1,
+                format!(
+                    "is for chain {:?}, not {chain}",
+                    ev.tag("chain").unwrap_or("none")
+                ),
+            ));
+        }
     }
     (versions, problems)
 }
@@ -878,5 +900,16 @@ mod tests {
         let mut forged = v1.clone();
         forged.content = forged.content.replace("200", "100");
         assert!(!check_terms_chain(&hub, &[forged]).1.is_empty());
+        // The same key's terms for another chain count on that chain only.
+        let chain = [v1.clone(), v2.clone()];
+        assert!(check_terms_chain_on(&[hub], &chain, "regtest").1.is_empty());
+        let (vs, problems) = check_terms_chain_on(&[hub], &chain, "signet");
+        assert_eq!(vs.len(), 2);
+        assert_eq!(
+            problems.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec![1, 2],
+            "{problems:?}"
+        );
+        assert!(problems[0].1.contains("for chain \"regtest\""));
     }
 }

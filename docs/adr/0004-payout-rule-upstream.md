@@ -28,8 +28,10 @@ the window (`docs/tdr/lab-0.2-p2poolv2-signet.md`).
 2. **Cuts.** The paying share's donation cut is taken first, then its fee cut.
    Each is `floor(remaining · bps / 10000)` off the top and is made only when
    its bps is non-zero. A cut whose product overflows u64 is skipped.
-3. **Split.** Payees are sorted by address string (rust-bitcoin `Address`
-   display: lowercase bech32 / bech32m). Every payee but the last gets
+3. **Split.** Payees are sorted by address string (rust-bitcoin's
+   `Address::from_script(script, network)` display: base58check for P2PKH and
+   P2SH, with mainnet's version bytes or the test networks', and lowercase
+   bech32 / bech32m for a witness program). Every payee but the last gets
    `floor(remaining · w / W)`, and the last gets the rest. Every payee with
    weight gets an output, even one of 0 sats.
 4. **Output order:** `[donation] [fee] [payees in address order]`.
@@ -40,8 +42,10 @@ HashBridge federation the payees are hubs, and P2Poolv2's 200 KiB body limit
 allows thousands of them.
 
 A window with no weight, a payee script with no address form, or a cut above
-10,000 bps is refused. Payee scripts must be segwit (v0 bech32 or v1+ bech32m);
-hub payout scripts already must be.
+10,000 bps is refused. Payee scripts are those with an address form: P2PKH,
+P2SH and witness programs. (The first version of this rule named segwit scripts
+only; a peer's share may name a legacy address, which the node pays, so the
+rule names those too: review finding F-C1, 2026-11-06.)
 
 **2. Hubs pay the project donation at distribution.** Under upstream's rule,
 one donation rate, taken from the header of the share that pays, applies to

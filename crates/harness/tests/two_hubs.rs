@@ -200,6 +200,11 @@ async fn two_hubs_credit_blocks_either_found_without_a_share() {
                         known_terms: vec![],
                         federation_id: None,
                         split: None,
+                        max_unpaid_sats: None,
+                        max_interval_days: None,
+                        max_settle_days: None,
+                        genesis_share_hash: None,
+                        clock: Default::default(),
                     },
                     &src,
                 )

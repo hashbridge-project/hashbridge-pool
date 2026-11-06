@@ -34,6 +34,8 @@ done
 BASE="$ROOT/networks/$CHAIN.toml"
 [ -f "$BASE" ] || { echo "--chain: no networks/$CHAIN.toml" >&2; usage; }
 [ -n "$OUT" ] || { echo "--out is required" >&2; usage; }
+# The hub takes hex in lowercase only: the federation's id hashes it as written.
+FLOOR="$(printf '%s' "$FLOOR" | tr 'A-F' 'a-f')"
 [ -n "$TIME" ] || TIME="$(date +%s)"
 [ "$TIME" -le "$(date +%s)" ] || {
   echo "--genesis-time is in the future: no share could follow genesis until then" >&2
@@ -47,7 +49,7 @@ docker build -t "$TAG" \
   -f "$SRC/docker/p2poolv2/Dockerfile" "$SRC"
 
 NETWORK="$CHAIN"; [ "$CHAIN" != mainnet ] || NETWORK=bitcoin
-HASH="$(docker run --rm -e RUST_LOG=error --entrypoint p2poolv2_cli "$TAG" genesis --network "$NETWORK" | tr -d '\r' | tail -1)"
+HASH="$(docker run --rm -e RUST_LOG=error --entrypoint p2poolv2_cli "$TAG" genesis --network "$NETWORK" | tr -d '\r' | tail -1 | tr 'A-F' 'a-f')"
 [ "${#HASH}" -eq 64 ] || { echo "the node printed no genesis hash: $HASH" >&2; exit 1; }
 
 LIST=""

@@ -26,12 +26,17 @@ network = "http://127.0.0.1:3339"
 # from_height = 0                            # first height to scan
 # p2pool_api = "http://127.0.0.1:46884"      # a federated hub: a HashBridge node on its sharechain
 #                                            # (also what split=auto's rule 10 reads)
-# No node of your own (a community hub): an Esplora API. Each block is checked against
-# its hash, its proof of work and its merkle root, but the explorer still chooses
-# which chain it reports. Every block from from_height on is read in full.
+# No node of your own (a community hub): an Esplora API. Each header is checked against
+# its hash, its proof of work, the chain's difficulty rules and the headers around it,
+# each block against its merkle root; the explorer can still hide a block, or report a
+# chain that is not the best one at the cost of its work (see the miner guide). That
+# costs something on mainnet only: on signet, testnet4 and regtest the explorer's word
+# is taken, and the report says so. Every block from from_height on is read in full.
 # [sources.esplora]
 # url = "https://mempool.space/signet/api"
 # from_height = 0
+# anchor_height = 0                          # a block you know is on the chain, and its
+# anchor_hash = "..."                        # hash: difficulty after it is held to its
 # p2pool_api = "https://hub.example/node"    # as above
 
 # NIP-01 relays (list the hub's, from GET /hub, and your own): rule 3 compares the hub's
@@ -40,8 +45,15 @@ network = "http://127.0.0.1:3339"
 
 [rules]
 credit_tolerance_ppm = 0                 # rule 2 is exact with integer scoring
-grace_blocks = 1008                      # ~7 days, the hub's distribution policy
-# state_file = "~/.hashbridge/audit-state.json"  # what this audit has read: a run then reads only new blocks and proofs
+grace_blocks = 1152                      # after maturity: the hub's distribution interval (7 days) and a day
+# state_file = "~/.hashbridge/audit-state.json"  # what this audit has read (a run then reads only new blocks and
+#                                                # proofs), and what it has seen of the hub: its fee and payout
+#                                                # minimum at the first run, its terms at the last, its upstream
+#                                                # path, each upstream day's due (rules 5, 8 and 10). Runs that
+#                                                # share it take turns; `auditor forget` clears the hub's part
+# max_unpaid_sats = 10000000             # the most of your due a hub may hold back unpaid (rule 5)
+# max_interval_days = 7                  # the longest a hub may take to pay a settled upstream day (rule 5)
+# max_settle_days = 7                    # the latest after an upstream day its terms may settle it (rule 5)
 # network_file = "~/.hashbridge/network.toml"  # your copy of networks/<chain>.toml: a hub on another federation is refused
 # terms_file = "~/.hashbridge/terms.json"  # the hub's upstream terms chain, kept between runs (rule 8)
 
@@ -50,4 +62,5 @@ webhook = ""
 exit_nonzero_on_violation = true
 
 [evidence]
-publish = true
+publish = false                          # true once a run has passed: a misconfigured auditor's evidence
+                                         # would accuse the hub falsely

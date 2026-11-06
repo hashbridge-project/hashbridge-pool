@@ -396,7 +396,7 @@ pub fn grind(job: &Job, extranonce1: [u8; 4], mut extranonce2: u32, target: U256
                     ntime,
                     nonce,
                     version,
-                    targets: vec![target],
+                    target,
                 };
             }
         }

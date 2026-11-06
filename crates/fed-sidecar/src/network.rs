@@ -39,8 +39,10 @@ pub struct NetworkParams {
     pub seeds: Vec<String>,
 }
 
+/// Lowercase hex only: the federation's id hashes these strings as written, so
+/// one spelling of a value, or two hubs on one chain would name two federations.
 fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl NetworkParams {
@@ -53,10 +55,10 @@ impl NetworkParams {
             return Err(format!("unknown chain {:?}", p.chain));
         }
         if !is_hex(&p.floor_bits, 8) {
-            return Err("floor_bits: eight hex digits".into());
+            return Err("floor_bits: eight lowercase hex digits".into());
         }
         if !is_hex(&p.genesis_share_hash, 64) {
-            return Err("genesis_share_hash: 64 hex digits".into());
+            return Err("genesis_share_hash: 64 lowercase hex digits".into());
         }
         Ok(p)
     }
@@ -154,6 +156,15 @@ mod tests {
         assert!(NetworkParams::parse(&unknown).is_err());
         let bad_hash = SIGNET.replace("genesis_share_hash = \"", "genesis_share_hash = \"zz");
         assert!(NetworkParams::parse(&bad_hash).is_err());
+        // The same values in capitals would hash to another federation's id.
+        let p = NetworkParams::parse(SIGNET).unwrap();
+        let upper = SIGNET
+            .replace(&p.genesis_share_hash, &p.genesis_share_hash.to_uppercase())
+            .replace(&p.floor_bits, &p.floor_bits.to_uppercase());
+        assert_ne!(upper, SIGNET);
+        assert!(NetworkParams::parse(&upper)
+            .unwrap_err()
+            .contains("lowercase"));
         let mut p = NetworkParams::parse(SIGNET).unwrap();
         p.window_shares = 25_920;
         assert!(p.check_build().unwrap_err().contains("window_shares"));

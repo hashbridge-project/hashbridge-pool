@@ -312,6 +312,11 @@ impl Hub {
                     known_terms: vec![],
                     federation_id: None,
                     split: None,
+                    max_unpaid_sats: None,
+                    max_interval_days: None,
+                    max_settle_days: None,
+                    genesis_share_hash: None,
+                    clock: Default::default(),
                 },
                 &src,
             )
@@ -364,7 +369,7 @@ fn probe(hub: &Hub, job: &Job, miner: Key32, en1: [u8; 4]) -> Result<Key32, Subm
         ntime: job.template.curtime,
         nonce,
         version: job.template.version,
-        targets: vec![target],
+        target,
     };
     let mut e = hub.engine.lock().unwrap();
     e.submit(miner, "probe", &p).map(|a| a.share_hash)
@@ -1185,5 +1190,160 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
     assert!(r.ok(), "upstream port audit: {:?}", r.failures);
     for rule in 1..=4u8 {
         assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+}
+
+/// A share on `job` at `ntime` that meets the session difficulty but not
+/// the Bitcoin target.
+fn share_at(job: &Job, en1: [u8; 4], ntime: u32) -> SubmitParams {
+    let target = hubledger::target::target_from_difficulty(DIFF);
+    let en2 = vec![0x5b; 4];
+    let cb = hubledger::btc::assemble_coinbase(&job.coinb1, &en1, &en2, &job.coinb2);
+    let root = hubledger::btc::merkle_root_from_branch(&hubledger::btc::txid(&cb), &job.branch);
+    let nonce = (0u32..)
+        .find(|nonce| {
+            let h = hubledger::btc::Header {
+                version: job.template.version,
+                prev_hash: job.template.prev_hash,
+                merkle_root: root,
+                time: ntime,
+                bits: job.template.bits,
+                nonce: *nonce,
+            }
+            .hash();
+            meets(&h, target) && !meets(&h, from_compact(job.template.bits))
+        })
+        .unwrap();
+    SubmitParams {
+        extranonce1: en1.to_vec(),
+        extranonce2: en2,
+        job_id: job.job_id,
+        ntime,
+        nonce,
+        version: job.template.version,
+        target,
+    }
+}
+
+/// A custom job takes what the pool takes, and a share replayed onto a
+/// later job is a duplicate:
+/// - ntime from the job set's `min_ntime` to `min_ntime + 7200`, the pool's
+///   range (TDR 06a §4.3), though now + 7200 is later;
+/// - without the root output (`commit_root = false`) job sets on an
+///   unchanged template have one coinbase, so a share on one job is the same
+///   header on the next. Replayed after its job is gone, it is a duplicate,
+///   and the hub keeps taking shares (it used to hit the store's UNIQUE key
+///   and stop);
+/// - a job set that moves `min_ntime` on the same tip stales the earlier
+///   custom jobs at the pool: a share on one is refused as stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_jobs_take_the_pools_ntime_and_replays_are_duplicates() {
+    let scfg = SimConfig {
+        channel_target: Some(sv2_sim::target_for(POOL_DIFF)),
+        ..Default::default()
+    };
+    // No blocks: the tip and the template stay.
+    let hub = start(scfg, bits_for(1.0), false).await;
+    hub.engine
+        .lock()
+        .unwrap()
+        .cfg
+        .upstream
+        .as_mut()
+        .unwrap()
+        .commit_root = false;
+    let custom = |h: &Hub| {
+        let e = h.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream)
+            .filter(|j| j.sv2.is_some())
+            .cloned()
+    };
+    // Two job sets in a row with one coinbase: the root output is gone.
+    let mut last: Option<Job> = None;
+    let mut first = None;
+    hub.wait(60, "two custom jobs with one coinbase", |h| {
+        let Some(j) = custom(h) else { return false };
+        if let Some(l) = &last {
+            if l.job_id != j.job_id && (&l.coinb1, &l.coinb2) == (&j.coinb1, &j.coinb2) {
+                first = Some(l.clone());
+                return true;
+            }
+        }
+        last = Some(j);
+        false
+    })
+    .await;
+    let first = first.unwrap();
+    let miner = address_miner_id(&p2wpkh_for(b"sv2-replay-probe"));
+    let p = share_at(&first, [0xdd, 0, 0, 1], first.template.curtime);
+    hub.engine
+        .lock()
+        .unwrap()
+        .submit(miner, "probe", &p)
+        .unwrap();
+    // Eight more job sets: the first is no longer kept, its dedupe set gone.
+    hub.wait(60, "the first job evicted", |h| {
+        h.engine.lock().unwrap().job(first.job_id).is_none()
+    })
+    .await;
+    let later = custom(&hub).unwrap();
+    assert_eq!(
+        (&later.coinb1, &later.coinb2, later.template.prev_hash),
+        (&first.coinb1, &first.coinb2, first.template.prev_hash)
+    );
+    // One header space, so a Stratum session credits a share on either job
+    // at one difficulty: the miner cannot pick the id that credits it more.
+    assert_eq!(
+        Engine::notify_for(&later).space,
+        Engine::notify_for(&first).space
+    );
+    let replay = SubmitParams {
+        job_id: later.job_id,
+        ..p.clone()
+    };
+    {
+        let mut e = hub.engine.lock().unwrap();
+        assert_eq!(
+            e.submit(miner, "probe", &replay).unwrap_err(),
+            SubmitError::Duplicate
+        );
+        assert!(e.storage_error.is_none(), "{:?}", e.storage_error);
+    }
+
+    // ntime: the pool's range, not now + 7200.
+    let s = later.sv2.clone().unwrap();
+    let now_s = (now_ms() / 1000) as u32;
+    assert!(s.min_ntime < now_s, "min_ntime is in the past");
+    let late = share_at(&later, [0xdd, 0, 0, 2], s.min_ntime + 7201);
+    let edge = share_at(&later, [0xdd, 0, 0, 3], s.min_ntime + 7200);
+    let early = share_at(&later, [0xdd, 0, 0, 4], s.min_ntime - 1);
+    {
+        let mut e = hub.engine.lock().unwrap();
+        let out_of_range = SubmitError::Invalid("ntime out of range".into());
+        assert_eq!(e.submit(miner, "probe", &late).unwrap_err(), out_of_range);
+        assert_eq!(e.submit(miner, "probe", &early).unwrap_err(), out_of_range);
+        e.submit(miner, "probe", &edge).unwrap();
+    }
+
+    // A job set on the same tip with a new min_ntime (the old one past its
+    // age) stales the earlier custom jobs.
+    let tip = later.template.prev_hash;
+    hub.engine.lock().unwrap().sv2.min_ntime = Some((tip, s.min_ntime - 6_600));
+    hub.wait(60, "a custom job with a new min_ntime", |h| {
+        custom(h).is_some_and(|j| j.sv2.as_ref().unwrap().min_ntime != s.min_ntime)
+    })
+    .await;
+    let stale = share_at(&later, [0xdd, 0, 0, 5], later.template.curtime);
+    let newest = custom(&hub).unwrap();
+    let fresh = share_at(&newest, [0xdd, 0, 0, 6], newest.template.curtime);
+    {
+        let mut e = hub.engine.lock().unwrap();
+        assert!(e.job(later.job_id).is_some(), "the old job is still kept");
+        assert_eq!(
+            e.submit(miner, "probe", &stale).unwrap_err(),
+            SubmitError::Stale
+        );
+        e.submit(miner, "probe", &fresh).unwrap();
+        assert!(e.storage_error.is_none());
     }
 }

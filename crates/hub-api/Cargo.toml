@@ -33,6 +33,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 bdk_wallet = { version = "3.2", features = ["file_store"] }
 rand.workspace = true
 
+# setrlimit, to raise the open-file limit a listener's connections need
+# (`stratum::fit_to_open_files`); std has no call for it. Already built for tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # The coinbase round trip against SRI's pool-side code (`sv2_upstream` tests).
 sv2-link = { workspace = true, features = ["sim"] }
