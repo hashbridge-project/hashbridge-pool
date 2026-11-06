@@ -89,6 +89,11 @@ pub trait ChainBackend: Send + Sync {
     }
     /// Hash and coinbase outputs of the main-chain block at `height`, `None` above the tip.
     fn coinbase_at(&self, height: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>>;
+    /// The lowest height whose block the node still holds, if it prunes: below it only
+    /// headers are left (`header_at` still answers, `coinbase_at` and `block_txs_at` fail).
+    fn prune_height(&self) -> anyhow::Result<Option<u32>> {
+        Ok(None)
+    }
     /// The main-chain block at `height`: its hash, header time, median time
     /// past and bits; `None` above the tip.
     fn header_at(&self, _height: u32) -> anyhow::Result<Option<HeaderInfo>> {

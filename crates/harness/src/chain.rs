@@ -75,6 +75,8 @@ struct Inner {
     listeners: Vec<TipListener>,
     /// Whether the next payment is lost ([`SimChain::lose_next_payment`]), and those lost.
     lose_next: bool,
+    /// Blocks below this height are pruned from the hub's node ([`SimChain::prune_below`]).
+    pruned_below: u32,
     lost: Vec<(Key32, Vec<PaymentRec>)>,
     /// How the next broadcast fails ([`SimChain::fail_next_broadcast`]).
     fail_next: Option<BroadcastFailure>,
@@ -142,6 +144,7 @@ impl SimChain {
                 mempool: vec![],
                 listeners: vec![],
                 lose_next: false,
+                pruned_below: 0,
                 lost: vec![],
                 fail_next: None,
                 signed: HashMap::new(),
@@ -263,6 +266,20 @@ impl SimChain {
     /// The hub's next broadcast of a payment fails as `how` says.
     pub fn fail_next_broadcast(&self, how: BroadcastFailure) {
         self.inner.lock().unwrap().fail_next = Some(how);
+    }
+
+    /// The hub's node prunes the blocks below `height`, as Bitcoin Core with `prune` set
+    /// does: their headers stay, `coinbase_at` and `block_txs_at` fail as `getblock` does.
+    /// The auditor's reader, a node of the miner's own, still has them.
+    pub fn prune_below(&self, height: u32) {
+        self.inner.lock().unwrap().pruned_below = height;
+    }
+
+    fn check_held(g: &Inner, height: u32) -> Result<()> {
+        if height < g.pruned_below {
+            bail!("block {height}: Block not available (pruned data)");
+        }
+        Ok(())
     }
 
     /// The chain's clock.
@@ -422,9 +439,15 @@ impl ChainBackend for SimChain {
 
     fn coinbase_at(&self, height: u32) -> Result<Option<(Hash32, Vec<TxOut>)>> {
         let g = self.inner.lock().unwrap();
+        Self::check_held(&g, height)?;
         Ok(g.blocks
             .get(height as usize)
             .map(|b| (b.hash.0, b.coinbase_outputs.clone())))
+    }
+
+    fn prune_height(&self) -> Result<Option<u32>> {
+        let g = self.inner.lock().unwrap();
+        Ok((g.pruned_below > 0).then_some(g.pruned_below))
     }
 
     fn header_at(&self, height: u32) -> Result<Option<hub_api::chain::HeaderInfo>> {
@@ -448,6 +471,7 @@ impl ChainBackend for SimChain {
     fn block_txs_at(&self, height: u32) -> Result<Option<(Hash32, Vec<btc::BlockTx>)>> {
         let hash = {
             let g = self.inner.lock().unwrap();
+            Self::check_held(&g, height)?;
             match g.blocks.get(height as usize) {
                 Some(b) => b.hash,
                 None => return Ok(None),

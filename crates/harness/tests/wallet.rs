@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex};
 struct Node {
     blocks: Mutex<Vec<Block>>,
     sent: Mutex<Vec<Transaction>>,
+    /// Blocks below this height are pruned: their hashes stay, the blocks are gone.
+    pruned_below: Mutex<u32>,
 }
 
 impl Node {
@@ -94,13 +96,20 @@ impl WalletNode for Node {
             .context("no such block")
     }
     fn block(&self, hash: &BlockHash) -> Result<Block> {
-        self.blocks
-            .lock()
-            .unwrap()
+        let blocks = self.blocks.lock().unwrap();
+        let height = blocks
             .iter()
-            .find(|b| &b.block_hash() == hash)
-            .cloned()
-            .context("no such block")
+            .position(|b| &b.block_hash() == hash)
+            .context("no such block")?;
+        anyhow::ensure!(
+            height as u32 >= *self.pruned_below.lock().unwrap(),
+            "Block not available (pruned data)"
+        );
+        Ok(blocks[height].clone())
+    }
+    fn prune_height(&self) -> Result<Option<u32>> {
+        let p = *self.pruned_below.lock().unwrap();
+        Ok((p > 0).then_some(p))
     }
     fn fee_rate(&self, _target_blocks: u32) -> Result<Option<f64>> {
         Ok(Some(2.0))
@@ -629,4 +638,27 @@ fn with_bitcoind_a_distribution_it_cannot_record_is_not_sent() {
     assert_eq!(chain.spendable(&payout), 5_000_000);
     drop(e);
     cleanup(&db);
+}
+
+/// The node prunes blocks the wallet has not read, as when the hub was down longer than the
+/// prune target covers. The wallet cannot skip them, and says why rather than failing on
+/// each block read.
+#[test]
+fn a_wallet_behind_a_pruned_node_says_so() {
+    let h = hub("pruned", 5_000_000, None);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let read_to = h.node.tip().unwrap();
+    for _ in 0..5 {
+        h.node.mine(&ScriptBuf::new(), 0, vec![]);
+    }
+    *h.node.pruned_below.lock().unwrap() = read_to + 3;
+    let e = wallet::cycle(&h.engine, &mut w).unwrap_err();
+    let pruned = e
+        .downcast_ref::<wallet::PrunedBehind>()
+        .expect("a pruned-node error");
+    assert_eq!(
+        (pruned.height, pruned.pruned_to),
+        (read_to + 1, read_to + 3)
+    );
 }

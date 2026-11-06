@@ -11,19 +11,32 @@ before real funds (3.7), and `scripts/hub-up.sh` refuses mainnet without
 also holds their money between blocks, so read `01 - Build Spec.md` §10 first and
 take advice on custody where you are (3.8).
 
-You need Docker with Compose, a validating node's worth of machine (about 4 cores,
-8 GB RAM and 60 GB of SSD with pruning; see Sizing below for the database), and the
-HashBridge node's source next to this repository, at `../hashbridge-node` or wherever
-`NODE_SRC` says.
+You need Docker with Compose, about 4 cores and 8 GB RAM, disk for a validating node and
+the hub's database, and the HashBridge node's source next to this repository, at
+`../hashbridge-node` or wherever `NODE_SRC` says. The node may be pruned: the full mainnet
+chain is over 700 GB to download once, but a pruned node keeps only the UTXO set (about
+12 GB) and its newest blocks, so `prune=10000` comes to about 25 GB. The database grows
+with the share rate, not the chain: about 30 GB for 500 workers at the default 15 s per
+share, and 1.4 TB for 25,000 (Sizing, below). So 60 GB of SSD covers a pruned node and a
+hub of a few hundred workers, and no more.
 
 ## Install
+
+```bash
+scripts/hub-up.sh
+```
+
+With no arguments on a terminal it asks for each choice (`--wizard` does too), then prints
+the command that makes the same hub without questions, and writes the configs, with or
+without starting. Or give the options at once:
 
 ```bash
 scripts/hub-up.sh --chain signet --host hub.example --peer /dns4/seed.example/tcp/6884
 ```
 
 That writes `.env` and `config/` on the first run and keeps them after that, builds
-the images, and starts Bitcoin Core, the hub, its node, Prometheus and Grafana. Options:
+the images, and starts Bitcoin Core, the hub, its node, Prometheus and Grafana. A later
+run changes nothing already written: edit `config/` and restart instead. Options:
 
 | Option | What it does |
 | --- | --- |
@@ -38,6 +51,10 @@ the images, and starts Bitcoin Core, the hub, its node, Prometheus and Grafana. 
 | `--tls` | Caddy in front of the API on ports 80 and 443 |
 | `--bdk-wallet` | Pays from a wallet of the hub's own instead of Bitcoin Core's. See [The wallet](#the-wallet) |
 | `--cold-address <addr>` | With `--bdk-wallet`: sweeps what is not owed to miners to this address |
+| `--share-interval <s>` | Seconds between a worker's shares (`vardiff_target_secs`, 15 by default). The database and the hub's load grow with the share rate: see [Sizing](#sizing) |
+| `--receipt-days <n>` | Days receipts are kept after the block paying them matures (`receipts_days_after_maturity`, 30 by default): how long your miners have to audit them. The hub publishes it |
+| `--private-farm` | Every miner on this hub is yours: `--share-interval 60` and `--receipt-days 3` unless given. About a twentieth of the disk, for 25,000 workers some 60 GB rather than 1.4 TB |
+| `--prune <MB>` | Prunes Bitcoin Core to that many MB of blocks (550 or more). The default keeps the whole chain, over 700 GB on mainnet. See [Sizing](#sizing) for what the hub and its auditors need |
 
 **What happens next.** Bitcoin Core syncs first, and the node waits for it. The node
 then syncs the share chain while the hub mines standalone, on real jobs and paying
@@ -561,16 +578,48 @@ Worked example, `W = 2,000`, `I = 15 s`, `M = 500`, P2WPKH scripts, `N = 30`,
 | `snapshots`, referenced | 864/day × 36 KB = 31 MB/day | +11 GB/year |
 
 The receipt retention dominates: 30 days of receipts at the full share rate
-is about 100 GB, more than the 60 GB disk `01 - Build Spec.md` budgets for a
-hub and its pruned node. Each halving of the share rate (doubling `I` via
+is about 100 GB. Each halving of the share rate (doubling `I` via
 `vardiff_target_secs`) or of `N` halves it. `shares` at ~200 B/row matches the
 Reference schemas' 2.3 GB/day estimate (the indexes fit in the 200 B).
 
-`ledger_entries` is not in the table because its size depends on payout
-volume, not share rate, but note how this build writes it: a window payout
-adds a credit and a fee row for every miner leaf of every paid hub-share's
-snapshot, that is `2 * L` rows per paid hub-share. A federation block that
-pays thousands of this hub's hub-shares therefore adds millions of rows, kept
-forever and also held in memory. Aggregating to one credit and one fee row
-per (block, miner) is needed before mainnet volumes; it is a follow-up, not
-part of this storage change.
+Worked example, `W = 25,000`, `I = 15 s` (1,667 shares/s), `N = 30`, two shapes:
+
+| Table | 25,000 miners, one worker each | 25,000 workers on one payout address |
+|---|---|---|
+| `receipts` | ~1.3 TB | ~1.3 TB |
+| `shares` (24 h to two windows) | 28 to 40 GB | 28 to 40 GB |
+| a snapshot (`L` leaves) | 1.78 MB | ~300 B |
+| `snapshots`, referenced | 0.5 TB/year at `f` = 10%, up to 1.9 TB/year (refresh-bound) | under 0.1 GB/year |
+| `workers` | 25,000 rows, a few MB | 25,000 rows, a few MB |
+
+Receipts and shares follow the share rate, whoever mines; snapshots and ledger entries
+follow the number of miners with a balance. At `I = 60 s` receipts and shares are a
+quarter, about 370 GB in all. Referenced snapshots are never pruned, so a hub of
+thousands of separate miners grows by terabytes a year; pruning those whose blocks are
+settled and past their audits is not built.
+
+**Share rate.** Each share is one database transaction and a signed receipt, taken one
+at a time under the engine's lock. The load test held 110 shares/s (2,000 workers at
+15 s, below); 1,667 shares/s is untested. Raise `vardiff_target_secs`, to 60 s for
+25,000 workers (417 shares/s), and load-test at that rate before relying on it.
+
+**Payouts to many miners.** A distribution pays every balance due in one transaction,
+and a standard transaction holds about 3,200 P2WPKH outputs. A hub with more miners due
+at once than that cannot build it: the BDK wallet alerts that it is too heavy, and
+Bitcoin Core's funding fails. Splitting a distribution is not built. Many workers on
+one payout address are one output.
+
+`ledger_entries` depends on payouts, not shares: a block writes one entry of each kind
+per account it credits (amendment 30), and a payout one per account it pays. The rows
+are kept, and held in memory, for good.
+
+**The node.** Pruned is fine. A running hub reads only recent blocks: maturity,
+the block watcher's new blocks and the last day's again after a restart, the FPPS
+day's. After an outage it resumes where it had settled every block (`hub_meta`
+`fedwatch_scan_from`); blocks the node has pruned meanwhile are skipped with an alert,
+and one among them that paid the hub and was not paid before stays unpaid. The BDK
+wallet cannot skip blocks: if the node prunes ones it has not read, it alerts and pays
+nothing until a node that holds them serves it. So keep the prune target well above the
+longest outage you plan for: `prune=10000` keeps about six weeks of mainnet blocks.
+A miner who audits from their own node needs `hub_share_days` of blocks, about 25 GB for
+90 days on mainnet, or reads the chain through Esplora instead.

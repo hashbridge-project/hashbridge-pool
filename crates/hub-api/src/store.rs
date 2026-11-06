@@ -891,6 +891,17 @@ impl Store {
         Ok(())
     }
 
+    /// The height below which the block watcher has settled every block paying the hub:
+    /// where a restart resumes its scan, rather than at the hub's first hub-share, which
+    /// a pruned node no longer holds the blocks for.
+    pub fn fedwatch_scan_from(&self) -> Result<Option<u32>> {
+        Ok(self.meta_u64("fedwatch_scan_from")?.map(|h| h as u32))
+    }
+
+    pub fn put_fedwatch_scan_from(&mut self, height: u32) -> Result<()> {
+        self.put_meta("fedwatch_scan_from", height.to_string())
+    }
+
     fn put_meta(&mut self, k: &str, v: String) -> Result<()> {
         self.conn.execute(
             "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)

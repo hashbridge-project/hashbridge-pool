@@ -1011,6 +1011,29 @@ node.
     counting them (`snapshots_pruned_meanwhile`): deleted a minute sooner, they would not have been
     listed. Any other snapshot not served still fails rule 3.
 
+36. **A pruned node, and what the Build Spec's 60 GB covers** (amending §4's and §8's sizing). The
+    spec says a hub and its node fit in 60 GB with pruning. The node does: the full chain is over
+    700 GB to download once, but pruned it keeps the UTXO set (about 12 GB) and its newest blocks.
+    The hub's database does not, past a few hundred workers: receipts grow with the share rate, about
+    1.3 TB for 25,000 workers at the default 15 s per share (`docs/operator.md`, Sizing). And no
+    lab node was ever pruned, so a gap went unseen: after a restart the block watcher read every
+    block from the hub's first hub-share with `getblock`, which on a pruned node fails for a pruned
+    block, and failing there on every pass it paid no federated block again. Now:
+    - `ChainBackend::prune_height` reads `getblockchaininfo`'s `pruneheight` (checked on Core 28.1:
+      the lowest height still held; `getblockheader` still answers below it, `getblock` fails
+      with "Block not available (pruned data)").
+    - The watcher keeps its position (`hub_meta.fedwatch_scan_from`, the oldest block it still waits
+      on) and resumes there; it starts no lower than the prune height, and alerts once for a stretch
+      it could not read, whose unpaid blocks stay unpaid. The re-check of the last day's paid blocks
+      after a restart (amendment 34) drops those the node has pruned.
+    - The scan for the upstream pool's payments, when more than 288 blocks behind (what Core always
+      keeps), skips to the prune height and alerts.
+    - A standalone block's maturity check reads its header, not its block.
+    - The BDK wallet cannot skip blocks: when the node has pruned ones it has not read it alerts once
+      (`PrunedBehind`) and pays nothing until a node that holds them serves it.
+    Harness `SimChain::prune_below` prunes the hub's node; tests restart the watcher on a pruned node
+    (it failed to pay again before), and run the wallet behind one.
+
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and

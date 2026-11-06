@@ -224,6 +224,14 @@ impl ChainBackend for BitcoindRpc {
         Ok(Some((from_display_hex(&hash)?, cb.outputs)))
     }
 
+    fn prune_height(&self) -> Result<Option<u32>> {
+        let info = self.call("getblockchaininfo", json!([]), false)?;
+        if info["pruned"].as_bool() != Some(true) {
+            return Ok(None);
+        }
+        Ok(info["pruneheight"].as_u64().map(|h| h as u32))
+    }
+
     fn header_at(&self, height: u32) -> Result<Option<crate::chain::HeaderInfo>> {
         let Some(hash) = self.block_hash(height)? else {
             return Ok(None);

@@ -280,6 +280,16 @@ impl Engine {
                 self.check_store("upstream payments", r);
                 self.fpps.scan = Some((next, None));
             }
+            ScanStep::Pruned { from, to } => {
+                self.alert(format!(
+                    "blocks {from} to {} are pruned from the node, so the pool's payments in \
+                     them, if any, are not counted",
+                    to - 1
+                ));
+                let r = self.store.put_upstream_payments(&[], to, None);
+                self.check_store("upstream payments", r);
+                self.fpps.scan = Some((to, None));
+            }
             ScanStep::Rewind(from) => {
                 tracing::warn!(
                     "the chain left a scanned block: reading the pool's payments again from {from}"
@@ -791,7 +801,16 @@ pub enum ScanStep {
         next: u32,
         last: Option<Key32>,
     },
+    /// The node has pruned the blocks from `from` up to `to`: the scan goes on from `to`.
+    Pruned {
+        from: u32,
+        to: u32,
+    },
 }
+
+/// Bitcoin Core keeps at least this many of the newest blocks however it prunes; a scan
+/// that far behind asks whether what it wants next is gone.
+const PRUNE_KEEPS: u32 = 288;
 
 /// An output paying the hub's upstream payout script: `(txid, vout, sats,
 /// height, block hash, block time)`.
@@ -849,6 +868,18 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
     // block below it is then not the one scanned.
     if next > tip {
         return ScanStep::Idle;
+    }
+    if tip.saturating_sub(next) >= PRUNE_KEEPS {
+        match chain.prune_height() {
+            Ok(Some(low)) if next < low => {
+                return ScanStep::Pruned {
+                    from: next,
+                    to: low,
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return ScanStep::Error(format!("the node's prune height: {e:#}")),
+        }
     }
     if let (Some(h), true) = (last, next > 0) {
         match chain.header_at(next - 1) {

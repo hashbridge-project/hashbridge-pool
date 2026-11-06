@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # One command to a running hub (phase plan 3.1's join script, in Compose). It writes
 # the configs and secrets on the first run, keeps them after that, and starts the
-# profiles. See docs/operator.md.
+# profiles. See docs/operator.md. Run with no arguments on a terminal, it asks.
 #
+#   scripts/hub-up.sh
 #   scripts/hub-up.sh --chain signet --host hub.example --peer /dns4/seed.example/tcp/6884
-#   scripts/hub-up.sh --chain testnet4 --host hub.example --standalone
+#   scripts/hub-up.sh --chain testnet4 --host hub.example --standalone --private-farm
 #
+#   --wizard              ask for each choice (the default with no arguments on a terminal)
 #   --chain NAME          signet or testnet4. Mainnet needs HB_ALLOW_MAINNET=1: no release
 #                         has been reviewed for real funds (phase plan 3.7 and phase 4)
 #   --signet-challenge H  a private signet's challenge, in hex
@@ -21,6 +23,14 @@
 #   --bdk-wallet          pay from a wallet of the hub's own, config/wallet.desc, not Core's
 #   --cold-address A      with --bdk-wallet: sweep what is not owed to miners to this address
 #   --tls                 Caddy in front of the API, on ports 80 and 443
+#   --share-interval S    seconds between a worker's shares (vardiff), 15 by default; the
+#                         database grows with the share rate (docs/operator.md, Sizing)
+#   --receipt-days N      days receipts are kept after the block paying them matures, 30 by
+#                         default: how long your miners have to audit them
+#   --private-farm        every miner on this hub is yours: --share-interval 60 and
+#                         --receipt-days 3 unless given, for about a twentieth of the disk
+#   --prune MB            prune the Bitcoin node to MB of blocks (550 or more; 0 keeps the
+#                         whole chain, the default, over 700 GB on mainnet)
 #   --no-start            write the configs and stop
 #
 # Environment: HB_STRATUM_PORT, HB_API_PORT, HB_API_BIND, HB_NODE_P2P_PORT, HB_GRAFANA_PORT,
@@ -30,9 +40,17 @@ cd "$(dirname "$0")/.."
 
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
+SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
 usage() { sed -n '/^#   scripts/,/^# HB_PROMETHEUS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
+die() { echo "$*" >&2; exit 1; }
+[ $# -gt 0 ] || [ ! -t 0 ] || WIZARD=true
 while [ $# -gt 0 ]; do
   case "$1" in
+    --wizard) WIZARD=true; shift ;;
+    --share-interval) SHARE_INTERVAL="$2"; shift 2 ;;
+    --receipt-days) RECEIPT_DAYS="$2"; shift 2 ;;
+    --private-farm) PRIVATE=true; shift ;;
+    --prune) PRUNE="$2"; shift 2 ;;
     --chain) CHAIN="$2"; shift 2 ;;
     --signet-challenge) CHALLENGE="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
@@ -51,6 +69,117 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1" >&2; usage ;;
   esac
 done
+
+# The wizard: each choice asked in turn, with what was passed or the usual as the default,
+# then the command that makes the same hub without questions.
+ask() { # VAR question default
+  local reply
+  read -r -p "$2${3:+ [$3]}: " reply
+  printf -v "$1" '%s' "${reply:-$3}"
+}
+yes_to() { # question default(y|n)
+  local reply
+  read -r -p "$1 [$([ "$2" = y ] && echo Y/n || echo y/N)]: " reply
+  [[ "${reply:-$2}" =~ ^[Yy] ]]
+}
+wizard() {
+  echo "Setting up a HashBridge hub. Enter takes the value in brackets."
+  echo
+  local chains="signet or testnet4" mode peer relays answer
+  [ -z "${HB_ALLOW_MAINNET:-}" ] || chains="signet, testnet4 or mainnet"
+  ask CHAIN "Chain: $chains" "${CHAIN:-signet}"
+  ask HOST "What miners connect to: this machine's DNS name or IP" "${HOST:-$(hostname 2>/dev/null)}"
+  ask mode "Join a federation (j), start a new one (n), or mine standalone (s)" \
+    "$( [ "$STANDALONE" = true ] && echo s || { [ "$FIRST" = true ] && echo n || echo j; } )"
+  case "$mode" in
+    s|S) STANDALONE=true; FIRST=false ;;
+    n|N)
+      FIRST=true; STANDALONE=false
+      ask PARAMS "The new network's parameter file (scripts/new-network.sh writes one)" "$PARAMS" ;;
+    *)
+      FIRST=false; STANDALONE=false
+      ask peer "A federation node to dial, as a multiaddr (Enter for the seeds in networks/$CHAIN.toml)" ""
+      [ -z "$peer" ] || PEERS+=("$peer") ;;
+  esac
+  echo
+  echo "A private farm is a hub whose miners are all yours: nobody else needs a month of receipts"
+  echo "to audit it, and fewer, larger shares cut the database to about a twentieth."
+  if yes_to "Is this a private farm" "$([ "$PRIVATE" = true ] && echo y || echo n)"; then
+    PRIVATE=true
+  else
+    PRIVATE=false
+    ask SHARE_INTERVAL "Seconds between a worker's shares" "${SHARE_INTERVAL:-15}"
+    ask RECEIPT_DAYS "Days your miners have to audit their receipts after a block pays them" "${RECEIPT_DAYS:-30}"
+    # The usual values are the hub's defaults: written only if changed.
+    [ "$SHARE_INTERVAL" != 15 ] || SHARE_INTERVAL=""
+    [ "$RECEIPT_DAYS" != 30 ] || RECEIPT_DAYS=""
+  fi
+  ask PRUNE "Prune the Bitcoin node to this many MB (0 keeps the whole chain: over 700 GB on mainnet)" "${PRUNE:-0}"
+  echo
+  if yes_to "Pay miners from a wallet of the hub's own (BDK), not Bitcoin Core's" "$([ "$BDK" = true ] && echo y || echo n)"; then
+    BDK=true
+    ask COLD "An address to sweep what is not owed to (Enter for none)" "$COLD"
+  else
+    BDK=false; COLD=""
+  fi
+  ask PROJECT "The project's donation address (Enter for none: no donation is charged)" "$PROJECT"
+  yes_to "Run a Nostr relay here too" "$([ "$OWN_RELAY" = true ] && echo y || echo n)" && OWN_RELAY=true || OWN_RELAY=false
+  ask relays "Other relays to publish to, comma-separated (Enter for none)" "$(IFS=,; echo "${RELAYS[*]+"${RELAYS[*]}"}")"
+  RELAYS=()
+  IFS=',' read -r -a RELAYS <<< "${relays// /}"
+  yes_to "TLS in front of the API (Caddy, on ports 80 and 443)" "$([ "$TLS" = true ] && echo y || echo n)" && TLS=true || TLS=false
+
+  local cmd=(scripts/hub-up.sh --chain "$CHAIN" --host "$HOST")
+  [ "$STANDALONE" = false ] || cmd+=(--standalone)
+  [ "$FIRST" = false ] || cmd+=(--first-node)
+  [ -z "$PARAMS" ] || cmd+=(--params "$PARAMS")
+  for p in "${PEERS[@]+"${PEERS[@]}"}"; do cmd+=(--peer "$p"); done
+  [ "$PRIVATE" = false ] || cmd+=(--private-farm)
+  [ -z "$SHARE_INTERVAL" ] || cmd+=(--share-interval "$SHARE_INTERVAL")
+  [ -z "$RECEIPT_DAYS" ] || cmd+=(--receipt-days "$RECEIPT_DAYS")
+  [ -z "$PRUNE" ] || [ "$PRUNE" = 0 ] || cmd+=(--prune "$PRUNE")
+  [ "$BDK" = false ] || cmd+=(--bdk-wallet)
+  [ -z "$COLD" ] || cmd+=(--cold-address "$COLD")
+  [ -z "$PROJECT" ] || cmd+=(--project-address "$PROJECT")
+  [ "$OWN_RELAY" = false ] || cmd+=(--own-relay)
+  for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do [ -z "$r" ] || cmd+=(--relay "$r"); done
+  [ "$TLS" = false ] || cmd+=(--tls)
+  SAME="$(printf '%q ' "${cmd[@]}")"
+  echo
+  echo "The same hub, without questions:"
+  echo "  $SAME"
+  echo
+  ask answer "Write the configs and start (s), only write them (w), or quit (q)" "s"
+  case "$answer" in
+    s|S) START=true ;;
+    w|W) START=false ;;
+    *) echo "Nothing written."; exit 0 ;;
+  esac
+}
+[ "$WIZARD" = false ] || wizard
+
+# A private farm keeps what auditing it needs and no more; what was given still counts.
+if [ "$PRIVATE" = true ]; then
+  SHARE_INTERVAL="${SHARE_INTERVAL:-60}"
+  RECEIPT_DAYS="${RECEIPT_DAYS:-3}"
+fi
+[ -z "$SHARE_INTERVAL" ] || [[ "$SHARE_INTERVAL" =~ ^[1-9][0-9]*$ ]] ||
+  die "--share-interval takes whole seconds, at least 1"
+[ -z "$RECEIPT_DAYS" ] || [[ "$RECEIPT_DAYS" =~ ^[0-9]+$ ]] ||
+  die "--receipt-days takes whole days, 0 or more"
+for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do
+  [[ "$r" =~ ^wss?:// ]] || die "a relay is a ws:// or wss:// URL, not $r"
+done
+[ -z "$PRUNE" ] || [ "$PRUNE" = 0 ] || { [[ "$PRUNE" =~ ^[0-9]+$ ]] && [ "$PRUNE" -ge 550 ]; } ||
+  die "--prune takes MB, 550 or more (Bitcoin Core's least), or 0 to keep the whole chain"
+[ "$PRUNE" != 0 ] || PRUNE=""
+[ "$PRIVATE" = true ] || [ -z "$RECEIPT_DAYS" ] || [ "$RECEIPT_DAYS" -ge 7 ] ||
+  echo "Note: your miners will have $RECEIPT_DAYS days after a block pays them to audit their receipts." >&2
+# The configs are written once: a choice here does not change one already written.
+[ ! -f config/hub.toml ] || { [ -z "$SHARE_INTERVAL" ] && [ -z "$RECEIPT_DAYS" ]; } ||
+  echo "config/hub.toml exists and is kept: set vardiff_target_secs under [[stratum]] and receipts_days_after_maturity under [storage] there, and restart the hub." >&2
+[ ! -f config/bitcoin.conf ] || [ -z "$PRUNE" ] ||
+  echo "config/bitcoin.conf exists and is kept: set prune=$PRUNE there, and restart bitcoind." >&2
 
 case "$CHAIN" in
   signet) RPCPORT=38332; NET=signet ;;
@@ -130,6 +259,7 @@ txindex=0
 fallbackfee=0.0001
 listen=1
 CONF
+    [ -z "$PRUNE" ] || echo "prune=$PRUNE"
     [ "$CHAIN" = mainnet ] || echo "[$CHAIN]"
     cat <<CONF
 rpcbind=0.0.0.0
@@ -208,6 +338,7 @@ CONF
 [[stratum]]
 path = "federation"
 listen = "0.0.0.0:3333"
+$( [ -z "$SHARE_INTERVAL" ] || echo "vardiff_target_secs = $SHARE_INTERVAL" )
 
 [wallet]
 coinbase_maturity = 100
@@ -220,6 +351,8 @@ public_base_url = "$API_URL"
 
 [storage]
 db_path = "/data/hub/hub.sqlite"
+$( [ -z "$RECEIPT_DAYS" ] || echo "receipts_days_after_maturity = $RECEIPT_DAYS" )
+$( [ "$PRIVATE" = false ] || echo "# A private farm (hub-up.sh --private-farm): every miner here is the operator's." )
 CONF
     if [ "$STANDALONE" = false ]; then
       cat <<CONF
@@ -292,7 +425,14 @@ CONF
   chmod 644 config/node.toml
 fi
 
-[ "$START" = true ] || { echo "Configs written in config/. Start with the same command, without --no-start."; exit 0; }
+if [ "$START" = false ]; then
+  if [ -n "${SAME:-}" ]; then
+    echo "Configs written in config/. Start the hub with: $SAME"
+  else
+    echo "Configs written in config/. Start with the same command, without --no-start."
+  fi
+  exit 0
+fi
 compose up -d
 
 API_PORT="${HB_API_PORT:-8080}"

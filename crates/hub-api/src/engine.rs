@@ -2292,9 +2292,10 @@ impl Engine {
         for b in ready {
             // Accepted when it was found, it can lose a race after that. Its coinbase is then
             // gone, and paying for it would spend what the hub owes others. If the node can't
-            // say, the next tick asks again.
-            let on_chain = match self.chain.coinbase_at(b.height) {
-                Ok(Some((hash, _))) => Key32(hash) == b.block_hash,
+            // say, the next tick asks again. The header says which block is there, and a
+            // pruned node keeps every header.
+            let on_chain = match self.chain.header_at(b.height) {
+                Ok(Some(h)) => Key32(h.hash) == b.block_hash,
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(block = %b.block_hash.short(), "reading its height: {e:#}");
@@ -2900,6 +2901,19 @@ impl Engine {
             .window_payouts
             .iter()
             .any(|w| &w.block_hash == block_hash)
+    }
+
+    /// Where the block watcher resumes after a restart ([`Store::fedwatch_scan_from`]).
+    pub fn fedwatch_scan_from(&self) -> Option<u32> {
+        self.store.fedwatch_scan_from().unwrap_or_else(|e| {
+            tracing::error!("reading the block watcher's position: {e:#}");
+            None
+        })
+    }
+
+    pub fn set_fedwatch_scan_from(&mut self, height: u32) {
+        let r = self.store.put_fedwatch_scan_from(height);
+        self.check_store("block watcher position", r);
     }
 
     /// `(height, hash)` of the federated blocks paid out at or after `since_ms`, which

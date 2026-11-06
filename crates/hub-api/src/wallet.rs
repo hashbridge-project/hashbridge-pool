@@ -52,7 +52,33 @@ pub trait WalletNode: Send + Sync {
     /// sat/vB for confirmation within `target_blocks`, if the node has an estimate.
     fn fee_rate(&self, target_blocks: u32) -> Result<Option<f64>>;
     fn broadcast(&self, tx: &Transaction) -> Result<()>;
+    /// The lowest height whose block the node still holds, if it prunes.
+    fn prune_height(&self) -> Result<Option<u32>> {
+        Ok(None)
+    }
 }
+
+/// The wallet has blocks still to read that the node has pruned. It cannot skip them, or it
+/// would miss its own transactions.
+#[derive(Debug)]
+pub struct PrunedBehind {
+    pub height: u32,
+    pub pruned_to: u32,
+}
+
+impl std::fmt::Display for PrunedBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the wallet has not read block {} and the node has pruned blocks below {}: \
+             the wallet cannot pay until a node that holds them serves it (a larger prune \
+             target, or a node synced again)",
+            self.height, self.pruned_to
+        )
+    }
+}
+
+impl std::error::Error for PrunedBehind {}
 
 impl WalletNode for crate::bitcoind::BitcoindRpc {
     fn tip(&self) -> Result<u32> {
@@ -87,6 +113,10 @@ impl WalletNode for crate::bitcoind::BitcoindRpc {
 
     fn broadcast(&self, tx: &Transaction) -> Result<()> {
         self.send_raw(&hex::encode(serialize(tx)))
+    }
+
+    fn prune_height(&self) -> Result<Option<u32>> {
+        crate::chain::ChainBackend::prune_height(self)
     }
 }
 
@@ -290,7 +320,17 @@ impl HubWallet {
         let mut read = 0;
         for height in start..=tip {
             let hash = self.node.block_hash(height)?;
-            let block = self.node.block(&hash)?;
+            let block = match self.node.block(&hash) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Ok(Some(pruned_to)) = self.node.prune_height() {
+                        if height < pruned_to {
+                            return Err(PrunedBehind { height, pruned_to }.into());
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             read += 1;
             self.wallet
                 .apply_block_connected_to(&block, height, connected_to)
@@ -555,6 +595,9 @@ fn send_distribution(
 pub fn run(engine: Arc<Mutex<Engine>>, mut wallet: HubWallet) {
     loop {
         if let Err(e) = cycle(&engine, &mut wallet) {
+            if e.downcast_ref::<PrunedBehind>().is_some() {
+                engine.lock().unwrap().alert_once(format!("wallet: {e}"));
+            }
             tracing::warn!("wallet: {e:#}");
         }
         std::thread::sleep(std::time::Duration::from_secs(30));

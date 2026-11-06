@@ -8,8 +8,9 @@
 //! to [`Engine::apply_node_payout`]. HTTP and RPC calls run outside the
 //! engine lock.
 //!
-//! Nothing is persisted here: a restart rescans from the first accepted
-//! hub-share, and payouts the engine already recorded are skipped.
+//! Only the scan position is kept (`hub_meta.fedwatch_scan_from`): a restart scans again
+//! from the oldest block it was still waiting on, payouts the engine already recorded are
+//! skipped, and on a pruned node it starts no lower than the oldest block the node holds.
 //!
 //! A block is decided at maturity from the share chain as it is then. If the chain then
 //! changes under it, as when a partition that outlasted maturity ends on the other side's
@@ -86,6 +87,8 @@ pub struct Watch {
     redo: BTreeMap<u32, Key32>,
     /// Of the current round of those: blocks corrected, and the sats credited anew.
     redone: (usize, u64),
+    /// The scan position last written for a restart to resume from.
+    saved_from: Option<u32>,
     /// Blocks already alerted on, so a persistent problem alerts once.
     warned: HashSet<Key32>,
 }
@@ -108,6 +111,7 @@ impl Watch {
             pending: BTreeMap::new(),
             redo: BTreeMap::new(),
             redone: (0, 0),
+            saved_from: None,
             warned: HashSet::new(),
         }
     }
@@ -125,7 +129,7 @@ impl Watch {
 
     /// One pass: sync the sharechain, scan new blocks, pay matured ones.
     pub fn step(&mut self, engine: &SharedEngine) -> Result<()> {
-        let (chain, hub_script, chain_name, maturity, first_height, standalone) = {
+        let (chain, hub_script, chain_name, maturity, first_height, standalone, resume) = {
             let e = engine.lock().unwrap();
             let first = e.first_hub_share_height();
             let standalone: HashSet<Key32> = e
@@ -141,6 +145,7 @@ impl Watch {
                 e.cfg.wallet.coinbase_maturity,
                 first,
                 standalone,
+                e.fedwatch_scan_from(),
             )
         };
         // No hub-share accepted yet: no federated block can owe the hub anything.
@@ -176,7 +181,28 @@ impl Watch {
         }
 
         let (tip, _) = chain.tip()?;
-        let mut h = self.next_height.unwrap_or(first_height);
+        let mut h = match self.next_height {
+            Some(h) => h,
+            // After a start: where the last run had settled everything below, not the
+            // first hub-share, which on a long-running hub is far back.
+            None => {
+                let from = resume.unwrap_or(first_height).max(first_height);
+                // A pruned node holds no block below its prune height, and asking for one
+                // fails every pass: start there, and say once what could not be read.
+                match chain.prune_height()? {
+                    Some(low) if from < low => {
+                        engine.lock().unwrap().alert(format!(
+                            "blocks {from} to {} are pruned from the node, so the block watcher \
+                             could not read them: one that paid the hub and was not paid \
+                             before stays unpaid",
+                            low - 1
+                        ));
+                        low
+                    }
+                    _ => from,
+                }
+            }
+        };
         while h <= tip {
             let Some((hash, outs)) = chain.coinbase_at(h)? else {
                 break;
@@ -259,7 +285,13 @@ impl Watch {
         }
 
         // Paid blocks whose chain changed: decided again, and corrected where they pay
-        // other hub-shares now. One whose answer is gone keeps the one it had.
+        // other hub-shares now. One whose answer is gone keeps the one it had, and so does
+        // one the node has pruned.
+        if !self.redo.is_empty() {
+            if let Some(low) = chain.prune_height()? {
+                self.redo.retain(|height, _| *height >= low);
+            }
+        }
         let redo: Vec<(u32, Key32)> = self
             .redo
             .iter()
@@ -301,6 +333,15 @@ impl Watch {
                 "the share chain changed under {blocks} paid blocks: decided again, they credit \
                  {sats} sats anew, and what they credited before is taken back"
             ));
+        }
+
+        // Everything below the oldest block still waiting is settled: a restart resumes there.
+        if let Some(next) = self.next_height {
+            let from = self.pending.keys().next().copied().unwrap_or(next);
+            if self.saved_from != Some(from) {
+                engine.lock().unwrap().set_fedwatch_scan_from(from);
+                self.saved_from = Some(from);
+            }
         }
         Ok(())
     }

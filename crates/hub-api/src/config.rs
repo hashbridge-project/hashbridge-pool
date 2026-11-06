@@ -676,6 +676,11 @@ impl HubConfig {
             if s.min_difficulty < 1.0 / 65536.0 {
                 bail!("min_difficulty below 1/65536 gives shares zero weight");
             }
+            if s.vardiff_target_secs == 0 {
+                bail!(
+                    "vardiff_target_secs is 0: the seconds between a worker's shares, at least 1"
+                );
+            }
         }
         if self.wallet.descriptor_file.is_some() != self.wallet.state_file.is_some() {
             bail!("wallet.descriptor_file and wallet.state_file go together");
@@ -827,6 +832,27 @@ mod tests {
         .unwrap();
         assert_eq!(c.stratum.len(), 1);
         assert_eq!(c.alpha_fp().unwrap(), DEFAULT_ALPHA_FP);
+    }
+
+    #[test]
+    fn a_share_interval_of_zero_is_refused() {
+        let check = |secs: u64| {
+            HubConfig::from_toml(&format!(
+                r#"
+                [identity]
+                hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
+                payout_script = "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+                [[stratum]]
+                path = "federation"
+                listen = "0.0.0.0:3333"
+                vardiff_target_secs = {secs}
+                "#
+            ))
+            .and_then(|c| c.validate())
+        };
+        check(60).unwrap();
+        let e = check(0).unwrap_err().to_string();
+        assert!(e.contains("vardiff_target_secs"), "{e}");
     }
 
     #[test]

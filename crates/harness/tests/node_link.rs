@@ -1121,3 +1121,53 @@ async fn a_hub_restarted_after_its_branch_lost_decides_its_blocks_again() {
         assert!(failures.is_empty(), "rule {rule}: {failures:?}");
     }
 }
+
+/// A hub's node may be pruned (Build Spec §4). A hub restarted on one resumes its block scan
+/// where it had settled everything below, not at its first hub-share, whose block the node no
+/// longer holds; a stretch it cannot read is said once and skipped, and blocks found since are
+/// paid. It read every block from its first hub-share after a restart, and on a pruned node
+/// failed there on each pass, paying nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_restarted_on_a_pruned_node_goes_on_paying() {
+    const MATURITY: u32 = 2;
+    let h = audited_hub(0, MATURITY).await;
+    let paid = |h: &AuditedHub| h.engine.lock().unwrap().state.window_payouts.len();
+    wait_until("blocks paid", || paid(&h) >= 3).await;
+
+    // Stopped, as with the hub, and started again with no position saved, as a database from
+    // before this build has none, on a node that has pruned all but its newest blocks.
+    h.fedwatch.lock().unwrap().abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.engine
+        .lock()
+        .unwrap()
+        .store()
+        .conn()
+        .execute("DELETE FROM hub_meta WHERE key = 'fedwatch_scan_from'", [])
+        .unwrap();
+    let first = h.engine.lock().unwrap().first_hub_share_height().unwrap();
+    let pruned_to = h.chain.height() - 1;
+    assert!(
+        first < pruned_to,
+        "the first hub-share at {first} is not below {pruned_to}"
+    );
+    h.chain.prune_below(pruned_to);
+    let before = paid(&h);
+    h.restart_fedwatch();
+    wait_until("blocks found since paid", || paid(&h) >= before + 2).await;
+    let alerts = h.engine.lock().unwrap().alerts.clone();
+    assert!(
+        alerts.iter().any(|a| a.contains("pruned from the node")),
+        "{alerts:?}"
+    );
+
+    // Stopped and started again: now it resumes where it saved, above what is pruned.
+    let saved = h.engine.lock().unwrap().fedwatch_scan_from().unwrap();
+    assert!(saved >= pruned_to, "saved {saved}, pruned to {pruned_to}");
+    h.fedwatch.lock().unwrap().abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = paid(&h);
+    h.restart_fedwatch();
+    wait_until("blocks paid again", || paid(&h) >= before + 2).await;
+    h.stop.store(true, Ordering::SeqCst);
+}

@@ -29,6 +29,10 @@ no published binaries or images, and no version here has been reviewed for real 
   reference.
 - `hb_share_rejections_total{reason}`: rejected shares by why, where only a total was counted before,
   and an invalid share is logged with what was wrong.
+- `scripts/hub-up.sh` asks for each choice when run with no arguments on a terminal (or `--wizard`),
+  and prints the command that makes the same hub. New options: `--share-interval`, `--receipt-days`,
+  `--private-farm` (60 s shares and 3 days of receipts, for a hub whose miners are all its
+  operator's) and `--prune`. A share interval of 0 is refused by the hub's config check.
 - `GET /federation/fallbacks`: each stretch a federated hub mined standalone, and the snapshots its
   standalone jobs paid. Database schema 10.
 - `lab/two-hubs`: two hubs on two Bitcoin nodes and two HashBridge nodes, for testing the federation
@@ -44,6 +48,13 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Fixed
 
+- A hub restarted on a pruned node stopped paying federated blocks: its block watcher read every
+  block from the first hub-share, which the node no longer held. It now resumes where it had
+  settled every block, and skips what the node has pruned with an alert. The upstream payment scan
+  does the same, and the BDK wallet says when the node has pruned blocks it still needs.
+- The disk the docs gave for a hub, 60 GB, covers a pruned node and a hub of a few hundred workers;
+  the database grows with the share rate, about 1.4 TB for 25,000 workers at the defaults. The
+  operator guide's Sizing now works that case through.
 - An honest hub whose node was gone long enough failed rule 7: the work it credited while mining
   standalone had no share chain to show hub-shares on. Rule 7 now leaves out the snapshots the hub says
   its standalone jobs paid, and fails a hub whose hub-shares on the share chain commit one of them.
