@@ -1,6 +1,6 @@
 //! The hub's wallet with `[wallet] descriptor_file` (phase plan 1.7): BDK on a descriptor
 //! of its own, so that the hub's funds are not in `bitcoind`'s wallet and its hot key is a
-//! mounted secret. Without that key the hub uses `sendmany` ([`crate::bitcoind`]).
+//! mounted secret. Without that key `bitcoind`'s wallet signs ([`crate::bitcoind`]).
 //!
 //! It reads blocks from the node itself, one at a time, rather than through
 //! `bdk_bitcoind_rpc`: the hub already has an RPC client, and a test can then drive it
@@ -535,13 +535,18 @@ fn send_distribution(
     tx: &Transaction,
 ) -> Result<()> {
     let txid = hubledger::Key32(tx.compute_txid().to_byte_array());
-    engine
+    let recorded = engine
         .lock()
         .unwrap()
-        .apply_distribution(plan, txid, Some(&serialize(tx)));
+        .apply_distribution(plan, txid, &serialize(tx));
+    // Not recorded, not sent: the ledger still owes it, and a restart would pay it again.
+    if !recorded {
+        return Ok(());
+    }
     wallet.sent(tx)?;
-    if let Err(e) = wallet.broadcast(tx) {
-        tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
+    match wallet.broadcast(tx) {
+        Ok(()) => tracing::info!(tx = %tx.compute_txid(), "distribution sent"),
+        Err(e) => tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}"),
     }
     Ok(())
 }

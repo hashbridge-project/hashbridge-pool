@@ -308,7 +308,12 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
             coinbase_maturity: 10,
             ..WalletCfg::default()
         },
-        api: ApiCfg::default(),
+        // A test's auditor and its own reads come from one address in bursts that a
+        // public hub's per-address limit would refuse, as the devnet's do.
+        api: ApiCfg {
+            rate_limit_rps: 0,
+            ..ApiCfg::default()
+        },
         storage: StorageCfg {
             db_path,
             synchronous: synchronous.into(),

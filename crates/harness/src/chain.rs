@@ -76,6 +76,27 @@ struct Inner {
     /// Whether the next payment is lost ([`SimChain::lose_next_payment`]), and those lost.
     lose_next: bool,
     lost: Vec<(Key32, Vec<PaymentRec>)>,
+    /// How the next broadcast fails ([`SimChain::fail_next_broadcast`]).
+    fail_next: Option<BroadcastFailure>,
+    /// Payments signed and not sent, by txid; their funds are held back until they are.
+    signed: HashMap<Key32, SignedPayment>,
+    signed_count: u64,
+}
+
+/// A payment [`ChainBackend::sign_payments`] signed: who pays how much, and its outputs.
+struct SignedPayment {
+    from_script: Vec<u8>,
+    total: u64,
+    recs: Vec<PaymentRec>,
+}
+
+/// A broadcast the hub does not hear back from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastFailure {
+    /// It never reaches the node: the hub died first.
+    Unsent,
+    /// The node takes it and the answer never reaches the hub, which died waiting.
+    ReplyLost,
 }
 
 impl Inner {
@@ -122,6 +143,9 @@ impl SimChain {
                 listeners: vec![],
                 lose_next: false,
                 lost: vec![],
+                fail_next: None,
+                signed: HashMap::new(),
+                signed_count: 0,
             }),
         }
     }
@@ -234,6 +258,11 @@ impl SimChain {
     /// when its node is killed before relaying it: no block has it until it is sent again.
     pub fn lose_next_payment(&self) {
         self.inner.lock().unwrap().lose_next = true;
+    }
+
+    /// The hub's next broadcast of a payment fails as `how` says.
+    pub fn fail_next_broadcast(&self, how: BroadcastFailure) {
+        self.inner.lock().unwrap().fail_next = Some(how);
     }
 
     /// The chain's clock.
@@ -428,21 +457,23 @@ impl ChainBackend for SimChain {
         Ok(Some((hash.0, txs)))
     }
 
-    fn send_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> Result<Hash32> {
+    /// The "transaction" is the chain's own serialization of the payment, its txid that
+    /// serialization's hash.
+    fn sign_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> Result<(Hash32, Vec<u8>)> {
         let mut g = self.inner.lock().unwrap();
         let total: u64 = outputs.iter().map(|o| o.value).sum();
         let avail = Self::spendable_locked(&g, from_script);
         if total > avail {
             bail!("insufficient matured funds: need {total}, have {avail}");
         }
-        let mut ser = from_script.to_vec();
-        ser.extend_from_slice(&(g.payments.len() as u64).to_le_bytes());
+        let mut raw = from_script.to_vec();
+        raw.extend_from_slice(&g.signed_count.to_le_bytes());
+        g.signed_count += 1;
         for o in outputs {
-            ser.extend_from_slice(&o.value.to_le_bytes());
-            ser.extend_from_slice(&o.script);
+            raw.extend_from_slice(&o.value.to_le_bytes());
+            raw.extend_from_slice(&o.script);
         }
-        let txid = Key32(hubledger::sha256d(&ser));
-        let height = g.blocks.len() as u32 - 1;
+        let txid = Key32(hubledger::sha256d(&raw));
         let recs: Vec<PaymentRec> = outputs
             .iter()
             .enumerate()
@@ -451,20 +482,58 @@ impl ChainBackend for SimChain {
                 vout: i as u32,
                 script: o.script.clone(),
                 sats: o.value,
-                height,
+                height: 0,
             })
             .collect();
+        *g.spent_by_script.entry(from_script.to_vec()).or_default() += total;
+        g.signed.insert(
+            txid,
+            SignedPayment {
+                from_script: from_script.to_vec(),
+                total,
+                recs,
+            },
+        );
+        Ok((txid.0, raw))
+    }
+
+    /// In the tip block, unless [`SimChain::lose_next_payment`] or
+    /// [`SimChain::fail_next_broadcast`] says otherwise.
+    fn broadcast_payment(&self, raw: &[u8]) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let fail = g.fail_next.take();
+        if fail == Some(BroadcastFailure::Unsent) {
+            bail!("connection refused");
+        }
+        let txid = Key32(hubledger::sha256d(raw));
+        let Some(p) = g.signed.remove(&txid) else {
+            bail!("no signed payment {}", txid.short());
+        };
+        let height = g.blocks.len() as u32 - 1;
+        let recs = p.recs.into_iter().map(|r| PaymentRec { height, ..r });
         if std::mem::take(&mut g.lose_next) {
-            g.lost.push((txid, recs));
+            g.lost.push((txid, recs.collect()));
         } else {
             g.payments.extend(recs);
         }
-        *g.spent_by_script.entry(from_script.to_vec()).or_default() += total;
-        Ok(txid.0)
+        if fail == Some(BroadcastFailure::ReplyLost) {
+            bail!("connection reset");
+        }
+        Ok(())
     }
 
-    /// A lost payment sent again is in the next block.
-    fn resend_payment(&self, txid: &Hash32) -> Result<PaymentState> {
+    fn release_payment(&self, raw: &[u8]) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let txid = Key32(hubledger::sha256d(raw));
+        let Some(p) = g.signed.remove(&txid) else {
+            bail!("no signed payment {}", txid.short());
+        };
+        *g.spent_by_script.entry(p.from_script).or_default() -= p.total;
+        Ok(())
+    }
+
+    /// A lost payment sent again, or one signed and never sent, is in the next block.
+    fn resend_payment(&self, txid: &Hash32, raw: Option<&[u8]>) -> Result<PaymentState> {
         let mut g = self.inner.lock().unwrap();
         let tip = g.blocks.len() as u32 - 1;
         if let Some(p) = g.payments.iter().find(|p| p.txid.0 == *txid) {
@@ -474,10 +543,16 @@ impl ChainBackend for SimChain {
                 PaymentState::Pending
             });
         }
-        let Some(i) = g.lost.iter().position(|(id, _)| id.0 == *txid) else {
+        let recs = if let Some(i) = g.lost.iter().position(|(id, _)| id.0 == *txid) {
+            g.lost.remove(i).1
+        } else if raw.is_some_and(|r| hubledger::sha256d(r) == *txid) {
+            match g.signed.remove(&Key32(*txid)) {
+                Some(p) => p.recs,
+                None => bail!("no payment {}", hex::encode(txid)),
+            }
+        } else {
             bail!("no payment {}", hex::encode(txid));
         };
-        let (_, recs) = g.lost.remove(i);
         g.payments.extend(recs.into_iter().map(|r| PaymentRec {
             height: tip + 1,
             ..r

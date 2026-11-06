@@ -9,7 +9,7 @@
 //! against the job it names and credited to that job's path.
 
 use crate::config::{HubConfig, StratumCfg};
-use crate::engine::{Engine, JobNotify, SubmitParams, VERSION_ROLLING_MASK};
+use crate::engine::{Engine, JobNotify, SubmitError, SubmitParams, VERSION_ROLLING_MASK};
 use crate::split::{self, Router, Serves, Split, ALL_BPS};
 use crate::SharedEngine;
 use hubledger::btc::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
@@ -661,11 +661,15 @@ fn submit(
         return vec![err(id, 20, "malformed submit")];
     };
     let mut g = engine.lock().unwrap();
+    let refuse = |g: &mut Engine, path: Path, e: SubmitError| {
+        g.note_rejected(&npub, &worker, path, &e);
+        let (c, m) = e.stratum();
+        vec![err(id, c, &m)]
+    };
     let Some((job_version, path)) = g.job(job_id).map(|j| (j.template.version, j.path)) else {
         // An unknown job's path is the one the session mines now.
         let path = s.router.current().unwrap_or(Path::Federation);
-        g.note_rejected(&npub, &worker, path, true);
-        return vec![err(id, 21, "Job not found")];
+        return refuse(&mut g, path, SubmitError::JobNotFound);
     };
     // BIP 310: the sixth parameter carries the rolled bits; some firmware sends the
     // full version instead. Accept either, as long as nothing outside the mask moved.
@@ -674,8 +678,8 @@ fn submit(
         Some(v) => {
             let outside = v & !s.version_mask;
             if outside != 0 && outside != job_version & !s.version_mask {
-                g.note_rejected(&npub, &worker, path, false);
-                return vec![err(id, 20, "version bits outside the negotiated mask")];
+                let e = SubmitError::Invalid("version bits outside the negotiated mask".into());
+                return refuse(&mut g, path, e);
             }
             (job_version & !s.version_mask) | (v & s.version_mask)
         }

@@ -80,10 +80,15 @@ then publishes terms (kind 1383) and owes its miners FPPS on what the pool pays
 
 ## The wallet
 
-Without `[wallet] descriptor_file` the hub pays through `bitcoind.wallet`, with `sendmany`, and the
-hub's funds are in Bitcoin Core's wallet. At each new block the hub looks up every distribution that no
-block has yet and sends it again: Core resends one by itself only every 12 to 36 hours, and a node
-killed just after a distribution can lose it. A distribution still in no block an hour after it was
+Without `[wallet] descriptor_file` the hub pays through `bitcoind.wallet`, and the hub's funds are in
+Bitcoin Core's wallet. Core funds and signs each distribution as `sendmany` would, and the hub writes it
+to the database with its ledger entries before sending it, so a crash can delay a payment and cannot
+make a second one. Its coins are locked in Core's wallet when it is signed (`listlockunspent`), so
+that nothing else spends them first; the locks are in memory, and a restart of `bitcoind` clears
+them. One written and not sent, because the hub stopped or the send failed, is sent at the next
+block, and the hub signs no other until then. At each new block the hub looks up every distribution
+that no block has yet and sends it again: Core resends one by itself only every 12 to 36 hours, and a
+node killed just after a distribution can lose it. A distribution still in no block an hour after it was
 sent raises an alert, and so does one replaced by a transaction spending its coins: the ledger counts
 that one paid, and its miners were not. After `bitcoind` restarts, a few `Insufficient funds` or
 `Loading wallet` alerts while it catches up are expected; the hub tries again each tick.
@@ -101,8 +106,9 @@ Every 30 seconds it reads new blocks, spends only mature coinbases, and pays wha
 transaction, whose fee comes from the hub's share. The fee rate is the node's estimate for
 `fee_target_blocks`, or `fallback_fee_sat_vb` if it has none. A distribution waits while the estimate
 is over `max_fee_sat_vb`, or the wallet cannot fund it, and the hub raises an alert. The transaction is
-written to the database with its ledger entries before it is sent, and sent again until the chain
-has it, so a crash can delay a payment and cannot make a second one.
+written to the database with its ledger entries, in one write, before it is sent, and sent again until
+the chain has it, so a crash can delay a payment and cannot make a second one. One the hub cannot
+write is not sent.
 
 **Cold sweep.** With `cold_sweep_address`, whatever is left beyond what the ledger owes and
 `cold_keep_sats` goes there once it reaches `cold_sweep_min_sats`. Fees come out of `cold_keep_sats`.
@@ -190,11 +196,25 @@ hub** board, and Prometheus on `127.0.0.1:9090` with the rules in
 | `UpstreamLinkDown` | The SV2 pool or its JDS is unreachable |
 | `RelayDisconnected` | Proofs are not reaching a relay you promised |
 
+`hb_share_rejections_total` counts rejected shares by `reason`: `job_not_found` and `stale` (work on a
+job the hub has moved on from), `duplicate`, `low_difficulty` (below the session's difficulty), and
+`invalid`, which the hub also logs with what was wrong (`ntime` out of range, a bad extranonce, version
+bits outside the mask). A few stale and low-difficulty shares after a new block or a difficulty change
+are normal.
+
+While the hub mines standalone, its node gone, it records which snapshots its standalone jobs pay and
+serves them at `GET /federation/fallbacks`; your miners' auditors leave that work out of rule 7 and
+report how long it lasted. A share chain reorganisation that reaches blocks the hub has already paid,
+as a partition does when it outlasts coinbase maturity, makes the hub decide those blocks again: the
+alert "the share chain changed under N paid blocks" says how many were corrected, and
+`hb_node_reattributed_blocks_total` counts them. A miner credited less than before has a lower, perhaps
+negative, balance until later credits make it up.
+
 ## The database
 
 The hub keeps its state in one SQLite file (`[storage] db_path`), in WAL mode.
 The schema is the hub DDL from `03 - Reference Schemas.md` ("Database schema"),
-created on first start; `hub_meta.schema_version` is `8`. Version 2 lets a
+created on first start; `hub_meta.schema_version` is `10`. Version 2 lets a
 binding have no event (a miner that mines as its address, ADR-006 §6).
 Version 3 adds `snapshots.version`, the snapshot format (version 2 commits
 each miner's donation rate in its leaf; `implementation-status.md` amendment
@@ -218,8 +238,15 @@ upstream credit is for), with the partial index `receipts_upstream_time` on
 upstream receipts' time for a day's settlement; an older database gains them
 on open. Version 7 adds `split_auto` (amendment 20): each UTC day's
 `split=auto` federation fraction as the hub computed it from the share chain,
-with its inputs; an older database gains it, empty. An older hub build
-refuses a database of a newer version.
+with its inputs; an older database gains it, empty. Version 8 adds
+`key_rotations`. Version 9 adds `distributions.raw`, the transaction Bitcoin
+Core's wallet signed for a distribution, written before it is sent; what an
+older database holds was sent with `sendmany` and has none. Version 10 adds
+`federation_fallbacks` and `fallback_snapshots`: each stretch a federated hub
+mined standalone and the snapshots its standalone jobs paid, served at
+`GET /federation/fallbacks` (amendment 33); an older database gains them,
+empty, and a fallback open when the hub stopped is closed at its next start.
+An older hub build refuses a database of a newer version.
 
 - **Hot path in memory, every share durable.** The score ledger, bindings,
   payouts and the snapshots of the live job sets are held in memory and loaded
@@ -233,8 +260,9 @@ refuses a database of a newer version.
   refresh, so a crash loses at most one refresh interval of those counters.
   Hashrate estimates restart from zero.
 - **Fail-stop.** If a write fails (disk full, I/O error) the hub stops
-  accepting shares and stops issuing jobs, raises an alert and reports
-  `ok: false` on `GET /health`. It never hands out a receipt it did not store.
+  accepting shares, issuing jobs and paying distributions, raises an alert and reports
+  `ok: false` on `GET /health`. It never hands out a receipt it did not store,
+  nor sends a payment it did not record.
   Fix the disk and restart the hub.
 - **Bound to one hub key.** `hub_meta.hub_npub` records the key that created
   the file; the hub refuses to open a database that belongs to another key.
@@ -250,6 +278,7 @@ Departures from the reference DDL, all forced by retention or the engine:
 | all | no `REFERENCES` clauses | `shares` is pruned after 24 h while `receipts` and `hub_shares` that point at it are kept for weeks |
 | `shares` | `local_target` is the compact nBits integer, `extranonce2` holds extranonce1‖extranonce2 | matches the receipt; the dedupe key needs both extranonces |
 | `distribution_outputs` | adds `script` | the payout script paid |
+| `distributions` | adds `raw` (schema 9) | the transaction Bitcoin Core's wallet signed, recorded (`built`) before it is sent, and sent from here if the hub stops first |
 | new | `hub_meta`, `binding_state`, `aliases`, `pay_scripts`, `standalone_blocks` | engine state the reference schema has no table for |
 | new (schema 5) | `pool_shares` (`share_hash`, the hub's `job_id`, the pool's `pool_job_id` and `channel_id`, the compact pool `target`, `seq`, `verdict` = `pending`, `submitted`, `accepted`, `rejected`, `unconfirmed` or `dropped`, `code`, the accepting batch's `ack_seq`, `block`, `created_ms`, `updated_ms`), `upstream_outages` (`start_ms`, `end_ms`, `routed_ms`: when split ports went to the federation, `reason`) | the upstream pool's verdicts and outages (TDR 06 section 5.2), served by `GET /upstream/statements` and `/upstream/outages`; the reference schema's `pool_shares` comes with step 5 |
 | new (schema 7) | `split_auto` (`day`, `from_day`, `terms_seq`, `share_interval_s`, `target_blocks_per_month`, `floor_bps`, `lo_height`, `hi_height`, `shares`, `left_out`, `first_height`, `first_time`, `last_height`, `last_time`, `mean_q64`, `expected_milli`, `f_bps`, `computed_ms`) | `split=auto`'s fraction for each UTC day, computed once from the day before's shares (TDR 06 section 5.4): served by `GET /split/auto`; never pruned (a row a day) |

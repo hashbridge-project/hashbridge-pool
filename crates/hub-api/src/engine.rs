@@ -43,7 +43,7 @@ use crate::config::HubConfig;
 use crate::sidecar::SidecarLink;
 use crate::split::{DayWork, Split};
 use crate::state::*;
-use crate::store::{Meta, ShareWrite, Store};
+use crate::store::{DistributionTx, Meta, ShareWrite, Store, UnconfirmedDistribution};
 use crate::sv2_upstream::{self, Declaring, LinkState, OnFailure, Outgoing, MINER_EXTRANONCE};
 use fed_sidecar::ipc::{Msg, PaidShare};
 use fed_sidecar::network::{node_network_is, NetworkParams};
@@ -61,7 +61,7 @@ use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader, SNAPS
 use hubledger::util::{Clock, Key32};
 use hubledger::{Hash32, SigningKey};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use sv2_link::client::{ChannelInfo, Event as Sv2Event, JobRequest, JobStage};
 
@@ -309,6 +309,22 @@ impl SubmitError {
             SubmitError::Invalid(m) => (20, m.clone()),
         }
     }
+
+    /// The `reason` label of `hb_share_rejections_total`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            SubmitError::JobNotFound => "job_not_found",
+            SubmitError::Stale => "stale",
+            SubmitError::Duplicate => "duplicate",
+            SubmitError::LowDifficulty => "low_difficulty",
+            SubmitError::Invalid(_) => "invalid",
+        }
+    }
+
+    /// Work on a job the hub has moved on from, which a miner sends now and then.
+    pub fn is_stale(&self) -> bool {
+        matches!(self, SubmitError::JobNotFound | SubmitError::Stale)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +381,8 @@ pub struct Metrics {
     pub split_switches: u64,
     pub shares_accepted: u64,
     pub shares_rejected: u64,
+    /// Rejected shares by [`SubmitError::reason`].
+    pub share_rejections: BTreeMap<&'static str, u64>,
     pub receipts_issued: u64,
     pub hub_shares_sent: u64,
     pub hub_shares_rejected: u64,
@@ -380,6 +398,8 @@ pub struct Metrics {
     pub node_jobs: u64,
     /// Federated blocks paid out from the node's window (ADR-005 step 3).
     pub node_window_payouts: u64,
+    /// Of those, blocks decided again after the share chain changed under them.
+    pub node_reattributed_blocks: u64,
     /// Sats paid to the hub for window shares it has no accepted hub-share for.
     pub node_unattributed_sats: u64,
     pub shares_pruned: u64,
@@ -445,6 +465,8 @@ pub struct Engine {
     next_job_id: u64,
     missed_refreshes: u32,
     pub standalone_fallback: bool,
+    /// The open `federation_fallbacks` row while a federated hub mines standalone.
+    fallback: Option<i64>,
     /// The upstream pipeline's tip and last refresh.
     upstream_tip: Option<Hash32>,
     upstream_refresh_ms: u64,
@@ -654,6 +676,8 @@ impl Engine {
                 "closed the upstream outage open when the hub stopped"
             );
         }
+        // So does a fallback: the next standalone job opens another.
+        store.close_fallback(None, clock.now_ms())?;
         let mut engine = Self {
             hub: key.pubkey(),
             key,
@@ -669,6 +693,7 @@ impl Engine {
             next_job_id: meta.next_job_id,
             missed_refreshes: 0,
             standalone_fallback: false,
+            fallback: None,
             upstream_tip: None,
             upstream_refresh_ms: 0,
             alerts: Vec::new(),
@@ -1150,6 +1175,14 @@ impl Engine {
             )
         });
 
+        // A hub on a federation that mines standalone says which snapshots it paid then.
+        if self.sidecar.is_some() || self.node_configured() {
+            if federated {
+                self.fallback_over();
+            } else {
+                self.fallback_snapshot(header.snapshot_seq);
+            }
+        }
         let (coinb1, coinb2, branch) = Self::own_coinbase(&template, outputs, &commitment);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
@@ -1305,6 +1338,9 @@ impl Engine {
         self.state.next_template_id += 1;
         let header = self.take_snapshot(Path::Federation, template_id)?;
         let root = Key32(header.hub_ledger_root());
+        if self.cfg.cheats.fake_fallback {
+            self.fallback_snapshot(header.snapshot_seq);
+        }
         self.node_roots
             .push_back((root, template_id, header.snapshot_seq));
         while self.node_roots.len() > 32 {
@@ -1391,6 +1427,7 @@ impl Engine {
             sv2: None,
         };
         self.standalone_fallback = false;
+        self.fallback_over();
         self.node_has_work = true;
         self.metrics.node_jobs += 1;
         if self.last_tip != Some(job.template.prev_hash) {
@@ -1464,6 +1501,70 @@ impl Engine {
             row.reason = Some(format!("node lost: {why}"));
             self.record_hub_share(row);
         }
+    }
+
+    /// A standalone job on a hub that belongs to a federation pays snapshot `seq`: work
+    /// credited on it has no share chain to show hub-shares on, so the hub says so
+    /// (`/federation/fallbacks`) and rule 7 leaves it out.
+    fn fallback_snapshot(&mut self, seq: u32) {
+        let id = match self.fallback {
+            Some(id) => id,
+            None => {
+                let reason = match (self.node_configured(), self.node_live) {
+                    (true, true) => "the node has sent no work",
+                    (true, false) => "no link to the node",
+                    (false, _) => "the sidecar is down",
+                };
+                let now = self.now();
+                let id = match self.store.open_fallback(now, reason) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.storage_failed("fallback", e);
+                        return;
+                    }
+                };
+                self.fallback = Some(id);
+                id
+            }
+        };
+        let r = self.store.add_fallback_snapshot(id, seq);
+        self.check_store("fallback", r);
+    }
+
+    /// Work from the federation again: the open fallback ends.
+    fn fallback_over(&mut self) {
+        if let Some(id) = self.fallback.take() {
+            let now = self.now();
+            let r = self.store.close_fallback(Some(id), now);
+            self.check_store("fallback", r);
+        }
+    }
+
+    /// `/federation/fallbacks`: every stretch the hub mined standalone while it belongs to
+    /// a federation, with the snapshots its standalone jobs paid, as ranges.
+    pub fn fallbacks_body(&self) -> Result<Value, ApiError> {
+        let rows = self
+            .store
+            .fallbacks()
+            .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+        let ranges = |seqs: &[u32]| {
+            let mut out: Vec<[u32; 2]> = Vec::new();
+            for &s in seqs {
+                match out.last_mut() {
+                    Some(r) if r[1] + 1 == s => r[1] = s,
+                    _ => out.push([s, s]),
+                }
+            }
+            out
+        };
+        Ok(json!({
+            "fallbacks": rows.iter().map(|f| json!({
+                "start_ms": f.start_ms,
+                "end_ms": f.end_ms,
+                "reason": f.reason,
+                "snapshots": ranges(&f.snapshots),
+            })).collect::<Vec<_>>(),
+        }))
     }
 
     /// Hub-shares queued for the node, oldest first.
@@ -1621,13 +1722,21 @@ impl Engine {
     }
 
     /// Count a rejected share against the worker on `path` (the path of the
-    /// job it named, or of the port it came in on).
-    pub fn note_rejected(&mut self, npub: &Key32, worker: &str, path: Path, stale: bool) {
+    /// job it named, or of the port it came in on), and by why. An invalid one,
+    /// rare unless a miner or the hub is at fault, is logged at `info`.
+    pub fn note_rejected(&mut self, npub: &Key32, worker: &str, path: Path, e: &SubmitError) {
         self.metrics.shares_rejected += 1;
+        *self.metrics.share_rejections.entry(e.reason()).or_default() += 1;
+        let detail = e.stratum().1;
+        if let SubmitError::Invalid(_) = e {
+            tracing::info!(miner = %npub.short(), worker, "share rejected: {detail}");
+        } else {
+            tracing::debug!(miner = %npub.short(), worker, "share rejected: {detail}");
+        }
         let id = Self::worker_id(npub, worker, path);
         self.store.note_worker(&id);
         let w = self.state.workers.entry(id).or_default();
-        if stale {
+        if e.is_stale() {
             w.stale += 1;
         } else {
             w.rejected += 1;
@@ -1643,8 +1752,7 @@ impl Engine {
         let r = self.submit_inner(npub, worker, p);
         if let Err(e) = &r {
             let path = self.job(p.job_id).map_or(Path::Federation, |j| j.path);
-            let stale = matches!(e, SubmitError::JobNotFound | SubmitError::Stale);
-            self.note_rejected(&npub, worker, path, stale);
+            self.note_rejected(&npub, worker, path, e);
         }
         r
     }
@@ -2445,6 +2553,18 @@ impl Engine {
         {
             return None;
         }
+        Some(self.new_split(block_hash, height, paid, donation_sats, total_sats))
+    }
+
+    /// A block's payout to split, whether or not it was paid before.
+    fn new_split(
+        &self,
+        block_hash: Key32,
+        height: u32,
+        paid: &[PaidShare],
+        donation_sats: u64,
+        total_sats: u64,
+    ) -> PayoutSplit {
         let rows: Vec<PaidShareRow> = paid
             .iter()
             .map(|p| PaidShareRow {
@@ -2463,7 +2583,7 @@ impl Engine {
                 .entry((p.snapshot_seq, p.paid_on_chain.clone()))
                 .or_default() += p.sats;
         }
-        Some(PayoutSplit {
+        PayoutSplit {
             block_hash,
             height,
             total_sats,
@@ -2476,7 +2596,7 @@ impl Engine {
             sums: BTreeMap::new(),
             scripts: HashMap::new(),
             now: self.now(),
-        })
+        }
     }
 
     /// Split up to `snapshots` more of a payout's snapshots. Whether any are left.
@@ -2619,6 +2739,115 @@ impl Engine {
         if self.window_paid(&block_hash) {
             return None;
         }
+        let paid = self.paid_shares(block_hash, att);
+        self.metrics.node_window_payouts += 1;
+        self.start_payout(block_hash, height, &paid, 0, att.hub_sats)
+    }
+
+    /// A block paid before, decided again after the share chain changed under it
+    /// ([`fedwatch`](crate::fedwatch)): the split of what it pays now, `None` if it pays
+    /// the same hub-shares as it did. A caller splits it in steps, as a payout, and enters
+    /// it with [`Self::finish_reattribution`].
+    pub fn start_reattribution(
+        &mut self,
+        block_hash: Key32,
+        height: u32,
+        att: &fed_sidecar::p2pool::Attribution,
+    ) -> Option<PayoutSplit> {
+        if !self.window_paid(&block_hash) {
+            return None;
+        }
+        let before = match self.store.payout_shares(&block_hash) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!("reading block {}'s payout: {e:#}", block_hash.short());
+                return None;
+            }
+        };
+        let paid = self.paid_shares(block_hash, att);
+        let key = |s: Key32, seq: u32, sats: u64| (s, seq, sats);
+        let mut was: Vec<_> = before
+            .iter()
+            .map(|r| key(r.share_hash, r.snapshot_seq, r.sats))
+            .collect();
+        let mut now: Vec<_> = paid
+            .iter()
+            .map(|p| key(p.share_hash, p.snapshot_seq, p.sats))
+            .collect();
+        was.sort_unstable();
+        now.sort_unstable();
+        if was == now {
+            return None;
+        }
+        Some(self.new_split(block_hash, height, &paid, 0, att.hub_sats))
+    }
+
+    /// Enter a block decided again: for each account, the entries that take what the block
+    /// credited it before to what it credits now, in the same kinds. What was paid out
+    /// stays paid: a balance taken below zero is made up from later credits. Returns the
+    /// sats credited anew.
+    pub fn finish_reattribution(&mut self, split: PayoutSplit) -> u64 {
+        let PayoutSplit {
+            block_hash,
+            rows,
+            sums,
+            scripts,
+            now,
+            ..
+        } = split;
+        let mut before: BTreeMap<(Key32, u8), i64> = BTreeMap::new();
+        for e in self.state.ledger_entries.iter().filter(|e| {
+            e.block_hash == Some(block_hash)
+                && e.path == Path::Federation
+                && ENTRY_ORDER.contains(&e.kind)
+        }) {
+            *before.entry((e.npub, entry_order(e.kind))).or_default() += e.sats;
+        }
+        let accounts: BTreeSet<(Key32, u8)> = before.keys().chain(sums.keys()).copied().collect();
+        let entries: Vec<LedgerEntry> = accounts
+            .into_iter()
+            .filter_map(|k| {
+                let delta =
+                    sums.get(&k).copied().unwrap_or(0) - before.get(&k).copied().unwrap_or(0);
+                (delta != 0).then_some(LedgerEntry {
+                    npub: k.0,
+                    path: Path::Federation,
+                    kind: ENTRY_ORDER[k.1 as usize],
+                    sats: delta,
+                    block_hash: Some(block_hash),
+                    snapshot_seq: None,
+                    txid: None,
+                    created_ms: now,
+                    period_day: None,
+                })
+            })
+            .collect();
+        let credited: u64 = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Credit && e.sats > 0)
+            .map(|e| e.sats as u64)
+            .sum();
+        let scripts: Vec<(Key32, Vec<u8>)> = scripts.into_iter().collect();
+        let r = self
+            .store
+            .redo_window_payout(&block_hash, &rows, &entries, &scripts);
+        self.check_store("re-attributed payout", r);
+        tracing::info!(block = %block_hash.short(), entries = entries.len(), credited, "federated block re-attributed after the share chain changed");
+        self.state.push_entries(entries);
+        for (npub, script) in scripts {
+            self.state.pay_scripts.insert(npub, ScriptHex(script));
+        }
+        self.metrics.node_reattributed_blocks += 1;
+        credited
+    }
+
+    /// The parts of `att` this hub has a hub-share for, each to pay the snapshot its
+    /// hub-share committed; the rest stays in the hub's wallet and is reported.
+    fn paid_shares(
+        &mut self,
+        block_hash: Key32,
+        att: &fed_sidecar::p2pool::Attribution,
+    ) -> Vec<PaidShare> {
         let mut paid = Vec::new();
         let mut unattributed = 0u64;
         for (share_hash, sats) in &att.parts {
@@ -2642,8 +2871,7 @@ impl Engine {
                 att.hub_sats
             ));
         }
-        self.metrics.node_window_payouts += 1;
-        self.start_payout(block_hash, height, &paid, 0, att.hub_sats)
+        paid
     }
 
     /// Whether the hub found `block_hash` on its own template (a standalone
@@ -2674,6 +2902,17 @@ impl Engine {
             .any(|w| &w.block_hash == block_hash)
     }
 
+    /// `(height, hash)` of the federated blocks paid out at or after `since_ms`, which
+    /// the share chain decided: not the hub's own standalone or upstream blocks.
+    pub fn federated_payouts_since(&self, since_ms: u64) -> Vec<(u32, Key32)> {
+        self.state
+            .window_payouts
+            .iter()
+            .filter(|w| w.received_ms >= since_ms && !self.own_block(&w.block_hash))
+            .map(|w| (w.height, w.block_hash))
+            .collect()
+    }
+
     /// The chain backend, for readers that run outside the engine lock.
     pub fn chain(&self) -> Arc<dyn ChainBackend> {
         self.chain.clone()
@@ -2684,13 +2923,46 @@ impl Engine {
     /// balance is the sum of what each path earned it, paid in one output
     /// (TDR 06 §5.1); the payout is one entry per path, each clearing that
     /// path's part, so no path's part is paid twice.
+    ///
+    /// Through `bitcoind`'s wallet: signed, recorded with its ledger entries, and only then
+    /// sent, so that a crash can delay a payment and cannot make a second one.
     pub fn distribute(&mut self) {
         let Some(plan) = self.plan_distribution() else {
             return;
         };
-        match self.chain.send_payments(&self.payout_script, &plan.txouts) {
-            Ok(txid) => self.apply_distribution(plan, Key32(txid), None),
-            Err(e) => self.alert(format!("distribution failed: {e}")),
+        // One recorded and not sent goes first, at the next block: once `bitcoind` has
+        // restarted and forgotten the locks on its coins, another could spend them.
+        match self.store.unsent_distribution() {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(e) => {
+                tracing::error!("reading distributions: {e:#}");
+                return;
+            }
+        }
+        let (txid, raw) = match self.chain.sign_payments(&self.payout_script, &plan.txouts) {
+            Ok((txid, raw)) => (Key32(txid), raw),
+            Err(e) => {
+                self.alert(format!("distribution failed: {e}"));
+                return;
+            }
+        };
+        if !self.record_distribution(plan, txid, DistributionTx::Bitcoind(&raw)) {
+            if let Err(e) = self.chain.release_payment(&raw) {
+                tracing::warn!("giving back the coins of a distribution not recorded: {e:#}");
+            }
+            return;
+        }
+        let shown = hubledger::btc::display_hex(&txid.0);
+        match self.chain.broadcast_payment(&raw) {
+            Ok(()) => {
+                let r = self.store.set_distribution_sent(&txid, self.now());
+                self.check_store("distribution", r);
+                tracing::info!(txid = %shown, "distribution sent");
+            }
+            Err(e) => self.alert(format!(
+                "sending distribution {shown}: {e:#}; it is recorded, and sent at the next block"
+            )),
         }
     }
 
@@ -2711,10 +2983,11 @@ impl Engine {
             }
         };
         let now = self.now();
-        for (txid, sent_ms) in pending {
+        for d in pending {
+            let txid = d.txid;
             // As Bitcoin Core and block explorers show it.
             let shown = hubledger::btc::display_hex(&txid.0);
-            match self.chain.resend_payment(&txid.0) {
+            match self.chain.resend_payment(&txid.0, d.raw.as_deref()) {
                 Ok(PaymentState::Confirmed(height)) => {
                     let r = self.store.set_distribution_mined(&txid, Some(height));
                     self.check_store("distribution", r);
@@ -2730,22 +3003,27 @@ impl Engine {
                     ));
                     continue;
                 }
+                Ok(PaymentState::Pending) if !d.sent => {
+                    let r = self.store.set_distribution_sent(&txid, now);
+                    self.check_store("distribution", r);
+                    tracing::info!(txid = %shown, "distribution sent");
+                }
                 Ok(PaymentState::Pending) => {}
                 Err(e) => tracing::warn!(tx = %shown, "following a distribution: {e:#}"),
             }
-            if now.saturating_sub(sent_ms) >= DISTRIBUTION_STUCK_MS
+            if now.saturating_sub(d.created_ms) >= DISTRIBUTION_STUCK_MS
                 && self.stuck_distributions.insert(txid)
             {
                 self.alert(format!(
-                    "distribution {shown} is in no block an hour after it was sent; \
+                    "distribution {shown} is in no block an hour after it was signed; \
                      it is sent again at each block"
                 ));
             }
         }
     }
 
-    /// Distributions `bitcoind`'s wallet sent that no block is known to have yet.
-    pub fn unconfirmed_distributions(&self) -> Vec<(Key32, u64)> {
+    /// Distributions `bitcoind`'s wallet signed that no block is known to have yet.
+    pub fn unconfirmed_distributions(&self) -> Vec<UnconfirmedDistribution> {
         self.store
             .unconfirmed_distributions(usize::MAX)
             .unwrap_or_else(|e| {
@@ -2754,8 +3032,12 @@ impl Engine {
             })
     }
 
-    /// What is due now, for whichever wallet will pay it.
+    /// What is due now, for whichever wallet will pay it. Nothing while the database has
+    /// failed: what could not be recorded is not paid.
     pub fn plan_distribution(&self) -> Option<DistributionPlan> {
+        if self.storage_error.is_some() {
+            return None;
+        }
         let now = self.now();
         let interval_ms = (self.cfg.wallet.distribution_interval_days * 86_400_000.0) as u64;
         let interval_due = now.saturating_sub(self.state.last_distribution_ms) >= interval_ms;
@@ -2803,9 +3085,50 @@ impl Engine {
         Some(DistributionPlan { outs, txouts })
     }
 
-    /// Record a distribution: its ledger entries, and if the wallet has yet to send it,
-    /// the transaction, in time for a restart to send it again.
-    pub fn apply_distribution(&mut self, plan: DistributionPlan, txid: Key32, raw: Option<&[u8]>) {
+    /// Record a distribution the BDK wallet signed, `raw`, with its ledger entries, before it
+    /// is sent; a restart sends it again. Whether it was written: if not, it must not be sent.
+    #[must_use]
+    pub fn apply_distribution(&mut self, plan: DistributionPlan, txid: Key32, raw: &[u8]) -> bool {
+        self.record_distribution(plan, txid, DistributionTx::Wallet(raw))
+    }
+
+    /// Record a distribution, its ledger entries and the transaction it is, before it is sent.
+    /// Whether it was written: if not, the hub has stopped, and the ledger is as it was.
+    fn record_distribution(
+        &mut self,
+        plan: DistributionPlan,
+        txid: Key32,
+        signed: DistributionTx<'_>,
+    ) -> bool {
+        let (d, entries) = self.distribution_rows(plan, txid);
+        let meta = Meta {
+            last_distribution_ms: d.created_ms,
+            ..self.meta()
+        };
+        if let Err(e) = self
+            .store
+            .put_distribution(&d, &entries, Some(signed), meta)
+        {
+            self.storage_failed("distribution", e);
+            return false;
+        }
+        tracing::info!(
+            txid = %hubledger::btc::display_hex(&txid.0),
+            outputs = d.outputs.len(),
+            "distribution signed and recorded"
+        );
+        self.state.last_distribution_ms = d.created_ms;
+        self.state.distributions.push(d);
+        self.state.push_entries(entries);
+        true
+    }
+
+    /// A distribution of `plan` as `txid`, and the ledger entries that pay it.
+    fn distribution_rows(
+        &self,
+        plan: DistributionPlan,
+        txid: Key32,
+    ) -> (Distribution, Vec<LedgerEntry>) {
         let now = self.now();
         let mut d_outs = Vec::new();
         let mut entries = Vec::new();
@@ -2830,25 +3153,12 @@ impl Engine {
                 sats: o.value,
             });
         }
-        tracing::info!(
-            txid = %hubledger::btc::display_hex(&txid.0),
-            outputs = d_outs.len(),
-            "distribution sent"
-        );
         let d = Distribution {
             txid,
             created_ms: now,
             outputs: d_outs,
         };
-        self.state.last_distribution_ms = now;
-        if let Some(raw) = raw {
-            self.record_wallet_tx(&txid, raw, "distribution");
-        }
-        let meta = self.meta();
-        let r = self.store.put_distribution(&d, &entries, meta);
-        self.check_store("distribution", r);
-        self.state.distributions.push(d);
-        self.state.push_entries(entries);
+        (d, entries)
     }
 
     /// Note a transaction the wallet signed, before it leaves.
@@ -3630,6 +3940,12 @@ impl Engine {
         if self.cfg.upstream.is_some() {
             by_path.push_str(&self.upstream_metrics());
         }
+        by_path.push_str("# TYPE hb_share_rejections_total counter\n");
+        for (reason, n) in &m.share_rejections {
+            by_path.push_str(&format!(
+                "hb_share_rejections_total{{reason=\"{reason}\"}} {n}\n"
+            ));
+        }
         by_path.push_str("# TYPE hb_path_snapshot_age_seconds gauge\n");
         for p in [Path::Federation, Path::Upstream] {
             let at = m.path_snapshot_ms[p.byte() as usize];
@@ -3654,6 +3970,7 @@ impl Engine {
              # TYPE hb_node_jobs_total counter\nhb_node_jobs_total {}\n\
              # TYPE hb_node_live gauge\nhb_node_live {}\n\
              # TYPE hb_node_window_payouts_total counter\nhb_node_window_payouts_total {}\n\
+             # TYPE hb_node_reattributed_blocks_total counter\nhb_node_reattributed_blocks_total {}\n\
              # TYPE hb_node_unattributed_sats_total counter\nhb_node_unattributed_sats_total {}\n\
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
              # TYPE hb_snapshot_age_seconds gauge\nhb_snapshot_age_seconds {lag}\n\
@@ -3671,6 +3988,7 @@ impl Engine {
             m.node_jobs,
             self.node_live as u8,
             m.node_window_payouts,
+            m.node_reattributed_blocks,
             m.node_unattributed_sats,
             m.stale_blocks,
             self.standalone_fallback as u8,

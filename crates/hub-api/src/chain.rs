@@ -1,5 +1,5 @@
 //! What the engine needs from a Bitcoin node: templates, the tip, block
-//! submission, (mode A) sending a batched payment, and for the upstream
+//! submission, (mode A) signing a batched payment and sending it, and for the upstream
 //! path's FPPS accounting (TDR 06 §5.7) block headers, `getblockstats` and
 //! the payments the pool makes to the hub.
 
@@ -49,7 +49,7 @@ pub struct HeaderInfo {
     pub facts: BlockFacts,
 }
 
-/// Where a payment [`ChainBackend::send_payments`] made stands.
+/// Where a payment [`ChainBackend::sign_payments`] signed stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaymentState {
     /// In the main chain, at this height.
@@ -66,10 +66,25 @@ pub trait ChainBackend: Send + Sync {
     fn tip(&self) -> anyhow::Result<(u32, Hash32)>;
     /// Returns `Ok(None)` when accepted, `Ok(Some(reason))` when rejected.
     fn submit_block(&self, block: &[u8]) -> anyhow::Result<Option<String>>;
-    /// Pay `outputs` from the hub's matured coinbase funds; returns the txid.
-    fn send_payments(&self, from_script: &[u8], outputs: &[TxOut]) -> anyhow::Result<Hash32>;
-    /// Where the payment `txid` stands, sent again if no block has it yet.
-    fn resend_payment(&self, _txid: &Hash32) -> anyhow::Result<PaymentState> {
+    /// Fund and sign a payment of `outputs` from the hub's matured coinbase funds, its coins
+    /// held back from any other payment; returns its txid and the signed transaction. Nothing
+    /// leaves until [`Self::broadcast_payment`], so that the hub can record it first.
+    fn sign_payments(
+        &self,
+        from_script: &[u8],
+        outputs: &[TxOut],
+    ) -> anyhow::Result<(Hash32, Vec<u8>)>;
+    /// Send a payment [`Self::sign_payments`] signed. One the network has already counts as sent.
+    fn broadcast_payment(&self, _raw: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("this chain backend sends no payments")
+    }
+    /// Give back the coins of a payment signed and never to be sent.
+    fn release_payment(&self, _raw: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("this chain backend sends no payments")
+    }
+    /// Where the payment `txid` stands, sent again if no block has it yet: from `raw`, the
+    /// signed transaction, if the wallet has never seen it sent.
+    fn resend_payment(&self, _txid: &Hash32, _raw: Option<&[u8]>) -> anyhow::Result<PaymentState> {
         anyhow::bail!("this chain backend does not follow its payments")
     }
     /// Hash and coinbase outputs of the main-chain block at `height`, `None` above the tip.

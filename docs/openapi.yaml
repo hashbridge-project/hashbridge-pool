@@ -152,6 +152,13 @@ paths:
         - { $ref: "#/components/parameters/from" }
         - { $ref: "#/components/parameters/to" }
       responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /federation/fallbacks:
+    get:
+      summary: >-
+        Each stretch the hub mined standalone, its node or sidecar gone, with the federation
+        snapshots its standalone jobs paid as inclusive ranges (audit rule 7 leaves that work
+        out, and fails a hub whose hub-shares on the share chain commit one of them)
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
   /upstream/outages:
     get:
       summary: Outages of the upstream path (audit rule 10 leaves their work out)

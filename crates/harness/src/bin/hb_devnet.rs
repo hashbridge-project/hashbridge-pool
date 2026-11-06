@@ -58,6 +58,7 @@ fn parse_cheat(s: &str) -> Result<(usize, CheatFlags)> {
         "short_list" => c.short_list = true,
         "phantom_miner" => c.phantom_miner = true,
         "wrong_rate" => c.wrong_rate = true,
+        "fake_fallback" => c.fake_fallback = true,
         other => anyhow::bail!("unknown cheat {other}"),
     }
     Ok((h.parse()?, c))

@@ -66,7 +66,7 @@ pub struct BitcoindCfg {
     pub rpc_cookie: Option<String>,
     pub rpc_user: Option<String>,
     pub rpc_password: Option<String>,
-    /// bitcoind wallet used for mode A distribution (`sendmany`).
+    /// bitcoind wallet used for mode A distribution: it signs, and the hub records and sends.
     pub wallet: Option<String>,
     pub template_refresh_secs: u64,
     /// How often to poll the tip for new blocks (ZMQ hashblock is not wired yet).
@@ -423,7 +423,7 @@ pub struct WalletCfg {
     pub coinbase_maturity: u32,
     /// A BDK wallet of its own: two descriptors, external then change, with the hot key
     /// in them. Its first address must be `identity.payout_address`. Unset, the hub pays
-    /// through `bitcoind.wallet` (`sendmany`). `hb-hub new-wallet` writes one.
+    /// through `bitcoind.wallet`. `hb-hub new-wallet` writes one.
     pub descriptor_file: Option<String>,
     /// Where that wallet keeps its state. It can be rebuilt from the chain from `birth_height`.
     pub state_file: Option<String>,
@@ -599,6 +599,9 @@ pub struct CheatFlags {
     pub skew_split: bool,
     /// Publish to relays a snapshot header other than the one the API serves.
     pub equivocate_header: bool,
+    /// Declare the snapshots sent to the node standalone (`/federation/fallbacks`), so
+    /// that rule 7 would leave the work credited on them out.
+    pub fake_fallback: bool,
 }
 
 impl CheatFlags {
@@ -615,6 +618,8 @@ impl CheatFlags {
             || self.fpps_short
             || self.late_terms
             || self.skew_split
+            || self.equivocate_header
+            || self.fake_fallback
     }
 }
 

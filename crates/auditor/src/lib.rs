@@ -139,6 +139,10 @@ pub struct Report {
     pub failures: Vec<Finding>,
     pub receipts: usize,
     pub snapshots_checked: usize,
+    /// Upstream snapshots the hub listed, as its retention may delete, and deleted
+    /// before this audit read them: left out.
+    #[serde(default)]
+    pub snapshots_pruned_meanwhile: usize,
     pub blocks_checked: usize,
     pub expected_sats: u64,
     pub received_sats: u64,
@@ -159,6 +163,10 @@ pub struct Report {
     pub unexplained_sats: u64,
     /// Blocks older than the hub keeps hub-shares for, which this audit left out.
     pub blocks_before_retention: u32,
+    /// The stretches the hub says it mined standalone, its node gone, which rule 7
+    /// leaves out: work credited then has no share chain to show hub-shares on.
+    #[serde(default)]
+    pub fallbacks: Vec<Fallback>,
     /// The hub's upstream terms chain as served, to keep for the next run.
     #[serde(default)]
     pub terms: Vec<Event>,
@@ -318,6 +326,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             failures: vec![],
             receipts: 0,
             snapshots_checked: 0,
+            snapshots_pruned_meanwhile: 0,
             blocks_checked: 0,
             expected_sats: 0,
             received_sats: 0,
@@ -327,6 +336,7 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
             unexplained_blocks: 0,
             unexplained_sats: 0,
             blocks_before_retention: 0,
+            fallbacks: Vec::new(),
             terms: vec![],
             split: None,
             evidence: vec![],
@@ -555,8 +565,8 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
 
     // ---- snapshots the hub committed (rules 1, 3, 4): on the federation path
     // what the sharechain shows, on the upstream path what the hub signed ----
-    let hub_shares: Vec<ShareBlock> = if fed {
-        src.fed_hub_shares(hub)?
+    let (hub_shares, prunable): (Vec<ShareBlock>, HashSet<u32>) = if fed {
+        (src.fed_hub_shares(hub)?, HashSet::new())
     } else {
         upstream_commitments(&keys, src, &mut cx)?
     };
@@ -583,6 +593,10 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
                         share.short()
                     ),
                 );
+                continue;
+            }
+            Err(e) if pruned_since_listed(&prunable, seq, &e) => {
+                cx.report.snapshots_pruned_meanwhile += 1;
                 continue;
             }
             Err(e) => {
@@ -837,7 +851,9 @@ pub fn audit(cfg: &AuditConfig, src: &dyn Sources) -> Result<Report> {
 
     // ---- rule 7: work conserved (F2) ----
     if fed {
-        work_conserved(hub, &hub_shares, &snaps, src, &mut cx);
+        let fallbacks = fallbacks(hub, src)?;
+        work_conserved(hub, &hub_shares, &snaps, &fallbacks, src, &mut cx);
+        cx.report.fallbacks = fallbacks;
     }
 
     // The miner's upstream receipts, which the federation audit reads for
@@ -1115,11 +1131,22 @@ fn fetch_receipts(cfg: &AuditConfig, src: &dyn Sources, path: Path) -> Result<(V
 /// there, each committed by its kind-38381 event, and the blocks found on
 /// upstream jobs, each committed by its coinbase. An event that does not
 /// verify, or names another snapshot, fails rule 3.
+/// An upstream snapshot the hub listed with no pool share naming it, which its retention
+/// may delete at any time, and which it says it has deleted since: had it been deleted a
+/// minute sooner it would not have been listed, so there is nothing to hold against it.
+fn pruned_since_listed(prunable: &HashSet<u32>, seq: u32, e: &anyhow::Error) -> bool {
+    prunable.contains(&seq)
+        && e.downcast_ref::<sources::SourceError>().is_some_and(
+            |s| matches!(s, sources::SourceError::NotFound(b) if b.contains("\"gone\"")),
+        )
+}
+
+/// The upstream snapshots the hub publishes, and of them those no pool share names.
 fn upstream_commitments(
     keys: &HubKeys,
     src: &dyn Sources,
     cx: &mut Ctx,
-) -> Result<Vec<ShareBlock>> {
+) -> Result<(Vec<ShareBlock>, HashSet<u32>)> {
     let current = keys.current();
     let hub = &current;
     let commit = |seq: u32, root: Key32, by: Key32, is_block: bool| ShareBlock {
@@ -1137,6 +1164,8 @@ fn upstream_commitments(
         received_ms: 0,
     };
     let mut out = Vec::new();
+    // (seq, taken at, whether a pool share names it)
+    let mut listed: Vec<(u32, u64, bool)> = Vec::new();
     let mut after = 0u64;
     loop {
         let body = verified(
@@ -1149,6 +1178,11 @@ fn upstream_commitments(
         let page = body["snapshots"].as_array().cloned().unwrap_or_default();
         for s in &page {
             let seq = s["snapshot_seq"].as_u64().unwrap_or(0) as u32;
+            listed.push((
+                seq,
+                str_u64(s, "taken_at_ms"),
+                !s["referenced_by"].is_null(),
+            ));
             let checked = serde_json::from_value::<Event>(s["event"].clone())
                 .map_err(|e| format!("does not parse: {e}"))
                 .and_then(|ev| snapshot_event_root(keys, seq, &ev).map(|root| (ev, root)));
@@ -1177,7 +1211,26 @@ fn upstream_commitments(
             true,
         ));
     }
-    Ok(out)
+    // What the hub's retention may delete: no pool share names it, no block commits it,
+    // and it is not the last of its UTC day.
+    let mut last_of_day: HashMap<u64, u32> = HashMap::new();
+    for &(seq, at, _) in &listed {
+        let last = last_of_day.entry(at / split::DAY_MS).or_insert(seq);
+        *last = (*last).max(seq);
+    }
+    let blocks: HashSet<u32> = out
+        .iter()
+        .filter(|c| c.is_block)
+        .map(|c| c.snapshot_seq)
+        .collect();
+    let prunable = listed
+        .iter()
+        .filter(|&&(seq, at, referenced)| {
+            !referenced && !blocks.contains(&seq) && last_of_day[&(at / split::DAY_MS)] != seq
+        })
+        .map(|&(seq, _, _)| seq)
+        .collect();
+    Ok((out, prunable))
 }
 
 /// The root a kind-38381 event commits for upstream snapshot `seq`: signed
@@ -1295,13 +1348,36 @@ fn compare_relay_headers(
 /// span cannot make an honest hub's count look high; the `+ 2` is for
 /// hub-shares found on the span's last jobs and credited after its closing
 /// snapshot.
+///
+/// The snapshots of a fallback the hub declares were taken while it mined
+/// standalone, its node gone: the work credited on them had no share chain to
+/// show hub-shares on. A span ends before such work and the next begins after
+/// it. A hub-share the share chain shows committing one of them contradicts the
+/// declaration, and fails the rule.
 fn work_conserved(
     hub: &Key32,
     hub_shares: &[ShareBlock],
     snaps: &HashMap<u32, SnapView>,
+    fallbacks: &[Fallback],
     src: &dyn Sources,
     cx: &mut Ctx,
 ) {
+    for s in hub_shares.iter().filter(|s| !s.is_block) {
+        if let Some(f) = fallbacks.iter().find(|f| f.holds(s.snapshot_seq)) {
+            cx.fail(
+                7,
+                Some(s.snapshot_seq),
+                format!(
+                    "the hub says it mined snapshots {} standalone, and its hub-share {} on the \
+                     share chain commits snapshot {}",
+                    f.seqs(),
+                    s.share_hash.short(),
+                    s.snapshot_seq
+                ),
+            );
+            return;
+        }
+    }
     // seq -> (count, work, easiest target)
     let mut proven: BTreeMap<u32, (u64, u128, U256)> = BTreeMap::new();
     let on_chain: std::collections::HashSet<Key32> = hub_shares
@@ -1329,7 +1405,10 @@ fn work_conserved(
     while start < seqs.len() {
         let gen = snaps[&seqs[start]].header.scale_gen;
         let mut end = start;
-        while end + 1 < seqs.len() && snaps[&seqs[end + 1]].header.scale_gen == gen {
+        while end + 1 < seqs.len()
+            && snaps[&seqs[end + 1]].header.scale_gen == gen
+            && !fallbacks.iter().any(|f| f.within(seqs[end], seqs[end + 1]))
+        {
             end += 1;
         }
         let (a, b) = (&snaps[&seqs[start]].header, &snaps[&seqs[end]].header);
@@ -1415,6 +1494,65 @@ pub fn judge_work(count: u64, lambda: f64, lambda_hi: f64) -> WorkVerdict {
     } else {
         WorkVerdict::NotJudged
     }
+}
+
+/// A stretch the hub mined standalone, its node gone (`/federation/fallbacks`), and the
+/// federation snapshots its standalone jobs paid, as inclusive ranges. Only those: a
+/// root it sent its node meanwhile is federation work once the node's work names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fallback {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub reason: String,
+    pub snapshots: Vec<[u32; 2]>,
+}
+
+impl Fallback {
+    /// Whether a standalone job paid snapshot `seq`.
+    pub fn holds(&self, seq: u32) -> bool {
+        self.snapshots.iter().any(|[a, b]| (*a..=*b).contains(&seq))
+    }
+
+    /// Whether work credited after committed snapshot `a`, up to `b`, includes some
+    /// standalone work.
+    pub fn within(&self, a: u32, b: u32) -> bool {
+        self.snapshots.iter().any(|[x, y]| *x <= b && *y > a)
+    }
+
+    fn seqs(&self) -> String {
+        let parts: Vec<String> = self
+            .snapshots
+            .iter()
+            .map(|[a, b]| {
+                if a == b {
+                    a.to_string()
+                } else {
+                    format!("{a}..{b}")
+                }
+            })
+            .collect();
+        parts.join(", ")
+    }
+}
+
+/// The fallbacks the hub declares; none from a hub that serves no list.
+fn fallbacks(hub: &Key32, src: &dyn Sources) -> Result<Vec<Fallback>> {
+    let body = match src.hub_get("/federation/fallbacks", None) {
+        Ok(env) => verified(env, hub)?,
+        Err(sources::SourceError::NotFound(_)) => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(body["fallbacks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| Fallback {
+            start_ms: str_u64(f, "start_ms"),
+            end_ms: f["end_ms"].as_u64(),
+            reason: f["reason"].as_str().unwrap_or("").to_string(),
+            snapshots: serde_json::from_value(f["snapshots"].clone()).unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// The weight credited between the first and last of `headers` (committed
@@ -1780,6 +1918,46 @@ mod tests {
             seqs.len() as u64 - 1,
             "one is on the chain, the rest proven once"
         );
+    }
+
+    #[test]
+    fn only_a_listed_prunable_snapshot_may_be_gone() {
+        let prunable: HashSet<u32> = [7].into_iter().collect();
+        let gone = |b: &str| anyhow::Error::new(sources::SourceError::NotFound(b.into()));
+        let body = r#"{"error":{"code":"gone","message":"upstream snapshot 7 was pruned"}}"#;
+        assert!(pruned_since_listed(&prunable, 7, &gone(body)));
+        assert!(
+            !pruned_since_listed(&prunable, 8, &gone(body)),
+            "not listed as prunable"
+        );
+        assert!(
+            !pruned_since_listed(&prunable, 7, &gone(r#"{"error":{"code":"not_found"}}"#)),
+            "not found is not gone"
+        );
+        assert!(!pruned_since_listed(
+            &prunable,
+            7,
+            &anyhow!("header is for another snapshot")
+        ));
+    }
+
+    #[test]
+    fn a_fallback_covers_its_snapshots_and_the_work_up_to_them() {
+        // Standalone jobs on 10..=20 and 23..=25; 21 and 22 were roots sent to the node.
+        let f = Fallback {
+            start_ms: 0,
+            end_ms: None,
+            reason: String::new(),
+            snapshots: vec![[10, 20], [23, 25]],
+        };
+        assert!(!f.holds(9) && f.holds(10) && f.holds(20) && !f.holds(21) && f.holds(24));
+        // Work credited after snapshot a, up to b.
+        assert!(!f.within(2, 9), "all before it");
+        assert!(f.within(2, 10), "up to its first snapshot");
+        assert!(f.within(19, 30), "from inside it");
+        assert!(!f.within(20, 22), "between its ranges, on roots");
+        assert!(!f.within(25, 30), "all after it");
+        assert_eq!(f.seqs(), "10..20, 23..25");
     }
 
     #[test]

@@ -275,6 +275,18 @@ pub struct OutageRow {
     pub reason: String,
 }
 
+/// A `federation_fallbacks` row: the hub mined standalone, its node or sidecar gone,
+/// from `start_ms` until `end_ms`, and these are the federation snapshots its
+/// standalone jobs paid, ascending. Rule 7 leaves the work credited on them out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackRow {
+    pub id: i64,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub reason: String,
+    pub snapshots: Vec<u32>,
+}
+
 /// An `upstream_days` row: what the hub owes one miner for one UTC day's
 /// upstream receipts under one terms version (TDR 06 §5.7, U2), as it
 /// credited it.

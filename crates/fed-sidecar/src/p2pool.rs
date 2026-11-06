@@ -91,6 +91,9 @@ pub struct ShareIndex {
     /// that have left the chain, which an auditor starting later never saw, so what the
     /// two must agree on reads this.
     confirmed: BTreeMap<u32, Key32>,
+    /// The time of the earliest confirmed share that a reorganisation replaced or took
+    /// away, since [`Self::take_reorg`] last asked.
+    reorg_from: Option<u32>,
 }
 
 impl ShareIndex {
@@ -105,13 +108,36 @@ impl ShareIndex {
 
     /// A share the node reports confirmed at its height, in place of any there before.
     pub fn insert_confirmed(&mut self, s: NodeShare) {
-        self.confirmed.insert(s.height, s.hash);
+        if let Some(old) = self.confirmed.insert(s.height, s.hash) {
+            if old != s.hash {
+                let gone = self.shares.get(&old).map_or(s.time, |o| o.time.min(s.time));
+                self.note_reorg(gone);
+            }
+        }
         self.insert(s);
     }
 
     /// The chain is now this high: anything confirmed above it has left.
     pub fn truncate_confirmed(&mut self, tip: u32) {
-        self.confirmed.split_off(&(tip + 1));
+        let gone = self.confirmed.split_off(&(tip + 1));
+        if let Some(time) = gone
+            .values()
+            .filter_map(|h| self.shares.get(h))
+            .map(|s| s.time)
+            .min()
+        {
+            self.note_reorg(time);
+        }
+    }
+
+    fn note_reorg(&mut self, time: u32) {
+        self.reorg_from = Some(self.reorg_from.map_or(time, |t| t.min(time)));
+    }
+
+    /// The time from which the chain changed under what was read before, if it did since
+    /// the last call: blocks found after it may pay another window than they did.
+    pub fn take_reorg(&mut self) -> Option<u32> {
+        self.reorg_from.take()
     }
 
     fn confirmed_shares(&self) -> impl DoubleEndedIterator<Item = &NodeShare> {
@@ -625,6 +651,32 @@ mod tests {
             idx.insert_confirmed(s.clone());
         }
         (idx, v)
+    }
+
+    #[test]
+    fn a_reorganisation_says_from_when_the_chain_changed() {
+        let (mut idx, v) = timed(&[1; 10], 1_000);
+        assert_eq!(idx.take_reorg(), None, "a first read replaces nothing");
+        // The same shares read again, as each sync's overlap does.
+        for s in &v[5..] {
+            idx.insert_confirmed(s.clone());
+        }
+        idx.truncate_confirmed(9);
+        assert_eq!(idx.take_reorg(), None);
+        // Another branch from height 6, two shares shorter: 6 and 7 replaced, 8 and 9 gone.
+        for h in 6..8u32 {
+            let mut s = v[h as usize].clone();
+            s.hash = key(&format!("other {h}"));
+            s.time += 3;
+            idx.insert_confirmed(s);
+        }
+        idx.truncate_confirmed(7);
+        assert_eq!(
+            idx.take_reorg(),
+            Some(v[6].time),
+            "the earliest share it replaced"
+        );
+        assert_eq!(idx.take_reorg(), None, "said once");
     }
 
     #[test]

@@ -373,10 +373,28 @@ fn print(r: &Report) {
     if r.relay_headers_checked > 0 {
         println!("relay headers compared {}", r.relay_headers_checked);
     }
+    if r.snapshots_pruned_meanwhile > 0 {
+        println!(
+            "left out {} upstream snapshots the hub deleted between listing and serving them, as its retention may",
+            r.snapshots_pruned_meanwhile
+        );
+    }
     if r.blocks_before_retention > 0 {
         println!(
             "left out {} blocks older than the hub keeps hub-shares for",
             r.blocks_before_retention
+        );
+    }
+    if !r.fallbacks.is_empty() {
+        let ms: u64 = r
+            .fallbacks
+            .iter()
+            .map(|f| f.end_ms.unwrap_or(r.checked_ms).saturating_sub(f.start_ms))
+            .sum();
+        println!(
+            "standalone {} times, {} minutes in all, its node gone: rule 7 leaves that work out",
+            r.fallbacks.len(),
+            ms / 60_000
         );
     }
     if r.unexplained_blocks > 0 {

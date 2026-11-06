@@ -128,6 +128,18 @@ echo
 # Audit the hub from the chain alone: its coinbase commitments and the payouts.
 sleep 3
 $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm the distributions
+if [ -z "${BDK:-}" ]; then
+  # Signed by Core's wallet and sent by the hub, each distribution is that wallet's own.
+  TXIDS=$($CLI -rpcwallet=miner listreceivedbyaddress 0 false false "$MINER_ADDR" \
+    | python3 -c 'import json, sys; print(*[t for a in json.load(sys.stdin) for t in a["txids"]])')
+  [ -n "$TXIDS" ] || { echo "the miner received no distribution"; exit 1; }
+  for T in $TXIDS; do
+    $CLI -rpcwallet=hub gettransaction "$T" \
+      | python3 -c 'import json, sys; t = json.load(sys.stdin); sys.exit(t["amount"] >= 0 or t["confirmations"] < 1)' \
+      || { echo "distribution $T is not a confirmed send of Core's hub wallet"; exit 1; }
+    echo "distribution $T: a confirmed send of Core's hub wallet"
+  done
+fi
 HUB_NPUB=$(curl -s http://127.0.0.1:8080/hub | grep -o '"npub":"npub1[^"]*"' | head -1 | cut -d'"' -f4)
 cat > "$WORK/auditor.toml" <<EOF
 [miner]

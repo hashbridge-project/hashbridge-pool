@@ -47,10 +47,22 @@ converged() {
 }
 
 ip_of() { docker inspect -f "{{with index .NetworkSettings.Networks \"$NET\"}}{{.IPAddress}}{{end}}" "$1"; }
-# Drop traffic between a container and an address; -A to start, -D to stop.
+# The fault tools, in an image built once: lifting a fault must not depend on reaching a
+# package mirror. A failed `apk add` once left hub-b blocked from its node for 45 minutes.
+TOOLS=hashbridge-chaos-tools
+docker build -q -t "$TOOLS" - >/dev/null <<'DOCKERFILE' || { echo "could not build $TOOLS"; exit 1; }
+FROM alpine:3.20
+RUN apk add --no-cache iptables iproute2-tc
+DOCKERFILE
+tools() { local c="$1"; shift; docker run --rm --net "container:$c" --cap-add NET_ADMIN "$TOOLS" sh -c "$*"; }
+# Drop traffic between a container and an address; -A to start, -D to stop. A block that
+# would not lift fails the run, since everything after it would be measuring the block.
 block_from() {
-  docker run --rm --net "container:$1" --cap-add NET_ADMIN alpine:3.20 sh -c \
-    "apk add -q iptables >/dev/null && iptables $3 INPUT -s $2 -j DROP && iptables $3 OUTPUT -d $2 -j DROP"
+  tools "$1" "iptables $3 INPUT -s $2 -j DROP && iptables $3 OUTPUT -d $2 -j DROP"
+  if [ "$3" = -D ] && tools "$1" "iptables -S" | grep -q -- "$2/32"; then
+    echo "  BLOCK NOT LIFTED: $1 still drops $2"
+    bad=1
+  fi
 }
 
 fault() { echo; echo "== $(now) $*"; }
@@ -88,12 +100,14 @@ block_from hashbridge-two-hub-b-1 "$(ip_of hashbridge-two-node-b-1)" -D
 settle
 
 fault "100 ms +- 50 ms latency and 0.5% loss on node-a for ${PARTITION}s"
-docker run --rm --net container:hashbridge-two-node-a-1 --cap-add NET_ADMIN alpine:3.20 \
-  sh -c 'apk add -q iproute2-tc >/dev/null && tc qdisc add dev eth0 root netem delay 100ms 50ms loss 0.5% && echo "  netem on"'
+tools hashbridge-two-node-a-1 'tc qdisc add dev eth0 root netem delay 100ms 50ms loss 0.5% && echo "  netem on"'
 sleep "$PARTITION"
 state
-docker run --rm --net container:hashbridge-two-node-a-1 --cap-add NET_ADMIN alpine:3.20 \
-  sh -c 'apk add -q iproute2-tc >/dev/null && tc qdisc del dev eth0 root && echo "  netem off"'
+tools hashbridge-two-node-a-1 'tc qdisc del dev eth0 root && echo "  netem off"'
+if tools hashbridge-two-node-a-1 'tc qdisc show dev eth0' | grep -q netem; then
+  echo "  NETEM NOT LIFTED on node-a"
+  bad=1
+fi
 settle
 
 echo; echo "== $(now) after"; state

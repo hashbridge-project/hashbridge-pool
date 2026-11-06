@@ -218,3 +218,50 @@ async fn binding_over_http_with_alias_and_change_delay() {
         k.pubkey()
     );
 }
+
+/// A rejected share is counted by why, in `hb_share_rejections_total`, and against its
+/// worker, a stale one apart from the rest.
+#[test]
+fn rejected_shares_are_counted_by_reason() {
+    use harness::chain::SimChain;
+    use harness::load::{bits_for, grind, hub_config, hub_key, MIN_DIFFICULTY};
+    use hub_api::engine::SubmitError;
+    use hub_api::Engine;
+    use hubledger::target::{normalize, target_from_difficulty};
+    use std::sync::Arc;
+
+    let chain = Arc::new(SimChain::new(bits_for(MIN_DIFFICULTY * 1e6), 100));
+    let mut e = Engine::new(hub_config(None, "normal", 30), hub_key(), chain, None, None).unwrap();
+    let script = harness::devnet::p2wpkh_for(b"rejecting miner");
+    let addr = hubledger::btc::script_to_address(&script, "regtest").unwrap();
+    let (miner, _) = e.authorize(&format!("{addr}.rig")).unwrap();
+    e.refresh().unwrap();
+    let job = e.current_job().cloned().unwrap();
+    let target = normalize(target_from_difficulty(MIN_DIFFICULTY));
+
+    let p = grind(&job, [0, 0, 0, 1], 1, target);
+    e.submit(miner, "rig", &p).unwrap();
+    let refused =
+        |e: &mut Engine, p: &hub_api::engine::SubmitParams| e.submit(miner, "rig", p).unwrap_err();
+    assert_eq!(refused(&mut e, &p), SubmitError::Duplicate);
+    let mut hard = grind(&job, [0, 0, 0, 1], 2, target);
+    hard.targets = vec![target_from_difficulty(1e12)];
+    assert_eq!(refused(&mut e, &hard), SubmitError::LowDifficulty);
+    let mut early = grind(&job, [0, 0, 0, 1], 3, target);
+    early.ntime = 0;
+    assert!(matches!(refused(&mut e, &early), SubmitError::Invalid(_)));
+    let mut gone = p.clone();
+    gone.job_id = u64::MAX;
+    assert_eq!(refused(&mut e, &gone), SubmitError::JobNotFound);
+
+    assert_eq!(e.metrics.shares_rejected, 4);
+    let text = e.metrics_text();
+    for reason in ["duplicate", "low_difficulty", "invalid", "job_not_found"] {
+        let line = format!("hb_share_rejections_total{{reason=\"{reason}\"}} 1\n");
+        assert!(text.contains(&line), "no {line} in\n{text}");
+    }
+    assert!(text.contains("hb_shares_rejected_total 4\n"));
+    let stale: u64 = e.state.workers.values().map(|w| w.stale).sum();
+    let rejected: u64 = e.state.workers.values().map(|w| w.rejected).sum();
+    assert_eq!((stale, rejected), (1, 3));
+}

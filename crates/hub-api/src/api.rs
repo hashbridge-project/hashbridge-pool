@@ -244,6 +244,13 @@ const HUB_SHARES_PAGE: usize = 20_000;
 /// A proof is up to some 8 KB, so this answer is a few MB at most.
 pub const HUB_SHARE_PROOFS_PAGE: usize = 500;
 
+/// The stretches a federated hub mined standalone, with the snapshots it paid then
+/// (audit rule 7 leaves that work out).
+async fn federation_fallbacks(State(s): State<ApiState>) -> ApiResult {
+    let body = s.engine.lock().unwrap().fallbacks_body()?;
+    signed(&s.engine, body)
+}
+
 /// The upstream link's outages (TDR 06 §5.2).
 async fn upstream_outages(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
     let body = {
@@ -439,6 +446,7 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/hubshare/:share", get(hubshare))
         .route("/hubshares", get(hubshares))
         .route("/hubshares/proofs", post(hubshare_proofs))
+        .route("/federation/fallbacks", get(federation_fallbacks))
         .route("/upstream/outages", get(upstream_outages))
         .route("/upstream/statements", get(upstream_statements))
         .route("/upstream/terms", get(upstream_terms))

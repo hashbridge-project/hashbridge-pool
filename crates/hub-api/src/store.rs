@@ -59,6 +59,11 @@
 //! left out, the Q64 mean of their ratios), the terms version whose split
 //! parameters it
 //! used and when. An older database gains the table, empty, on open.
+//!
+//! Schema version 8 adds `key_rotations`. Version 9 adds `distributions.raw`: a
+//! distribution `bitcoind`'s wallet signed is written with its ledger entries and
+//! this transaction before it is sent, and is `built` until it is. The version is
+//! raised so an older build, which would never send one, refuses the file.
 
 use crate::state::*;
 use anyhow::{anyhow, bail, Context, Result};
@@ -74,7 +79,7 @@ use hubledger::{Hash32, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 10;
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
@@ -265,13 +270,16 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   period_day      INTEGER
 );
 CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
+-- `raw`: the transaction `bitcoind`'s wallet signed, kept from when it is recorded
+-- (`built`) for the hub to send, and send again. The BDK wallet's are in `wallet_txs`.
 CREATE TABLE IF NOT EXISTS distributions (
   txid            BLOB PRIMARY KEY,
   created_ms      INTEGER NOT NULL,
   broadcast_ms    INTEGER,
   confirmed_height INTEGER,
   fee_sats        INTEGER NOT NULL,
-  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced'))
+  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced')),
+  raw             BLOB
 );
 CREATE TABLE IF NOT EXISTS distribution_outputs (
   txid            BLOB NOT NULL,
@@ -315,6 +323,16 @@ CREATE TABLE IF NOT EXISTS upstream_outages (
   end_ms          INTEGER,
   routed_ms       INTEGER,
   reason          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS federation_fallbacks (
+  id              INTEGER PRIMARY KEY,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  reason          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fallback_snapshots (
+  snapshot_seq    INTEGER PRIMARY KEY,
+  fallback_id     INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS upstream_terms (
   seq             INTEGER PRIMARY KEY,
@@ -424,6 +442,29 @@ pub struct PoolShareCount {
     /// Compact target.
     pub target: u32,
     pub count: u64,
+}
+
+/// The transaction a distribution is, written with it ([`Store::put_distribution`]) and sent
+/// from where it is kept until a block has it.
+#[derive(Debug, Clone, Copy)]
+pub enum DistributionTx<'a> {
+    /// Signed by `bitcoind`'s wallet: kept in `distributions.raw`, the distribution `built`
+    /// until the hub has sent it.
+    Bitcoind(&'a [u8]),
+    /// Signed by the BDK wallet: kept in `wallet_txs`, which that wallet sends from.
+    Wallet(&'a [u8]),
+}
+
+/// A distribution of `bitcoind`'s wallet no block is known to have
+/// ([`Store::unconfirmed_distributions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedDistribution {
+    pub txid: Key32,
+    pub created_ms: u64,
+    /// Whether it has been sent: if not, it is `built`, recorded and to be sent.
+    pub sent: bool,
+    /// The signed transaction; `None` for one sent before the hub kept it (`sendmany`).
+    pub raw: Option<Vec<u8>>,
 }
 
 /// Milliseconds as SQLite's signed integer.
@@ -637,10 +678,12 @@ impl Store {
             // adds `pool_shares` and `upstream_outages`, which `SCHEMA` has
             // just created; version 6 the upstream FPPS tables, also just
             // created, and `ledger_entries.period_day`; version 7
-            // `split_auto`, just created too; version 8 `key_rotations`, likewise.
-            // Raising the version stops an older build from misreading it. One
-            // transaction, so a crash cannot add a column and keep the version.
-            Some(v) if ["1", "2", "3", "4", "5", "6", "7"].contains(&v.as_str()) => {
+            // `split_auto`, just created too; version 8 `key_rotations`, likewise;
+            // version 9 `distributions.raw`; version 10 `federation_fallbacks` and
+            // `fallback_snapshots`, just created. Raising the version stops an older
+            // build from misreading it. One transaction, so a crash cannot add a
+            // column and keep the version.
+            Some(v) if ["1", "2", "3", "4", "5", "6", "7", "8", "9"].contains(&v.as_str()) => {
                 let tx = conn.unchecked_transaction()?;
                 let has = |table: &str, column: &str| -> rusqlite::Result<bool> {
                     tx.query_row(
@@ -661,6 +704,9 @@ impl Store {
                 }
                 if !has("ledger_entries", "period_day")? {
                     tx.execute_batch("ALTER TABLE ledger_entries ADD COLUMN period_day INTEGER;")?;
+                }
+                if !has("distributions", "raw")? {
+                    tx.execute_batch("ALTER TABLE distributions ADD COLUMN raw BLOB;")?;
                 }
                 tx.execute_batch("DROP INDEX IF EXISTS receipts_npub_seq;")?;
                 tx.execute(
@@ -1378,6 +1424,71 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ---- federation fallbacks (schema 10) ----
+
+    /// Open a fallback: the hub mines standalone, its node or sidecar gone. Returns its id.
+    pub fn open_fallback(&mut self, start_ms: u64, reason: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO federation_fallbacks (start_ms, reason) VALUES (?1, ?2)",
+            params![ms_i64(start_ms), reason],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// A standalone job of fallback `id` pays snapshot `seq`.
+    pub fn add_fallback_snapshot(&mut self, id: i64, seq: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO fallback_snapshots (snapshot_seq, fallback_id) VALUES (?1, ?2)",
+            params![seq, id],
+        )?;
+        Ok(())
+    }
+
+    /// Close one fallback, or (`id = None`) every open one, as of `end_ms`.
+    pub fn close_fallback(&mut self, id: Option<i64>, end_ms: u64) -> Result<()> {
+        match id {
+            Some(id) => self.conn.execute(
+                "UPDATE federation_fallbacks SET end_ms = ?2 WHERE id = ?1 AND end_ms IS NULL",
+                params![id, ms_i64(end_ms)],
+            )?,
+            None => self.conn.execute(
+                "UPDATE federation_fallbacks SET end_ms = ?1 WHERE end_ms IS NULL",
+                params![ms_i64(end_ms)],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every fallback, oldest first, with the snapshots its standalone jobs paid.
+    pub fn fallbacks(&self) -> Result<Vec<FallbackRow>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, start_ms, end_ms, reason FROM federation_fallbacks ORDER BY id")?;
+        let mut rows: Vec<FallbackRow> = st
+            .query_map([], |r| {
+                Ok(FallbackRow {
+                    id: r.get(0)?,
+                    start_ms: r.get::<_, i64>(1)? as u64,
+                    end_ms: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                    reason: r.get(3)?,
+                    snapshots: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare(
+            "SELECT fallback_id, snapshot_seq FROM fallback_snapshots ORDER BY snapshot_seq",
+        )?;
+        let seqs = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?;
+        let at: HashMap<i64, usize> = rows.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        for s in seqs {
+            let (id, seq) = s?;
+            if let Some(&i) = at.get(&id) {
+                rows[i].snapshots.push(seq);
+            }
+        }
+        Ok(rows)
+    }
+
     // ---- split=auto (TDR 06 §5.4, schema 7) ----
 
     /// Store a day's `split=auto` value; a day is computed once.
@@ -1810,7 +1921,18 @@ impl Store {
         kind: &str,
         at_ms: u64,
     ) -> Result<()> {
-        self.conn.execute(
+        Self::write_wallet_tx(&self.conn, txid, raw, kind, at_ms)?;
+        Ok(())
+    }
+
+    fn write_wallet_tx(
+        c: &Connection,
+        txid: &Key32,
+        raw: &[u8],
+        kind: &str,
+        at_ms: u64,
+    ) -> rusqlite::Result<()> {
+        c.execute(
             "INSERT OR IGNORE INTO wallet_txs (txid, raw, kind, created_ms) VALUES (?1, ?2, ?3, ?4)",
             params![blob(txid), raw, kind, at_ms as i64],
         )?;
@@ -2033,6 +2155,44 @@ impl Store {
         Ok(())
     }
 
+    /// A paid block decided again after the share chain changed under it: its shares
+    /// replaced, and the entries that correct each account, in one transaction.
+    pub fn redo_window_payout(
+        &mut self,
+        block: &Key32,
+        shares: &[PaidShareRow],
+        entries: &[LedgerEntry],
+        scripts: &[(Key32, Vec<u8>)],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM payout_shares WHERE block_hash = ?1",
+            params![blob(block)],
+        )?;
+        for s in shares {
+            tx.execute(
+                "INSERT OR IGNORE INTO payout_shares (block_hash, share_hash, snapshot_seq, sats)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    blob(block),
+                    blob(&s.share_hash),
+                    s.snapshot_seq,
+                    s.sats as i64
+                ],
+            )?;
+        }
+        Self::write_entries(&tx, entries)?;
+        for (npub, script) in scripts {
+            tx.execute(
+                "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
+                 ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
+                params![blob(npub), script],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn write_entries(tx: &Transaction<'_>, entries: &[LedgerEntry]) -> rusqlite::Result<()> {
         let mut st = tx.prepare_cached(
             "INSERT INTO ledger_entries (npub, path, kind, sats, block_hash, snapshot_seq, txid,
@@ -2054,18 +2214,40 @@ impl Store {
         Ok(())
     }
 
+    /// A distribution, the ledger entries that pay it and the transaction it is, in one
+    /// transaction, so that neither is kept without the other. `None` for one sent with no
+    /// transaction kept, as `sendmany`'s were.
     pub fn put_distribution(
         &mut self,
         d: &Distribution,
         entries: &[LedgerEntry],
+        signed: Option<DistributionTx<'_>>,
         meta: Meta,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let created_ms = d.created_ms as i64;
+        let unsent = match signed {
+            Some(DistributionTx::Bitcoind(raw)) => Some(raw),
+            _ => None,
+        };
         tx.execute(
-            "INSERT INTO distributions (txid, created_ms, broadcast_ms, fee_sats, status)
-             VALUES (?1, ?2, ?2, 0, 'broadcast')",
-            params![blob(&d.txid), d.created_ms as i64],
+            "INSERT INTO distributions (txid, created_ms, broadcast_ms, fee_sats, status, raw)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            params![
+                blob(&d.txid),
+                created_ms,
+                unsent.is_none().then_some(created_ms),
+                if unsent.is_some() {
+                    "built"
+                } else {
+                    "broadcast"
+                },
+                unsent
+            ],
         )?;
+        if let Some(DistributionTx::Wallet(raw)) = signed {
+            Self::write_wallet_tx(&tx, &d.txid, raw, "distribution", d.created_ms)?;
+        }
         for o in &d.outputs {
             tx.execute(
                 "INSERT INTO distribution_outputs (txid, vout, npub, script, sats)
@@ -2085,18 +2267,43 @@ impl Store {
         Ok(())
     }
 
-    /// Up to `limit` distributions `bitcoind`'s wallet sent that no block is known to have,
-    /// oldest first, with when each was sent. The BDK wallet's are followed in `wallet_txs`.
-    pub fn unconfirmed_distributions(&self, limit: usize) -> Result<Vec<(Key32, u64)>> {
+    /// Up to `limit` distributions of `bitcoind`'s wallet that no block is known to have:
+    /// those not sent yet first, then the oldest. The BDK wallet's are followed in `wallet_txs`.
+    pub fn unconfirmed_distributions(&self, limit: usize) -> Result<Vec<UnconfirmedDistribution>> {
         let mut q = self.conn.prepare_cached(
-            "SELECT d.txid, d.created_ms FROM distributions d WHERE d.status = 'broadcast'
+            "SELECT d.txid, d.created_ms, d.status = 'broadcast', d.raw FROM distributions d
+             WHERE d.status IN ('built', 'broadcast')
                AND NOT EXISTS (SELECT 1 FROM wallet_txs w WHERE w.txid = d.txid)
-             ORDER BY d.created_ms, d.rowid LIMIT ?1",
+             ORDER BY d.status = 'built' DESC, d.created_ms, d.rowid LIMIT ?1",
         )?;
         let rows = q.query_map(params![limit as i64], |r| {
-            Ok((key(r.get(0)?)?, r.get::<_, i64>(1)? as u64))
+            Ok(UnconfirmedDistribution {
+                txid: key(r.get(0)?)?,
+                created_ms: r.get::<_, i64>(1)? as u64,
+                sent: r.get(2)?,
+                raw: r.get(3)?,
+            })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Whether a distribution `bitcoind`'s wallet signed is still to be sent.
+    pub fn unsent_distribution(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM distributions WHERE status = 'built')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The distribution `txid`, recorded `built`, was sent at `at_ms`.
+    pub fn set_distribution_sent(&mut self, txid: &Key32, at_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE distributions SET status = 'broadcast', broadcast_ms = ?2
+             WHERE txid = ?1 AND status = 'built'",
+            params![blob(txid), ms_i64(at_ms)],
+        )?;
+        Ok(())
     }
 
     /// A distribution confirmed at `height`, or replaced (`None`) by a transaction that
@@ -3208,6 +3415,70 @@ mod tests {
         assert_eq!(s.count("window_payouts").unwrap(), 1);
     }
 
+    /// A version-8 database gains `distributions.raw`, and what `sendmany` sent is followed
+    /// as sent, with no transaction kept. One `bitcoind`'s wallet signed is recorded `built`,
+    /// followed before the rest until it is sent, and then in its turn.
+    #[test]
+    fn v8_upgrades_and_a_built_distribution_goes_first() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v8-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let distribution = |id: u8| Distribution {
+            txid: Key32([id; 32]),
+            created_ms: id as u64,
+            outputs: vec![],
+        };
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.put_distribution(&distribution(1), &[], None, Meta::default())
+                .unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '8' WHERE key = 'schema_version';
+                     ALTER TABLE distributions DROP COLUMN raw;",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert!(!s.unsent_distribution().unwrap());
+        let raw = [0xab; 4];
+        s.put_distribution(
+            &distribution(2),
+            &[],
+            Some(DistributionTx::Bitcoind(&raw)),
+            Meta::default(),
+        )
+        .unwrap();
+        assert!(s.unsent_distribution().unwrap());
+        let pending = |s: &Store| {
+            s.unconfirmed_distributions(10)
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.txid.0[0], d.sent, d.raw))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pending(&s),
+            vec![(2, false, Some(vec![0xab; 4])), (1, true, None)]
+        );
+        s.set_distribution_sent(&Key32([2; 32]), 3).unwrap();
+        assert!(!s.unsent_distribution().unwrap());
+        assert_eq!(
+            pending(&s),
+            vec![(1, true, None), (2, true, Some(vec![0xab; 4]))]
+        );
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
     /// An address miner's binding has no event and reloads as public; a
     /// version-1 database opens as version 5 and a newer one is refused.
     #[test]
@@ -3233,7 +3504,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -3271,15 +3542,19 @@ mod tests {
         assert_eq!(got.payout_script, script);
         assert_eq!(got.event_id, miner.hex());
         assert!(state.miners.contains_key(&miner));
+        let newer = (SCHEMA_VERSION + 1).to_string();
         s.conn
             .execute(
-                "UPDATE hub_meta SET value = '9' WHERE key = 'schema_version'",
-                [],
+                "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
+                [&newer],
             )
             .unwrap();
         drop(s);
         let err = Store::open(Some(&path), "full", hub).err().unwrap();
-        assert!(err.to_string().contains("schema version 9"), "{err}");
+        assert!(
+            err.to_string().contains(&format!("schema version {newer}")),
+            "{err}"
+        );
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));
         }
@@ -3348,7 +3623,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -3544,6 +3819,7 @@ mod tests {
             s.put_distribution(
                 &d,
                 &[entry(Path::Federation, 700), entry(Path::Upstream, 300)],
+                None,
                 Meta::default(),
             )
             .unwrap();
@@ -3637,7 +3913,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -3754,7 +4030,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -3908,7 +4184,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -4102,7 +4378,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,

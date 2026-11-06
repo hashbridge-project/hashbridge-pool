@@ -27,6 +27,10 @@ no published binaries or images, and no version here has been reviewed for real 
 - **Running a hub.** `scripts/hub-up.sh`, Compose profiles `hub`, `federation`, `relay` and `tls`,
   Prometheus rules and a Grafana board. Operator and miner guides, a NIP draft and an OpenAPI
   reference.
+- `hb_share_rejections_total{reason}`: rejected shares by why, where only a total was counted before,
+  and an invalid share is logged with what was wrong.
+- `GET /federation/fallbacks`: each stretch a federated hub mined standalone, and the snapshots its
+  standalone jobs paid. Database schema 10.
 - `lab/two-hubs`: two hubs on two Bitcoin nodes and two HashBridge nodes, for testing the federation
   itself. The node takes `HASHBRIDGE_SHARE_FLOOR_BITS` at build time for such test networks.
 
@@ -40,10 +44,26 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Fixed
 
+- An honest hub whose node was gone long enough failed rule 7: the work it credited while mining
+  standalone had no share chain to show hub-shares on. Rule 7 now leaves out the snapshots the hub says
+  its standalone jobs paid, and fails a hub whose hub-shares on the share chain commit one of them.
+- An upstream audit that read while the hub's retention ran failed rule 3 on snapshots the hub had
+  listed and then deleted, as its retention may. Those are now left out and counted.
+- A block decided at maturity on a share chain branch that later lost kept what it was paid by that
+  branch, so an auditor reading the chain that won could find a miner short (rule 5). The hub now
+  decides paid blocks again when the chain changes under them, and corrects what they credited.
 - A distribution through Bitcoin Core's wallet that the node lost, killed before relaying it, stayed
   unpaid until Core resent it by itself 12 to 36 hours later, while the ledger counted it paid and rule 5
   failed. The hub now sends each one again at every block until a block has it, and alerts one still
   unconfirmed after an hour or replaced.
+- A hub on Bitcoin Core's wallet that died after `sendmany` and before writing the distribution, or
+  lost `sendmany`'s reply, would have paid those balances a second time. Core now signs a distribution
+  without sending it, and the hub records it with its ledger entries before it sends it. Database
+  schema 9.
+- With the BDK wallet, a distribution's transaction and its ledger entries were two writes: a crash
+  between them would have sent the transaction with the balances still owed, and paid them again. A
+  distribution the hub could not write was sent anyway. They are now one write, and what is not
+  written is not sent. A hub whose database has failed pays no distribution.
 - A block that paid the hub with no share on the chain and no tip explaining it, one built on a
   branch that lost, was credited to nobody. It now goes to the hub's latest share before it, and
   rule 5 covers it.

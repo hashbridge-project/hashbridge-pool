@@ -974,7 +974,7 @@ mod tests {
         fn submit_block(&self, _: &[u8]) -> anyhow::Result<Option<String>> {
             Ok(Some("no".into()))
         }
-        fn send_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<Hash32> {
+        fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<(Hash32, Vec<u8>)> {
             anyhow::bail!("no wallet")
         }
         fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>> {

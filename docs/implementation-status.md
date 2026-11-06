@@ -26,7 +26,7 @@ What is built, what is simulated, and what is not started, against the spec
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
 | Miner web UI: Workers, Earnings, Audit and Payouts, compiled into the hub; every response verified in the browser (Phase 1.13) | `web/`, `hub_api::api` (`/ui/`) | `web/hb.test.js` against the BIP-340 vector and `fixtures/v1` |
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
-| bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, `sendmany` | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
+| bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, distributions signed by its wallet (`walletcreatefundedpsbt`) and sent once recorded | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
 | Auditor against a standalone hub on a real node: hub blocks found by their coinbase, commitments checked against signed headers, payouts read from raw blocks (rules 1–5) | `auditor::node`, `hubledger::btc::parse_block` | `scripts/regtest-smoke.sh` (honest run passes; `CHEAT=underpay`/`substitute_script` caught by rule 5, `stale_proof` by rule 3); `lab/audit.sh` on the signet lab |
 | The HashBridge node (P2Poolv2 fork, ADR-006): node IPC version 3, the hub serving the node's work, a payee list committed in each hub-share (TDR 05), federated blocks paid from the window (ADR-005 step 3) | `fed_sidecar::node_ipc`, `hub_api::{node_link, fedwatch, p2pool_api}`; the node in `hashbridge-node` | `tests/node.rs` against `harness::pool_sim`; two nodes and the hub on the private signet (`lab/fed-up.sh`) |
 | Auditor for the federation path on a real node: rules 6 (payee lists) and 7 (work conservation, two-sided) from the node's read API and raw blocks | `auditor::node` (`NodeSources`) | `tests/node.rs` (`short_list`, `phantom_miner` caught); `lab/audit.sh` against the signet federation |
@@ -872,7 +872,9 @@ node.
     −0.25e9 sats), none, and 10 (net +0.49e9): the first and third ones' blocks matured within 2½
     minutes of the partition ending, the second one's, mined more slowly, after about 3. 100-second
     partitions left none. Hub and auditor agreed on every other block, through node, hub and Bitcoin
-    node kills, a silent link and latency. Since the net can fall either way, rule 5 can fail on it.
+    node kills, a silent link and latency. Since the net can fall either way, rule 5 can fail on it,
+    and a later run did: 237 blocks, net −1.88e9 sats, each of the losing hub's miners 0.04% short.
+    Amendment 34 closes this: the hub decides those blocks again once the chain changes under them.
 
 28. **Audit cost and hub-share retention.** Hub-shares no longer live in memory: `/hubshare` and
     `/hubshares` read SQLite, with a new index on `snapshot_seq`. `[storage] hub_share_days` (90 by
@@ -931,7 +933,7 @@ node.
     these floors gives its outputs to within the window's edge. Changing it would change the consensus
     rule, for an amount that no real miner would see, so it stays.
 
-32. **Following a distribution `bitcoind` sent** (no format change; the two-hub lab found it). Without
+32. **Following a distribution `bitcoind` sent** (no audit format change; the two-hub lab found it). Without
     `descriptor_file` the hub paid with `sendmany` and, once it had a txid, never looked again. Bitcoin
     Core resends its wallet's unconfirmed transactions only every 12 to 36 hours. In the lab a
     distribution sent two seconds before its node was killed never left the node, which came back on a
@@ -943,8 +945,70 @@ node.
     spending its coins replaced is marked `replaced` and alerted, since the ledger counts it paid and its
     miners were not. One still in no block an hour after it was sent is alerted once. It reads 25 a block,
     oldest first, so a hub's first block on this build reads its earlier distributions a few at a time.
-    The BDK wallet already resent from `wallet_txs`. Still open on this path: a crash between `sendmany`
-    returning and the ledger's write would pay those balances again; the BDK wallet records first.
+    The BDK wallet already resent from `wallet_txs`. A crash between `sendmany` returning and the
+    ledger's write would have paid those balances again (reasoned from the code, not seen), so the hub
+    no longer calls `sendmany`. The wallet funds and signs without sending (`walletcreatefundedpsbt`
+    with `lockUnspents`, `walletprocesspsbt`, `finalizepsbt`); the hub writes the distribution as
+    `built`, with its ledger entries and the transaction in a new column, `distributions.raw`, in one
+    database transaction, and then sends it (`sendrawtransaction`) and marks it `broadcast` with its
+    `broadcast_ms`, the schema's own states. Sent, it is in Core's wallet as `sendmany`'s were. One
+    still `built` at a block, because the hub died or the send failed, is followed first and sent from
+    `raw`, which `gettransaction` does not know. While one is `built` no other is signed: the locks are
+    in Core's memory, and a restarted `bitcoind` would let a new distribution spend its coins. One the
+    hub cannot write is not sent and its coins are unlocked, and a hub whose database has failed pays
+    nothing. Database schema 9, so that an older build, which would never send a `built` one, refuses
+    the file. The BDK wallet had two gaps of the same kind, also reasoned and not seen: its `wallet_txs`
+    row was written in a statement of its own before the distribution's, so a crash between them left
+    a transaction it would send again with the balances still owed, and a distribution whose write
+    failed was sent all the same. The row is now written in the distribution's transaction, and what is
+    not written is not sent.
+
+33. **Fallbacks and rule 7** (the two-hub lab found it). A federated hub that loses its node or
+    sidecar mines standalone, and credits that work on the federation path, since its standalone blocks
+    pay by federation snapshots. No hub-share can show that work: there is no share chain to send one
+    to. Rule 7 counted it all the same, and after 48 minutes standalone an honest hub failed with 202
+    hub-shares for work worth 433; a harness test does the same in two minutes. The hub now records
+    each fallback (`federation_fallbacks`) and the snapshots its standalone jobs paid
+    (`fallback_snapshots`), one row each, and serves them signed at `GET /federation/fallbacks` as
+    inclusive ranges. Only those snapshots: a root it sends a node that has not sent work yet is
+    federation work once the node's work names it. A fallback opens at the first standalone job and
+    closes at the first federation job, and a restart closes one left open. Rule 7 ends a span before
+    work credited on a declared snapshot and starts the next after it, and fails a hub one of whose
+    hub-shares on the share chain commits a declared snapshot: declaring federation work standalone
+    to keep it from the rule costs the hub that work's share chain income, and is caught when it
+    does not. The report lists the fallbacks and the CLI prints how long they lasted. A hub that serves
+    no list declares none. Cheat flag `fake_fallback`, caught by rule 7 (`tests/node_link.rs`).
+    Database schema 10. In the two-hub lab on 2026-11-06 hub B declared three fallbacks (its start
+    before its node had work, a node kill, a silent link) and its miners passed rule 7.
+
+34. **A paid block decided again** (the two-hub lab found it, amendment 27). The hub decides a
+    federated block at maturity from the share chain as it is then. When the chain later changes under
+    it (`ShareIndex` notes a confirmed share replaced or gone, with the earliest such share's time), the
+    hub decides again every paid block it received since 660 s before that time, the most by which a
+    block's tip can precede it, with the same `attribute` and `attribute_no_share` the auditor runs.
+    One that pays other hub-shares now is split again in steps, as a payout is, and for each account the
+    entries that take what the block credited before to what it credits now are written in the same
+    kinds, with the block's `payout_shares` replaced, in one database transaction. Paid out stays paid: a
+    balance taken below zero is made up from later credits, and the miner was paid more than due
+    meanwhile, which rule 5 allows. One round of them raises one alert, with the blocks and the sats
+    credited anew, and `hb_node_reattributed_blocks_total` counts them. A block whose new answer is
+    gone, or nothing explains, keeps the one it had. A block keeps more than one set of entries, so
+    amendment 30's one entry of each kind per account per block holds per decision. Nothing new is
+    stored: the candidates are the window payouts the engine holds. In the two-hub lab on 2026-11-06
+    hub B, on the losing side of a 5-minute partition, decided 129 paid blocks again when its node
+    took the other branch, and every miner's received then equalled its due. A limit: the change is seen
+    against the index the running hub built, so a hub restarted between a reorganisation and its new
+    decisions does not make them.
+
+35. **An upstream snapshot pruned while an audit reads** (the S21's upstream audit found it). The
+    upstream audit lists the hub's published upstream snapshots (`/snapshots?path=upstream`), then
+    loads each one, which on the S21's history took 85 s. The hub's hourly retention deletes upstream
+    snapshots that no pool share names, except the last of each UTC day, and one run listed at least
+    20 that were deleted before it loaded them, and failed rule 3 ("not served") on an honest hub.
+    The auditor now notes which listed snapshots that retention may delete (unreferenced, committed by
+    no block, not the last of their day) and leaves out any of those the hub answers `gone` for,
+    counting them (`snapshots_pruned_meanwhile`): deleted a minute sooner, they would not have been
+    listed. Any other snapshot not served still fails rule 3.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

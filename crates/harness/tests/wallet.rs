@@ -1,7 +1,9 @@
 //! The BDK wallet paying a real ledger: a distribution recorded before it leaves, sent once
 //! whatever a crash does, and the hub's own money swept to cold storage. The chain here is
 //! one the test mines, of real blocks; `scripts/regtest-smoke.sh` with `BDK=1` does this
-//! against Bitcoin Core, with the auditor reading the result.
+//! against Bitcoin Core, with the auditor reading the result. Without `descriptor_file`,
+//! `bitcoind`'s wallet on a [`SimChain`], recorded before it is sent and followed until a
+//! block has it; `scripts/regtest-smoke.sh` without `BDK` on Core's own wallet.
 
 use anyhow::{Context, Result};
 use bdk_wallet::bitcoin::block::{Header, Version};
@@ -10,9 +12,10 @@ use bdk_wallet::bitcoin::{
     absolute, transaction, Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence,
     Transaction, TxIn, TxMerkleNode, Witness,
 };
-use harness::chain::SimChain;
+use harness::chain::{BroadcastFailure, SimChain};
 use harness::load::{bits_for, hub_config};
-use hub_api::state::{EntryKind, LedgerEntry, ScriptHex};
+use hub_api::state::{EntryKind, LedgerEntry, ScriptHex, WindowPayoutRow};
+use hub_api::store::Store;
 use hub_api::wallet::{self, HubWallet, WalletNode};
 use hub_api::{Engine, HubConfig};
 use hubledger::types::Path;
@@ -280,6 +283,52 @@ fn a_distribution_pays_the_ledger_once_whatever_a_crash_does() {
     assert!(h.engine.lock().unwrap().unconfirmed_wallet_txs().is_empty());
 }
 
+/// From now on the hub's database refuses to write a distribution, as a full disk would.
+fn fail_distribution_writes(e: &Engine) {
+    e.store()
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER full_disk BEFORE INSERT ON distributions
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+}
+
+/// A distribution the hub cannot write leaves no transaction behind for the wallet to send
+/// again: one kept without the ledger entries that pay it would be sent with its balances still
+/// owed, and they would be paid a second time.
+#[test]
+fn a_distribution_it_cannot_record_keeps_no_transaction() {
+    let h = hub("unrecorded-tx", 5_000_000, None);
+    h.credit(1, 1_000_000);
+    fail_distribution_writes(&h.engine.lock().unwrap());
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let e = h.engine.lock().unwrap();
+    assert!(e.storage_error.is_some());
+    assert!(
+        e.unconfirmed_wallet_txs().is_empty(),
+        "a transaction kept without its ledger entries"
+    );
+}
+
+/// Nor is it sent, and the ledger still owes what it would have paid. A hub whose database has
+/// failed pays nothing more.
+#[test]
+fn a_distribution_it_cannot_record_is_not_sent() {
+    let h = hub("unrecorded-send", 5_000_000, None);
+    let a = h.credit(1, 1_000_000);
+    fail_distribution_writes(&h.engine.lock().unwrap());
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.node.sent().is_empty(), "not sent");
+    assert_eq!(h.balance(&a), 1_000_000, "still owed");
+    assert!(h.engine.lock().unwrap().state.distributions.is_empty());
+    h.node.mine(&ScriptBuf::new(), 0, vec![]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.node.sent().is_empty(), "nor on the next cycle");
+}
+
 #[test]
 fn a_distribution_it_cannot_fund_leaves_the_ledger_alone() {
     let h = hub("unfunded", 100_000, None);
@@ -367,7 +416,7 @@ fn with_a_bdk_wallet_the_engine_does_not_pay_by_itself() {
     assert_eq!(h.engine.lock().unwrap().hub_body()["wallet"], "bdk");
 }
 
-/// Without `descriptor_file`, `bitcoind`'s wallet pays (`sendmany`). A distribution its node
+/// Without `descriptor_file`, `bitcoind`'s wallet pays. A distribution its node
 /// lost, killed before relaying it, is sent again at the next block rather than in the 12 to
 /// 36 hours Bitcoin Core takes to resend it by itself, and is paid once. One in no block an
 /// hour on is alerted, once, by the txid Core shows.
@@ -422,4 +471,162 @@ fn with_bitcoind_a_distribution_the_node_lost_is_sent_again() {
     assert_eq!(e.state.distributions.len(), 1, "paid once");
     assert_eq!(chain.payments_to(&script_of(1)).len(), 1);
     assert_eq!(e.alerts.len(), 1, "alerted once: {:?}", e.alerts);
+}
+
+/// A hub on `bitcoind`'s wallet, with 5,000,000 sats in it and its database in `db`, whose ledger
+/// owes miner 1 a million sats.
+fn bitcoind_hub(db: &str) -> (HubConfig, Arc<SimChain>) {
+    let mut cfg = hub_config(Some(db.into()), "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.validate().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&cfg.payout_script().unwrap(), 5_000_000);
+    chain.advance(1);
+    // Started once, so that the database has a ledger to credit.
+    let key = cfg.hub_key().unwrap();
+    drop(Engine::new(cfg.clone(), key.clone(), chain.clone(), None, None).unwrap());
+    let npub = Key32([1; 32]);
+    let block_hash = Key32([9; 32]);
+    let mut store = Store::open(Some(db), "normal", key.pubkey()).unwrap();
+    let credit = LedgerEntry {
+        npub,
+        path: Path::Federation,
+        kind: EntryKind::Credit,
+        sats: 1_000_000,
+        block_hash: Some(block_hash),
+        snapshot_seq: None,
+        txid: None,
+        created_ms: 0,
+        period_day: None,
+    };
+    let payout = WindowPayoutRow {
+        block_hash,
+        height: 1,
+        total_sats: 1_000_000,
+        donation_sats: 0,
+        received_ms: 0,
+        shares: vec![],
+    };
+    store
+        .put_window_payout(&payout, &[credit], &[(npub, script_of(1))])
+        .unwrap();
+    (cfg, chain)
+}
+
+fn temp_db(name: &str) -> String {
+    let p = std::env::temp_dir().join(format!(
+        "hb-wallet-{name}-{}-{}.sqlite",
+        std::process::id(),
+        hubledger::util::now_ms()
+    ));
+    p.to_string_lossy().into_owned()
+}
+
+fn cleanup(db: &str) {
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{db}{s}"));
+    }
+}
+
+/// Without `descriptor_file`, `bitcoind`'s wallet signs a distribution, the hub records it with its
+/// ledger entries, and only then is it sent. A hub that dies before it is sent, or after and before
+/// it hears that it was, finds it recorded when it starts again: it sends that one and pays nothing
+/// twice. While one is recorded and not sent, the hub signs no other.
+#[test]
+fn with_bitcoind_a_distribution_is_recorded_before_it_is_sent() {
+    for how in [BroadcastFailure::Unsent, BroadcastFailure::ReplyLost] {
+        let db = temp_db(&format!("{how:?}"));
+        let (cfg, chain) = bitcoind_hub(&db);
+        let key = cfg.hub_key().unwrap();
+        let npub = Key32([1; 32]);
+        let mut e = Engine::new(cfg.clone(), key.clone(), chain.clone(), None, None).unwrap();
+        assert_eq!(e.state.balance(&npub), 1_000_000);
+
+        chain.fail_next_broadcast(how);
+        e.tick();
+        assert_eq!(e.state.distributions.len(), 1, "{how:?}: recorded");
+        assert_eq!(e.state.balance(&npub), 0);
+        let reached = how == BroadcastFailure::ReplyLost;
+        assert_eq!(chain.payments_to(&script_of(1)).len(), usize::from(reached));
+
+        // Owed to another miner now, and not paid until the first is sent.
+        let other = Key32([2; 32]);
+        e.state.pay_scripts.insert(other, ScriptHex(script_of(2)));
+        let created_ms = e.now();
+        e.state.push_entries([LedgerEntry {
+            npub: other,
+            path: Path::Federation,
+            kind: EntryKind::Credit,
+            sats: 500_000,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms,
+            period_day: None,
+        }]);
+        e.tick();
+        assert_eq!(
+            e.state.distributions.len(),
+            1,
+            "{how:?}: waits for the first"
+        );
+        assert!(chain.payments_to(&script_of(2)).is_empty());
+        drop(e); // a crash: the credit to miner 2 was never written
+
+        // Started again, it sends what it recorded, once.
+        let mut e = Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap();
+        assert_eq!(e.state.distributions.len(), 1, "{how:?}");
+        assert_eq!(e.state.balance(&npub), 0);
+        e.tick();
+        let paid = chain.payments_to(&script_of(1));
+        assert_eq!(paid.len(), 1, "{how:?}: sent once");
+        assert_eq!(paid[0].txid, e.state.distributions[0].txid);
+        assert_eq!(paid[0].sats, 1_000_000);
+        chain.advance(1);
+        e.tick();
+        assert!(
+            e.unconfirmed_distributions().is_empty(),
+            "{how:?}: confirmed"
+        );
+        assert_eq!(e.state.distributions.len(), 1, "{how:?}: paid once");
+        assert_eq!(chain.payments_to(&script_of(1)).len(), 1);
+        assert!(e.storage_error.is_none());
+        drop(e);
+        cleanup(&db);
+    }
+}
+
+/// A distribution the hub cannot record is not sent, its coins go back to the wallet, and the
+/// ledger still owes what it would have paid.
+#[test]
+fn with_bitcoind_a_distribution_it_cannot_record_is_not_sent() {
+    let db = temp_db("unrecorded");
+    let (cfg, chain) = bitcoind_hub(&db);
+    let npub = Key32([1; 32]);
+    let payout = cfg.payout_script().unwrap();
+    let mut e = Engine::new(
+        cfg.clone(),
+        cfg.hub_key().unwrap(),
+        chain.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+    fail_distribution_writes(&e);
+    e.tick();
+    assert!(e.storage_error.is_some());
+    assert!(chain.payments_to(&script_of(1)).is_empty(), "not sent");
+    assert_eq!(
+        chain.spendable(&payout),
+        5_000_000,
+        "its coins are free again"
+    );
+    assert!(e.state.distributions.is_empty());
+    assert_eq!(e.state.balance(&npub), 1_000_000, "still owed");
+    // Nor on the next tick: a hub that cannot write pays nothing.
+    e.tick();
+    assert!(chain.payments_to(&script_of(1)).is_empty());
+    assert_eq!(chain.spendable(&payout), 5_000_000);
+    drop(e);
+    cleanup(&db);
 }

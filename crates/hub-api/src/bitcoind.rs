@@ -1,6 +1,8 @@
 //! Bitcoin Core / Knots JSON-RPC backend: `getblocktemplate`, `submitblock`, and
-//! mode A distribution through a bitcoind wallet (`sendmany`). With
-//! `[wallet] descriptor_file` the hub pays through [`crate::wallet`] instead.
+//! mode A distribution through a bitcoind wallet, signed (`walletcreatefundedpsbt`,
+//! `walletprocesspsbt`, `finalizepsbt`) for the hub to record before it is sent
+//! (`sendrawtransaction`). With `[wallet] descriptor_file` the hub pays through
+//! [`crate::wallet`] instead.
 
 use crate::chain::{ChainBackend, PaymentState, Template};
 use anyhow::{anyhow, bail, Context, Result};
@@ -66,6 +68,34 @@ impl BitcoindRpc {
             Err(e) if already_sent(&e.to_string()) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// The txid and network serialization of a funded PSBT, signed and finalized by the wallet.
+    fn sign_psbt(&self, psbt: &str) -> Result<(Hash32, Vec<u8>)> {
+        let processed = self.call("walletprocesspsbt", json!([psbt]), true)?;
+        let fin = self.call("finalizepsbt", json!([processed["psbt"]]), false)?;
+        let raw = match (fin["complete"].as_bool(), fin["hex"].as_str()) {
+            (Some(true), Some(raw)) => raw,
+            _ => bail!("bitcoind's wallet could not sign the distribution"),
+        };
+        let tx = self.call("decoderawtransaction", json!([raw]), false)?;
+        let txid = tx["txid"]
+            .as_str()
+            .ok_or_else(|| anyhow!("decoderawtransaction returned no txid"))?;
+        Ok((from_display_hex(txid)?, hex::decode(raw)?))
+    }
+
+    /// Unlock the coins a decoded transaction (`decoderawtransaction`'s, or `decodepsbt`'s
+    /// `tx`) spends.
+    fn unlock_inputs(&self, tx: &Value) -> Result<()> {
+        let coins: Vec<Value> = tx["vin"]
+            .as_array()
+            .ok_or_else(|| anyhow!("a decoded transaction with no vin"))?
+            .iter()
+            .map(|i| json!({ "txid": i["txid"], "vout": i["vout"] }))
+            .collect();
+        self.call("lockunspent", json!([true, coins]), true)?;
+        Ok(())
     }
 
     fn call(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
@@ -250,7 +280,9 @@ impl ChainBackend for BitcoindRpc {
         })
     }
 
-    fn send_payments(&self, _from_script: &[u8], outputs: &[TxOut]) -> Result<Hash32> {
+    /// Funded and signed by the wallet as `sendmany` would, and not sent. Its coins are locked
+    /// (in the wallet's memory, until `bitcoind` restarts) so that nothing spends them first.
+    fn sign_payments(&self, _from_script: &[u8], outputs: &[TxOut]) -> Result<(Hash32, Vec<u8>)> {
         if self.wallet.is_none() {
             bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
         }
@@ -264,19 +296,51 @@ impl ChainBackend for BitcoindRpc {
             .into_iter()
             .map(|(a, s)| (a, json!(s as f64 / 100_000_000.0)))
             .collect();
-        let txid = self.call("sendmany", json!(["", obj]), true)?;
-        Ok(from_display_hex(
-            txid.as_str()
-                .ok_or_else(|| anyhow!("sendmany returned no txid"))?,
-        )?)
+        let funded = self.call(
+            "walletcreatefundedpsbt",
+            json!([[], obj, 0, { "lockUnspents": true }]),
+            true,
+        )?;
+        let psbt = funded["psbt"]
+            .as_str()
+            .ok_or_else(|| anyhow!("walletcreatefundedpsbt returned no psbt"))?;
+        let signed = self.sign_psbt(psbt);
+        if signed.is_err() {
+            let unlocked = self
+                .call("decodepsbt", json!([psbt]), false)
+                .and_then(|p| self.unlock_inputs(&p["tx"]));
+            if let Err(e) = unlocked {
+                tracing::warn!("unlocking the coins of a distribution not signed: {e:#}");
+            }
+        }
+        signed
+    }
+
+    fn broadcast_payment(&self, raw: &[u8]) -> Result<()> {
+        self.send_raw(&hex::encode(raw))
+    }
+
+    fn release_payment(&self, raw: &[u8]) -> Result<()> {
+        let tx = self.call("decoderawtransaction", json!([hex::encode(raw)]), false)?;
+        self.unlock_inputs(&tx)
     }
 
     /// The wallet keeps what it sent, and Core resends it by itself only every 12 to 36
     /// hours: a transaction the node lost (killed before relaying it, its chain rewound
     /// under it, so that its inputs were missing when it was loaded again) waits that long.
-    fn resend_payment(&self, txid: &Hash32) -> Result<PaymentState> {
+    /// One signed and never sent the wallet has no copy of: `raw` is sent, and from then on
+    /// the wallet holds it as its own.
+    fn resend_payment(&self, txid: &Hash32, raw: Option<&[u8]>) -> Result<PaymentState> {
         let id = display_hex(txid);
-        let t = self.call("gettransaction", json!([id]), true)?;
+        let t = match (self.call("gettransaction", json!([id]), true), raw) {
+            (Ok(t), _) => t,
+            // -5: not the wallet's transaction.
+            (Err(e), Some(raw)) if e.to_string().contains("-5") => {
+                self.send_raw(&hex::encode(raw))?;
+                return Ok(PaymentState::Pending);
+            }
+            (Err(e), _) => return Err(e),
+        };
         let confirmations = t["confirmations"].as_i64().unwrap_or(0);
         if confirmations > 0 {
             let height = t["blockheight"]

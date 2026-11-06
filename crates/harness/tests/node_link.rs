@@ -5,6 +5,7 @@ use fed_sidecar::p2pool::{window, NodeShare, ShareIndex, WindowParams};
 use harness::chain::SimChain;
 use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
+use hub_api::config::CheatFlags;
 use hub_api::p2pool_api::{NodeApi, REORG_DEPTH};
 use hub_api::{api, fedwatch, node_link, stratum, Engine};
 use hubledger::util::Clock;
@@ -396,6 +397,22 @@ struct AuditedHub {
 /// `others`: shares another hub mined before this one starts. `maturity`: how long a block
 /// waits to be paid.
 async fn audited_hub(others: u32, maturity: u32) -> AuditedHub {
+    audited_hub_silenced(
+        others,
+        maturity,
+        Duration::from_secs(90),
+        CheatFlags::default(),
+    )
+    .await
+}
+
+/// [`audited_hub`], giving up on a silent node after `silence_limit`, with `cheats`.
+async fn audited_hub_silenced(
+    others: u32,
+    maturity: u32,
+    silence_limit: Duration,
+    cheats: CheatFlags,
+) -> AuditedHub {
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 4096.0), 2));
     let stats = Arc::new(Mutex::new(PoolStats::default()));
     let sharechain = pool_sim::Sharechain::new(harness::devnet::p2wpkh_for(b"rule 7 pool"), 0);
@@ -428,6 +445,7 @@ async fn audited_hub(others: u32, maturity: u32) -> AuditedHub {
     cfg.sidecar.node_token = Some(TOKEN.into());
     cfg.validate().unwrap();
     cfg.wallet.coinbase_maturity = maturity;
+    cfg.cheats = cheats;
     let key = cfg.hub_key().unwrap();
     let hub_npub = key.pubkey();
     let hub_script = cfg.payout_script().unwrap();
@@ -435,7 +453,7 @@ async fn audited_hub(others: u32, maturity: u32) -> AuditedHub {
         Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap(),
     ));
     let (tx, rx) = tokio::sync::watch::channel(None);
-    tokio::spawn(node_link::run(
+    tokio::spawn(node_link::run_with_limit(
         engine.clone(),
         tx.clone(),
         node_link::NodeLinkCfg {
@@ -443,6 +461,7 @@ async fn audited_hub(others: u32, maturity: u32) -> AuditedHub {
             token: TOKEN.into(),
             payout_address: pool_sim::address_for(&hub_script),
         },
+        silence_limit,
     ));
     tokio::spawn(fedwatch::run(
         engine.clone(),
@@ -696,6 +715,18 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let split = hubledger::util::now_ms();
     tokio::time::sleep(Duration::from_secs(2)).await;
+    // The hub prunes by when it sent a hub-share, the audit by the share's own time. With
+    // blocks coming faster than one a second this chain's clock runs seconds ahead (a block
+    // is at least a second after its parent), so a hub-share sent before the split can be
+    // stamped after it. The audit's cutoff is therefore past every share the chain has by
+    // now, which holds every one sent before the split; only a pruned share can be gone.
+    let cutoff = {
+        let c = h.sharechain.lock().unwrap();
+        (0..c.len() as u32)
+            .filter_map(|height| c.at(height))
+            .map(|s| (u64::from(s.time) + 1) * 1000)
+            .fold(split, u64::max)
+    };
     let then = blocks();
     // More than a window of them, so that the last blocks pay only new hub-shares.
     wait_until("the new blocks", || {
@@ -731,8 +762,8 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
     );
 
     // Told the time, it leaves those blocks out. The hub's window is a day longer than the
-    // cutoff's, for the prune's own pace, so the audit's clock is 89 days past the split.
-    let clock = Clock::starting_at(split + 89 * DAY_MS);
+    // cutoff's, for the prune's own pace, so the audit's clock is 89 days past the cutoff.
+    let clock = Clock::starting_at(cutoff + 89 * DAY_MS);
     h.chain.advance(1);
     let (report, _) = h.audit_keeping(None, clock, 0).await;
     assert!(report.blocks_before_retention > 0);
@@ -808,4 +839,194 @@ async fn refused_hub_shares_on_snapshots_the_chain_never_saw_count_for_rule_7() 
         Some("Pass".to_string()),
         "rule 7 did not judge"
     );
+}
+
+/// A hub whose node goes silent mines standalone, crediting federation work that no
+/// hub-share can show, since there is no share chain to send one to. Rule 7 must not count
+/// that work against it (two-hub lab, 2026-11-05: 48 minutes standalone, an honest hub
+/// failed rule 7 with 202 hub-shares for work worth 433).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_mined_standalone_while_the_node_is_gone_is_not_counted_by_rule_7() {
+    let h = audited_hub_silenced(0, 2, Duration::from_secs(3), CheatFlags::default()).await;
+    let acks = |e: &Engine| {
+        e.hub_share_rows()
+            .iter()
+            .filter(|r| r.accepted == Some(true))
+            .count()
+    };
+    let receipts = |e: &Engine| e.metrics.receipts_issued;
+    // Enough hub-shares that rule 7's allowance for chance, 5 √λ, no longer covers the
+    // standalone stretch: in the lab it was more than half the work.
+    wait_until("hub-shares on the chain", || {
+        acks(&h.engine.lock().unwrap()) >= 60
+    })
+    .await;
+
+    h.stats.lock().unwrap().silent = true;
+    wait_until("the hub to give up on its node", || {
+        h.engine.lock().unwrap().standalone_fallback
+    })
+    .await;
+    // Three times as much work standalone as on the chain until now.
+    let fell_back = receipts(&h.engine.lock().unwrap());
+    wait_until("a long standalone stretch", || {
+        receipts(&h.engine.lock().unwrap()) >= 4 * fell_back
+    })
+    .await;
+    h.stats.lock().unwrap().silent = false;
+    wait_until("the link to come back", || {
+        !h.engine.lock().unwrap().standalone_fallback
+    })
+    .await;
+    let back = acks(&h.engine.lock().unwrap());
+    wait_until("hub-shares on the chain again", || {
+        acks(&h.engine.lock().unwrap()) >= back + 40
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let report = h.audit().await;
+    let on_rule_7: Vec<_> = report.failures.iter().filter(|f| f.rule == 7).collect();
+    assert!(on_rule_7.is_empty(), "{on_rule_7:?}");
+    assert_eq!(
+        report.rules.get(&7).map(|s| format!("{s:?}")),
+        Some("Pass".to_string()),
+        "rule 7 did not judge"
+    );
+    // The hub said so, and the audit says what it left out.
+    assert!(
+        report
+            .fallbacks
+            .iter()
+            .any(|f| f.reason == "no link to the node" && f.end_ms.is_some()),
+        "{:?}",
+        report.fallbacks
+    );
+}
+
+/// A hub that calls its federation work standalone, so that rule 7 leaves out what it
+/// credited on it, is caught: the share chain shows hub-shares committing the snapshots it
+/// said its standalone jobs paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fallback_the_share_chain_contradicts_fails_rule_7() {
+    let cheats = CheatFlags {
+        fake_fallback: true,
+        ..Default::default()
+    };
+    let h = audited_hub_silenced(0, 2, Duration::from_secs(90), cheats).await;
+    wait_until("hub-shares on the chain", || {
+        let e = h.engine.lock().unwrap();
+        e.hub_share_rows()
+            .iter()
+            .filter(|r| r.accepted == Some(true))
+            .count()
+            >= 10
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let report = h.audit().await;
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|f| f.rule == 7 && f.detail.contains("standalone")),
+        "{:?}",
+        report.failures
+    );
+}
+
+/// A block paid at maturity on a branch that then loses: the hub decides it again on the
+/// chain that won, and corrects what it credited, so that an auditor reading that chain later
+/// finds what the hub paid (two-hub lab, 2026-11-05: a partition that outlasted maturity
+/// left 237 paid blocks decided otherwise, every miner of the losing hub 0.04% short).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_paid_on_a_branch_that_then_lost_is_decided_again() {
+    const MATURITY: u32 = 2;
+    let h = audited_hub(6, MATURITY).await;
+    wait_until("blocks and hub-shares", || {
+        h.stats.lock().unwrap().blocks.len() >= 6
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let block = *h.stats.lock().unwrap().blocks.last().unwrap();
+    h.chain.advance(MATURITY + 1);
+    wait_until("the block's payout", || {
+        h.engine.lock().unwrap().window_paid(&block)
+    })
+    .await;
+    let paid = |h: &AuditedHub| {
+        let mut rows: Vec<Key32> = h
+            .engine
+            .lock()
+            .unwrap()
+            .store()
+            .payout_shares(&block)
+            .unwrap()
+            .iter()
+            .map(|s| s.share_hash)
+            .collect();
+        rows.sort();
+        rows
+    };
+    let before = paid(&h);
+
+    // Now the block's branch loses: every window with its newest shares goes.
+    let earlier = {
+        let mut c = h.sharechain.lock().unwrap();
+        let share = c.by_btc_hash(&block).unwrap().clone();
+        let tip = c.len() as u32 - 1;
+        let keep = share.height - pool_sim::SIM_PARAMS.maturity_skip - 2;
+        c.rewind((tip - keep) as usize);
+        let time = h
+            .chain
+            .blocks()
+            .iter()
+            .find(|b| Key32(b.hash.0) == block)
+            .unwrap()
+            .time;
+        for n in 0..12 {
+            c.extend_at(3_000_000 + n, time + 100 + n);
+        }
+        (0..=keep)
+            .rev()
+            .filter_map(|height| c.at(height).map(|s| s.btc_hash))
+            .collect::<Vec<Key32>>()
+    };
+    wait_until("the block decided again", || {
+        h.engine.lock().unwrap().metrics.node_reattributed_blocks >= 1
+    })
+    .await;
+    let after = paid(&h);
+    assert_ne!(before, after, "it pays what it paid before");
+    assert!(
+        after.len() == 1 && (after[0] == block || earlier.contains(&after[0])),
+        "{after:?}"
+    );
+    assert!(
+        h.engine
+            .lock()
+            .unwrap()
+            .alerts
+            .iter()
+            .any(|a| a.contains("decided again")),
+        "{:?}",
+        h.engine.lock().unwrap().alerts
+    );
+
+    // Paid, mined in, and audited from the chain that won.
+    let miner = hubledger::keys::address_miner_id(&h.script);
+    wait_until("the miner's payout", || {
+        h.engine.lock().unwrap().state.balance(&miner) <= 0
+    })
+    .await;
+    h.chain.advance(1);
+    let (report, _) = h.audit_keeping(None, Clock::default(), 0).await;
+    for rule in [3, 5] {
+        let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
+        assert!(failures.is_empty(), "rule {rule}: {failures:?}");
+    }
+    assert!(report.blocks_checked > 0, "rule 5 read no block");
 }

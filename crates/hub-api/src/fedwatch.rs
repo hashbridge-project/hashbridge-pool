@@ -10,15 +10,39 @@
 //!
 //! Nothing is persisted here: a restart rescans from the first accepted
 //! hub-share, and payouts the engine already recorded are skipped.
+//!
+//! A block is decided at maturity from the share chain as it is then. If the chain then
+//! changes under it, as when a partition that outlasted maturity ends on the other side's
+//! branch, the blocks found since are decided again, and those that pay other hub-shares
+//! now are corrected ([`Engine::start_reattribution`](crate::Engine::start_reattribution)):
+//! what an auditor reads later is the chain as it ends up.
 
+use crate::chain::ChainBackend;
 use crate::p2pool_api::NodeApi;
 use crate::SharedEngine;
 use anyhow::Result;
-use fed_sidecar::p2pool::{attribute, attribute_no_share, NoShareBlock, ShareIndex, WindowParams};
+use fed_sidecar::p2pool::{
+    attribute, attribute_no_share, Attribution, NoShareBlock, ShareIndex, WindowParams,
+};
 use hubledger::btc::TxOut;
 use hubledger::Key32;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
+
+/// A block's tip can be up to 600 s older than the block, and a block's time a minute off
+/// the shares': blocks found this long before the change are decided again too.
+const REDECIDE_MARGIN_S: u32 = 660;
+
+/// What the share chain says a matured block paid, as far as it can now.
+enum Decision {
+    Paid(Attribution),
+    /// Not yet: the chain has not gone far enough past a block with no share.
+    Wait,
+    /// Nothing on the chain explains it.
+    Unexplained,
+    /// The window would not rebuild; said once, and tried again.
+    Failed,
+}
 
 #[derive(Debug, Clone)]
 pub struct FedWatchCfg {
@@ -50,6 +74,10 @@ pub struct Watch {
     /// Next Bitcoin height to scan.
     next_height: Option<u32>,
     pending: BTreeMap<u32, Pending>,
+    /// Paid blocks to decide again, the share chain having changed under them.
+    redo: BTreeMap<u32, Key32>,
+    /// Of the current round of those: blocks corrected, and the sats credited anew.
+    redone: (usize, u64),
     /// Blocks already alerted on, so a persistent problem alerts once.
     warned: HashSet<Key32>,
 }
@@ -70,6 +98,8 @@ impl Watch {
             indexed_from: 0,
             next_height: None,
             pending: BTreeMap::new(),
+            redo: BTreeMap::new(),
+            redone: (0, 0),
             warned: HashSet::new(),
         }
     }
@@ -124,6 +154,11 @@ impl Watch {
             }
             self.synced = Some(tip);
         }
+        if let Some(from) = self.index.take_reorg() {
+            let since_ms = u64::from(from.saturating_sub(REDECIDE_MARGIN_S)) * 1000;
+            let paid = engine.lock().unwrap().federated_payouts_since(since_ms);
+            self.redo.extend(paid);
+        }
 
         let (tip, _) = chain.tip()?;
         let mut h = self.next_height.unwrap_or(first_height);
@@ -173,80 +208,26 @@ impl Watch {
                 }
             }
             // Decided at maturity, from the chain as it is then: what an auditor will read.
-            // A share that has left the chain, as this block's own may have, decides nothing.
-            let att = match self.index.on_chain_by_btc_hash(&p.hash).cloned() {
-                Some(paying) => {
-                    self.api.index_range_down(
-                        &mut self.index,
-                        &mut self.indexed_from,
-                        paying.height.saturating_sub(depth),
-                    )?;
-                    match attribute(
-                        &self.index,
-                        &paying,
-                        &p.coinbase,
-                        &hub_script,
-                        &chain_name,
-                        self.cfg.params,
-                    ) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            self.warn(
-                                engine,
-                                p.hash,
-                                format!(
-                                    "block {} at {height}: window not attributed: {e}",
-                                    p.hash.short()
-                                ),
-                            );
-                            continue;
-                        }
-                    }
-                }
-                None => {
-                    // No share: found below the share target, by this hub or another, or
-                    // on a branch that lost. Wait until the chain has gone past it, so the
-                    // tips around it are indexed.
-                    let Some(time) = chain.header_at(height)?.map(|h| h.facts.time) else {
-                        continue;
-                    };
-                    if !self.index.is_past(time) {
-                        continue;
-                    }
-                    self.api
-                        .index_to_time(&mut self.index, &mut self.indexed_from, time, depth)?;
-                    let own = engine.lock().unwrap().hub_share_seq(&p.hash).is_some();
-                    let found = attribute_no_share(
-                        &self.index,
-                        NoShareBlock {
-                            hash: p.hash,
-                            time,
-                            own,
-                            coinbase: &p.coinbase,
-                        },
-                        &hub_script,
-                        &chain_name,
-                        self.cfg.params,
-                    );
-                    let Some(a) = found else {
-                        let sats: u64 = p
-                            .coinbase
-                            .iter()
-                            .filter(|o| o.script == hub_script)
-                            .map(|o| o.value)
-                            .sum();
-                        let mut e = engine.lock().unwrap();
-                        e.metrics.node_unattributed_sats += sats;
-                        e.alert(format!(
-                            "block {} at {height} paid the hub {sats} sats, and it has no share \
-                             from before it: nothing says whose work it was",
-                            p.hash.short()
-                        ));
-                        drop(e);
-                        self.pending.remove(&height);
-                        continue;
-                    };
-                    a
+            let att = match self.decide(engine, &*chain, &hub_script, &chain_name, height, &p)? {
+                Decision::Paid(att) => att,
+                Decision::Wait | Decision::Failed => continue,
+                Decision::Unexplained => {
+                    let sats: u64 = p
+                        .coinbase
+                        .iter()
+                        .filter(|o| o.script == hub_script)
+                        .map(|o| o.value)
+                        .sum();
+                    let mut e = engine.lock().unwrap();
+                    e.metrics.node_unattributed_sats += sats;
+                    e.alert(format!(
+                        "block {} at {height} paid the hub {sats} sats, and it has no share \
+                         from before it: nothing says whose work it was",
+                        p.hash.short()
+                    ));
+                    drop(e);
+                    self.pending.remove(&height);
+                    continue;
                 }
             };
             tracing::info!(block = %p.hash.short(), height, sats = att.hub_sats, shares = att.parts.len(), "federated block attributed");
@@ -261,7 +242,116 @@ impl Watch {
             }
             self.pending.remove(&height);
         }
+
+        // Paid blocks whose chain changed: decided again, and corrected where they pay
+        // other hub-shares now. One whose answer is gone keeps the one it had.
+        let redo: Vec<(u32, Key32)> = self.redo.iter().map(|(h, k)| (*h, *k)).collect();
+        for (height, hash) in redo {
+            let coinbase = match chain.coinbase_at(height)? {
+                Some((h, outs)) if Key32(h) == hash => outs,
+                _ => {
+                    self.redo.remove(&height);
+                    continue;
+                }
+            };
+            let p = Pending { hash, coinbase };
+            let att = match self.decide(engine, &*chain, &hub_script, &chain_name, height, &p)? {
+                Decision::Paid(att) => att,
+                Decision::Wait => continue,
+                Decision::Unexplained | Decision::Failed => {
+                    self.redo.remove(&height);
+                    continue;
+                }
+            };
+            let split = engine
+                .lock()
+                .unwrap()
+                .start_reattribution(hash, height, &att);
+            if let Some(mut split) = split {
+                while engine.lock().unwrap().payout_step(&mut split, SPLIT_STEP) {}
+                let credited = engine.lock().unwrap().finish_reattribution(split);
+                self.redone.0 += 1;
+                self.redone.1 += credited;
+            }
+            self.redo.remove(&height);
+        }
+        if self.redo.is_empty() && self.redone.0 > 0 {
+            let (blocks, sats) = std::mem::take(&mut self.redone);
+            engine.lock().unwrap().alert(format!(
+                "the share chain changed under {blocks} paid blocks: decided again, they credit \
+                 {sats} sats anew, and what they credited before is taken back"
+            ));
+        }
         Ok(())
+    }
+
+    /// What the share chain now says block `p`, matured at `height`, paid. A share that has
+    /// left the chain, as the block's own may have, decides nothing.
+    fn decide(
+        &mut self,
+        engine: &SharedEngine,
+        chain: &dyn ChainBackend,
+        hub_script: &[u8],
+        chain_name: &str,
+        height: u32,
+        p: &Pending,
+    ) -> Result<Decision> {
+        let depth = self.cfg.params.maturity_skip + self.cfg.params.window_shares;
+        if let Some(paying) = self.index.on_chain_by_btc_hash(&p.hash).cloned() {
+            self.api.index_range_down(
+                &mut self.index,
+                &mut self.indexed_from,
+                paying.height.saturating_sub(depth),
+            )?;
+            return Ok(
+                match attribute(
+                    &self.index,
+                    &paying,
+                    &p.coinbase,
+                    hub_script,
+                    chain_name,
+                    self.cfg.params,
+                ) {
+                    Ok(a) => Decision::Paid(a),
+                    Err(e) => {
+                        self.warn(
+                            engine,
+                            p.hash,
+                            format!(
+                                "block {} at {height}: window not attributed: {e}",
+                                p.hash.short()
+                            ),
+                        );
+                        Decision::Failed
+                    }
+                },
+            );
+        }
+        // No share: found below the share target, by this hub or another, or on a branch
+        // that lost. Wait until the chain has gone past it, so the tips around it are
+        // indexed.
+        let Some(time) = chain.header_at(height)?.map(|h| h.facts.time) else {
+            return Ok(Decision::Wait);
+        };
+        if !self.index.is_past(time) {
+            return Ok(Decision::Wait);
+        }
+        self.api
+            .index_to_time(&mut self.index, &mut self.indexed_from, time, depth)?;
+        let own = engine.lock().unwrap().hub_share_seq(&p.hash).is_some();
+        Ok(attribute_no_share(
+            &self.index,
+            NoShareBlock {
+                hash: p.hash,
+                time,
+                own,
+                coinbase: &p.coinbase,
+            },
+            hub_script,
+            chain_name,
+            self.cfg.params,
+        )
+        .map_or(Decision::Unexplained, Decision::Paid))
     }
 }
 
