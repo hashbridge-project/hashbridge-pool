@@ -208,7 +208,8 @@ report how long it lasted. A share chain reorganisation that reaches blocks the 
 as a partition does when it outlasts coinbase maturity, makes the hub decide those blocks again: the
 alert "the share chain changed under N paid blocks" says how many were corrected, and
 `hb_node_reattributed_blocks_total` counts them. A miner credited less than before has a lower, perhaps
-negative, balance until later credits make it up.
+negative, balance until later credits make it up. After a restart the hub checks the blocks it paid in
+the last day the same way, since it cannot know what changed while it was down.
 
 ## The database
 

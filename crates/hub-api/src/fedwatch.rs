@@ -33,6 +33,14 @@ use std::time::Duration;
 /// the shares': blocks found this long before the change are decided again too.
 const REDECIDE_MARGIN_S: u32 = 660;
 
+/// A restart starts a new index, which cannot see a change that happened before it: on its
+/// first sync the watcher decides again the blocks paid in the last day, the newest so many.
+const RESTART_RECHECK_MS: u64 = 86_400_000;
+const RESTART_RECHECK_MAX: usize = 500;
+
+/// Blocks decided again per pass, so that new payouts are not kept waiting behind them.
+const REDO_PER_STEP: usize = 32;
+
 /// What the share chain says a matured block paid, as far as it can now.
 enum Decision {
     Paid(Attribution),
@@ -151,6 +159,13 @@ impl Watch {
         if let Some(tip) = self.api.sync(&mut self.index, self.synced, from)? {
             if self.synced.is_none() {
                 self.indexed_from = from;
+                let e = engine.lock().unwrap();
+                let since = e.now().saturating_sub(RESTART_RECHECK_MS);
+                let mut paid = e.federated_payouts_since(since);
+                drop(e);
+                paid.sort_unstable();
+                let skip = paid.len().saturating_sub(RESTART_RECHECK_MAX);
+                self.redo.extend(paid.into_iter().skip(skip));
             }
             self.synced = Some(tip);
         }
@@ -245,7 +260,12 @@ impl Watch {
 
         // Paid blocks whose chain changed: decided again, and corrected where they pay
         // other hub-shares now. One whose answer is gone keeps the one it had.
-        let redo: Vec<(u32, Key32)> = self.redo.iter().map(|(h, k)| (*h, *k)).collect();
+        let redo: Vec<(u32, Key32)> = self
+            .redo
+            .iter()
+            .take(REDO_PER_STEP)
+            .map(|(h, k)| (*h, *k))
+            .collect();
         for (height, hash) in redo {
             let coinbase = match chain.coinbase_at(height)? {
                 Some((h, outs)) if Key32(h) == hash => outs,

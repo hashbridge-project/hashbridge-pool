@@ -392,6 +392,17 @@ struct AuditedHub {
     hub_npub: Key32,
     script: Vec<u8>,
     stop: Arc<AtomicBool>,
+    fedwatch: Mutex<tokio::task::JoinHandle<()>>,
+}
+
+fn fedwatch_cfg(node_api: &str) -> fedwatch::FedWatchCfg {
+    fedwatch::FedWatchCfg {
+        api_url: node_api.to_string(),
+        api_user: None,
+        api_password: None,
+        params: pool_sim::SIM_PARAMS,
+        poll_ms: 200,
+    }
 }
 
 /// `others`: shares another hub mined before this one starts. `maturity`: how long a block
@@ -463,16 +474,7 @@ async fn audited_hub_silenced(
         },
         silence_limit,
     ));
-    tokio::spawn(fedwatch::run(
-        engine.clone(),
-        fedwatch::FedWatchCfg {
-            api_url: node_api.clone(),
-            api_user: None,
-            api_password: None,
-            params: pool_sim::SIM_PARAMS,
-            poll_ms: 200,
-        },
-    ));
+    let watch = tokio::spawn(fedwatch::run(engine.clone(), fedwatch_cfg(&node_api)));
     tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
     let (_up_tx, up_rx) = tokio::sync::watch::channel(None);
     let feeds = stratum::Feeds::for_listener(&cfg.stratum[0], &rx, &up_rx);
@@ -511,6 +513,20 @@ async fn audited_hub_silenced(
         hub_npub,
         script,
         stop,
+        fedwatch: Mutex::new(watch),
+    }
+}
+
+impl AuditedHub {
+    /// The block watcher stops, as when the hub does, and a new one starts on an index of
+    /// its own.
+    fn restart_fedwatch(&self) {
+        let mut w = self.fedwatch.lock().unwrap();
+        w.abort();
+        *w = tokio::spawn(fedwatch::run(
+            self.engine.clone(),
+            fedwatch_cfg(&self.node_api),
+        ));
     }
 }
 
@@ -747,10 +763,20 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
     {
         let mut e = h.engine.lock().unwrap();
         e.cfg.storage.receipts_days_after_maturity = 100_000;
-        let before = e.hub_share_rows().len() as u64;
+        let rows = e.hub_share_rows();
+        let before = rows.len() as u64;
+        // Seen once in a full run and not since: if again, say what the rows were.
+        let old = rows.iter().filter(|r| r.sent_ms < split).count();
+        let old_blocks = rows.iter().filter(|r| r.sent_ms < split && r.block).count();
+        let first_ms = rows.iter().map(|r| r.sent_ms).min().unwrap_or(0) as i64;
         e.run_retention_to_end(split + 90 * DAY_MS);
         let pruned = e.metrics.hub_shares_pruned;
-        assert!(pruned > 0, "{before} hub-shares, none old");
+        assert!(
+            pruned > 0,
+            "{before} hub-shares, none old: {old} sent before the split, {old_blocks} of them \
+             blocks, the first sent {} ms after it",
+            first_ms - split as i64
+        );
         assert_eq!(e.hub_share_rows().len() as u64, before - pruned);
     }
 
@@ -1029,4 +1055,63 @@ async fn a_block_paid_on_a_branch_that_then_lost_is_decided_again() {
         assert!(failures.is_empty(), "rule {rule}: {failures:?}");
     }
     assert!(report.blocks_checked > 0, "rule 5 read no block");
+}
+
+/// The same, with the hub restarted between the change and its next look at the chain: the
+/// new index cannot see a change it was not there for, so a restart decides again the blocks
+/// it paid lately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_restarted_after_its_branch_lost_decides_its_blocks_again() {
+    const MATURITY: u32 = 2;
+    let h = audited_hub(6, MATURITY).await;
+    wait_until("blocks and hub-shares", || {
+        h.stats.lock().unwrap().blocks.len() >= 6
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let block = *h.stats.lock().unwrap().blocks.last().unwrap();
+    h.chain.advance(MATURITY + 1);
+    wait_until("the block's payout", || {
+        h.engine.lock().unwrap().window_paid(&block)
+    })
+    .await;
+
+    // The watcher stops; the branch loses; a new watcher starts.
+    h.fedwatch.lock().unwrap().abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let mut c = h.sharechain.lock().unwrap();
+        let share = c.by_btc_hash(&block).unwrap().clone();
+        let tip = c.len() as u32 - 1;
+        let keep = share.height - pool_sim::SIM_PARAMS.maturity_skip - 2;
+        c.rewind((tip - keep) as usize);
+        let time = h
+            .chain
+            .blocks()
+            .iter()
+            .find(|b| Key32(b.hash.0) == block)
+            .unwrap()
+            .time;
+        for n in 0..12 {
+            c.extend_at(4_000_000 + n, time + 100 + n);
+        }
+    }
+    h.restart_fedwatch();
+    wait_until("the block decided again", || {
+        h.engine.lock().unwrap().metrics.node_reattributed_blocks >= 1
+    })
+    .await;
+
+    let miner = hubledger::keys::address_miner_id(&h.script);
+    wait_until("the miner's payout", || {
+        h.engine.lock().unwrap().state.balance(&miner) <= 0
+    })
+    .await;
+    h.chain.advance(1);
+    let (report, _) = h.audit_keeping(None, Clock::default(), 0).await;
+    for rule in [3, 5] {
+        let failures: Vec<_> = report.failures.iter().filter(|f| f.rule == rule).collect();
+        assert!(failures.is_empty(), "rule {rule}: {failures:?}");
+    }
 }

@@ -996,9 +996,10 @@ node.
     amendment 30's one entry of each kind per account per block holds per decision. Nothing new is
     stored: the candidates are the window payouts the engine holds. In the two-hub lab on 2026-11-06
     hub B, on the losing side of a 5-minute partition, decided 129 paid blocks again when its node
-    took the other branch, and every miner's received then equalled its due. A limit: the change is seen
-    against the index the running hub built, so a hub restarted between a reorganisation and its new
-    decisions does not make them.
+    took the other branch, and every miner's received then equalled its due. A restarted hub builds a
+    new index, which cannot see a change from before it, so on its first sync it decides again the
+    blocks it paid in the last day, the newest 500; one that pays the same hub-shares costs a
+    comparison. Re-decisions run 32 a pass, so new payouts do not wait behind them.
 
 35. **An upstream snapshot pruned while an audit reads** (the S21's upstream audit found it). The
     upstream audit lists the hub's published upstream snapshots (`/snapshots?path=upstream`), then
