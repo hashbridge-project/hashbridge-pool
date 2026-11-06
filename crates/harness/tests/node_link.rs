@@ -727,7 +727,13 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
     const DAY_MS: u64 = 86_400_000;
     let h = audited_hub(0, 2).await;
     let blocks = || h.stats.lock().unwrap().blocks.len();
-    wait_until("the old blocks", || blocks() >= 8).await;
+    // Retention keeps a hub-share that is a block, and here half of them are: waiting
+    // for blocks alone left, once in some 256 runs, no other hub-share to prune.
+    let not_blocks = || {
+        let e = h.engine.lock().unwrap();
+        e.hub_share_rows().iter().filter(|r| !r.block).count()
+    };
+    wait_until("the old blocks", || blocks() >= 8 && not_blocks() >= 4).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let split = hubledger::util::now_ms();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -765,7 +771,7 @@ async fn an_audit_starts_where_the_hub_still_has_its_hub_shares() {
         e.cfg.storage.receipts_days_after_maturity = 100_000;
         let rows = e.hub_share_rows();
         let before = rows.len() as u64;
-        // Seen once in a full run and not since: if again, say what the rows were.
+        // If no old hub-share is prunable, say why: they were all blocks, or none was old.
         let old = rows.iter().filter(|r| r.sent_ms < split).count();
         let old_blocks = rows.iter().filter(|r| r.sent_ms < split && r.block).count();
         let first_ms = rows.iter().map(|r| r.sent_ms).min().unwrap_or(0) as i64;
