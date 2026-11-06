@@ -1139,17 +1139,29 @@ impl Store {
         Ok((id, true))
     }
 
-    /// Whether a share with this hash was recorded, or has a receipt: a
-    /// share replayed onto a later job whose header is the same.
-    pub fn share_known(&self, share_hash: &Key32) -> Result<bool> {
-        let known = self
+    /// A share with this hash recorded, or with a receipt: a share replayed
+    /// onto a later job whose header is the same. Its engine job (if the share
+    /// row is kept) and when it was accepted.
+    pub fn known_share(&self, share_hash: &Key32) -> Result<Option<(Option<u64>, u64)>> {
+        let share = self
             .conn
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM shares WHERE share_hash = ?1)
-                     OR EXISTS (SELECT 1 FROM receipts WHERE share_hash = ?1)",
-            )?
-            .query_row(params![blob(share_hash)], |r| r.get(0))?;
-        Ok(known)
+            .prepare_cached("SELECT job_id, accepted_ms FROM shares WHERE share_hash = ?1")?
+            .query_row(params![blob(share_hash)], |r| {
+                Ok((Some(r.get::<_, i64>(0)? as u64), r.get::<_, i64>(1)? as u64))
+            })
+            .optional()?;
+        if share.is_some() {
+            return Ok(share);
+        }
+        // A share pruned before its receipt still has the receipt, which names
+        // no job.
+        Ok(self
+            .conn
+            .prepare_cached("SELECT unix_ms FROM receipts WHERE share_hash = ?1")?
+            .query_row(params![blob(share_hash)], |r| {
+                Ok((None, r.get::<_, i64>(0)? as u64))
+            })
+            .optional()?)
     }
 
     /// The hot path: one transaction per accepted share. `receipt` is `None` only

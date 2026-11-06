@@ -38,7 +38,7 @@ use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
 use harness::sv2_sim::{self, PrefixChange, Refuse, Sim, SimConfig};
 use hub_api::config::{SplitSetting, StratumCfg};
-use hub_api::engine::{Job, SubmitError, SubmitParams};
+use hub_api::engine::{DuplicateBy, Job, SubmitError, SubmitParams};
 use hub_api::state::{PoolShareRow, PoolVerdict};
 use hub_api::{api, fedwatch, node_link, stratum, sv2_upstream, Engine, SharedEngine};
 use hubledger::canon::Envelope;
@@ -1265,7 +1265,7 @@ async fn custom_jobs_take_the_pools_ntime_and_replays_are_duplicates() {
         let Some(j) = custom(h) else { return false };
         if let Some(l) = &last {
             if l.job_id != j.job_id && (&l.coinb1, &l.coinb2) == (&j.coinb1, &j.coinb2) {
-                first = Some(l.clone());
+                first = Some((l.clone(), j));
                 return true;
             }
         }
@@ -1273,7 +1273,7 @@ async fn custom_jobs_take_the_pools_ntime_and_replays_are_duplicates() {
         false
     })
     .await;
-    let first = first.unwrap();
+    let (first, second) = first.unwrap();
     let miner = address_miner_id(&p2wpkh_for(b"sv2-replay-probe"));
     let p = share_at(&first, [0xdd, 0, 0, 1], first.template.curtime);
     hub.engine
@@ -1281,6 +1281,17 @@ async fn custom_jobs_take_the_pools_ntime_and_replays_are_duplicates() {
         .unwrap()
         .submit(miner, "probe", &p)
         .unwrap();
+    // On the twin job while both are live, the first job's dedupe set knows it.
+    let twin = SubmitParams {
+        job_id: second.job_id,
+        ..p.clone()
+    };
+    match hub.engine.lock().unwrap().submit(miner, "probe", &twin) {
+        Err(SubmitError::Duplicate(of)) => {
+            assert_eq!((of.by, of.job), (DuplicateBy::LiveJob, Some(first.job_id)));
+        }
+        other => panic!("{other:?}"),
+    }
     // Eight more job sets: the first is no longer kept, its dedupe set gone.
     hub.wait(60, "the first job evicted", |h| {
         h.engine.lock().unwrap().job(first.job_id).is_none()
@@ -1303,10 +1314,13 @@ async fn custom_jobs_take_the_pools_ntime_and_replays_are_duplicates() {
     };
     {
         let mut e = hub.engine.lock().unwrap();
-        assert_eq!(
-            e.submit(miner, "probe", &replay).unwrap_err(),
-            SubmitError::Duplicate
-        );
+        // Its job gone, the store knows it, and which job it came on.
+        match e.submit(miner, "probe", &replay).unwrap_err() {
+            SubmitError::Duplicate(of) => {
+                assert_eq!((of.by, of.job), (DuplicateBy::Store, Some(first.job_id)));
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(e.storage_error.is_none(), "{:?}", e.storage_error);
     }
 

@@ -319,9 +319,30 @@ pub enum SubmitError {
     /// An upstream share on a tip the path has left (TDR 06 step 5): neither
     /// sent to the pool nor credited.
     Stale,
-    Duplicate,
+    /// A share accepted before: which one, for the log that says why.
+    Duplicate(DuplicateOf),
     LowDifficulty,
     Invalid(String),
+}
+
+/// The accepted share a duplicate repeats, as far as the hub knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateOf {
+    /// What knew it: the same submission on its job, the same header on
+    /// another live job, or the store, its job gone.
+    pub by: DuplicateBy,
+    /// The engine job it was accepted on, when known (a receipt alone
+    /// does not say).
+    pub job: Option<u64>,
+    /// When it was accepted.
+    pub accepted_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateBy {
+    Submission,
+    LiveJob,
+    Store,
 }
 
 impl SubmitError {
@@ -333,7 +354,7 @@ impl SubmitError {
                 21,
                 "Stale job: the upstream path moved to a new block".into(),
             ),
-            SubmitError::Duplicate => (22, "Duplicate share".into()),
+            SubmitError::Duplicate(_) => (22, "Duplicate share".into()),
             SubmitError::LowDifficulty => (23, "Low difficulty share".into()),
             SubmitError::Invalid(m) => (20, m.clone()),
         }
@@ -344,7 +365,7 @@ impl SubmitError {
         match self {
             SubmitError::JobNotFound => "job_not_found",
             SubmitError::Stale => "stale",
-            SubmitError::Duplicate => "duplicate",
+            SubmitError::Duplicate(_) => "duplicate",
             SubmitError::LowDifficulty => "low_difficulty",
             SubmitError::Invalid(_) => "invalid",
         }
@@ -367,11 +388,11 @@ pub struct Accepted {
 
 /// Dedupe sets for one live job. A share for an evicted job is `JobNotFound`, so
 /// these go when the job does; a share hash an evicted job saw is found in
-/// the store ([`Store::share_known`]).
+/// the store ([`Store::known_share`]). Each keeps when it was accepted.
 #[derive(Debug, Default)]
 struct JobSeen {
-    keys: HashSet<String>,
-    hashes: HashSet<Key32>,
+    keys: HashMap<String, u64>,
+    hashes: HashMap<Key32, u64>,
 }
 
 /// Retention job state (Reference schemas, "Retention jobs").
@@ -522,6 +543,8 @@ pub struct Engine {
     pub last_hub_share_ms: u64,
     /// When an invalid share was last logged at `info`.
     invalid_logged_ms: u64,
+    /// The minute refused shares are being logged in, and how many came in it.
+    details_logged: (u64, u32),
     force_refresh: bool,
     share_counter: u64,
     pub metrics: Metrics,
@@ -605,6 +628,10 @@ const DISTRIBUTIONS_FOLLOWED_PER_BLOCK: usize = 25;
 
 /// A distribution still in no block this long after it was sent is alerted, once.
 const DISTRIBUTION_STUCK_MS: u64 = 3_600_000;
+
+/// Refused shares logged a minute with their detail (a duplicate and what it
+/// repeats, a share on a job not found); the rest are counted.
+const SHARE_DETAILS_PER_MINUTE: u32 = 20;
 
 /// `[network] params_file`, held to this hub's chain and build.
 fn load_network_params(file: &str, cfg: &HubConfig) -> anyhow::Result<NetworkParams> {
@@ -799,6 +826,7 @@ impl Engine {
             last_snapshot_ms: 0,
             last_hub_share_ms: 0,
             invalid_logged_ms: 0,
+            details_logged: (0, 0),
             force_refresh: false,
             share_counter: 0,
             metrics: Metrics::default(),
@@ -1880,6 +1908,73 @@ impl Engine {
         self.store.note_worker(&id);
     }
 
+    /// A duplicate share in the log, with what it repeats and what the miner
+    /// was sent: `named` is the job id the share names, `difficulty` what it
+    /// would have been credited at, and `sends` every id its session sent the
+    /// engine job under, with its difficulty. A miner sending the same share
+    /// again and one mining the same header space again look alike to the
+    /// engine; the ids tell them apart.
+    pub fn note_duplicate(
+        &mut self,
+        who: &Username,
+        named: &str,
+        difficulty: f64,
+        p: &SubmitParams,
+        of: &DuplicateOf,
+        sends: &str,
+    ) {
+        if !self.share_detail_logged() {
+            return;
+        }
+        let now = self.now();
+        let by = match of.by {
+            DuplicateBy::Submission => "the same submission on its job",
+            DuplicateBy::LiveJob => "the same header on a live job",
+            DuplicateBy::Store => "a share in the store",
+        };
+        tracing::info!(
+            miner = %who.miner.short(),
+            worker = %who.worker,
+            named,
+            difficulty,
+            job = %format_args!("{:x}", p.job_id),
+            of_job = ?of.job.map(|j| format!("{j:x}")),
+            age_ms = now.saturating_sub(of.accepted_ms),
+            en2 = %hex::encode(&p.extranonce2),
+            ntime = %format_args!("{:08x}", p.ntime),
+            nonce = %format_args!("{:08x}", p.nonce),
+            version = %format_args!("{:08x}", p.version),
+            sends,
+            "duplicate share: {by}"
+        );
+    }
+
+    /// A share naming a job id its session cannot credit, in the log: `named`,
+    /// and `sent`, what the session knows of that id (how often it went out,
+    /// how long ago, and whether the engine still has its job).
+    pub fn note_unfound(&mut self, who: &Username, named: &str, sent: &str) {
+        if self.share_detail_logged() {
+            tracing::info!(miner = %who.miner.short(), worker = %who.worker, named, sent, "share on a job not found");
+        }
+    }
+
+    /// Whether one more share detail goes in the log this minute: twenty do,
+    /// and the rest are counted when the next minute starts.
+    fn share_detail_logged(&mut self) -> bool {
+        let now = self.now();
+        let (minute, count) = &mut self.details_logged;
+        if now.saturating_sub(*minute) >= 60_000 {
+            if *count > SHARE_DETAILS_PER_MINUTE {
+                let more = *count - SHARE_DETAILS_PER_MINUTE;
+                tracing::info!(more, "refused shares in the minute before, not shown");
+            }
+            *minute = now;
+            *count = 0;
+        }
+        *count += 1;
+        *count <= SHARE_DETAILS_PER_MINUTE
+    }
+
     pub fn submit(
         &mut self,
         npub: Key32,
@@ -1975,12 +2070,12 @@ impl Engine {
             hex::encode(&p.extranonce1),
             hex::encode(&p.extranonce2)
         );
-        if self
-            .seen
-            .get(&p.job_id)
-            .is_some_and(|s| s.keys.contains(&dedupe))
-        {
-            return Err(SubmitError::Duplicate);
+        if let Some(&at) = self.seen.get(&p.job_id).and_then(|s| s.keys.get(&dedupe)) {
+            return Err(SubmitError::Duplicate(DuplicateOf {
+                by: DuplicateBy::Submission,
+                job: Some(p.job_id),
+                accepted_ms: at,
+            }));
         }
         let coinbase =
             btc::assemble_coinbase(&job.coinb1, &p.extranonce1, &p.extranonce2, &job.coinb2);
@@ -2006,12 +2101,26 @@ impl Engine {
         // upstream custom job without the root output repeats its coinbase
         // while the template stays, so the store is asked too: its UNIQUE
         // keys would otherwise refuse the write and stop the hub.
-        if self.seen.values().any(|s| s.hashes.contains(&share_hash)) {
-            return Err(SubmitError::Duplicate);
+        let live = self
+            .seen
+            .iter()
+            .find_map(|(job, s)| Some((*job, *s.hashes.get(&share_hash)?)));
+        if let Some((job, at)) = live {
+            return Err(SubmitError::Duplicate(DuplicateOf {
+                by: DuplicateBy::LiveJob,
+                job: Some(job),
+                accepted_ms: at,
+            }));
         }
-        match self.store.share_known(&share_hash) {
-            Ok(false) => {}
-            Ok(true) => return Err(SubmitError::Duplicate),
+        match self.store.known_share(&share_hash) {
+            Ok(None) => {}
+            Ok(Some((job, at))) => {
+                return Err(SubmitError::Duplicate(DuplicateOf {
+                    by: DuplicateBy::Store,
+                    job,
+                    accepted_ms: at,
+                }))
+            }
             Err(e) => {
                 self.storage_failed("share lookup", e);
                 return Err(SubmitError::Invalid("hub storage unavailable".into()));
@@ -2414,8 +2523,8 @@ impl Engine {
         }
         self.metrics.shares_accepted += 1;
         let seen = self.seen.entry(job.job_id).or_default();
-        seen.keys.insert(dedupe);
-        seen.hashes.insert(share_hash);
+        seen.keys.insert(dedupe, now);
+        seen.hashes.insert(share_hash, now);
         let m = self.state.miners.entry(npub).or_insert(MinerRow {
             alias: None,
             first_seen_ms: now,

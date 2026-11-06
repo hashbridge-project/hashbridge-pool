@@ -1237,6 +1237,21 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       must name one of the last 64 job ids its own session was sent, so a single-path port no longer
       takes the other path's jobs. Receipts and audits are unchanged: `local_target` is what was
       credited.
+    - **No job twice.** A miner sent a job again starts it over, and sends again every share it found
+      on it. On a split port the router sent a session back to a path's newest job when balancing
+      moved it there, also when that was the job it had mined before (lab, 2026-11-06: the S21 had 5
+      to 7% of its shares refused as duplicates, all repeats of a submission about one switch's time
+      old, the job sent twice under its id). The router keeps the job it last sent on each path and
+      never sends it again: a move back to a path whose newest job the session mined waits for that
+      path's next job, a job published again is not sent, and an outage's move to such a job waits
+      too. A newer job with the same header space still goes out: the engine keeps only its newest
+      jobs, and a session left on an older one mines past the snapshots its hub-shares commit (rule 7
+      failed in the two-hub test when the router held those back too). A fall in difficulty still sends the job again under a new id. A duplicate is logged
+      with the check that knew it (`DuplicateOf`: the same submission on its job, the same header on
+      another live job, or the store), the original's job and age, and every id its session sent the
+      job under, how often and when; a share on a job not found with what its session knows of the
+      id; twenty a minute, the rest counted. After the change the S21 sent 41,719 shares with no
+      duplicate, and its audits passed with rule 10.
     - **An address is bound by its first share** (amending 12). A session resolves `<address>[.worker]`
       at `mining.authorize` and binds the address with its first accepted share, so a name that never
       mines writes no binding or miner row; the binding's `effective_block` is the tip the driver last

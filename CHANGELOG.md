@@ -63,6 +63,13 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Fixed
 
+- A split port sent a miner a job it had already mined: when balancing moved a session back to a path
+  whose newest job had not changed, it sent that job again, and an S21 started it over and sent every
+  share it had found on it a second time. In the lab 5 to 7% of its shares were refused as duplicates,
+  the hashing behind them wasted. A session is now never sent the same job twice on a path: the move
+  back waits for that path's next job. Duplicates, and shares on a job not found, are logged with what
+  they repeat and what the miner was sent, twenty a minute.
+
 The entries down to the pruned node come from a review of the whole MVP (amendments 37 to 42).
 
 - A miner's shares could be credited at a difficulty it chose: the hub took a share at the session's

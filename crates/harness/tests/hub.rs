@@ -354,7 +354,7 @@ async fn the_apis_public_edges() {
 fn rejected_shares_are_counted_by_reason() {
     use harness::chain::SimChain;
     use harness::load::{bits_for, grind, hub_config, hub_key, MIN_DIFFICULTY};
-    use hub_api::engine::SubmitError;
+    use hub_api::engine::{DuplicateBy, SubmitError};
     use hub_api::Engine;
     use hubledger::target::{normalize, target_from_difficulty};
     use std::sync::Arc;
@@ -372,7 +372,14 @@ fn rejected_shares_are_counted_by_reason() {
     e.submit(miner, "rig", &p).unwrap();
     let refused =
         |e: &mut Engine, p: &hub_api::engine::SubmitParams| e.submit(miner, "rig", p).unwrap_err();
-    assert_eq!(refused(&mut e, &p), SubmitError::Duplicate);
+    // The same submission again, known by its job, which names when it came.
+    match refused(&mut e, &p) {
+        SubmitError::Duplicate(of) => {
+            assert_eq!((of.by, of.job), (DuplicateBy::Submission, Some(job.job_id)));
+            assert!(of.accepted_ms > 0);
+        }
+        other => panic!("{other:?}"),
+    }
     let mut hard = grind(&job, [0, 0, 0, 1], 2, target);
     hard.target = target_from_difficulty(1e12);
     assert_eq!(refused(&mut e, &hard), SubmitError::LowDifficulty);

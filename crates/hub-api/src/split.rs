@@ -257,6 +257,13 @@ pub struct Router {
     /// The job last sent, and its path: the session's current path, and by
     /// its `prevhash` the Bitcoin tip the session mines on.
     sent: Option<(Path, Arc<JobNotify>)>,
+    /// The job last sent on each path. A job sent again, a miner starts over,
+    /// and sends the shares it found on it again (lab, 2026-11-06: an S21 sent
+    /// 5 to 7% of its shares twice when the session went back to a path whose
+    /// job had not changed): none goes out twice. A newer job with the same
+    /// header space does go out: the engine keeps its newest jobs, and a miner
+    /// left on an older one would mine past the snapshots it commits.
+    mined: [Option<String>; 2],
     active: bool,
 }
 
@@ -266,8 +273,14 @@ impl Router {
             serves,
             latest: [None, None],
             sent: None,
+            mined: [None, None],
             active: false,
         }
+    }
+
+    /// Whether `job` is the one last sent on `path`.
+    fn mined(&self, path: Path, job: &JobNotify) -> bool {
+        self.mined[idx(path)].as_deref() == Some(job.job_id.as_str())
     }
 
     /// The path the session mines now.
@@ -297,6 +310,7 @@ impl Router {
 
     fn send(&mut self, path: Path, job: Arc<JobNotify>, clean: bool) -> Send {
         let switched = self.current().is_some_and(|c| c != path);
+        self.mined[idx(path)] = Some(job.job_id.clone());
         self.sent = Some((path, job.clone()));
         Send {
             job,
@@ -327,6 +341,9 @@ impl Router {
     ///   It sends the new job when it is on that path, or that path's newest
     ///   job unclean when it switches, and nothing when it stays on a path
     ///   whose job did not change.
+    /// - It never sends the job it sent last on that path again: going back
+    ///   to a path whose newest job it mined already waits for that path's
+    ///   next job, and a job published again goes out once.
     pub fn on_job(
         &mut self,
         path: Path,
@@ -349,8 +366,19 @@ impl Router {
             && self.latest[idx(want)]
                 .as_ref()
                 .is_some_and(|j| j.prevhash == job.prevhash);
-        let next = if on_tip { want } else { current };
+        let mut next = if on_tip { want } else { current };
+        if next != current
+            && next != path
+            && self.latest[idx(next)]
+                .as_ref()
+                .is_some_and(|j| self.mined(next, j))
+        {
+            next = current;
+        }
         if next == path {
+            if self.mined(path, &job) {
+                return None;
+            }
             let clean = next == current && job.clean;
             Some(self.send(path, job, clean))
         } else if next != current {
@@ -376,6 +404,10 @@ impl Router {
             return None;
         }
         let job = self.latest[idx(next)].clone()?;
+        // Mined already: the path's next job moves the session ([`Router::on_job`]).
+        if self.mined(next, &job) {
+            return None;
+        }
         let clean = job.prevhash != sent.prevhash;
         Some(self.send(next, job, clean))
     }
@@ -626,6 +658,43 @@ mod tests {
         assert_eq!(r.sent().unwrap().job_id, "9");
     }
 
+    /// A job sent again, a miner starts over and sends its shares again: the
+    /// router never sends a job twice on a path. Going back to a path
+    /// whose newest job the session mined waits for that path's next job, and
+    /// meanwhile its own path's new jobs go out.
+    #[test]
+    fn router_never_sends_a_job_twice() {
+        use Path::{Federation as F, Upstream as U};
+        let mut r = Router::new(Serves::Both);
+        r.record(F, job(1, 1, true));
+        r.record(U, job(2, 1, true));
+        assert_eq!(r.start(5000, [0, 0]).unwrap().job.job_id, "2");
+        // Upstream over its target: the next federation job switches.
+        let s = r.on_job(F, job(3, 1, true), 5000, [10, 20]).unwrap();
+        assert_eq!((s.path, s.job.job_id.as_str()), (F, "3"));
+        // Federation over its target now, but upstream's newest job is the one
+        // the session mined: it stays, and takes federation's new job.
+        let s = r.on_job(F, job(5, 1, false), 5000, [25, 20]).unwrap();
+        assert_eq!((s.path, s.job.job_id.as_str(), s.switched), (F, "5", false));
+        assert!(
+            r.on_job(F, job(5, 1, false), 5000, [25, 20]).is_none(),
+            "published again"
+        );
+        // Upstream's next job takes it back.
+        let s = r.on_job(U, job(6, 1, false), 5000, [25, 20]).unwrap();
+        assert_eq!((s.path, s.job.job_id.as_str(), s.switched), (U, "6", true));
+        // A newer engine job with the same header space goes out: the engine
+        // keeps its newest jobs, and the one the session mines must be one.
+        let mut same = (*job(7, 1, false)).clone();
+        same.space = 6;
+        let s = r.on_job(U, Arc::new(same), 5000, [25, 20]).unwrap();
+        assert_eq!((s.path, s.job.job_id.as_str()), (U, "7"));
+        // An outage moving it to a federation job it mined waits for the next.
+        assert!(r.reroute(0).is_none());
+        let s = r.on_job(F, job(8, 1, false), 0, [25, 20]).unwrap();
+        assert_eq!((s.path, s.job.job_id.as_str(), s.switched), (F, "8", true));
+    }
+
     #[test]
     fn router_keeps_a_single_path_worker_on_its_path() {
         use Path::{Federation as F, Upstream as U};
@@ -689,8 +758,11 @@ mod tests {
             r.record(U, job(6, 3, true));
             let s = r.on_job(U, job(6, 3, true), bps, [9, 0]).unwrap();
             assert_eq!((s.path, s.clean), (U, true));
+            // (One the session has not mined: one it has waits for the next,
+            // `router_never_sends_a_job_twice`.)
+            r.record(F, job(7, 2, false));
             let s = r.reroute(0).unwrap();
-            assert_eq!((s.path, s.job.job_id.as_str(), s.clean), (F, "4", true));
+            assert_eq!((s.path, s.job.job_id.as_str(), s.clean), (F, "7", true));
         }
         // A worker on `path=federation` never moves; an upstream port has
         // nowhere to go.

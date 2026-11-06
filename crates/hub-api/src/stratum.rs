@@ -566,6 +566,10 @@ struct SentJob {
     job: u64,
     space: u64,
     diff: f64,
+    /// How often it went out under this id, and when last: a miner may start
+    /// a job over when it is sent again.
+    times: u32,
+    last: Instant,
 }
 
 struct Session {
@@ -751,7 +755,9 @@ impl Session {
         let same = |j: &SentJob| j.job == engine_job && j.diff.to_bits() == diff.to_bits();
         if let Some(i) = self.sent.iter().position(same) {
             // Sent before at this difficulty: the same id, kept the longest.
-            let j = self.sent.remove(i).expect("a position in the list");
+            let mut j = self.sent.remove(i).expect("a position in the list");
+            j.times += 1;
+            j.last = Instant::now();
             let id = j.id.clone();
             self.sent.push_back(j);
             return id;
@@ -766,6 +772,8 @@ impl Session {
             job: engine_job,
             space: job.space,
             diff,
+            times: 1,
+            last: Instant::now(),
         });
         while self.sent.len() > SENT_KEPT {
             let old = self.sent.pop_front().expect("more than SENT_KEPT");
@@ -774,6 +782,22 @@ impl Session {
             }
         }
         id
+    }
+
+    /// Every id the session sent engine job `job` under, oldest first, each
+    /// with its difficulty, how often it went out and how long ago last:
+    /// `2a@1024x1/41.2s 2a0001@256x2/3.0s`.
+    fn sends_of(&self, job: u64) -> String {
+        let ids: Vec<String> = self
+            .sent
+            .iter()
+            .filter(|j| j.job == job)
+            .map(|j| {
+                let ago = j.last.elapsed().as_secs_f64();
+                format!("{}@{}x{}/{ago:.1}s", j.id, j.diff, j.times)
+            })
+            .collect();
+        ids.join(" ")
     }
 
     /// The engine's job a share names and the difficulty it is credited at:
@@ -1231,6 +1255,21 @@ fn submit(
         Some((job, diff, j.template.version, j.path))
     });
     let Some((job, diff, job_version, path)) = found else {
+        let sent = match s.sent.iter().rev().find(|j| j.id == job_id) {
+            Some(j) => format!(
+                "{} engine job {:x} ({}), now mining {:?}",
+                s.sends_of(j.job),
+                j.job,
+                if g.job(j.job).is_some() {
+                    "kept"
+                } else {
+                    "gone"
+                },
+                s.router.sent().map(|n| n.job_id.clone())
+            ),
+            None => format!("not among the {} ids it keeps", s.sent.len()),
+        };
+        g.note_unfound(&who, job_id, &sent);
         // An unknown job's path is the one the session mines now.
         let path = s.router.current().unwrap_or(Path::Federation);
         return refuse(&mut g, path, SubmitError::JobNotFound);
@@ -1258,6 +1297,9 @@ fn submit(
         target: target_from_difficulty(diff),
     };
     let res = g.submit_as(&who, &p);
+    if let Err(SubmitError::Duplicate(of)) = &res {
+        g.note_duplicate(&who, job_id, diff, &p, of, &s.sends_of(job));
+    }
     drop(g);
     match res {
         Ok(_) => {

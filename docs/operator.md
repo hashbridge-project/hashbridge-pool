@@ -274,7 +274,13 @@ job the hub has moved on from), `duplicate`, `low_difficulty` (below the session
 bits outside the mask), at `info` at most once a minute and at `debug` otherwise. A few stale and
 low-difficulty shares after a new block or a difficulty change are normal: every share on one job (one
 header space, whichever of its ids it names) is credited at one difficulty. A lower difficulty comes at
-once, with the job again under a new id; a higher one comes with the next job.
+once, with the job again under a new id; a higher one comes with the next job. So does a burst of
+`job_not_found` when the hub restarts under a miner, which sends the shares it held for its old
+connection. Duplicates and shares on a job not found are logged with their detail, twenty a minute and a
+count of the rest: what the duplicate repeats (the same submission, the same header on another live job,
+or a share in the store), how long ago, and every id the miner was sent that job under, how often and
+when; for a job not found, whether the miner was sent that id and whether the hub still has its job. A
+miner sends a job's shares again when it is sent the job again; the hub sends none twice.
 
 While the hub mines standalone, its node gone, it records which snapshots its standalone jobs pay and
 serves them at `GET /federation/fallbacks`; your miners' auditors leave that work out of rule 7 and
