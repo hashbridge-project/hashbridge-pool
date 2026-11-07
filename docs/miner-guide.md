@@ -45,7 +45,8 @@ FPPS on, for `outage_solo_secs` (`GET /hub`); after that every worker mines the 
 an upstream-only port's too, until a pool is back. The hub lists each outage
 (`GET /upstream/outages`), and rule 10 leaves the work in it out, up to 6 hours a day
 (`max_outage_secs_per_day`): a hub that claims longer outages fails it. To have rule 10
-check an upstream-only port, set `split = 100`.
+check an upstream-only port, set `split = 100`. Rule 10 judges each UTC day once it is over,
+so today's line reads "not judged" until midnight UTC.
 
 ### Optional: a Nostr identity
 

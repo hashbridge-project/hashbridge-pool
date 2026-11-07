@@ -1322,6 +1322,17 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       (`--pool NAME=ACCOUNT`, `--split-default`); with a pool, port 3333 becomes a split port, `[split]
       default` auto on a federated hub and 100 on a standalone one. `scripts/test-hub-up.sh` checks it.
 
+44. **Rule 10 judges a day once it is over** (amending TDR 06 §5.8 and amendment 20). A UTC day is
+    judged once the auditor's clock has passed its end. The clock alone decides, not a receipt's
+    date, which rule 2 lets run a day past it. The day in progress is reported with its receipts and
+    target, with no verdict and the note "not over yet, not judged", and it stays out of the 30-day
+    check. Before, the current day was judged up to the receipt reads, and an honest hub could fail
+    it for a while after an outage, until its routing made the day up. The miner lab saw this on
+    2026-11-07: the day read 86.55% upstream at 05:11 UTC against a 90% split, after the morning's
+    outages, and 89.19% when read again later. Tested by `auditor::mock`'s
+    `rule_10_judges_a_day_once_it_is_over`. `tests/sv2.rs` (`fake_outage`) and
+    `tests/split_auto.rs` (`skew_split`) now audit with a clock a day on.
+
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and

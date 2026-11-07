@@ -1192,3 +1192,67 @@ fn a_day_closing_on_no_leaf_is_priced_at_no_more_than_the_default() {
         r.notes
     );
 }
+
+/// Rule 10 judges a UTC day once the auditor's clock has passed its end: the day in
+/// progress shows, its receipts counted, but neither fails nor counts toward the 30
+/// days, since the rest of the day could still bring its split back.
+#[test]
+fn rule_10_judges_a_day_once_it_is_over() {
+    let w = world();
+    let day = 20_400u64;
+    // 600 receipts from midnight to 10:00, all on the federation path, from a miner
+    // whose split sends everything upstream.
+    let fed: Vec<Receipt> = (0..600u64)
+        .map(|i| Receipt {
+            unix_ms: day * DAY_MS + 1_000 + i * 60_000,
+            ..w.receipts[0].clone()
+        })
+        .collect();
+    let keys = HubKeys::single(w.cfg.hub_npub);
+    let judge = |at_ms: u64| {
+        let cfg = AuditConfig {
+            clock: Clock::starting_at(at_ms),
+            ..w.cfg.clone()
+        };
+        let split = hub_api::split::Split::Fixed(10_000);
+        split::check(&cfg, &keys, &w.hub, 30, split, &fed, &[]).unwrap()
+    };
+    // Midday: not over.
+    let c = judge(day * DAY_MS + DAY_MS / 2);
+    assert!(c.failures.is_empty(), "{:?}", c.failures);
+    assert_eq!(c.judged, 0);
+    let d = &c.report.days[0];
+    assert_eq!((d.day, d.receipts, d.fails), (day, 600, None));
+    assert!(c.report.period.is_none(), "{:?}", c.report.period);
+    assert!(
+        c.report.notes.iter().any(|n| n.contains("not over")),
+        "{:?}",
+        c.report.notes
+    );
+    // The last millisecond of the day, and a receipt dated past the clock: still not.
+    let mut ahead = fed.clone();
+    ahead.push(Receipt {
+        unix_ms: (day + 1) * DAY_MS + 1_000,
+        ..w.receipts[0].clone()
+    });
+    let cfg = AuditConfig {
+        clock: Clock::starting_at((day + 1) * DAY_MS - 1),
+        ..w.cfg.clone()
+    };
+    let c = split::check(
+        &cfg,
+        &keys,
+        &w.hub,
+        30,
+        hub_api::split::Split::Fixed(10_000),
+        &ahead,
+        &[],
+    )
+    .unwrap();
+    assert_eq!((c.judged, c.failures.len()), (0, 0), "{:?}", c.failures);
+    // Past midnight: judged, and it fails.
+    let c = judge((day + 1) * DAY_MS + 1);
+    assert_eq!(c.judged, 1, "{:?}", c.report.notes);
+    assert_eq!(c.report.days[0].fails, Some(true));
+    assert_eq!(c.failures.len(), 1, "{:?}", c.failures);
+}

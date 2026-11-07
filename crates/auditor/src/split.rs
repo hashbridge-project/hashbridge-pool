@@ -12,7 +12,9 @@
 //! (kind 1383). The rule fails when `|p − s| > 2%` on a day with at least
 //! 500 receipts, or when, over the newest 30 days, the work's upstream share
 //! is more than 0.5% from the work-weighted target with at least 15,000
-//! receipts among them. Receipts inside the outages the hub's statements
+//! receipts among them. A day is judged once the auditor's clock has passed
+//! its end: the day in progress is reported, but neither judged nor counted
+//! in the 30 days. Receipts inside the outages the hub's statements
 //! list (`/upstream/outages`, the intervals `/upstream/statements` shows)
 //! are left out, as the hub's routing leaves them out, and the outages are
 //! reported. Only the hub says when an outage happened, so at most the
@@ -188,7 +190,8 @@ pub struct SplitDay {
     pub target_bps: Option<u16>,
     /// For `split=auto`, the day's `f_t` recomputed from the share chain.
     pub f_bps: Option<u16>,
-    /// `None`: not judged (too few receipts, no target, past retention).
+    /// `None`: not judged (not over, too few receipts, no target, past
+    /// retention).
     pub fails: Option<bool>,
 }
 
@@ -354,6 +357,9 @@ pub(crate) fn check(
     let mut failures = Vec::new();
     let mut judged = 0usize;
     let now_day = now_ms / DAY_MS;
+    // A day is judged once this auditor's clock has passed its end, never by a
+    // receipt's date: until then the rest of the day could bring its split back.
+    let today = cfg.clock.now_ms() / DAY_MS;
     let retention = retention_days.max(1);
     let oldest = now_day.saturating_sub(retention - 1);
     // `split=auto`: the terms and the share chain.
@@ -412,8 +418,14 @@ pub(crate) fn check(
             }
         };
         let w = t.work[0].saturating_add(t.work[1]);
-        let fails = target.and_then(|s| day_fails(t, s));
-        if let Some(s) = target {
+        let over = day < today;
+        if !over {
+            report
+                .notes
+                .push(format!("{}: not over yet, not judged", label(day)));
+        }
+        let fails = target.filter(|_| over).and_then(|s| day_fails(t, s));
+        if let Some(s) = target.filter(|_| over) {
             with_target.push((day, *t, s));
         }
         let outage_secs = outage_ms.get(&day).copied().unwrap_or(0) / 1000;

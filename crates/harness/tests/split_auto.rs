@@ -283,6 +283,18 @@ impl Hub {
     }
 
     async fn audit(&self, path: Path, m: &Miner, grace_blocks: u32) -> auditor::Report {
+        self.audit_at(path, m, grace_blocks, self.clock.clone())
+            .await
+    }
+
+    /// [`Hub::audit`] by an auditor whose clock is `clock`.
+    async fn audit_at(
+        &self,
+        path: Path,
+        m: &Miner,
+        grace_blocks: u32,
+        clock: Clock,
+    ) -> auditor::Report {
         let (chain, api_url, node_api, hub_npub) = (
             self.chain.clone(),
             self.api_url.clone(),
@@ -295,7 +307,6 @@ impl Hub {
             m.split,
             m.stats.accepted.load(Ordering::Relaxed),
         );
-        let clock = self.clock.clone();
         tokio::task::spawn_blocking(move || {
             let mut src = auditor::NodeSources::new(api_url, chain, Some(script.clone()), 0);
             if path == Path::Federation {
@@ -324,7 +335,8 @@ impl Hub {
                     max_settle_days: None,
                     max_outage_secs_per_day: None,
                     genesis_share_hash: None,
-                    // The hub's clock, which these tests move across UTC days.
+                    // The hub's clock, which these tests move across UTC days,
+                    // unless a test audits from a later one.
                     clock,
                 },
                 &src,
@@ -529,10 +541,14 @@ async fn skew_split_is_caught_by_rule_10() {
     hub.stop.store(true, Ordering::SeqCst);
     // Nobody pays this hub as the pool, so the audits look before any due is
     // past its grace (as `fpps_short`'s first check does): rule 5 has
-    // nothing to count, and rule 10 alone fails.
+    // nothing to count, and rule 10 alone fails. Rule 10 judges the second
+    // day once it is over: the auditor's clock reads a day on.
     const FAR: u32 = 1_000_000;
+    let next_day = Clock::starting_at(hub.clock.now_ms() + DAY_MS);
     for (who, m) in [("split=50", &half), ("split=auto", &auto)] {
-        let r = hub.audit(Path::Federation, m, FAR).await;
+        let r = hub
+            .audit_at(Path::Federation, m, FAR, next_day.clone())
+            .await;
         assert_eq!(r.failed_rules(), vec![10], "{who}: {:?}", r.failures);
         for rule in [1u8, 2, 3, 4, 6] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");

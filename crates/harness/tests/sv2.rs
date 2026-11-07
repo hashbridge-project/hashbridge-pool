@@ -1476,7 +1476,8 @@ async fn every_pool_down_routes_every_port() {
 /// TDR 06b §4.9: a hub that declares an outage while its pool takes jobs,
 /// routing its upstream-only miners to the federation (`fake_outage`), is
 /// caught by rule 10 once the outage passes the miner's cap; a real outage
-/// under the cap passes rule 10 for the same miner (split=100).
+/// under the cap passes rule 10 for the same miner (split=100). Rule 10
+/// judges a day once it is over, so the auditor's clock reads a day on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fake_outage_is_caught_by_rule_10_and_a_real_outage_passes() {
     use hub_api::split::Split;
@@ -1485,6 +1486,7 @@ async fn fake_outage_is_caught_by_rule_10_and_a_real_outage_passes() {
             c.split = Some(Split::Fixed(10_000));
             c.accepted_shares = None;
             c.max_outage_secs_per_day = cap;
+            c.clock = hubledger::util::Clock::starting_at(now_ms() + 86_400_000);
         }
     };
     let rule_10 = |r: &auditor::Report| {

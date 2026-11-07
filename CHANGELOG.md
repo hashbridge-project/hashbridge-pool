@@ -63,6 +63,9 @@ no published binaries or images, and no version here has been reviewed for real 
   split ports did: the hub no longer owes FPPS on solo work for as long as an outage lasts.
 - Rule 10 leaves out at most 6 h of a day's listed outage time (was all of it): a hub can no longer
   move work off a miner's split by declaring outages. The hub's own routing balance does the same.
+- Rule 10 judges a UTC day once the auditor's clock has passed its end. The day in progress is
+  reported, but not judged. An honest hub could fail that day for a while after an outage, until its
+  routing made the day up.
 
 - Release builds check integer overflow, as the tests always have: an arithmetic bug on a money or
   audit path stops the process instead of paying or signing a wrapped number.

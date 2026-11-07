@@ -512,9 +512,11 @@ thousands of receipts); the randomness is in which jobs find shares, and the
 controller corrects it. The rule fails when `|p − s| > 0.02` on a day with at
 least 500 receipts, or `> 0.005` over 30 days. Intervals the hub's statement
 marks as outages (§5.2) are left out and reported, so a hub that claims long
-outages shows it. The current day counts only up to the earlier of the auditor's
-two receipt reads (the hub's signed time on each), since a hub writes a receipt
-with its share and the later read holds work the earlier could not.
+outages shows it. A day is judged once the auditor's clock has passed its end
+(amendment 44): the day in progress is reported but not judged, since the rest of
+the day could still bring it to `s`. Receipts count up to the earlier of the
+auditor's two receipt reads (the hub's signed time on each), since a hub writes a
+receipt with its share and the later read holds work the earlier could not.
 
 A hub could route federation work but label the receipts upstream. U3 passes,
 and rule 7 bounds hub-shares only from below. The hub then owes FPPS with no
@@ -531,7 +533,8 @@ receipts fails beyond 2% of its target; the newest 30 days with a target
 fail beyond 0.5% of their work-weighted target once they hold 15,000
 receipts. For `auto` the auditor recomputes `f_t` from the node's
 `/share_headers` and the terms (§5.4, "As built"); a day whose day before
-is not final, or with no split terms in force, is not judged. The outages
+is not final, or with no split terms in force, is not judged, nor is the
+day in progress (amendment 44). The outages
 `/upstream/outages` lists (the intervals the statements show) are left out
 and reported, and the hub's routing leaves the work credited during an
 outage out of its day's balance too, so a worker's day is balanced over the
