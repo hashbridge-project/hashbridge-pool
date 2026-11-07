@@ -83,6 +83,17 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Fixed
 
+- A distribution that needed more of the wallet's coins than one transaction can spend was never paid.
+  Bitcoin Core refused it as too heavy, and the hub asked again at every block. In the miner lab a
+  62,051 BTC FPPS distribution sat unpaid behind 16,369 small coins, and rule 5 failed. The hub now
+  merges the wallet's largest coins first, at most 500 to a transaction, into new change addresses,
+  never the payout address. It records the merges before sending them and pays once a block has them,
+  so the distribution is still one transaction with one record. The BDK wallet tries its largest coins,
+  then merges the same way. Core's wallet now funds and signs raw transactions instead of PSBTs: a PSBT
+  carries each input's whole previous transaction, and in the regtest one grew to 41 MB, past what a
+  node takes in one request. A held distribution shows in `/health` (`distribution`) and the metrics
+  `hb_distribution_failing` and `hb_consolidations_total`. The alert `DistributionHeld` fires after an
+  hour, and the hub's own alert goes out once per reason rather than at every block (amendment 45).
 - A split port sent a miner a job it had already mined: when balancing moved a session back to a path
   whose newest job had not changed, it sent that job again, and an S21 started it over and sent every
   share it had found on it a second time. In the lab 5 to 7% of its shares were refused as duplicates,
