@@ -1,10 +1,13 @@
 //! Bitcoin Core / Knots JSON-RPC backend: `getblocktemplate`, `submitblock`, and
-//! mode A distribution through a bitcoind wallet, signed (`walletcreatefundedpsbt`,
-//! `walletprocesspsbt`, `finalizepsbt`) for the hub to record before it is sent
-//! (`sendrawtransaction`). With `[wallet] descriptor_file` the hub pays through
-//! [`crate::wallet`] instead.
+//! mode A distribution through a bitcoind wallet, signed (`createrawtransaction`,
+//! `fundrawtransaction`, `signrawtransactionwithwallet`) for the hub to record before it is
+//! sent (`sendrawtransaction`); for one that needs more of the wallet's coins than a
+//! transaction can spend, the merges it waits for. With `[wallet] descriptor_file` the hub
+//! pays through [`crate::wallet`] instead.
 
-use crate::chain::{ChainBackend, PaymentState, Template};
+use crate::chain::{
+    ChainBackend, Consolidation, PaymentState, Template, TooManyInputs, CONSOLIDATION_MAX_INPUTS,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use hubledger::btc::{display_hex, from_display_hex, TxOut};
@@ -70,13 +73,48 @@ impl BitcoindRpc {
         }
     }
 
-    /// The txid and network serialization of a funded PSBT, signed and finalized by the wallet.
-    fn sign_psbt(&self, psbt: &str) -> Result<(Hash32, Vec<u8>)> {
-        let processed = self.call("walletprocesspsbt", json!([psbt]), true)?;
-        let fin = self.call("finalizepsbt", json!([processed["psbt"]]), false)?;
-        let raw = match (fin["complete"].as_bool(), fin["hex"].as_str()) {
+    /// `inputs` (none: the wallet's choice) paying `outputs`, funded by the wallet as
+    /// `options` say, with its coins locked, then signed: the txid and network serialization.
+    /// Raw transactions and not PSBTs: a PSBT carries each input's whole previous transaction,
+    /// and one spending hundreds of coins paid by large ones (a pool's batched payouts, a
+    /// wallet's own funding) outgrows the 32 MiB a node takes in a request. The 2,000-coin
+    /// regtest's merges did, at 41 MB each. One that needs more coins than a transaction can
+    /// spend fails with [`TooManyInputs`].
+    fn fund_and_sign(
+        &self,
+        inputs: Value,
+        outputs: Value,
+        options: Value,
+    ) -> Result<(Hash32, Vec<u8>)> {
+        let unfunded = self.call("createrawtransaction", json!([inputs, outputs]), false)?;
+        let funded = match self.call("fundrawtransaction", json!([unfunded, options]), true) {
+            Ok(funded) => funded,
+            Err(e) if too_many_inputs(&e.to_string()) => {
+                return Err(TooManyInputs(e.to_string()).into())
+            }
+            Err(e) => return Err(e),
+        };
+        let funded = funded["hex"]
+            .as_str()
+            .ok_or_else(|| anyhow!("fundrawtransaction returned no hex"))?;
+        let signed = self.sign_funded(funded);
+        if signed.is_err() {
+            let unlocked = self
+                .call("decoderawtransaction", json!([funded]), false)
+                .and_then(|tx| self.unlock_inputs(&tx));
+            if let Err(e) = unlocked {
+                tracing::warn!("unlocking the coins of a transaction not signed: {e:#}");
+            }
+        }
+        signed
+    }
+
+    /// A funded raw transaction, signed by the wallet: its txid and network serialization.
+    fn sign_funded(&self, funded: &str) -> Result<(Hash32, Vec<u8>)> {
+        let signed = self.call("signrawtransactionwithwallet", json!([funded]), true)?;
+        let raw = match (signed["complete"].as_bool(), signed["hex"].as_str()) {
             (Some(true), Some(raw)) => raw,
-            _ => bail!("bitcoind's wallet could not sign the distribution"),
+            _ => bail!("bitcoind's wallet could not sign the transaction"),
         };
         let tx = self.call("decoderawtransaction", json!([raw]), false)?;
         let txid = tx["txid"]
@@ -85,8 +123,35 @@ impl BitcoindRpc {
         Ok((from_display_hex(txid)?, hex::decode(raw)?))
     }
 
-    /// Unlock the coins a decoded transaction (`decoderawtransaction`'s, or `decodepsbt`'s
-    /// `tx`) spends.
+    /// One transaction of [`ChainBackend::sign_consolidation`]: `coins`, `listunspent`'s
+    /// outpoints with their amounts, spent in full to a new change address, which pays the fee.
+    fn sign_merge(&self, coins: &[(Value, u64)], avoid_script: &[u8]) -> Result<Consolidation> {
+        let address = self.call("getrawchangeaddress", json!([]), true)?;
+        let address = address
+            .as_str()
+            .ok_or_else(|| anyhow!("getrawchangeaddress: not a string"))?;
+        let script = hubledger::btc::address_to_script(address, Some(&self.chain))
+            .map_err(|e| anyhow!("getrawchangeaddress {address}: {e:?}"))?;
+        if script == avoid_script {
+            bail!("bitcoind's wallet gave the payout address {address} as a change address");
+        }
+        let inputs: Vec<&Value> = coins.iter().map(|(c, _)| c).collect();
+        let mut output = serde_json::Map::new();
+        output.insert(
+            address.to_string(),
+            rpc_btc(coins.iter().map(|(_, s)| s).sum()),
+        );
+        let options =
+            json!({ "add_inputs": false, "subtractFeeFromOutputs": [0], "lockUnspents": true });
+        let (txid, raw) = self.fund_and_sign(json!(inputs), json!([output]), options)?;
+        Ok(Consolidation {
+            txid,
+            raw,
+            inputs: coins.len(),
+        })
+    }
+
+    /// Unlock the coins a decoded transaction (`decoderawtransaction`'s) spends.
     fn unlock_inputs(&self, tx: &Value) -> Result<()> {
         let coins: Vec<Value> = tx["vin"]
             .as_array()
@@ -126,6 +191,24 @@ fn already_sent(error: &str) -> bool {
     ["already in", "txn-already-known", "already-in-mempool"]
         .iter()
         .any(|m| error.contains(m))
+}
+
+/// The wallet found the coins and could not fit them in one transaction: Core 26 and later
+/// say the inputs exceed the maximum weight, earlier ones that the transaction is too large.
+fn too_many_inputs(error: &str) -> bool {
+    error.contains("maximum weight") || error.contains("Transaction too large")
+}
+
+/// A JSON-RPC amount in BTC, in sats.
+fn rpc_sats(btc: &Value) -> Option<u64> {
+    btc.as_f64()
+        .filter(|b| *b >= 0.0)
+        .map(|b| (b * 100_000_000.0).round() as u64)
+}
+
+/// A JSON-RPC amount in BTC.
+fn rpc_btc(sats: u64) -> Value {
+    json!(sats as f64 / 100_000_000.0)
 }
 
 pub use hubledger::btc::script_to_address;
@@ -300,28 +383,57 @@ impl ChainBackend for BitcoindRpc {
                 .entry(script_to_address(&o.script, &self.chain)?)
                 .or_default() += o.value;
         }
-        let obj: serde_json::Map<String, Value> = amounts
-            .into_iter()
-            .map(|(a, s)| (a, json!(s as f64 / 100_000_000.0)))
+        let obj: serde_json::Map<String, Value> =
+            amounts.into_iter().map(|(a, s)| (a, rpc_btc(s))).collect();
+        self.fund_and_sign(json!([]), json!(obj), json!({ "lockUnspents": true }))
+    }
+
+    /// From `listunspent`: confirmed, spendable and unlocked coins, immature coinbases left out.
+    fn sign_consolidation(&self, sats: u64, avoid_script: &[u8]) -> Result<Vec<Consolidation>> {
+        if self.wallet.is_none() {
+            bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
+        }
+        let listed = self.call("listunspent", json!([1, 9_999_999, [], false]), true)?;
+        let mut coins: Vec<(Value, u64)> = listed
+            .as_array()
+            .ok_or_else(|| anyhow!("listunspent: not a list"))?
+            .iter()
+            .filter(|c| c["spendable"].as_bool() == Some(true))
+            .filter_map(|c| {
+                let outpoint = json!({ "txid": c["txid"], "vout": c["vout"] });
+                Some((outpoint, rpc_sats(&c["amount"])?))
+            })
             .collect();
-        let funded = self.call(
-            "walletcreatefundedpsbt",
-            json!([[], obj, 0, { "lockUnspents": true }]),
-            true,
-        )?;
-        let psbt = funded["psbt"]
-            .as_str()
-            .ok_or_else(|| anyhow!("walletcreatefundedpsbt returned no psbt"))?;
-        let signed = self.sign_psbt(psbt);
-        if signed.is_err() {
-            let unlocked = self
-                .call("decodepsbt", json!([psbt]), false)
-                .and_then(|p| self.unlock_inputs(&p["tx"]));
-            if let Err(e) = unlocked {
-                tracing::warn!("unlocking the coins of a distribution not signed: {e:#}");
+        coins.sort_by(|a, b| b.1.cmp(&a.1));
+        let (mut needed, mut covered) = (0, 0u64);
+        for (_, s) in &coins {
+            if covered >= sats {
+                break;
+            }
+            covered = covered.saturating_add(*s);
+            needed += 1;
+        }
+        if needed <= 1 {
+            return Ok(Vec::new());
+        }
+        let mut signed: Vec<Consolidation> = Vec::new();
+        for batch in coins[..needed].chunks(CONSOLIDATION_MAX_INPUTS) {
+            if batch.len() < 2 {
+                continue;
+            }
+            match self.sign_merge(batch, avoid_script) {
+                Ok(c) => signed.push(c),
+                Err(e) => {
+                    for c in &signed {
+                        if let Err(e) = self.release_payment(&c.raw) {
+                            tracing::warn!("unlocking the coins of a merge not sent: {e:#}");
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
-        signed
+        Ok(signed)
     }
 
     fn broadcast_payment(&self, raw: &[u8]) -> Result<()> {
@@ -387,5 +499,29 @@ mod tests {
         assert!(!already_sent(
             "sendrawtransaction: -25 bad-txns-inputs-missingorspent"
         ));
+    }
+
+    /// As the miner lab's Core 28.1 refused a distribution on 2026-11-07, and as earlier
+    /// versions word it; not for want of funds.
+    #[test]
+    fn too_many_coins_is_told_from_too_little_money() {
+        assert!(too_many_inputs(
+            r#"walletcreatefundedpsbt: {"code":-4,"message":"The inputs size exceeds the maximum weight. Please try sending a smaller amount or manually consolidating your wallet's UTXOs"}"#
+        ));
+        assert!(too_many_inputs(
+            r#"walletcreatefundedpsbt: {"code":-4,"message":"Transaction too large"}"#
+        ));
+        assert!(!too_many_inputs(
+            r#"walletcreatefundedpsbt: {"code":-4,"message":"Insufficient funds"}"#
+        ));
+    }
+
+    #[test]
+    fn rpc_amounts_are_exact() {
+        assert_eq!(rpc_sats(&json!(0.3)), Some(30_000_000));
+        assert_eq!(rpc_sats(&json!(62051.12345678)), Some(6_205_112_345_678));
+        assert_eq!(rpc_sats(&json!(-1.0)), None);
+        assert_eq!(rpc_btc(30_000_000).to_string(), "0.3");
+        assert_eq!(rpc_btc(6_205_112_345_678).to_string(), "62051.12345678");
     }
 }

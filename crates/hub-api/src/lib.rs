@@ -46,8 +46,8 @@ pub fn http() -> &'static ureq::Agent {
 /// A local bitcoind or node answers a connection at once; one that does not is down.
 pub const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Longer than bitcoind's slowest calls the hub makes: `walletcreatefundedpsbt` selecting
-/// from thousands of coinbases, `walletprocesspsbt` signing them, `getblock` on a full block
+/// Longer than bitcoind's slowest calls the hub makes: `fundrawtransaction` selecting from
+/// thousands of coinbases, `signrawtransactionwithwallet` signing them, `getblock` on a full block
 /// on a slow disk, `submitblock` behind `cs_main`, all seconds. The time allowed for each
 /// read of the socket: a large answer that keeps coming is not cut off.
 pub const HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);

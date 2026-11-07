@@ -17,7 +17,10 @@
 use anyhow::{bail, Result};
 use auditor::Payment;
 use fed_sidecar::federation::ChainView;
-use hub_api::chain::{witness_commitment_script, ChainBackend, PaymentState, Template};
+use hub_api::chain::{
+    witness_commitment_script, ChainBackend, Consolidation, PaymentState, Template, TooManyInputs,
+    CONSOLIDATION_MAX_INPUTS,
+};
 use hubledger::btc::{self, TxOut};
 use hubledger::fpps::{median_time_past, BlockFacts};
 use hubledger::target::{from_compact, meets};
@@ -92,13 +95,56 @@ struct Inner {
     signed_count: u64,
     /// Calls to `sign_payments`, funded or not.
     sign_calls: u64,
+    /// The wallets' coins one by one, with [`SimChain::limit_inputs`].
+    coins: Option<Coins>,
 }
 
-/// A payment [`ChainBackend::sign_payments`] signed: who pays how much, and its outputs.
+/// A payment [`ChainBackend::sign_payments`] signed: who pays how much, and its outputs. A
+/// merge of coins ([`ChainBackend::sign_consolidation`]) pays nothing out of the wallet, and is
+/// in the block after the one it is sent at.
 struct SignedPayment {
     from_script: Vec<u8>,
     total: u64,
     recs: Vec<PaymentRec>,
+    /// The coins it spends, with [`SimChain::limit_inputs`].
+    inputs: Vec<CoinId>,
+    merge: bool,
+}
+
+/// A coin of a wallet: the transaction that pays it (for a coinbase, the block) and the output.
+type CoinId = (Key32, u32);
+
+/// The wallets' coins one by one ([`SimChain::limit_inputs`]): a payment needing more of them
+/// than one transaction may spend fails as Bitcoin Core's wallet fails it.
+struct Coins {
+    max_inputs: usize,
+    /// Each coin a signed payment spends, by that payment's txid.
+    spent: HashMap<CoinId, Key32>,
+    /// What the wallets' own payments pay back to them: change, and merged coins.
+    own: Vec<OwnCoin>,
+}
+
+struct OwnCoin {
+    id: CoinId,
+    /// The script of the wallet it belongs to, which its payments name as theirs.
+    wallet: Vec<u8>,
+    sats: u64,
+    /// The block that has it, once it is sent: until then it cannot be spent.
+    height: Option<u32>,
+}
+
+impl Coins {
+    /// The payment `txid` is in the block at `height`, and so are the coins it pays back.
+    fn sent(&mut self, txid: Key32, height: u32) {
+        for o in self.own.iter_mut().filter(|o| o.id.0 == txid) {
+            o.height = Some(height);
+        }
+    }
+
+    /// The coins the payment `txid` spends are free again.
+    fn free(&mut self, txid: Key32) {
+        self.spent.retain(|_, by| *by != txid);
+    }
 }
 
 /// A broadcast the hub does not hear back from.
@@ -161,6 +207,7 @@ impl SimChain {
                 signed: HashMap::new(),
                 signed_count: 0,
                 sign_calls: 0,
+                coins: None,
             }),
         }
     }
@@ -345,8 +392,81 @@ impl SimChain {
         let lost = std::mem::take(&mut g.lost);
         for (txid, p) in lost {
             *g.spent_by_script.entry(p.from_script.clone()).or_default() -= p.total;
+            if let Some(c) = g.coins.as_mut() {
+                c.free(txid);
+            }
             g.forgotten.push((txid, p));
         }
+    }
+
+    /// From now on the wallets hold their coins one by one, and one transaction spends at most
+    /// `max_inputs` of them, as a standard one spends about 1,465 P2WPKH coins: a payment that
+    /// needs more fails with [`TooManyInputs`], as Bitcoin Core's wallet fails it. A wallet's
+    /// coins are its matured coinbases, payments from outside once a block has them, and the
+    /// change and merged coins of its own payments once a block has those.
+    pub fn limit_inputs(&self, max_inputs: usize) {
+        self.inner.lock().unwrap().coins = Some(Coins {
+            max_inputs,
+            spent: HashMap::new(),
+            own: Vec::new(),
+        });
+    }
+
+    /// The coins of `script`'s wallet a payment may spend now, largest first.
+    pub fn coins(&self, script: &[u8]) -> Vec<u64> {
+        let g = self.inner.lock().unwrap();
+        Self::coins_locked(&g, script)
+            .into_iter()
+            .map(|(_, sats)| sats)
+            .collect()
+    }
+
+    fn coins_locked(g: &Inner, script: &[u8]) -> Vec<(CoinId, u64)> {
+        let Some(c) = &g.coins else {
+            return Vec::new();
+        };
+        let tip = g.blocks.len() as u32 - 1;
+        let coinbases = g
+            .blocks
+            .iter()
+            .filter(|b| b.height + g.maturity <= tip)
+            .flat_map(|b| {
+                b.coinbase_outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.script == script)
+                    .map(move |(i, o)| ((b.hash, i as u32), o.value))
+            });
+        let received = g
+            .payments
+            .iter()
+            .filter(|p| p.script == script && p.height <= tip && g.external_in.contains(&p.txid))
+            .map(|p| ((p.txid, p.vout), p.sats));
+        let own = c
+            .own
+            .iter()
+            .filter(|o| o.wallet == script && o.height.is_some_and(|h| h <= tip))
+            .map(|o| (o.id, o.sats));
+        let mut coins: Vec<(CoinId, u64)> = coinbases
+            .chain(received)
+            .chain(own)
+            .filter(|(id, _)| !c.spent.contains_key(id))
+            .collect();
+        coins.sort_by(|a, b| b.1.cmp(&a.1));
+        coins
+    }
+
+    /// The largest coins of `script`'s wallet until they cover `sats`, and what they hold.
+    fn select(g: &Inner, script: &[u8], sats: u64) -> (Vec<CoinId>, u64) {
+        let mut chosen = (Vec::new(), 0u64);
+        for (id, value) in Self::coins_locked(g, script) {
+            if chosen.1 >= sats {
+                break;
+            }
+            chosen.0.push(id);
+            chosen.1 += value;
+        }
+        chosen
     }
 
     /// How many times the hub asked its node's wallet to fund and sign a payment.
@@ -562,6 +682,20 @@ impl ChainBackend for SimChain {
         if total > avail {
             bail!("insufficient matured funds: need {total}, have {avail}");
         }
+        let (inputs, covered) = Self::select(&g, from_script, total);
+        if let Some(c) = &g.coins {
+            if covered < total {
+                bail!("insufficient confirmed coins: need {total}, have {covered}");
+            }
+            if inputs.len() > c.max_inputs {
+                return Err(TooManyInputs(format!(
+                    "{} coins for {total} sats, at most {} to a transaction",
+                    inputs.len(),
+                    c.max_inputs
+                ))
+                .into());
+            }
+        }
         let mut raw = from_script.to_vec();
         raw.extend_from_slice(&g.signed_count.to_le_bytes());
         g.signed_count += 1;
@@ -582,15 +716,92 @@ impl ChainBackend for SimChain {
             })
             .collect();
         *g.spent_by_script.entry(from_script.to_vec()).or_default() += total;
+        if let Some(c) = g.coins.as_mut() {
+            c.spent.extend(inputs.iter().map(|id| (*id, txid)));
+            if covered > total {
+                c.own.push(OwnCoin {
+                    id: (txid, u32::MAX),
+                    wallet: from_script.to_vec(),
+                    sats: covered - total,
+                    height: None,
+                });
+            }
+        }
         g.signed.insert(
             txid,
             SignedPayment {
                 from_script: from_script.to_vec(),
                 total,
                 recs,
+                inputs,
+                merge: false,
             },
         );
         Ok((txid.0, raw))
+    }
+
+    /// Batches of the largest coins, each paid whole, with no fee, to a script of its own. The
+    /// wallet is the payout script's, as `sign_payments`'s `from_script` names it. Only with
+    /// [`SimChain::limit_inputs`].
+    fn sign_consolidation(&self, sats: u64, avoid_script: &[u8]) -> Result<Vec<Consolidation>> {
+        let mut g = self.inner.lock().unwrap();
+        let Some(max) = g.coins.as_ref().map(|c| c.max_inputs) else {
+            bail!("this chain's wallets hold no coins one by one (SimChain::limit_inputs)");
+        };
+        let (chosen, _) = Self::select(&g, avoid_script, sats);
+        if chosen.len() <= 1 {
+            return Ok(Vec::new());
+        }
+        let values: HashMap<CoinId, u64> =
+            Self::coins_locked(&g, avoid_script).into_iter().collect();
+        let mut merges = Vec::new();
+        for batch in chosen.chunks(max.min(CONSOLIDATION_MAX_INPUTS)) {
+            if batch.len() < 2 {
+                continue;
+            }
+            let sum: u64 = batch.iter().map(|id| values[id]).sum();
+            let mut raw = b"merge".to_vec();
+            raw.extend_from_slice(avoid_script);
+            raw.extend_from_slice(&g.signed_count.to_le_bytes());
+            g.signed_count += 1;
+            raw.extend_from_slice(&sum.to_le_bytes());
+            let txid = Key32(hubledger::sha256d(&raw));
+            // A new address of the wallet's own, never the one it was asked to avoid.
+            let mut to = vec![0x00, 0x14];
+            to.extend_from_slice(&txid.0[..20]);
+            assert_ne!(to, avoid_script);
+            let c = g.coins.as_mut().unwrap();
+            c.spent.extend(batch.iter().map(|id| (*id, txid)));
+            c.own.push(OwnCoin {
+                id: (txid, 0),
+                wallet: avoid_script.to_vec(),
+                sats: sum,
+                height: None,
+            });
+            let recs = vec![PaymentRec {
+                txid,
+                vout: 0,
+                script: to,
+                sats: sum,
+                height: 0,
+            }];
+            g.signed.insert(
+                txid,
+                SignedPayment {
+                    from_script: avoid_script.to_vec(),
+                    total: 0,
+                    recs,
+                    inputs: batch.to_vec(),
+                    merge: true,
+                },
+            );
+            merges.push(Consolidation {
+                txid: txid.0,
+                raw,
+                inputs: batch.len(),
+            });
+        }
+        Ok(merges)
     }
 
     /// In the tip block, unless [`SimChain::lose_next_payment`] or
@@ -605,10 +816,13 @@ impl ChainBackend for SimChain {
         let Some(p) = g.signed.remove(&txid) else {
             bail!("no signed payment {}", txid.short());
         };
-        let height = g.blocks.len() as u32 - 1;
+        let height = g.blocks.len() as u32 - 1 + u32::from(p.merge);
         if std::mem::take(&mut g.lose_next) {
             g.lost.push((txid, p));
         } else {
+            if let Some(c) = g.coins.as_mut() {
+                c.sent(txid, height);
+            }
             g.payments
                 .extend(p.recs.into_iter().map(|r| PaymentRec { height, ..r }));
         }
@@ -625,6 +839,10 @@ impl ChainBackend for SimChain {
             bail!("no signed payment {}", txid.short());
         };
         *g.spent_by_script.entry(p.from_script).or_default() -= p.total;
+        if let Some(c) = g.coins.as_mut() {
+            c.free(txid);
+            c.own.retain(|o| o.id.0 != txid);
+        }
         Ok(())
     }
 
@@ -649,11 +867,19 @@ impl ChainBackend for SimChain {
             // Its coins must still be there: another payment may have spent them.
             let (_, p) = g.forgotten.remove(i);
             let avail = Self::spendable_locked(&g, &p.from_script);
-            if p.total > avail {
+            let respent = g
+                .coins
+                .as_ref()
+                .is_some_and(|c| p.inputs.iter().any(|id| c.spent.contains_key(id)));
+            if p.total > avail || respent {
                 g.forgotten.push((Key32(*txid), p));
                 bail!("sendrawtransaction: -25 bad-txns-inputs-missingorspent");
             }
             *g.spent_by_script.entry(p.from_script.clone()).or_default() += p.total;
+            if let Some(c) = g.coins.as_mut() {
+                c.spent
+                    .extend(p.inputs.iter().map(|id| (*id, Key32(*txid))));
+            }
             p.recs
         } else if raw.is_some_and(|r| hubledger::sha256d(r) == *txid) {
             match g.signed.remove(&Key32(*txid)) {
@@ -663,6 +889,9 @@ impl ChainBackend for SimChain {
         } else {
             bail!("no payment {}", hex::encode(txid));
         };
+        if let Some(c) = g.coins.as_mut() {
+            c.sent(Key32(*txid), tip + 1);
+        }
         g.payments.extend(recs.into_iter().map(|r| PaymentRec {
             height: tip + 1,
             ..r

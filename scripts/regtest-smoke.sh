@@ -11,6 +11,9 @@
 # that harness cheat and the run passes only if the auditor catches it by rule n.
 # With BDK=1 the hub pays from a BDK wallet of its own instead of Core's, and sweeps
 # what it is not owing to a cold address, which the run checks.
+# With FRAGMENTED=1 the hub's coinbases pay a wallet of their own, and Core's hub wallet
+# holds 2,000 small coins instead, about 1,990 of which the distribution needs: more than
+# one transaction spends (amendment 45). The run checks the hub merges them and then pays.
 set -euo pipefail
 VER="${BITCOIN_VERSION:-28.1}"
 BIN="${BIN:-/target/debug}"
@@ -46,6 +49,9 @@ if [ -n "${BDK:-}" ]; then
   "$BIN/hb-hub" new-wallet --chain regtest --out "$WORK/wallet.desc" | tee "$WORK/wallet.txt"
   HUB_ADDR=$(awk '/^First address/ {print $3}' "$WORK/wallet.txt")
   COLD_ADDR=$($CLI -rpcwallet=miner getnewaddress "" bech32)
+elif [ -n "${FRAGMENTED:-}" ]; then
+  $CLI createwallet fees >/dev/null
+  HUB_ADDR=$($CLI -rpcwallet=fees getnewaddress "" bech32)
 else
   HUB_ADDR=$($CLI -rpcwallet=hub getnewaddress "" bech32)
 fi
@@ -105,6 +111,42 @@ TIP=$($CLI getbestblockhash)
 $CLI getblock "$TIP" 2 | grep -q '6a2448425231' && echo "coinbase carries the HBR1 ledger commitment"
 
 $CLI generatetoaddress 101 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # mature the hub's coinbases
+if [ -n "${FRAGMENTED:-}" ]; then
+  # 99.5% of the hub's coinbases, in 2,000 coins to as many addresses of its wallet: the
+  # ledger owes 99% of them, about 1,990 coins, and a transaction spends about 1,465.
+  python3 - <<'PY'
+import base64, json, sys, urllib.request
+def rpc(body, wallet):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:18443/wallet/{wallet}", data=json.dumps(body).encode(),
+        headers={"Authorization": "Basic " + base64.b64encode(b"hb:hb").decode()})
+    return json.load(urllib.request.urlopen(req))
+def call(method, params, wallet):
+    r = rpc({"jsonrpc": "1.0", "id": 0, "method": method, "params": params}, wallet)
+    if r.get("error"):
+        sys.exit(f"{method}: {r['error']}")
+    return r["result"]
+mined = call("getbalances", [], "fees")["mine"]["trusted"]
+n = 2000
+batch = [{"jsonrpc": "1.0", "id": i, "method": "getnewaddress", "params": ["", "bech32"]} for i in range(n)]
+addresses = [r["result"] for r in rpc(batch, "hub")]
+each = int(mined * 0.995 / n * 1e8) / 1e8
+call("sendmany", ["", {a: each for a in addresses}], "fees")
+print(f"hub wallet funded with {n} coins of {each:.8f} BTC, from {mined:.8f} BTC of hub coinbases")
+PY
+  $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm them
+  # At that block Core refuses the distribution as too heavy, and the hub merges coins.
+  for _ in $(seq 1 60); do
+    MERGES=$(curl -s http://127.0.0.1:8080/metrics | awk '/^hb_consolidations_total/ {print $2}')
+    [ "${MERGES:-0}" -gt 0 ] && break; sleep 1
+  done
+  echo "coin merges sent: ${MERGES:-0}"
+  [ "${MERGES:-0}" -gt 0 ] || { grep -iE "distribution|merg|alert|warn" "$WORK/hub.log" | tail -20; echo "no merge"; exit 1; }
+  curl -s http://127.0.0.1:8080/health | python3 -c 'import json, sys; print("held up:", json.load(sys.stdin)["distribution"])'
+  $CLI getrawmempool | python3 -c 'import json, sys; sys.exit(len(json.load(sys.stdin)) == 0)' \
+    || { echo "no merge in the mempool"; exit 1; }
+  $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm the merges
+fi
 for _ in $(seq 1 60); do
   R=$($CLI -rpcwallet=miner getreceivedbyaddress "$MINER_ADDR" 0)
   [ "$R" != "0.00000000" ] && break; sleep 1
@@ -138,6 +180,10 @@ if [ -z "${BDK:-}" ]; then
       | python3 -c 'import json, sys; t = json.load(sys.stdin); sys.exit(t["amount"] >= 0 or t["confirmations"] < 1)' \
       || { echo "distribution $T is not a confirmed send of Core's hub wallet"; exit 1; }
     echo "distribution $T: a confirmed send of Core's hub wallet"
+    if [ -n "${FRAGMENTED:-}" ]; then
+      $CLI -rpcwallet=hub gettransaction "$T" false true \
+        | python3 -c 'import json, sys; print("  spending", len(json.load(sys.stdin)["decoded"]["vin"]), "coins")'
+    fi
   done
 fi
 HUB_NPUB=$(curl -s http://127.0.0.1:8080/hub | grep -o '"npub":"npub1[^"]*"' | head -1 | cut -d'"' -f4)

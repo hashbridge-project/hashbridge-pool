@@ -11,17 +11,21 @@
 //! broadcast. A crash anywhere after that write leaves a transaction the next start
 //! broadcasts again, and never a second one for the same balances.
 
+use crate::chain::CONSOLIDATION_MAX_INPUTS;
 use crate::config::WalletCfg;
 use crate::engine::{DistributionPlan, Engine};
 use anyhow::{anyhow, bail, Context, Result};
 use bdk_wallet::bitcoin::bip32::Xpriv;
 use bdk_wallet::bitcoin::consensus::encode::{deserialize, serialize};
+use bdk_wallet::bitcoin::constants::COINBASE_MATURITY;
 use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::{
-    Amount, Block, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Txid,
+    Amount, Block, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, Txid,
 };
 use bdk_wallet::chain::{BlockId, ChainPosition};
-use bdk_wallet::coin_selection::OldestFirstCoinSelection;
+use bdk_wallet::coin_selection::{
+    CoinSelectionAlgorithm, LargestFirstCoinSelection, OldestFirstCoinSelection,
+};
 use bdk_wallet::file_store::Store as FileStore;
 use bdk_wallet::miniscript::descriptor::{Descriptor, KeyMapWrapper};
 use bdk_wallet::{ChangeSet, KeychainKind, PersistedWallet, SignOptions, TxOrdering, Wallet};
@@ -383,13 +387,28 @@ impl HubWallet {
     /// the fee from what is left. Nothing happens to the wallet's view until
     /// [`Self::sent`]: dropped here, the coins stay free.
     pub fn build(&mut self, outputs: &[TxOut]) -> Result<Transaction> {
-        let rate = self.fee_rate()?;
         // Its default looks for an exact match among the coins, which is slow over thousands
         // of coinbases and never changes what is paid. Oldest first also spends them down.
-        let mut builder = self
-            .wallet
-            .build_tx()
-            .coin_selection(OldestFirstCoinSelection);
+        self.build_with(outputs, OldestFirstCoinSelection)
+    }
+
+    /// A distribution of `outputs`, as [`Self::build`] makes it; if its oldest coins are too
+    /// many for one transaction, from its largest. If those are too, [`TooHeavy`]: its coins
+    /// are merged first ([`Self::build_consolidations`]).
+    fn build_distribution(&mut self, outputs: &[TxOut]) -> Result<Transaction> {
+        match self.build(outputs) {
+            Err(e) if e.is::<TooHeavy>() => self.build_with(outputs, LargestFirstCoinSelection),
+            built => built,
+        }
+    }
+
+    fn build_with<Cs: CoinSelectionAlgorithm>(
+        &mut self,
+        outputs: &[TxOut],
+        coin_selection: Cs,
+    ) -> Result<Transaction> {
+        let rate = self.fee_rate()?;
+        let mut builder = self.wallet.build_tx().coin_selection(coin_selection);
         builder.ordering(TxOrdering::Untouched).fee_rate(rate);
         for o in outputs {
             builder.add_recipient(
@@ -397,7 +416,74 @@ impl HubWallet {
                 Amount::from_sat(o.value),
             );
         }
-        let mut psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
+        let psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
+        self.sign(psbt)
+    }
+
+    /// For a distribution of `sats` whose coins one transaction cannot spend: the wallet's
+    /// largest confirmed coins until they cover it, merged at most [`CONSOLIDATION_MAX_INPUTS`]
+    /// to a transaction, each paying all it spends, less its fee, to a new change address.
+    /// Each with how many coins it merges. None when merging would not help: the coins it
+    /// needs fit in one transaction already. Like [`Self::build`], nothing happens to the
+    /// wallet's view until [`Self::sent`].
+    fn build_consolidations(&mut self, sats: u64) -> Result<Vec<(Transaction, usize)>> {
+        let rate = self.fee_rate()?;
+        let tip = self.wallet.latest_checkpoint().height();
+        // A coin chosen by hand is spent even if immature: the builder does not check.
+        let mut coins: Vec<(OutPoint, u64)> = self
+            .wallet
+            .list_unspent()
+            .filter(|utxo| match utxo.chain_position {
+                ChainPosition::Confirmed { anchor, .. } => {
+                    let coinbase = self
+                        .wallet
+                        .get_tx(utxo.outpoint.txid)
+                        .is_some_and(|t| t.tx_node.tx.is_coinbase());
+                    !coinbase || tip.saturating_sub(anchor.block_id.height) + 1 >= COINBASE_MATURITY
+                }
+                ChainPosition::Unconfirmed { .. } => false,
+            })
+            .map(|utxo| (utxo.outpoint, utxo.txout.value.to_sat()))
+            .collect();
+        coins.sort_by(|a, b| b.1.cmp(&a.1));
+        let (mut needed, mut covered) = (0, 0u64);
+        for (_, s) in &coins {
+            if covered >= sats {
+                break;
+            }
+            covered = covered.saturating_add(*s);
+            needed += 1;
+        }
+        if needed <= 1 {
+            return Ok(Vec::new());
+        }
+        let mut merges = Vec::new();
+        for batch in coins[..needed].chunks(CONSOLIDATION_MAX_INPUTS) {
+            if batch.len() < 2 {
+                continue;
+            }
+            // The change keychain: never the payout address, where the hub would read a
+            // payment that is no coinbase as one from the upstream pool.
+            let to = self
+                .wallet
+                .reveal_next_address(KeychainKind::Internal)
+                .script_pubkey();
+            let outpoints: Vec<OutPoint> = batch.iter().map(|(o, _)| *o).collect();
+            let mut builder = self.wallet.build_tx();
+            builder
+                .add_utxos(&outpoints)
+                .map_err(|e| anyhow!("{e}"))?
+                .manually_selected_only()
+                .drain_to(to)
+                .fee_rate(rate);
+            let psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
+            merges.push((self.sign(psbt)?, batch.len()));
+        }
+        Ok(merges)
+    }
+
+    /// Signed with the hot key and finalized: refused if no node would relay it.
+    fn sign(&mut self, mut psbt: Psbt) -> Result<Transaction> {
         psbt.sign(&self.keys, self.wallet.secp_ctx())
             .map_err(|(_, errors)| anyhow!("signing: {errors:?}"))?;
         let finalized = self
@@ -539,13 +625,7 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     let plan = engine.lock().unwrap().plan_distribution();
     let paying = plan.is_some();
     if let Some(plan) = plan {
-        match wallet.build(&plan.txouts) {
-            Ok(tx) => send_distribution(engine, wallet, plan, &tx)?,
-            Err(e) => engine
-                .lock()
-                .unwrap()
-                .alert_once(format!("distribution not sent: {e:#}")),
-        }
+        pay(engine, wallet, plan)?;
     }
     if !moved && !paying {
         return Ok(());
@@ -616,6 +696,64 @@ fn resend_recorded(engine: &Mutex<Engine>, wallet: &mut HubWallet) {
     }
 }
 
+/// Pay `plan`; or, if one transaction cannot spend the coins it needs, merge them first, and
+/// pay it once a block has the merges; or say why it cannot be paid.
+fn pay(engine: &Mutex<Engine>, wallet: &mut HubWallet, plan: DistributionPlan) -> Result<()> {
+    // Signed before a block has its merged coins, it could spend them unconfirmed, and chain
+    // onto transactions of hundreds of inputs past what a node's mempool takes.
+    let merging = engine.lock().unwrap().unconfirmed_consolidations();
+    if !merging.is_empty() {
+        engine.lock().unwrap().awaiting_consolidations(&merging);
+        return Ok(());
+    }
+    let why = match wallet.build_distribution(&plan.txouts) {
+        Ok(tx) => return send_distribution(engine, wallet, plan, &tx),
+        Err(e) if e.is::<TooHeavy>() => e,
+        Err(e) => {
+            let msg = format!("distribution not sent: {e:#}");
+            engine.lock().unwrap().distribution_failing(msg);
+            return Ok(());
+        }
+    };
+    let sats = plan.txouts.iter().map(|o| o.value).sum();
+    let merges = match wallet.build_consolidations(sats) {
+        Ok(m) if m.is_empty() => {
+            engine.lock().unwrap().cannot_consolidate(&why, None);
+            return Ok(());
+        }
+        Ok(m) => m,
+        Err(e) => {
+            engine.lock().unwrap().cannot_consolidate(&why, Some(&e));
+            return Ok(());
+        }
+    };
+    let raws: Vec<(hubledger::Key32, Vec<u8>)> = merges
+        .iter()
+        .map(|(tx, _)| {
+            let txid = hubledger::Key32(tx.compute_txid().to_byte_array());
+            (txid, serialize(tx))
+        })
+        .collect();
+    let rows: Vec<(hubledger::Key32, &[u8])> = raws.iter().map(|(t, r)| (*t, &r[..])).collect();
+    // Not recorded, not sent: nothing would follow them onto the chain.
+    if !engine.lock().unwrap().record_consolidations(&rows) {
+        return Ok(());
+    }
+    for (tx, _) in &merges {
+        wallet.sent(tx)?;
+        if let Err(e) = wallet.broadcast(tx) {
+            tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
+        }
+    }
+    let coins = merges.iter().map(|(_, n)| n).sum();
+    let txids: Vec<hubledger::Key32> = raws.iter().map(|(t, _)| *t).collect();
+    engine
+        .lock()
+        .unwrap()
+        .consolidations_sent(sats, coins, &txids);
+    Ok(())
+}
+
 fn send_distribution(
     engine: &Mutex<Engine>,
     wallet: &mut HubWallet,
@@ -623,10 +761,11 @@ fn send_distribution(
     tx: &Transaction,
 ) -> Result<()> {
     let txid = hubledger::Key32(tx.compute_txid().to_byte_array());
-    let recorded = engine
-        .lock()
-        .unwrap()
-        .apply_distribution(plan, txid, &serialize(tx));
+    let recorded = {
+        let mut e = engine.lock().unwrap();
+        e.distribution_resumed();
+        e.apply_distribution(plan, txid, &serialize(tx))
+    };
     // Not recorded, not sent: the ledger still owes it, and a restart would pay it again.
     if !recorded {
         return Ok(());

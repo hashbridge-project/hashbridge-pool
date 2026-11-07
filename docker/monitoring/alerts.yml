@@ -61,6 +61,14 @@ groups:
           summary: "The hub's wallet holds less than its ledger owes"
           description: "Immature coinbases included. Distributions will fail until it is funded. Look at the last cold sweep, and at what the hub spent."
 
+      - alert: DistributionHeld
+        expr: hb_distribution_failing == 1
+        for: 1h
+        labels: { severity: critical }
+        annotations:
+          summary: "A distribution is due and the hub cannot sign it"
+          description: "Miners are not being paid. /health's distribution says why. Merging the wallet's coins takes a block or two; longer means the wallet cannot fund it."
+
       - alert: UpstreamLinkDown
         expr: hb_upstream_link_up == 0
         for: 5m
