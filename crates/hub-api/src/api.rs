@@ -476,6 +476,16 @@ async fn upstream_outages(State(s): State<ApiState>, Query(q): Query<WindowQ>) -
     signed(&s.engine, body)
 }
 
+/// The upstream pools, their labels and where the hub mined (TDR 06b §4.8).
+async fn upstream_pools(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
+    let body = {
+        let e = s.engine.lock().unwrap();
+        let (from, to) = q.range(e.now())?;
+        e.upstream_pools_body(from, to)?
+    };
+    signed(&s.engine, body)
+}
+
 /// The upstream path's daily statements (TDR 06 §5.11).
 async fn upstream_statements(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
     let body = {
@@ -761,6 +771,7 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/hubshares/proofs", post(hubshare_proofs))
         .route("/federation/fallbacks", get(federation_fallbacks))
         .route("/upstream/outages", get(upstream_outages))
+        .route("/upstream/pools", get(upstream_pools))
         .route("/upstream/statements", get(upstream_statements))
         .route("/upstream/terms", get(upstream_terms))
         .route("/upstream/days/:npub", get(upstream_days))

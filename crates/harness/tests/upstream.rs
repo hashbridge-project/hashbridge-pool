@@ -641,6 +641,7 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
                     max_unpaid_sats: None,
                     max_interval_days: None,
                     max_settle_days: None,
+                    max_outage_secs_per_day: None,
                     genesis_share_hash: None,
                     clock: Default::default(),
                 },

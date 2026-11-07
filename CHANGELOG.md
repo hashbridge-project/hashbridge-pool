@@ -7,6 +7,18 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Added
 
+- **Backup upstream pools** (TDR 06b). `[[upstream.backup]]`, `[upstream] name`, `failover_secs` and
+  `failback_secs`: the hub moves to the next pool when one stops taking jobs, and back to its primary
+  once probes pass. `GET /upstream/pools`, per-pool statements, `hb_upstream_active_pool`,
+  `hb_upstream_failovers_total`, `hb_upstream_failbacks_total`, alert `UpstreamOnBackup`. Database
+  schema 11.
+- **A vetted pool list.** `pools/<chain>.toml` (all empty for now), compiled in: pools are labelled
+  vetted or custom in the log, `hb-hub config-check`, the API, the dashboard and the auditor's report.
+  `scripts/hub-up.sh` offers them (`--pool NAME=ACCOUNT`, `--split-default`), and
+  `scripts/test-hub-up.sh` tests the installer.
+- For the auditor: `[rules] max_outage_secs_per_day` (21,600 s), the most of a day's listed upstream
+  outage rule 10 leaves out.
+
 - `[api] trusted_proxies`: proxies whose `X-Forwarded-For` names the client the rate limit counts;
   `scripts/hub-up.sh --tls` sets it to its Caddy. `GET /hubshares` returns `next` and takes `after`,
   which pages without walking an offset.
@@ -46,6 +58,11 @@ no published binaries or images, and no version here has been reviewed for real 
   itself. The node takes `HASHBRIDGE_SHARE_FLOOR_BITS` at build time for such test networks.
 
 ### Changed
+
+- In an upstream outage past `outage_solo_secs`, upstream-only ports move to the federation too, as
+  split ports did: the hub no longer owes FPPS on solo work for as long as an outage lasts.
+- Rule 10 leaves out at most 6 h of a day's listed outage time (was all of it): a hub can no longer
+  move work off a miner's split by declaring outages. The hub's own routing balance does the same.
 
 - Release builds check integer overflow, as the tests always have: an arithmetic bug on a money or
   audit path stops the process instead of paying or signing a wrapped number.

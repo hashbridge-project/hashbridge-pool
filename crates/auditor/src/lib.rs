@@ -240,6 +240,10 @@ pub struct AuditConfig {
     /// `[rules] max_settle_days`: the most days after an upstream day that rule 5
     /// lets the hub's terms put its settlement. `None`: [`MAX_SETTLE_DAYS`].
     pub max_settle_days: Option<u32>,
+    /// `[rules] max_outage_secs_per_day`: the most of a UTC day's listed outage
+    /// time rule 10 leaves out. `None`: `hubledger::outage::MAX_OUTAGE_SECS_PER_DAY`
+    /// (6 h).
+    pub max_outage_secs_per_day: Option<u64>,
     /// The share chain's genesis by the miner's own parameter file: the node the
     /// auditor reads must follow it, whatever the hub says.
     pub genesis_share_hash: Option<String>,
@@ -305,6 +309,10 @@ pub struct Report {
     /// The hub's upstream terms chain as served, to keep for the next run.
     #[serde(default)]
     pub terms: Vec<Event>,
+    /// The pools the newest terms list, labelled vetted or custom from this
+    /// auditor's own copy of the list (TDR 06b §4.9). No rule reads it.
+    #[serde(default)]
+    pub upstream_pools: Vec<upstream::PoolSeen>,
     /// What rule 10 checked: each day's work per path and target, the
     /// outages left out, the 30-day check.
     #[serde(default)]
@@ -663,6 +671,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             blocks_before_retention: 0,
             fallbacks: Vec::new(),
             terms: vec![],
+            upstream_pools: vec![],
             split: None,
             evidence: vec![],
             notes: vec![],
@@ -1402,6 +1411,15 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         }
         cx.report.upstream_days_checked = u.checked9;
         cx.report.terms = u.events.clone();
+        if let Some(t) = u
+            .events
+            .iter()
+            .rev()
+            .find_map(|ev| hubledger::fpps::parse_terms_event_by(&keys.all(), ev).ok())
+        {
+            cx.report.upstream_pools =
+                upstream::pools_seen(&t, &hub_api::pools::PoolList::builtin(&cfg.chain));
+        }
     }
 
     // ---- rule 5: paid as committed ----

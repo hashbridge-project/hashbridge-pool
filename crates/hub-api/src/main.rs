@@ -62,6 +62,19 @@ async fn main() -> Result<()> {
             println!("{}", toml::to_string_pretty(&cfg.redacted())?);
             println!("# hub npub: {}", key.npub());
             println!("# payout script: {}", hex::encode(cfg.payout_script()?));
+            if let Some(u) = &cfg.upstream {
+                let list = hub_api::pools::PoolList::builtin(&cfg.network.chain);
+                for (i, p) in u.pools().iter().enumerate() {
+                    println!(
+                        "# upstream pool {i} {}: {}",
+                        p.name,
+                        hub_api::pools::describe(&list.label(&p.pool, &p.jds, &p.authority_pubkey))
+                    );
+                }
+                if let Some(w) = u.failover_warning() {
+                    println!("# warning: {w}");
+                }
+            }
             Ok(())
         }
         Cmd::RotateKey { new_key_file } => rotate_key(&cfg, &new_key_file),

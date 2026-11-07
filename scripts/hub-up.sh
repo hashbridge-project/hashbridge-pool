@@ -31,10 +31,19 @@
 #                         --receipt-days 3 unless given, for about a twentieth of the disk
 #   --prune MB            prune the Bitcoin node to MB of blocks (550 or more; 0 keeps the
 #                         whole chain, the default, over 700 GB on mainnet)
+#   --pool NAME=ACCOUNT   mine for the SV2 pool NAME in pools/CHAIN.toml, on your account
+#                         there, and owe your miners FPPS for that work (TDR 06b); repeat
+#                         for backups, tried in order. Port 3333 then splits each worker's
+#                         work by its password. A pool not on the list: the wizard, or
+#                         [upstream] in config/hub.toml by hand
+#   --split-default S     with --pool: the split of a worker whose password names none,
+#                         auto or the upstream percent 0 to 100; auto on a federated hub,
+#                         100 on a standalone one, where auto is not offered
 #   --no-start            write the configs and stop
 #
 # Environment: HB_STRATUM_PORT, HB_API_PORT, HB_API_BIND, HB_NODE_P2P_PORT, HB_GRAFANA_PORT,
 # HB_PROMETHEUS_PORT, HB_RELAY_PORT, NODE_SRC (the node's source, ../hashbridge-node),
+# HB_POOLS_DIR (the vetted pool lists, pools/ by default; for scripts/test-hub-up.sh),
 # HB_ROOTLESS=1 (a rootless container engine the script does not detect).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,8 +51,13 @@ cd "$(dirname "$0")/.."
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
 SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
+POOL_ARGS=(); SPLIT_DEFAULT=""
+# The upstream pools chosen, in order (the primary first), and whether one was entered by hand.
+UP_NAME=(); UP_URL=(); UP_JDS=(); UP_KEY=(); UP_FEE=(); UP_ACCT=(); UP_CUSTOM=false
 usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 die() { echo "$*" >&2; exit 1; }
+# What follows goes into TOML strings, .env and URLs: no spaces, quotes or backslashes.
+plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 [ $# -gt 0 ] || [ ! -t 0 ] || WIZARD=true
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -65,11 +79,14 @@ while [ $# -gt 0 ]; do
     --bdk-wallet) BDK=true; shift ;;
     --cold-address) COLD="$2"; shift 2 ;;
     --tls) TLS=true; shift ;;
+    --pool) POOL_ARGS+=("$2"); shift 2 ;;
+    --split-default) SPLIT_DEFAULT="$2"; shift 2 ;;
     --no-start) START=false; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown option $1" >&2; usage ;;
   esac
 done
+for a in "${POOL_ARGS[@]+"${POOL_ARGS[@]}"}"; do [[ "$a" == ?*=?* ]] || die "--pool takes NAME=ACCOUNT, not $a"; done
 
 # The wizard: each choice asked in turn, with what was passed or the usual as the default,
 # then the command that makes the same hub without questions.
@@ -83,10 +100,90 @@ yes_to() { # question default(y|n)
   read -r -p "$1 [$([ "$2" = y ] && echo Y/n || echo y/N)]: " reply
   [[ "${reply:-$2}" =~ ^[Yy] ]]
 }
+
+# Upstream pools (TDR 06b). A pool's fields go into TOML strings in hub.toml: each has a
+# shape. The hub checks the authority key itself when it starts.
+endpoint() { # host:port
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}$ ]] && [ $((10#${1##*:})) -ge 1 ] && [ $((10#${1##*:})) -le 65535 ]
+}
+pool_ok() { # name endpoint jds key fee
+  [[ "$1" =~ ^[A-Za-z0-9._-]{1,64}$ ]] && endpoint "$2" && endpoint "$3" &&
+    [[ "$4" =~ ^[1-9A-HJ-NP-Za-km-z]{40,60}$ ]] && [[ "$5" =~ ^[0-9]{1,5}$ ]] && [ $((10#$5)) -le 10000 ]
+}
+acct_ok() { plain "$1" && [ $(($(printf '%s' "$1" | wc -c))) -le 255 ]; }
+# The chain's vetted list, pools/CHAIN.toml, into V_*: TOML as the shipped files are
+# written, one key per line, [[pool]] headers, strings and integers.
+load_pools() {
+  V_NAME=(); V_URL=(); V_JDS=(); V_KEY=(); V_FEE=(); V_VER=(); V_SIGNUP=()
+  POOLS_FILE="${HB_POOLS_DIR:-pools}/$CHAIN.toml"
+  [ -f "$POOLS_FILE" ] || return 0
+  local n u j k f s v g
+  while IFS=$'\037' read -r n u j k f s v g; do
+    { pool_ok "$n" "$u" "$j" "$k" "$f" && [ "$s" = fpps ] && [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] &&
+      { [ -z "$g" ] || plain "$g"; }; } || die "$POOLS_FILE: the pool \"$n\" is not as pools/README.md says"
+    V_NAME+=("$n"); V_URL+=("$u"); V_JDS+=("$j"); V_KEY+=("$k"); V_FEE+=("$((10#$f))"); V_VER+=("$v"); V_SIGNUP+=("$g")
+  done < <(tr -d '\r' < "$POOLS_FILE" | awk '
+    function out() { if (p) printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", v["name"], v["mining_url"],
+      v["jds_url"], v["authority_pubkey"], v["pool_fee_bps"], v["scheme"], v["verified"], v["signup"] }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    /^[ \t]*\[/ { out(); p = ($0 ~ /^[ \t]*\[\[pool\]\][ \t]*(#.*)?$/); split("", v); next }
+    p && /^[ \t]*[A-Za-z_]+[ \t]*=/ {
+      k = $0; sub(/^[ \t]*/, "", k); sub(/[ \t]*=.*/, "", k)
+      s = $0; sub(/^[^=]*=[ \t]*/, "", s)
+      # A string ends at its next quote; one with none ends in a control character,
+      # which no check passes.
+      if (s ~ /^"/) { s = substr(s, 2); i = index(s, "\""); s = i ? substr(s, 1, i - 1) : "\001" }
+      else sub(/[ \t]*(#.*)?$/, "", s)
+      v[k] = s
+    }
+    END { out() }')
+}
+vetted() { # NAME: its place in the list
+  local i
+  for ((i = 0; i < ${#V_NAME[@]}; i++)); do [ "${V_NAME[i]}" != "$1" ] || { echo "$i"; return 0; }; done
+  return 1
+}
+add_pool() { # name endpoint jds key fee account
+  UP_NAME+=("$1"); UP_URL+=("$2"); UP_JDS+=("$3"); UP_KEY+=("$4"); UP_FEE+=("$5"); UP_ACCT+=("$6")
+}
+# The wizard's pool menu: one pool from the list or entered by hand, onto UP_*, or false for
+# none. Takes the menu's default (a number, or nothing) and the account's.
+pick_pool() {
+  local i n=${#V_NAME[@]} pick name url jds key fee acct
+  [ "$n" -gt 0 ] || echo "No pool has been vetted for $CHAIN yet (pools/README.md)."
+  for ((i = 0; i < n; i++)); do
+    echo "  $((i + 1))) ${V_NAME[i]}: fee ${V_FEE[i]} bps, verified ${V_VER[i]}${V_SIGNUP[i]:+, sign up at ${V_SIGNUP[i]}}"
+  done
+  while :; do
+    if [ "$n" -gt 0 ]; then ask pick "A pool's number, c to enter another, or Enter for none" "$1"
+    else ask pick "c to enter a pool, or Enter for none" "$1"; fi
+    case "$pick" in
+      "") return 1 ;;
+      c|C)
+        ask name "The pool's name, for the logs and the terms" ""
+        ask url "Its SV2 mining endpoint, host:port" ""
+        ask jds "Its Job Declarator Server, host:port" ""
+        ask key "Its authority public key, base58check" ""
+        ask fee "Its fee, in basis points (250 is 2.5%)" ""
+        pool_ok "$name" "$url" "$jds" "$key" "$fee" && { UP_CUSTOM=true; break; }
+        echo "Not a pool: a name of letters, digits, . _ or -, host:port endpoints, a base58 key, a fee of 0 to 10000." ;;
+      *)
+        if [[ "$pick" =~ ^[0-9]{1,3}$ ]] && [ $((10#$pick)) -ge 1 ] && [ $((10#$pick)) -le "$n" ]; then
+          i=$((10#$pick - 1))
+          name="${V_NAME[i]}"; url="${V_URL[i]}"; jds="${V_JDS[i]}"; key="${V_KEY[i]}"; fee="${V_FEE[i]}"
+          break
+        fi
+        echo "Not one of the choices: $pick" ;;
+    esac
+  done
+  ask acct "Your account at $name (its user_identity)" "$2"
+  add_pool "$name" "$url" "$jds" "$key" "$fee" "$acct"
+}
+
 wizard() {
   echo "Setting up a HashBridge hub. Enter takes the value in brackets."
   echo
-  local chains="signet or testnet4" mode peer relays answer
+  local chains="signet or testnet4" mode peer relays answer k def acct i other
   [ -z "${HB_ALLOW_MAINNET:-}" ] || chains="signet, testnet4 or mainnet"
   ask CHAIN "Chain: $chains" "${CHAIN:-signet}"
   ask HOST "What miners connect to: this machine's DNS name or IP" "${HOST:-$(hostname 2>/dev/null)}"
@@ -102,6 +199,25 @@ wizard() {
       ask peer "A federation node to dial, as a multiaddr (Enter for the seeds in networks/$CHAIN.toml)" ""
       [ -z "$peer" ] || PEERS+=("$peer") ;;
   esac
+  # The pools in --pool's order are the defaults; each later one is a backup.
+  load_pools
+  UP_NAME=(); UP_URL=(); UP_JDS=(); UP_KEY=(); UP_FEE=(); UP_ACCT=(); UP_CUSTOM=false
+  other="the federation"; [ "$STANDALONE" = false ] || other="solo blocks"
+  echo
+  echo "Mine for an FPPS pool upstream? Port 3333 then splits each worker's work by its password"
+  echo "between the pool and $other, and the hub owes your miners FPPS for the pool's part."
+  for ((k = 0; k < 9; k++)); do
+    def=""; acct=""
+    [ "$k" = 0 ] || acct="${UP_ACCT[k - 1]}"
+    if [ "$k" -lt ${#POOL_ARGS[@]} ]; then
+      acct="${POOL_ARGS[k]#*=}"
+      def="$(vetted "${POOL_ARGS[k]%%=*}")" || die "no vetted pool ${POOL_ARGS[k]%%=*} in $POOLS_FILE"
+      def=$((def + 1))
+    fi
+    [ "$k" = 0 ] || { echo; echo "Add a backup pool? The hub moves to it when the pools before it stop taking jobs."; }
+    pick_pool "$def" "$acct" || break
+  done
+  POOL_ARGS=()
   echo
   echo "A private farm is a hub whose miners are all yours: nobody else needs a month of receipts"
   echo "to audit it, and fewer, larger shares cut the database to about a twentieth."
@@ -135,6 +251,11 @@ wizard() {
   [ "$FIRST" = false ] || cmd+=(--first-node)
   [ -z "$PARAMS" ] || cmd+=(--params "$PARAMS")
   for p in "${PEERS[@]+"${PEERS[@]}"}"; do cmd+=(--peer "$p"); done
+  # A pool entered by hand has no flag: then the command leaves every pool out.
+  if [ "$UP_CUSTOM" = false ] && [ ${#UP_NAME[@]} -gt 0 ]; then
+    for ((i = 0; i < ${#UP_NAME[@]}; i++)); do cmd+=(--pool "${UP_NAME[i]}=${UP_ACCT[i]}"); done
+    [ -z "$SPLIT_DEFAULT" ] || cmd+=(--split-default "$SPLIT_DEFAULT")
+  fi
   [ "$PRIVATE" = false ] || cmd+=(--private-farm)
   [ -z "$SHARE_INTERVAL" ] || cmd+=(--share-interval "$SHARE_INTERVAL")
   [ -z "$RECEIPT_DAYS" ] || cmd+=(--receipt-days "$RECEIPT_DAYS")
@@ -149,6 +270,7 @@ wizard() {
   echo
   echo "The same hub, without questions:"
   echo "  $SAME"
+  [ "$UP_CUSTOM" = false ] || echo "  (without its pools: a pool entered by hand cannot be given as a flag; config/hub.toml keeps them)"
   echo
   ask answer "Write the configs and start (s), only write them (w), or quit (q)" "s"
   case "$answer" in
@@ -168,8 +290,6 @@ fi
   die "--share-interval takes whole seconds, 1 to 600"
 [ -z "$RECEIPT_DAYS" ] || [[ "$RECEIPT_DAYS" =~ ^[0-9]{1,5}$ ]] ||
   die "--receipt-days takes whole days, 0 or more"
-# What follows goes into TOML strings, .env and URLs: no spaces, quotes or backslashes.
-plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do
   { [[ "$r" =~ ^wss?://. ]] && plain "$r"; } || die "a relay is a ws:// or wss:// URL, not $r"
 done
@@ -211,6 +331,41 @@ case "$CHAIN" in
 esac
 [ -n "$HOST" ] || { echo "--host is required: what miners connect to" >&2; usage; }
 [ -z "$COLD" ] || [ "$BDK" = true ] || { echo "--cold-address needs --bdk-wallet" >&2; exit 1; }
+# The upstream pools: --pool's names in the chain's list, or what the wizard chose.
+if [ ${#POOL_ARGS[@]} -gt 0 ]; then
+  load_pools
+  for a in "${POOL_ARGS[@]}"; do
+    i="$(vetted "${a%%=*}")" || die "no vetted pool ${a%%=*} in $POOLS_FILE"
+    add_pool "${V_NAME[i]}" "${V_URL[i]}" "${V_JDS[i]}" "${V_KEY[i]}" "${V_FEE[i]}" "${a#*=}"
+  done
+fi
+[ ${#UP_NAME[@]} -le 9 ] || die "a hub takes at most 8 backup pools"
+SEEN=" "
+for ((i = 0; i < ${#UP_NAME[@]}; i++)); do
+  acct_ok "${UP_ACCT[i]}" || die "your account at ${UP_NAME[i]} is 1 to 255 bytes, without spaces or quotes"
+  [[ "$SEEN" != *" ${UP_NAME[i]} "* && "$SEEN" != *" ${UP_URL[i]} "* ]] || die "a pool is given twice: ${UP_NAME[i]}"
+  SEEN="$SEEN${UP_NAME[i]} ${UP_URL[i]} "
+done
+# With a pool, port 3333 splits each worker's work by its password; [split] default is the
+# split of one whose password names none. split=auto reads the node's share chain.
+STRATUM_PATH=federation
+if [ -n "$SPLIT_DEFAULT" ]; then
+  [ ${#UP_NAME[@]} -gt 0 ] || die "--split-default needs an upstream pool (--pool)"
+  [ "$SPLIT_DEFAULT" = auto ] || { [[ "$SPLIT_DEFAULT" =~ ^[0-9]{1,3}$ ]] && [ $((10#$SPLIT_DEFAULT)) -le 100 ]; } ||
+    die "--split-default takes auto or an upstream percent, 0 to 100"
+  [ "$SPLIT_DEFAULT" != auto ] || [ "$STANDALONE" = false ] ||
+    die "--split-default auto needs the node's share chain: not with --standalone"
+fi
+if [ ${#UP_NAME[@]} -gt 0 ]; then
+  STRATUM_PATH=split
+  if [ -z "$SPLIT_DEFAULT" ]; then
+    if [ "$STANDALONE" = true ]; then SPLIT_DEFAULT=100; else SPLIT_DEFAULT=auto; fi
+  fi
+  SPLIT_TOML='"auto"'
+  [ "$SPLIT_DEFAULT" = auto ] || SPLIT_TOML=$((10#$SPLIT_DEFAULT))
+  [ ! -f config/hub.toml ] ||
+    echo "config/hub.toml exists and is kept: add [upstream] and [split] there (examples/hub.toml), and restart the hub." >&2
+fi
 [ -n "$PARAMS" ] || PARAMS="networks/$CHAIN.toml"
 [ -f "$PARAMS" ] || { echo "no parameter file $PARAMS" >&2; exit 1; }
 grep -q "^chain = \"$CHAIN\"" "$PARAMS" || { echo "$PARAMS is not for $CHAIN" >&2; exit 1; }
@@ -395,7 +550,7 @@ CONF
     cat <<CONF
 
 [[stratum]]
-path = "federation"
+path = "$STRATUM_PATH"
 listen = "0.0.0.0:3333"
 $( [ -z "$SHARE_INTERVAL" ] || echo "vardiff_target_secs = $SHARE_INTERVAL" )
 
@@ -424,6 +579,24 @@ node_url = "node:7070"
 node_token = "$(cat config/hub-ipc-token)"
 api_url = "node:46884"
 CONF
+    fi
+    if [ ${#UP_NAME[@]} -gt 0 ]; then
+      cat <<CONF
+
+# Port 3333 splits each worker's work by its password (split=0..100, split=auto); x
+# takes this default.
+[split]
+default = $SPLIT_TOML
+
+# The SV2 pools the upstream path mines for, backups tried in order; each pays the hub's
+# payout_address. The hub owes its miners FPPS for this work (TDR 06b, pools/README.md).
+[upstream]
+CONF
+      for ((i = 0; i < ${#UP_NAME[@]}; i++)); do
+        [ "$i" = 0 ] || printf '\n[[upstream.backup]]\n'
+        printf 'name = "%s"\npool = "%s"\njds = "%s"\nauthority_pubkey = "%s"\nuser_identity = "%s"\nscheme = "fpps"\npool_fee_bps = %s\n' \
+          "${UP_NAME[i]}" "${UP_URL[i]}" "${UP_JDS[i]}" "${UP_KEY[i]}" "${UP_ACCT[i]}" "$((10#${UP_FEE[i]}))"
+      done
     fi
   } > config/hub.toml
 fi

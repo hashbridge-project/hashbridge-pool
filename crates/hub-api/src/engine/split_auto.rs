@@ -365,6 +365,16 @@ pub async fn run(engine: SharedEngine, poll_ms: u64) {
 /// read API it never reads), on a chain of one block, for unit tests.
 #[cfg(test)]
 pub(crate) fn test_engine(clock: Clock, cheats: crate::config::CheatFlags) -> Engine {
+    test_engine_on(clock, cheats, None)
+}
+
+/// [`test_engine`] on `chain`, or on a chain of one block.
+#[cfg(test)]
+pub(crate) fn test_engine_on(
+    clock: Clock,
+    cheats: crate::config::CheatFlags,
+    chain: Option<Arc<dyn ChainBackend>>,
+) -> Engine {
     struct OneBlock;
     impl ChainBackend for OneBlock {
         fn template(&self) -> anyhow::Result<Template> {
@@ -413,7 +423,7 @@ pub(crate) fn test_engine(clock: Clock, cheats: crate::config::CheatFlags) -> En
     Engine::with_clock(
         cfg,
         SigningKey::from_seed("split-auto-engine"),
-        Arc::new(OneBlock),
+        chain.unwrap_or_else(|| Arc::new(OneBlock)),
         None,
         None,
         clock,

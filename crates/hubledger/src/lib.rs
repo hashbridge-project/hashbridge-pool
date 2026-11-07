@@ -17,6 +17,7 @@ pub mod keyrot;
 pub mod keys;
 pub mod merkle;
 pub mod nostr;
+pub mod outage;
 pub mod scoring;
 pub mod ser;
 pub mod split_auto;

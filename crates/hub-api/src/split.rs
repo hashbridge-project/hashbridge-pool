@@ -300,7 +300,11 @@ impl Router {
     }
 
     fn allowed(&self, p: Path, bps: u16) -> bool {
-        self.serves.has(p)
+        // An upstream port mines the federation only while the hub routes an
+        // outage's work there, its split counting as 0 (TDR 06b §4.6).
+        let outage =
+            self.serves == Serves::One(Path::Upstream) && p == Path::Federation && bps == 0;
+        (self.serves.has(p) || outage)
             && match bps {
                 0 => p == Path::Federation,
                 ALL_BPS.. => p == Path::Upstream,
@@ -764,16 +768,24 @@ mod tests {
             let s = r.reroute(0).unwrap();
             assert_eq!((s.path, s.job.job_id.as_str(), s.clean), (F, "7", true));
         }
-        // A worker on `path=federation` never moves; an upstream port has
-        // nowhere to go.
+        // A worker on `path=federation` never moves.
         let mut r = Router::new(Serves::Both);
         r.record(F, job(1, 1, true));
         r.start(0, [0, 0]).unwrap();
         assert!(r.reroute(0).is_none() && r.reroute(5000).is_none());
+        // An upstream port moves too (TDR 06b §4.6): to the federation while
+        // the outage routes it there, back on the upstream path's next job.
         let mut r = Router::new(Serves::One(U));
-        r.record(U, job(1, 1, true));
-        r.start(ALL_BPS, [0, 0]).unwrap();
-        assert!(r.reroute(0).is_none());
+        r.record(F, job(1, 1, true));
+        r.record(U, job(2, 1, true));
+        assert_eq!(r.start(ALL_BPS, [0, 0]).unwrap().path, U);
+        let s = r.reroute(0).unwrap();
+        assert_eq!((s.path, s.clean, s.switched), (F, false, true));
+        let s = r.on_job(U, job(3, 2, true), ALL_BPS, [0, 0]).unwrap();
+        assert_eq!((s.path, s.clean), (U, true));
+        // Outside an outage it never mines the federation.
+        assert!(r.on_job(F, job(4, 2, false), ALL_BPS, [0, 0]).is_none());
+        assert_eq!(r.current(), Some(U));
     }
 
     /// splitmix64: a small deterministic generator for the property test.

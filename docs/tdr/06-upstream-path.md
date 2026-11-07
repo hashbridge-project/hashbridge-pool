@@ -164,6 +164,10 @@ listener") and the reference `[upstream] jd_client_endpoint` key.
 
 ### 5.2 The SV2 link (arrangement 1)
 
+> Backup pools, failover and failback, the vetted pool list, and every port's
+> move to the federation during an outage are TDR 06b
+> (`06b-upstream-pools.md`), which is newer than this section where they differ.
+
 - **Connections.** One Noise connection to the pool's mining port
   (`SetupConnection`, protocol Mining, flag `REQUIRES_WORK_SELECTION`), one to
   the JDS (protocol JobDeclaration; `DECLARE_TX_DATA` only in full-template
@@ -554,6 +558,9 @@ and `+ 2` for hub-shares found on a span's last jobs and credited after it.
 - Its existing chain-receipt reading for rule 5.
 
 ### 5.10 Config (`hub.toml`)
+
+> `[[upstream.backup]]`, `[upstream] name`, `failover_secs` and `failback_secs`
+> are TDR 06b §4.1.
 
 Step 2 builds `[split] default` and keeps `[[stratum]] path`, with a third
 value: `federation` and `upstream` ports serve one path as in step 1, and

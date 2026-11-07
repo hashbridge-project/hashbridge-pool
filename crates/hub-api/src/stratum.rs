@@ -65,6 +65,8 @@ const SENT_KEPT: usize = 64;
 const EXTRA_WORKERS_PER_SESSION: usize = 4;
 
 /// The job feeds a listener follows: its path's, or both on a split port.
+/// An upstream port follows the federation's too, which it mines only while
+/// an upstream outage routes every port there (TDR 06b §4.6).
 #[derive(Clone)]
 pub struct Feeds {
     pub federation: Option<JobFeed>,
@@ -72,11 +74,11 @@ pub struct Feeds {
 }
 
 impl Feeds {
-    /// The feeds `cfg`'s listener serves, of the hub's two.
+    /// The feeds `cfg`'s listener follows, of the hub's two.
     pub fn for_listener(cfg: &StratumCfg, federation: &JobFeed, upstream: &JobFeed) -> Self {
         let serves = HubConfig::serves(cfg);
         Feeds {
-            federation: serves.has(Path::Federation).then(|| federation.clone()),
+            federation: Some(federation.clone()),
             upstream: serves.has(Path::Upstream).then(|| upstream.clone()),
         }
     }
@@ -842,12 +844,18 @@ impl Session {
     /// The split the session routes by now, and today's work per path of
     /// its workers when the routing needs it (a split strictly between 0 and
     /// 100%). `split=auto`'s fraction is the day's (TDR 06 §5.4), so it is
-    /// read anew each time. On a split port, an upstream outage past its
-    /// solo window routes everything to the federation (TDR 06 §5.2): the
-    /// split counts as 0 until the link is back.
+    /// read anew each time. On a split or upstream port, an upstream outage
+    /// past its solo window routes everything to the federation (TDR 06
+    /// §5.2, TDR 06b §4.6): the split counts as 0 until a pool takes jobs
+    /// again.
     fn route(&mut self, engine: &SharedEngine) -> (u16, [u128; 2]) {
-        if self.serves != Serves::Both {
-            return (self.bps, [0, 0]);
+        match self.serves {
+            Serves::One(Path::Federation) => return (self.bps, [0, 0]),
+            Serves::One(Path::Upstream) => {
+                let routed = engine.lock().unwrap().upstream_routes_federation();
+                return (if routed { 0 } else { self.bps }, [0, 0]);
+            }
+            Serves::Both => {}
         }
         let e = engine.lock().unwrap();
         if let Some(split) = self.split {
@@ -912,11 +920,14 @@ impl Session {
         self.job_lines(&send, cfg)
     }
 
-    /// A split port's session whose path closed or reopened under it (an
-    /// upstream outage, the link's return) moves now rather than at its next
-    /// job event.
+    /// A split or upstream port's session whose path closed or reopened
+    /// under it (an upstream outage, a pool taking jobs again) moves now
+    /// rather than at its next job event.
     fn reroute(&mut self, engine: &SharedEngine, cfg: &StratumCfg) -> Vec<String> {
-        if self.serves != Serves::Both || !self.subscribed || self.workers.is_empty() {
+        if self.serves == Serves::One(Path::Federation)
+            || !self.subscribed
+            || self.workers.is_empty()
+        {
             return vec![];
         }
         let (bps, _) = self.route(engine);

@@ -100,24 +100,25 @@ impl Engine {
             .unwrap_or_else(|| self.payout_script.clone());
         let payout_address = btc::script_to_address(&script, &self.cfg.network.chain)
             .unwrap_or_else(|_| hex::encode(&script));
-        let name = u
-            .pool
-            .rsplit_once(':')
-            .map_or(u.pool.as_str(), |(h, _)| h)
-            .to_string();
+        // Every configured pool, the primary first (TDR 06b §4.3): any change
+        // to the list is a terms change; moving between them is not.
         Ok(Some(Terms {
             seq: 0,
             prev: None,
             effective_from: 0,
-            pools: vec![PoolTerms {
-                name,
-                mining_url: u.pool.clone(),
-                jds_url: u.jds.clone(),
-                authority_pubkey: u.authority_pubkey.clone(),
-                user_identity: u.user_identity.clone(),
-                scheme: u.scheme.clone(),
-                pool_fee_bps: u.pool_fee_bps,
-            }],
+            pools: u
+                .pools()
+                .into_iter()
+                .map(|p| PoolTerms {
+                    name: p.name,
+                    mining_url: p.pool,
+                    jds_url: p.jds,
+                    authority_pubkey: p.authority_pubkey,
+                    user_identity: p.user_identity,
+                    scheme: p.scheme,
+                    pool_fee_bps: p.pool_fee_bps,
+                })
+                .collect(),
             arrangements: vec![1],
             hub_fee_bps: self.cfg.identity.fee_bps,
             donation_bps: self.cfg.identity.donation_bps,
@@ -1248,6 +1249,90 @@ mod tests {
     }
 
     const SUB: u64 = 312_500_000;
+
+    fn backup_pool(name: &str) -> crate::config::PoolCfg {
+        crate::config::PoolCfg {
+            name: name.into(),
+            pool: format!("{name}.example:3333"),
+            jds: format!("{name}.example:3334"),
+            authority_pubkey: "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72".into(),
+            user_identity: "hub1".into(),
+            scheme: "fpps".into(),
+            pool_fee_bps: 400,
+        }
+    }
+
+    fn terms_engine(day0: u64) -> Engine {
+        let chain = Arc::new(Chain::new(&[((day0 * 86_400) as u32, 0x1d00_ffff, SUB, 0)]));
+        Engine::with_clock(
+            cfg(&[0x51, 0x20, 9, 9]),
+            SigningKey::from_seed("terms-pools"),
+            chain,
+            None,
+            None,
+            Clock::starting_at(day0 * DAY_MS + 3_600_000),
+        )
+        .unwrap()
+    }
+
+    /// TDR 06b §4.3: the terms list every configured pool, the primary first
+    /// and unchanged; what is owed still reads the primary's fee.
+    #[test]
+    fn config_terms_list_every_pool_in_order() {
+        let mut e = terms_engine(20_000);
+        let before = e.config_terms().unwrap().unwrap().pools;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].name, "pool.example");
+        e.cfg
+            .upstream
+            .as_mut()
+            .unwrap()
+            .backup
+            .push(backup_pool("b1"));
+        let t = e.config_terms().unwrap().unwrap();
+        assert_eq!(t.pools.len(), 2);
+        assert_eq!(t.pools[0], before[0]);
+        assert_eq!(
+            (
+                t.pools[1].name.as_str(),
+                t.pools[1].mining_url.as_str(),
+                t.pools[1].pool_fee_bps
+            ),
+            ("b1", "b1.example:3333", 400)
+        );
+        assert_eq!(t.pool_fee_bps(), 200);
+    }
+
+    /// A backup added is a terms change: version 2, in force a day later.
+    #[test]
+    fn adding_a_backup_publishes_a_version_a_day_later() {
+        let mut e = terms_engine(20_000);
+        assert_eq!(e.terms_chain().len(), 1);
+        e.cfg
+            .upstream
+            .as_mut()
+            .unwrap()
+            .backup
+            .push(backup_pool("b1"));
+        assert_eq!(e.sync_terms().unwrap(), Some(2));
+        let v2 = &e.terms_chain()[1];
+        assert_eq!(v2.terms.effective_from, v2.event.created_at + 86_400);
+        assert_eq!(v2.terms.pools.len(), 2);
+    }
+
+    /// The failover settings are not terms, and a config from before backups
+    /// publishes nothing new.
+    #[test]
+    fn an_upgrade_with_no_backups_publishes_nothing() {
+        let mut e = terms_engine(20_000);
+        assert_eq!(e.sync_terms().unwrap(), None);
+        let u = e.cfg.upstream.as_mut().unwrap();
+        u.failover_secs = 5;
+        u.failback_secs = 0;
+        assert_eq!(e.sync_terms().unwrap(), None);
+        e.cfg.upstream.as_mut().unwrap().name = Some("pool.example".into());
+        assert_eq!(e.sync_terms().unwrap(), None);
+    }
 
     /// The engine publishes terms version 1 at once and a change 24 h out;
     /// settles each UTC day once it is final, at the method's rate and with

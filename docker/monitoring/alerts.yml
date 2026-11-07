@@ -67,7 +67,15 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "The Stratum V2 link to the upstream pool is down"
-          description: "Upstream work falls back to solo jobs, then to the federation, per the hub's terms."
+          description: "Upstream work falls back to solo jobs, then every port to the federation, until a pool takes jobs again. With backups, the hub tries each first."
+
+      - alert: UpstreamOnBackup
+        expr: max(hb_upstream_active_pool{index!="0"}) == 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The hub mines for a backup upstream pool"
+          description: "Its primary stopped taking jobs. The hub goes back to it on its own once the primary passes its probes (failback_secs), unless failback_secs = 0. GET /upstream/pools names the pool."
 
       - alert: UpstreamOutage
         expr: hb_upstream_outage == 1

@@ -18,6 +18,11 @@
 //! - `late_terms_is_caught_by_rule_8`: a hub that applies a terms change an
 //!   hour after publishing it (a higher pool fee) fails rule 8 alone: the
 //!   obligations follow the terms it published (rule 9) and are paid (rule 5).
+//! - `a_failover_mid_day_passes_rules_8_and_9` (TDR 06b): the primary pool
+//!   stops on the first day and the hub fails over to its backup; a second
+//!   backup is added while it runs, a terms version in force a day later.
+//!   What the miners are owed does not depend on the pool: rules 1 to 5, 8
+//!   and 9 pass.
 
 use harness::chain::SimChain;
 use harness::devnet::p2wpkh_for;
@@ -54,7 +59,8 @@ fn port(listen: String, path: &str) -> StratumCfg {
 struct Hub {
     engine: SharedEngine,
     chain: Arc<SimChain>,
-    _sim: Arc<Sim>,
+    /// The primary pool, then the backups (`b1`, ...).
+    sims: Vec<Arc<Sim>>,
     clock: Clock,
     api_url: String,
     split_port: String,
@@ -75,19 +81,31 @@ struct Miner {
 /// federation path standalone, on a chain where the rest of the network finds
 /// a block every 2 s, everything on a clock that reads `at_ms` now.
 async fn start(cheats: CheatFlags, at_ms: u64) -> Hub {
+    start_with(cheats, at_ms, 0).await
+}
+
+/// [`start`], with `backups` backup pools (`b1`, ...) that the hub fails over
+/// to after 2 s.
+async fn start_with(cheats: CheatFlags, at_ms: u64, backups: usize) -> Hub {
     let clock = Clock::starting_at(at_ms);
     let chain = Arc::new(SimChain::with_clock(bits_for(1.0), 2, clock.clone()));
     chain.advance(12);
-    let sim = sv2_sim::start(
-        &chain,
-        SimConfig {
-            channel_target: Some(sv2_sim::target_for(POOL_DIFF)),
-            share_batch_size: 5,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let mut sims = Vec::new();
+    for _ in 0..=backups {
+        sims.push(
+            sv2_sim::start(
+                &chain,
+                SimConfig {
+                    channel_target: Some(sv2_sim::target_for(POOL_DIFF)),
+                    share_batch_size: 5,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let sim = sims[0].clone();
     let mut cfg = hub_config(None, "normal", 1);
     let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -101,6 +119,11 @@ async fn start(cheats: CheatFlags, at_ms: u64) -> Hub {
     let mut u = sv2_sim::upstream_cfg(&sim, "hub1");
     u.pool_fee_bps = 200;
     u.settle_days = 0;
+    u.failover_secs = 2;
+    for (i, s) in sims.iter().enumerate().skip(1) {
+        u.backup
+            .push(sv2_sim::backup_cfg(s, &format!("b{i}"), "hub1"));
+    }
     cfg.upstream = Some(u);
     cfg.cheats = cheats;
     cfg.validate().unwrap();
@@ -141,7 +164,7 @@ async fn start(cheats: CheatFlags, at_ms: u64) -> Hub {
     Hub {
         engine,
         chain,
-        _sim: sim,
+        sims,
         clock,
         api_url,
         split_port,
@@ -300,6 +323,7 @@ impl Hub {
                     max_unpaid_sats: None,
                     max_interval_days: None,
                     max_settle_days: None,
+                    max_outage_secs_per_day: None,
                     genesis_share_hash: None,
                     // The hub's clock, which these tests move across UTC days.
                     clock,
@@ -444,6 +468,77 @@ async fn an_honest_hub_passes_rules_1_to_9_over_two_days() {
     assert_eq!(r.rules[&5], auditor::Status::Pass);
     assert!(r.upstream_due_sats > 0);
     assert_eq!(r.rules[&8], auditor::Status::NotApplicable);
+}
+
+/// TDR 06b §4.4, §4.7: the primary stops on the first day and the hub mines
+/// for its backup; a second backup added meanwhile is a terms version in
+/// force a day later. The days settle under version 1 whatever pool the work
+/// went to, and every upstream rule passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failover_mid_day_passes_rules_8_and_9() {
+    let d0 = next_day();
+    let hub = start_with(CheatFlags::default(), d0 * DAY_MS - 20_000, 1).await;
+    let half = hub.miner(b"failover-split-miner", "split=50");
+    let up = hub.miner(b"failover-upstream-miner", "path=upstream");
+    hub.wait(60, "upstream receipts on the first day", |h| {
+        [&half, &up]
+            .iter()
+            .all(|m| h.upstream_receipts(m, 0, d0 * DAY_MS) > 0)
+    })
+    .await;
+    hub.sims[0].update_faults(|f| f.refuse_setup = Some((sv2_link::Conn::Pool, "down".into())));
+    hub.sims[0].disconnect(sv2_link::Conn::Pool);
+    hub.wait(30, "the hub on its backup", |h| {
+        let e = h.engine.lock().unwrap();
+        e.upstream_active_pool().0 == 1
+            && e.current_job_on(Path::Upstream)
+                .is_some_and(|j| j.sv2.is_some())
+    })
+    .await;
+    {
+        let mut e = hub.engine.lock().unwrap();
+        let mut b2 = sv2_sim::backup_cfg(&hub.sims[1], "b2", "hub1");
+        b2.pool = "b2.example:3333".into();
+        b2.jds = "b2.example:3334".into();
+        e.cfg.upstream.as_mut().unwrap().backup.push(b2);
+        assert_eq!(e.sync_terms().unwrap(), Some(2));
+    }
+    let failed_over = hub.clock.now_ms();
+    hub.wait(120, "upstream receipts on the backup, on both days", |h| {
+        h.clock.now_ms() >= d0 * DAY_MS + 15_000
+            && [&half, &up].iter().all(|m| {
+                h.upstream_receipts(m, failed_over, u64::MAX / 2) > 0
+                    && h.upstream_receipts(m, d0 * DAY_MS, u64::MAX / 2) > 0
+            })
+    })
+    .await;
+    hub.close_days(d0).await;
+    hub.pool_pays(&[&half, &up]).await;
+    assert!(hub
+        .engine
+        .lock()
+        .unwrap()
+        .store()
+        .pool_shares(0, u64::MAX, 1_000_000)
+        .unwrap()
+        .iter()
+        .any(|r| r.pool.as_deref() == Some("b1")));
+    for (who, m) in [("split=50", &half), ("path=upstream", &up)] {
+        let r = hub.audit(Path::Upstream, m, 0).await;
+        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        for rule in [1u8, 2, 3, 4, 5, 8, 9] {
+            assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
+        }
+        assert_eq!(r.upstream_days_checked, 2, "{who}");
+        assert_eq!(r.terms.len(), 2, "{who}");
+        assert_eq!(
+            r.upstream_pools
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()[1..],
+            ["b1", "b2"]
+        );
+    }
 }
 
 /// The hub's retention deletes a settled day's upstream receipts once

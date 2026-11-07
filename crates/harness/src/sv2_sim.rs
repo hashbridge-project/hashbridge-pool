@@ -12,7 +12,7 @@
 use crate::chain::SimChain;
 use anyhow::Result;
 use hub_api::chain::ChainBackend;
-use hub_api::config::UpstreamCfg;
+use hub_api::config::{PoolCfg, UpstreamCfg};
 use hubledger::Hash32;
 use std::sync::Arc;
 pub use sv2_link::sim::{
@@ -63,6 +63,19 @@ pub fn upstream_cfg(sim: &Sim, user_identity: &str) -> UpstreamCfg {
         share_ack_timeout_secs: 60,
         retry_secs: 1,
         ..UpstreamCfg::default()
+    }
+}
+
+/// `[[upstream.backup]]` for a hub mining for `sim` as `user_identity`.
+pub fn backup_cfg(sim: &Sim, name: &str, user_identity: &str) -> PoolCfg {
+    PoolCfg {
+        name: name.into(),
+        pool: sim.pool_addr.to_string(),
+        jds: sim.jds_addr.to_string(),
+        authority_pubkey: sv2_link::encode_authority_pubkey(&sim.authority_pubkey),
+        user_identity: user_identity.into(),
+        scheme: "fpps".into(),
+        pool_fee_bps: 0,
     }
 }
 

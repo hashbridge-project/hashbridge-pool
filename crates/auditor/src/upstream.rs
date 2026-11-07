@@ -43,6 +43,7 @@ use hubledger::fpps::{
 use hubledger::keyrot::HubKeys;
 use hubledger::nostr::Event;
 use hubledger::types::{LedgerLeaf, Path, Receipt};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How much earlier than a read of the terms the hub may date a version that read
@@ -220,6 +221,37 @@ pub(crate) struct Upstream {
     pub read: Option<TermsRead>,
     /// What these checks could not judge.
     pub notes: Vec<String>,
+}
+
+/// One of the pools a hub's terms list, labelled from this auditor's own
+/// copy of the vetted list (TDR 06b §4.9): information, never a failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolSeen {
+    pub name: String,
+    pub mining_url: String,
+    /// `vetted` or `custom`, with the entry's date when vetted.
+    pub label: String,
+    pub verified: Option<String>,
+}
+
+/// The pools of `terms`, in order, labelled against `list`.
+pub fn pools_seen(terms: &hf::Terms, list: &hub_api::pools::PoolList) -> Vec<PoolSeen> {
+    terms
+        .pools
+        .iter()
+        .map(|p| {
+            let label = list.label(&p.mining_url, &p.jds_url, &p.authority_pubkey);
+            PoolSeen {
+                name: p.name.clone(),
+                mining_url: p.mining_url.clone(),
+                label: hub_api::pools::describe(&label),
+                verified: match label {
+                    hub_api::pools::PoolLabel::Vetted { verified, .. } => Some(verified),
+                    _ => None,
+                },
+            }
+        })
+        .collect()
 }
 
 /// What the upstream checks take from the rest of the audit.
@@ -685,4 +717,51 @@ fn count_dues(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The terms' pools in order, each labelled by the auditor's own list.
+    #[test]
+    fn the_terms_pools_are_labelled() {
+        let key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
+        let pool = |name: &str, host: &str| hf::PoolTerms {
+            name: name.into(),
+            mining_url: format!("{host}:3333"),
+            jds_url: format!("{host}:3334"),
+            authority_pubkey: key.into(),
+            user_identity: "hub1".into(),
+            scheme: "fpps".into(),
+            pool_fee_bps: 0,
+        };
+        let terms = hf::Terms {
+            seq: 1,
+            prev: None,
+            effective_from: 0,
+            pools: vec![pool("a", "a.example"), pool("mine", "mine.example")],
+            arrangements: vec![1],
+            hub_fee_bps: 0,
+            donation_bps: 0,
+            settle_days: 1,
+            fpps_method: hf::METHOD.into(),
+            payout_address: String::new(),
+            split: None,
+        };
+        let list = hub_api::pools::PoolList::parse(&format!(
+            "[[pool]]\nname = \"a\"\nmining_url = \"a.example:3333\"\njds_url = \"a.example:3334\"\n\
+             authority_pubkey = \"{key}\"\nscheme = \"fpps\"\npool_fee_bps = 0\n\
+             verified = \"2026-12-01\"\nverified_with = \"0.2.0\"\n"
+        ))
+        .unwrap();
+        let seen = pools_seen(&terms, &list);
+        assert_eq!(
+            seen.iter()
+                .map(|p| (p.name.as_str(), p.label.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "vetted (a, verified 2026-12-01)"), ("mine", "custom")]
+        );
+        assert_eq!(seen[0].verified.as_deref(), Some("2026-12-01"));
+    }
 }

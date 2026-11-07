@@ -86,7 +86,7 @@ use hubledger::{Hash32, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
@@ -330,7 +330,8 @@ CREATE TABLE IF NOT EXISTS pool_shares (
   ack_seq         INTEGER,
   block           INTEGER NOT NULL DEFAULT 0,
   created_ms      INTEGER NOT NULL,
-  updated_ms      INTEGER NOT NULL
+  updated_ms      INTEGER NOT NULL,
+  pool            TEXT
 );
 CREATE INDEX IF NOT EXISTS pool_shares_created ON pool_shares (created_ms);
 CREATE TABLE IF NOT EXISTS upstream_outages (
@@ -339,6 +340,13 @@ CREATE TABLE IF NOT EXISTS upstream_outages (
   end_ms          INTEGER,
   routed_ms       INTEGER,
   reason          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_pool_periods (
+  id              INTEGER PRIMARY KEY,
+  pool            TEXT NOT NULL,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  end_reason      TEXT
 );
 CREATE TABLE IF NOT EXISTS federation_fallbacks (
   id              INTEGER PRIMARY KEY,
@@ -468,6 +476,8 @@ pub struct PoolShareCount {
     /// Compact target.
     pub target: u32,
     pub count: u64,
+    /// The pool's name; `None` on rows from before backup pools.
+    pub pool: Option<String>,
 }
 
 /// The transaction a distribution is, written with it ([`Store::put_distribution`]) and sent
@@ -724,10 +734,13 @@ impl Store {
             // created, and `ledger_entries.period_day`; version 7
             // `split_auto`, just created too; version 8 `key_rotations`, likewise;
             // version 9 `distributions.raw`; version 10 `federation_fallbacks` and
-            // `fallback_snapshots`, just created. Raising the version stops an older
-            // build from misreading it. One transaction, so a crash cannot add a
-            // column and keep the version.
-            Some(v) if ["1", "2", "3", "4", "5", "6", "7", "8", "9"].contains(&v.as_str()) => {
+            // `fallback_snapshots`, just created; version 11 `pool_shares.pool` and
+            // `upstream_pool_periods`, just created (backup pools, TDR 06b). Raising
+            // the version stops an older build from misreading it. One transaction,
+            // so a crash cannot add a column and keep the version.
+            Some(v)
+                if ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].contains(&v.as_str()) =>
+            {
                 let tx = conn.unchecked_transaction()?;
                 let has = |table: &str, column: &str| -> rusqlite::Result<bool> {
                     tx.query_row(
@@ -751,6 +764,9 @@ impl Store {
                 }
                 if !has("distributions", "raw")? {
                     tx.execute_batch("ALTER TABLE distributions ADD COLUMN raw BLOB;")?;
+                }
+                if !has("pool_shares", "pool")? {
+                    tx.execute_batch("ALTER TABLE pool_shares ADD COLUMN pool TEXT;")?;
                 }
                 tx.execute_batch("DROP INDEX IF EXISTS receipts_npub_seq;")?;
                 tx.execute(
@@ -1470,8 +1486,8 @@ impl Store {
     pub fn put_pool_share(&mut self, r: &PoolShareRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO pool_shares (share_hash, job_id, pool_job_id, channel_id, target, seq,
-               verdict, code, ack_seq, block, created_ms, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+               verdict, code, ack_seq, block, created_ms, updated_ms, pool)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
                verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
                updated_ms = excluded.updated_ms",
@@ -1488,6 +1504,7 @@ impl Store {
                 r.block,
                 r.created_ms as i64,
                 r.updated_ms as i64,
+                r.pool,
             ],
         )?;
         Ok(())
@@ -1498,7 +1515,7 @@ impl Store {
     pub fn pool_shares(&self, from_ms: u64, to_ms: u64, limit: usize) -> Result<Vec<PoolShareRow>> {
         let mut st = self.conn.prepare(
             "SELECT share_hash, job_id, pool_job_id, channel_id, target, seq, verdict, code,
-                    ack_seq, block, created_ms, updated_ms
+                    ack_seq, block, created_ms, updated_ms, pool
              FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
              ORDER BY created_ms, rowid LIMIT ?3",
         )?;
@@ -1523,6 +1540,7 @@ impl Store {
                 block: r.get(9)?,
                 created_ms: r.get::<_, i64>(10)? as u64,
                 updated_ms: r.get::<_, i64>(11)? as u64,
+                pool: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1533,9 +1551,9 @@ impl Store {
     /// UTC day (days since the epoch).
     pub fn pool_share_counts(&self, from_ms: u64, to_ms: u64) -> Result<Vec<PoolShareCount>> {
         let mut st = self.conn.prepare(
-            "SELECT created_ms / ?3 AS day, verdict, code, target, COUNT(*)
+            "SELECT created_ms / ?3 AS day, verdict, code, target, COUNT(*), pool
              FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
-             GROUP BY day, verdict, code, target ORDER BY day",
+             GROUP BY day, verdict, code, target, pool ORDER BY day",
         )?;
         let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms), DAY_MS], |r| {
             let verdict: String = r.get(1)?;
@@ -1545,6 +1563,7 @@ impl Store {
                 code: r.get(2)?,
                 target: r.get(3)?,
                 count: r.get::<_, i64>(4)? as u64,
+                pool: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1580,6 +1599,56 @@ impl Store {
                 params![ms_i64(end_ms)],
             )?,
         })
+    }
+
+    /// Open a pool period (TDR 06b §4.8): the hub mines for `pool` from
+    /// `start_ms`. Returns its id.
+    pub fn open_pool_period(&mut self, pool: &str, start_ms: u64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO upstream_pool_periods (pool, start_ms) VALUES (?1, ?2)",
+            params![pool, ms_i64(start_ms)],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Close one pool period, or (`id = None`) every open one, as of
+    /// `end_ms`, for `reason`.
+    pub fn close_pool_period(
+        &mut self,
+        id: Option<i64>,
+        end_ms: u64,
+        reason: &str,
+    ) -> Result<usize> {
+        Ok(match id {
+            Some(id) => self.conn.execute(
+                "UPDATE upstream_pool_periods SET end_ms = ?2, end_reason = ?3
+                 WHERE id = ?1 AND end_ms IS NULL",
+                params![id, ms_i64(end_ms), reason],
+            )?,
+            None => self.conn.execute(
+                "UPDATE upstream_pool_periods SET end_ms = ?1, end_reason = ?2
+                 WHERE end_ms IS NULL",
+                params![ms_i64(end_ms), reason],
+            )?,
+        })
+    }
+
+    /// Pool periods that overlap `[from_ms, to_ms)`, oldest first.
+    pub fn pool_periods(&self, from_ms: u64, to_ms: u64) -> Result<Vec<PoolPeriodRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, pool, start_ms, end_ms, end_reason FROM upstream_pool_periods
+             WHERE start_ms < ?2 AND (end_ms IS NULL OR end_ms >= ?1) ORDER BY start_ms, id",
+        )?;
+        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms)], |r| {
+            Ok(PoolPeriodRow {
+                id: r.get(0)?,
+                pool: r.get(1)?,
+                start_ms: r.get::<_, i64>(2)? as u64,
+                end_ms: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                end_reason: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Outages that overlap `[from_ms, to_ms)`, oldest first.
@@ -3878,7 +3947,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         assert!(!s.unsent_distribution().unwrap());
         let raw = [0xab; 4];
         s.put_distribution(
@@ -4037,7 +4106,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -4270,7 +4339,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -4560,7 +4629,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -4575,6 +4644,7 @@ mod tests {
             block: false,
             created_ms: day + 5,
             updated_ms: day + 5,
+            pool: None,
         };
         s.put_pool_share(&row).unwrap();
         row.seq = Some(4);
@@ -4607,14 +4677,16 @@ mod tests {
                     verdict: PoolVerdict::Accepted,
                     code: None,
                     target: 0x1e00_ffff,
-                    count: 1
+                    count: 1,
+                    pool: None,
                 },
                 PoolShareCount {
                     day: 20_001,
                     verdict: PoolVerdict::Rejected,
                     code: Some("stale-share".into()),
                     target: 0x1e00_ffff,
-                    count: 1
+                    count: 1,
+                    pool: None,
                 },
             ]
         );
@@ -4677,7 +4749,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -4831,7 +4903,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -5025,7 +5097,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("10"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,
@@ -5226,6 +5298,121 @@ mod tests {
             entries.len(),
             t.elapsed()
         );
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// TDR 06b §4.8: a period opens when a pool takes its first custom job
+    /// and closes when the hub leaves it; the window lists those that overlap
+    /// it, and closing every open one leaves the closed ones alone.
+    #[test]
+    fn pool_periods_round_trip() {
+        let mut s = Store::open(None, "full", Key32([7; 32])).unwrap();
+        let a = s.open_pool_period("primary", 1_000).unwrap();
+        assert_eq!(
+            s.close_pool_period(Some(a), 2_000, "failing over to b1")
+                .unwrap(),
+            1
+        );
+        let b = s.open_pool_period("b1", 2_500).unwrap();
+        assert_eq!(s.pool_periods(0, u64::MAX).unwrap().len(), 2);
+        let open = s.pool_periods(2_100, 3_000).unwrap();
+        assert_eq!(
+            open,
+            vec![PoolPeriodRow {
+                id: b,
+                pool: "b1".into(),
+                start_ms: 2_500,
+                end_ms: None,
+                end_reason: None
+            }]
+        );
+        assert_eq!(s.close_pool_period(None, 4_000, "hub stopped").unwrap(), 1);
+        let all = s.pool_periods(0, u64::MAX).unwrap();
+        assert_eq!(
+            (all[0].end_ms, all[0].end_reason.as_deref()),
+            (Some(2_000), Some("failing over to b1"))
+        );
+        assert_eq!(
+            (all[1].end_ms, all[1].end_reason.as_deref()),
+            (Some(4_000), Some("hub stopped"))
+        );
+    }
+
+    /// A pool share names the pool it was sent to, and the day's counts are
+    /// per pool.
+    #[test]
+    fn a_pool_share_names_its_pool() {
+        let mut s = Store::open(None, "full", Key32([7; 32])).unwrap();
+        let day = 20_000u64 * DAY_MS as u64;
+        let row = PoolShareRow {
+            share_hash: Key32([1; 32]),
+            job_id: 9,
+            pool_job_id: 3,
+            channel_id: 1,
+            target: 0x1e00_ffff,
+            seq: Some(1),
+            verdict: PoolVerdict::Accepted,
+            code: None,
+            ack_seq: Some(1),
+            block: false,
+            created_ms: day + 5,
+            updated_ms: day + 5,
+            pool: Some("b1".into()),
+        };
+        s.put_pool_share(&row).unwrap();
+        s.put_pool_share(&PoolShareRow {
+            share_hash: Key32([2; 32]),
+            pool: Some("primary".into()),
+            ..row.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            s.pool_shares(0, u64::MAX, 10).unwrap()[0].pool.as_deref(),
+            Some("b1")
+        );
+        let mut pools: Vec<_> = s
+            .pool_share_counts(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.pool, c.count))
+            .collect();
+        pools.sort();
+        assert_eq!(
+            pools,
+            vec![(Some("b1".into()), 1), (Some("primary".into()), 1)]
+        );
+    }
+
+    /// A schema-10 database gains `pool_shares.pool` and
+    /// `upstream_pool_periods` on open, and a period left open by a stopped
+    /// hub is closed by the engine's start, as an outage is.
+    #[test]
+    fn version_10_migrates_to_11() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v10-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        {
+            let s = Store::open(Some(&path), "full", hub).unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '10' WHERE key = 'schema_version';
+                     DROP TABLE upstream_pool_periods;
+                     ALTER TABLE pool_shares DROP COLUMN pool;",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        let id = s.open_pool_period("primary", 5).unwrap();
+        assert!(id > 0);
+        assert_eq!(s.pool_share_counts(0, u64::MAX).unwrap(), vec![]);
         drop(s);
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));

@@ -38,6 +38,15 @@ the hub's published terms (`GET /upstream/terms`), and federation work earns its
 place in the share chain's payout window. A plain `federation` port takes only `x`,
 `path=federation`, `split=0` and `split=auto`.
 
+**When the upstream pool fails.** A hub may list backup pools, which `GET /upstream/pools`
+shows, each labelled `vetted` (on the project's list, `pools/README.md`) or `custom`. While
+no pool takes the hub's jobs, your upstream work goes on as solo work the hub still owes you
+FPPS on, for `outage_solo_secs` (`GET /hub`); after that every worker mines the federation,
+an upstream-only port's too, until a pool is back. The hub lists each outage
+(`GET /upstream/outages`), and rule 10 leaves the work in it out, up to 6 hours a day
+(`max_outage_secs_per_day`): a hub that claims longer outages fails it. To have rule 10
+check an upstream-only port, set `split = 100`.
+
 ### Optional: a Nostr identity
 
 An address is enough. A Nostr key adds a short alias for firmware that truncates
@@ -184,6 +193,7 @@ network_file = "/etc/network.toml"      # your copy of the federation's paramete
 max_unpaid_sats = 10000000              # the most of your due a hub may hold back unpaid
 max_interval_days = 7                   # the longest a hub may take to pay an upstream day once settled
 max_settle_days = 7                     # the latest after an upstream day a hub's terms may settle it
+max_outage_secs_per_day = 21600         # the most of a day's listed upstream outage rule 10 leaves out
 ```
 
 `state_file` saves rereading the chain and asking for proofs again. Reading took about 60 ms a block even

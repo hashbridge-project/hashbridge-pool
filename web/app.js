@@ -158,6 +158,7 @@
       ['donation default', bps(hub.donation_bps)],
       ['distribution', `${Number(hub.distribution.interval_days) > 0 ? `every ${esc(hub.distribution.interval_days)} d or ` : ''}≥ ${sats(hub.distribution.min_sats)}`],
       ['template', `${esc(hub.template_policy.node)} (${esc(hub.template_source)})`],
+      ...(HB.upstreamPool(hub.upstream) ? [['upstream pool', esc(HB.upstreamPool(hub.upstream))]] : []),
       ...autoToday(hub),
       ['version', esc(hub.software_version)],
     ]

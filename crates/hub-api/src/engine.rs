@@ -53,6 +53,7 @@ use hubledger::due::{miner_due, weighted_donation_bps};
 use hubledger::keys::{address_miner_id, npub_encode, parse_pubkey};
 use hubledger::merkle;
 use hubledger::nostr::{kinds, Event};
+use hubledger::outage;
 use hubledger::scoring::{mul_q64, ScoreLedger};
 use hubledger::target::{
     difficulty_from_target, from_compact, meets, normalize, share_weight, to_compact, U256,
@@ -472,6 +473,9 @@ pub struct Metrics {
     /// The batches' `new_shares_sum` (whole difficulty units, as the pool sends).
     pub upstream_shares_sum: u64,
     pub upstream_outages: u64,
+    /// Moves to the next pool, and back to the primary (TDR 06b).
+    pub upstream_failovers: u64,
+    pub upstream_failbacks: u64,
     pub upstream_solutions_pushed: u64,
     pub upstream_solutions_not_pushed: u64,
     /// `UpdateChannel`s sent to re-target the pool's channel.
@@ -794,6 +798,8 @@ impl Engine {
         }
         // So does a fallback: the next standalone job opens another.
         store.close_fallback(None, clock.now_ms())?;
+        // And the pool the hub was mining for: it starts again on the primary.
+        store.close_pool_period(None, clock.now_ms(), "hub stopped")?;
         let mut tip_seen = TipSeen::default();
         let _ = tip_seen.read(&*chain, clock.now_ms());
         let mut engine = Self {
@@ -859,6 +865,17 @@ impl Engine {
         engine.load_upstream_accounting()?;
         engine.auto.latest = engine.store.split_auto_latest()?;
         engine.load_binding_guard();
+        // Today's outages count toward the routing balance's cap after a restart.
+        let today = engine.now() / DAY_MS * DAY_MS;
+        engine.sv2.day_outages = engine
+            .store
+            .outages(today, u64::MAX)?
+            .iter()
+            .map(|o| hubledger::outage::OutageSpan {
+                start_ms: o.start_ms,
+                end_ms: o.end_ms,
+            })
+            .collect();
         Ok(engine)
     }
 
@@ -2531,6 +2548,7 @@ impl Engine {
             last_seen_ms: now,
         });
         m.last_seen_ms = now;
+        let left_out = self.outage_left_out(now);
         let w = self.state.workers.entry(wid).or_default();
         w.accepted += 1;
         w.last_share_ms = now;
@@ -2546,10 +2564,12 @@ impl Engine {
         // The day's work by path, which a split port routes by: the credited
         // difficulty, whatever the ledger did with it. Work credited during
         // an upstream outage is left out, as audit rule 10 leaves out the
-        // outages the hub's statements list (TDR 06 §5.8): the routing does
-        // not make up afterwards for what the outage sent to the federation.
+        // outages the hub's statements list (TDR 06 §5.8), up to the same 6 h
+        // of each day (TDR 06b §4.9): the routing does not make up afterwards
+        // for what the outage sent to the federation, but a longer outage's
+        // work counts, and the day rebalances.
         let work = share_weight(compact) as u128;
-        if self.sv2.outage.is_none() {
+        if !left_out {
             w.today.add(now, work);
         }
         self.metrics.path_today[path.byte() as usize].add(now, work);
@@ -4658,11 +4678,259 @@ impl Engine {
             };
             self.pool_share_final(tag, verdict, Some("link-down".into()), None);
         }
-        let reason = match was_up {
-            true => format!("link lost: {why}"),
-            false => format!("no link: {why}"),
+        let now = self.now();
+        self.sv2.trouble_ms.get_or_insert(now);
+        self.sv2.probe.primary_since = None;
+        let reason = match (self.sv2.switching.take(), was_up) {
+            // The hub ended the session itself, to move to another pool.
+            (Some(why), _) => {
+                self.upstream_close_period(&why);
+                why
+            }
+            (None, true) => format!("link lost: {why}"),
+            (None, false) => format!("no link: {why}"),
         };
         self.upstream_outage_begin(&reason);
+    }
+
+    /// The configured pools, the primary first; none without `[upstream]`.
+    pub fn upstream_pools(&self) -> Vec<crate::config::PoolCfg> {
+        self.cfg
+            .upstream
+            .as_ref()
+            .map(|u| u.pools())
+            .unwrap_or_default()
+    }
+
+    /// The pool the hub mines for now, and its index. Needs `[upstream]`.
+    pub fn upstream_active_pool(&self) -> (usize, crate::config::PoolCfg) {
+        let pools = self.upstream_pools();
+        let i = self.sv2.active.min(pools.len().saturating_sub(1));
+        (i, pools[i].clone())
+    }
+
+    /// The pool to fail over to: the next one, when the active pool's
+    /// trouble is `failover_secs` old and there is another (TDR 06b §4.4).
+    fn upstream_failover_due(&self) -> Option<usize> {
+        let u = self.cfg.upstream.as_ref()?;
+        let n = 1 + u.backup.len();
+        let since = self.sv2.trouble_ms?;
+        (n > 1 && self.now() >= since.saturating_add(u.failover_secs * 1000))
+            .then_some((self.sv2.active + 1) % n)
+    }
+
+    /// Whether the session should end so that the hub moves to another
+    /// pool, and why; the session loop polls it. The run loop then moves
+    /// ([`Self::upstream_next_pool`]).
+    pub fn upstream_switch_due(&mut self) -> Option<String> {
+        if let Some(why) = &self.sv2.switching {
+            return Some(why.clone());
+        }
+        let (next, back) = match self.upstream_failover_due() {
+            Some(n) => (n, false),
+            None if self.upstream_failback_ready() => (0, true),
+            None => return None,
+        };
+        let why = format!(
+            "failing {} to {}",
+            if back { "back" } else { "over" },
+            self.upstream_pools()[next].name
+        );
+        self.sv2.next_active = Some((next, back));
+        self.sv2.switching = Some(why.clone());
+        Some(why)
+    }
+
+    /// The pool the run loop connects to next: the one a session decided to
+    /// move to, or with no session up the next one once the active pool's
+    /// trouble is `failover_secs` old; else the active pool.
+    pub fn upstream_next_pool(&mut self) -> usize {
+        self.sv2.switching = None;
+        let next = match self.sv2.next_active.take() {
+            Some(n) => Some(n),
+            None if self.sv2.channel.is_none() => self.upstream_failover_due().map(|n| (n, false)),
+            None => None,
+        };
+        if let Some((next, back)) = next.filter(|(n, _)| *n != self.sv2.active) {
+            self.upstream_move(next, back);
+        }
+        self.sv2.active
+    }
+
+    /// Move to pool `next`, failing back to the primary (`back`) or over: it
+    /// has `failover_secs` from now to take a job.
+    fn upstream_move(&mut self, next: usize, back: bool) {
+        let now = self.now();
+        let pools = self.upstream_pools();
+        let (from, to) = (&pools[self.sv2.active], &pools[next]);
+        let why = format!(
+            "failing {} to {}",
+            if back { "back" } else { "over" },
+            to.name
+        );
+        self.upstream_close_period(&why);
+        if back {
+            tracing::info!(from = %from.name, to = %to.name, pool = %to.pool, "upstream: {why}");
+            self.metrics.upstream_failbacks += 1;
+            self.sv2.probe.failed_back_ms = Some(now);
+        } else {
+            tracing::warn!(from = %from.name, to = %to.name, pool = %to.pool, "upstream: {why}");
+            self.metrics.upstream_failovers += 1;
+            // A primary that takes the hub but not its job sets: wait longer.
+            let flapped = self.sv2.active == 0
+                && self
+                    .sv2
+                    .probe
+                    .failed_back_ms
+                    .is_some_and(|t| now.saturating_sub(t) < sv2_upstream::FAILBACK_FLAP_MS);
+            if flapped {
+                // Counted once: a later failover off the primary is not this failback's.
+                self.sv2.probe.failed_back_ms = None;
+                self.sv2.probe.wait_ms =
+                    (self.upstream_failback_wait_ms() * 2).min(sv2_upstream::FAILBACK_MAX_WAIT_MS);
+                tracing::warn!(
+                    wait_s = self.sv2.probe.wait_ms / 1000,
+                    "upstream: the primary failed again soon after the hub went back to it"
+                );
+            }
+            // Once per outage: a hub cycling through dead pools moves often.
+            if next != 0 && !self.sv2.backup_alerted {
+                self.sv2.backup_alerted = true;
+                self.alert(format!(
+                    "upstream on backup pool {} ({}): {} stopped taking jobs",
+                    to.name, to.pool, from.name
+                ));
+            }
+        }
+        self.sv2.active = next;
+        self.sv2.trouble_ms = Some(now);
+        let p = &mut self.sv2.probe;
+        p.ok_since = None;
+        p.ready_tip = None;
+        p.primary_since = None;
+        p.next_ms = p.next_after(now);
+    }
+
+    /// How long the primary must pass probes before the hub fails back to
+    /// it: `failback_secs`, longer after failbacks that failed soon.
+    pub fn upstream_failback_wait_ms(&self) -> u64 {
+        match self.sv2.probe.wait_ms {
+            0 => self
+                .cfg
+                .upstream
+                .as_ref()
+                .map_or(0, |u| u.failback_secs * 1000),
+            w => w,
+        }
+    }
+
+    /// The primary to probe, when the hub mines for a backup, fails back on
+    /// its own, and a probe is due (each [`sv2_upstream::PROBE_INTERVAL_MS`]).
+    /// The probe runs outside the engine's lock.
+    pub fn upstream_probe_due(&mut self) -> Option<crate::config::PoolCfg> {
+        let u = self.cfg.upstream.as_ref()?;
+        if self.sv2.active == 0 || u.failback_secs == 0 {
+            return None;
+        }
+        let now = self.now();
+        let p = &mut self.sv2.probe;
+        if now < p.next_ms {
+            return None;
+        }
+        p.next_ms = p.next_after(now);
+        self.upstream_pools().into_iter().next()
+    }
+
+    /// A probe of the primary passed or failed; a failure starts the wait
+    /// over. Ignored once the hub is back on the primary.
+    pub fn upstream_probe_result(&mut self, ok: bool) {
+        if self.sv2.active == 0 {
+            return;
+        }
+        let now = self.now();
+        let p = &mut self.sv2.probe;
+        match ok {
+            true => {
+                p.ok_since.get_or_insert(now);
+            }
+            false => {
+                p.ok_since = None;
+                p.ready_tip = None;
+            }
+        }
+    }
+
+    /// Whether the hub fails back now: on a backup, the primary has passed
+    /// its probes for the wait, and the tip has moved since it had (the
+    /// switch restarts every miner's job, as a new tip does anyway).
+    fn upstream_failback_ready(&mut self) -> bool {
+        let Some(u) = &self.cfg.upstream else {
+            return false;
+        };
+        if self.sv2.active == 0 || u.failback_secs == 0 {
+            return false;
+        }
+        let Some(ok) = self.sv2.probe.ok_since else {
+            return false;
+        };
+        if self.now() < ok.saturating_add(self.upstream_failback_wait_ms()) {
+            return false;
+        }
+        let Ok((_, tip)) = self.read_tip() else {
+            return false;
+        };
+        match self.sv2.probe.ready_tip {
+            None => {
+                self.sv2.probe.ready_tip = Some(tip);
+                false
+            }
+            Some(t) => t != tip,
+        }
+    }
+
+    /// The active pool took a custom job: its trouble is over, an outage
+    /// ends, its period opens; on the primary, a day of jobs sets the
+    /// failback's wait back to `failback_secs`.
+    fn upstream_took_job(&mut self) {
+        self.sv2.backup_alerted = false;
+        if self.cfg.cheats.fake_outage {
+            // The cheat: an outage while the pool takes jobs, routed at once.
+            if self.sv2.outage.is_none() {
+                self.upstream_outage_begin("link lost: fake");
+                if let Some(o) = self.sv2.outage.as_mut() {
+                    o.routed_ms = Some(o.start_ms);
+                    let (id, at) = (o.id, o.start_ms);
+                    let r = self.store.set_outage_routed(id, at);
+                    self.check_store("upstream outage", r);
+                }
+            }
+        } else {
+            self.upstream_outage_end();
+        }
+        self.sv2.trouble_ms = None;
+        let now = self.now();
+        if self.sv2.period.is_none() {
+            let (_, pool) = self.upstream_active_pool();
+            match self.store.open_pool_period(&pool.name, now) {
+                Ok(id) => self.sv2.period = Some(id),
+                Err(e) => self.storage_failed("upstream pool period", e),
+            }
+        }
+        if self.sv2.active == 0 {
+            let since = *self.sv2.probe.primary_since.get_or_insert(now);
+            if now.saturating_sub(since) >= sv2_upstream::FAILBACK_RESET_MS {
+                self.sv2.probe.wait_ms = 0;
+            }
+        }
+    }
+
+    /// Close the open pool period, if any, for `why`.
+    fn upstream_close_period(&mut self, why: &str) {
+        if let Some(id) = self.sv2.period.take() {
+            let now = self.now();
+            let r = self.store.close_pool_period(Some(id), now, why).map(|_| ());
+            self.check_store("upstream pool period", r);
+        }
     }
 
     /// The upstream path's job set is due when a session is up and none is
@@ -4949,7 +5217,7 @@ impl Engine {
         self.upstream_refresh_ms = self.now();
         self.sv2.stale_retries = 0;
         self.metrics.upstream_jobs_active += 1;
-        self.upstream_outage_end();
+        self.upstream_took_job();
         self.persist();
         Some(notify)
     }
@@ -4975,6 +5243,9 @@ impl Engine {
             OnFailure::Outage => {
                 self.metrics.upstream_job_failures += 1;
                 self.sv2.stale_retries = 0;
+                let now = self.now();
+                self.sv2.trouble_ms.get_or_insert(now);
+                self.sv2.probe.primary_since = None;
                 let retry = self.cfg.upstream.as_ref().map_or(5, |u| u.retry_secs);
                 self.sv2.next_ms = self.now() + retry * 1000;
                 let what = match stage {
@@ -4990,6 +5261,7 @@ impl Engine {
     /// Open an outage, unless one is open: upstream jobs become solo jobs
     /// at once (the driver's next tick).
     fn upstream_outage_begin(&mut self, reason: &str) {
+        self.upstream_close_period(&format!("outage: {reason}"));
         if self.sv2.outage.is_some() {
             tracing::debug!("upstream outage continues: {reason}");
             return;
@@ -5009,12 +5281,39 @@ impl Engine {
             routed_ms: None,
             reason: reason.to_string(),
         });
+        self.sv2.day_outages.push(outage::OutageSpan {
+            start_ms: now,
+            end_ms: None,
+        });
         self.metrics.upstream_outages += 1;
         self.upstream_refresh_ms = 0;
         let solo = self.cfg.upstream.as_ref().map_or(0, |u| u.outage_solo_secs);
+        // A failback's gap is the hub's own, and seconds long.
+        if reason.starts_with("failing back to ") {
+            return;
+        }
         self.alert(format!(
-            "upstream outage ({reason}): solo jobs for {solo} s, then split ports mine the federation"
+            "upstream outage ({reason}): solo jobs for {solo} s, then every port mines the federation"
         ));
+    }
+
+    /// Whether work credited at `now` is left out of the routing balance:
+    /// inside an outage, within the first [`outage::MAX_OUTAGE_SECS_PER_DAY`]
+    /// of the day's outage time, as rule 10 counts it.
+    fn outage_left_out(&mut self, now: u64) -> bool {
+        let today = now / DAY_MS * DAY_MS;
+        self.sv2
+            .day_outages
+            .retain(|o| o.end_ms.is_none_or(|e| e > today));
+        if self.sv2.day_outages.is_empty() {
+            return false;
+        }
+        let spans = outage::left_out(
+            &self.sv2.day_outages,
+            outage::MAX_OUTAGE_SECS_PER_DAY * 1000,
+            now.saturating_add(1),
+        );
+        outage::is_left_out(&spans, now)
     }
 
     fn upstream_outage_end(&mut self) {
@@ -5022,6 +5321,14 @@ impl Engine {
             return;
         };
         let now = self.now();
+        if let Some(d) = self
+            .sv2
+            .day_outages
+            .last_mut()
+            .filter(|d| d.end_ms.is_none())
+        {
+            d.end_ms = Some(now);
+        }
         let r = self.store.close_outage(Some(o.id), now).map(|_| ());
         self.check_store("upstream outage", r);
         tracing::info!(
@@ -5054,14 +5361,14 @@ impl Engine {
         let r = self.store.set_outage_routed(id, now);
         self.check_store("upstream outage", r);
         self.alert(format!(
-            "upstream outage past {} s: split ports route all work to the federation until the link is back",
+            "upstream outage past {} s: every port routes all work to the federation until a pool takes jobs again",
             solo_ms / 1000
         ));
         true
     }
 
-    /// Whether split ports route all work to the federation: an upstream
-    /// outage is past its solo window (TDR 06 §5.2).
+    /// Whether split and upstream ports route all work to the federation: an
+    /// upstream outage is past its solo window (TDR 06 §5.2, TDR 06b §4.6).
     pub fn upstream_routes_federation(&self) -> bool {
         self.sv2
             .outage
@@ -5102,6 +5409,7 @@ impl Engine {
             block,
             created_ms: now,
             updated_ms: now,
+            pool: Some(self.upstream_active_pool().1.name),
         };
         let skip = if s.session != self.sv2.session || self.sv2.channel.is_none() {
             Some("link-down")
@@ -5236,7 +5544,57 @@ impl Engine {
                 "reason": o.reason,
                 "routing": if o.routed_ms.is_some() { "federation" } else { "solo" },
             })),
+            "active_pool": self.upstream_active_pool().1.name,
+            "pools": self.upstream_pools_json(),
         })
+    }
+
+    /// The configured pools, in order, each with its label against this
+    /// build's vetted list (TDR 06b §4.2): public config, no secrets.
+    fn upstream_pools_json(&self) -> Vec<Value> {
+        let list = crate::pools::PoolList::builtin(&self.cfg.network.chain);
+        self.upstream_pools()
+            .iter()
+            .map(|p| {
+                let label = list.label(&p.pool, &p.jds, &p.authority_pubkey);
+                let (verified, near_miss) = match &label {
+                    crate::pools::PoolLabel::Vetted { verified, .. } => {
+                        (Some(verified.clone()), None)
+                    }
+                    crate::pools::PoolLabel::Custom { near_miss } => (None, near_miss.clone()),
+                };
+                json!({
+                    "name": p.name,
+                    "pool": p.pool,
+                    "jds": p.jds,
+                    "authority_pubkey": p.authority_pubkey,
+                    "user_identity": p.user_identity,
+                    "scheme": p.scheme,
+                    "pool_fee_bps": p.pool_fee_bps,
+                    "label": label.as_str(),
+                    "verified": verified,
+                    "near_miss": near_miss,
+                })
+            })
+            .collect()
+    }
+
+    /// `/upstream/pools` (TDR 06b §4.8): the configured pools with their
+    /// labels, the one the hub mines for, and the periods it mined for each
+    /// that overlap `[from_ms, to_ms)`.
+    pub fn upstream_pools_body(&self, from_ms: u64, to_ms: u64) -> Result<Value, ApiError> {
+        self.no_sv2()?;
+        let periods = self
+            .store
+            .pool_periods(from_ms, to_ms)
+            .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
+        Ok(json!({
+            "from_ms": from_ms,
+            "to_ms": to_ms,
+            "active": self.upstream_active_pool().1.name,
+            "pools": self.upstream_pools_json(),
+            "periods": periods.iter().map(period_json).collect::<Vec<_>>(),
+        }))
     }
 
     fn no_sv2(&self) -> Result<(), ApiError> {
@@ -5276,18 +5634,24 @@ impl Engine {
                 "pool_shares": PoolVerdict::ALL.iter().map(|v| (v.as_str(), 0)).collect::<BTreeMap<_, _>>(),
                 "rejected_by_code": {},
                 "dropped_by_reason": {},
+                "pools": {},
             })
         };
         // Public, and over every day by default: the days that can no longer change are
         // summed once and kept ([`fpps::StatementCache`]).
         let counts = self.pool_share_counts(from_ms, to_ms).map_err(internal)?;
         let outages = self.store.outages(from_ms, to_ms).map_err(internal)?;
+        let periods = self.store.pool_periods(from_ms, to_ms).map_err(internal)?;
         let mut days: BTreeMap<u64, Value> = BTreeMap::new();
         let mut work: BTreeMap<u64, u128> = BTreeMap::new();
         for c in &counts {
             let d = days.entry(c.day).or_insert_with(empty);
             let n = d["pool_shares"][c.verdict.as_str()].as_u64().unwrap_or(0) + c.count;
             d["pool_shares"][c.verdict.as_str()] = json!(n);
+            // By pool (TDR 06b §4.8); rows from before backups name none.
+            let pool = c.pool.as_deref().unwrap_or("unknown");
+            let n = d["pools"][pool][c.verdict.as_str()].as_u64().unwrap_or(0) + c.count;
+            d["pools"][pool][c.verdict.as_str()] = json!(n);
             let by = match c.verdict {
                 PoolVerdict::Rejected => Some("rejected_by_code"),
                 PoolVerdict::Dropped => Some("dropped_by_reason"),
@@ -5340,6 +5704,11 @@ impl Engine {
                     .filter(|o| o.start_ms < end && o.end_ms.is_none_or(|e| e >= start))
                     .map(outage_json)
                     .collect::<Vec<_>>());
+                d["periods"] = json!(periods
+                    .iter()
+                    .filter(|p| p.start_ms < end && p.end_ms.is_none_or(|e| e >= start))
+                    .map(period_json)
+                    .collect::<Vec<_>>());
                 if let Some(Value::Object(f)) = fpps.get(&day) {
                     for (k, v) in f {
                         d[k] = v.clone();
@@ -5374,6 +5743,8 @@ impl Engine {
             "# TYPE hb_upstream_link_up gauge\nhb_upstream_link_up {}\n\
              # TYPE hb_upstream_outage gauge\nhb_upstream_outage {phase}\n\
              # TYPE hb_upstream_outages_total counter\nhb_upstream_outages_total {}\n\
+             # TYPE hb_upstream_failovers_total counter\nhb_upstream_failovers_total {}\n\
+             # TYPE hb_upstream_failbacks_total counter\nhb_upstream_failbacks_total {}\n\
              # TYPE hb_upstream_sessions_total counter\nhb_upstream_sessions_total {}\n\
              # TYPE hb_upstream_declares_total counter\n\
              hb_upstream_declares_total{{result=\"declared\"}} {}\n\
@@ -5387,6 +5758,8 @@ impl Engine {
              hb_upstream_solutions_total{{result=\"not_pushed\"}} {}\n",
             self.sv2.channel.is_some() as u8,
             m.upstream_outages,
+            m.upstream_failovers,
+            m.upstream_failbacks,
             m.upstream_sessions,
             m.upstream_declared,
             m.upstream_jobs_active,
@@ -5397,6 +5770,15 @@ impl Engine {
             m.upstream_solutions_pushed,
             m.upstream_solutions_not_pushed,
         );
+        // The pool the hub mines for (TDR 06b §4.8): 1 for the active one.
+        out.push_str("# TYPE hb_upstream_active_pool gauge\n");
+        for (i, p) in self.upstream_pools().iter().enumerate() {
+            out.push_str(&format!(
+                "hb_upstream_active_pool{{pool=\"{}\",index=\"{i}\"}} {}\n",
+                p.name.replace(['"', '\\', '\n'], "_"),
+                (i == self.sv2.active) as u8
+            ));
+        }
         out.push_str("# TYPE hb_upstream_pool_shares_total counter\n");
         for (v, n) in PoolVerdict::ALL.iter().zip(m.upstream_pool_shares) {
             out.push_str(&format!(
@@ -5424,6 +5806,15 @@ impl Engine {
         out.push_str(&self.fpps_metrics());
         out
     }
+}
+
+fn period_json(p: &PoolPeriodRow) -> Value {
+    json!({
+        "pool": p.pool,
+        "start_ms": p.start_ms,
+        "end_ms": p.end_ms,
+        "end_reason": p.end_reason,
+    })
 }
 
 fn outage_json(o: &OutageRow) -> Value {
@@ -5619,5 +6010,444 @@ mod tests {
         assert_eq!(output_indexes(&raw, &[a, a]), None);
         assert_eq!(output_indexes(&raw, &[a, &[0x51, 4]]), None);
         assert_eq!(output_indexes(b"not a transaction", &[a]), None);
+    }
+
+    // ---- backup pools (TDR 06b §4.4, §4.5) ----
+
+    fn add_backups(e: &mut Engine, n: usize) {
+        let u = e.cfg.upstream.as_mut().unwrap();
+        for i in 1..=n {
+            u.backup.push(crate::config::PoolCfg {
+                name: format!("b{i}"),
+                pool: format!("b{i}.example:3333"),
+                jds: format!("b{i}.example:3334"),
+                authority_pubkey: u.authority_pubkey.clone(),
+                user_identity: "hub1".into(),
+                scheme: "fpps".into(),
+                pool_fee_bps: 0,
+            });
+        }
+    }
+
+    fn channel() -> ChannelInfo {
+        ChannelInfo {
+            channel_id: 1,
+            extranonce_prefix: vec![0; 4],
+            extranonce_size: 16,
+            target: [0xff; 32],
+            group_channel_id: 0,
+            pool_outputs: vec![sv2_link::coinbase::TxOut {
+                value: 0,
+                script: vec![0x51],
+            }],
+            pool_flags: 0,
+            jds_flags: 0,
+        }
+    }
+
+    fn pools_engine(backups: usize) -> (Engine, Clock) {
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let mut e = split_auto::test_engine(clock.clone(), Default::default());
+        add_backups(&mut e, backups);
+        (e, clock)
+    }
+
+    /// A chain whose tip the test moves.
+    struct MovingTip(std::sync::Mutex<u32>);
+
+    impl MovingTip {
+        fn mine(&self) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    impl ChainBackend for MovingTip {
+        fn template(&self) -> anyhow::Result<Template> {
+            anyhow::bail!("no templates here")
+        }
+        fn tip(&self) -> anyhow::Result<(u32, Hash32)> {
+            let h = *self.0.lock().unwrap();
+            Ok((h, [h as u8; 32]))
+        }
+        fn submit_block(&self, _: &[u8]) -> anyhow::Result<Option<String>> {
+            Ok(Some("no".into()))
+        }
+        fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<(Hash32, Vec<u8>)> {
+            anyhow::bail!("no wallet")
+        }
+        fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>> {
+            Ok(None)
+        }
+    }
+
+    /// An engine with one backup, on it since the primary failed, on a chain
+    /// whose tip the test moves.
+    fn on_backup() -> (Engine, Clock, Arc<MovingTip>) {
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let chain = Arc::new(MovingTip(std::sync::Mutex::new(1)));
+        let mut e =
+            split_auto::test_engine_on(clock.clone(), Default::default(), Some(chain.clone()));
+        add_backups(&mut e, 1);
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(60_000);
+        assert_eq!(e.upstream_next_pool(), 1);
+        e.upstream_took_job();
+        (e, clock, chain)
+    }
+
+    /// Probes pass from `at` until the wait is over: the hub fails back at
+    /// the next tip.
+    fn fail_back(e: &mut Engine, clock: &Clock, chain: &MovingTip) {
+        clock.advance_ms(60_000);
+        assert!(e.upstream_probe_due().is_some());
+        e.upstream_probe_result(true);
+        clock.advance_ms(e.upstream_failback_wait_ms() as i64);
+        assert_eq!(e.upstream_switch_due(), None, "waits for a tip");
+        chain.mine();
+        assert!(e
+            .upstream_switch_due()
+            .unwrap()
+            .starts_with("failing back to "));
+        e.upstream_link_down("failing back");
+        assert_eq!(e.upstream_next_pool(), 0);
+    }
+
+    /// TDR 06b §4.9: the routing balance leaves out outage work only up to
+    /// 6 h of each UTC day, as rule 10 does; a new day has its own 6 h.
+    #[test]
+    fn outage_work_counts_again_past_six_hours_a_day() {
+        let (mut e, clock) = pools_engine(0);
+        let h = 3_600_000;
+        assert!(!e.outage_left_out(e.now()));
+        e.upstream_outage_begin("test");
+        assert!(e.outage_left_out(e.now()));
+        clock.advance_ms(6 * h - 1_000);
+        assert!(e.outage_left_out(e.now()));
+        clock.advance_ms(2_000);
+        assert!(!e.outage_left_out(e.now()), "past the day's 6 h");
+        clock.advance_ms(17 * h);
+        assert!(e.outage_left_out(e.now()), "a new day");
+        e.upstream_outage_end();
+        assert!(!e.outage_left_out(e.now()));
+    }
+
+    /// TDR 06b §4.8: `/upstream/pools` lists the pools with their labels,
+    /// the active one and the periods; `/hub` names the active pool; the
+    /// statements count pool shares per pool and list the day's periods.
+    #[test]
+    fn upstream_pools_serves_labels_and_periods() {
+        let (mut e, clock) = pools_engine(1);
+        let now = e.now();
+        let id = e.store.open_pool_period("pool.example", now).unwrap();
+        e.store
+            .put_pool_share(&PoolShareRow {
+                share_hash: Key32([9; 32]),
+                job_id: 1,
+                pool_job_id: 1,
+                channel_id: 1,
+                target: 0x1e00_ffff,
+                seq: Some(1),
+                verdict: PoolVerdict::Accepted,
+                code: None,
+                ack_seq: Some(1),
+                block: false,
+                created_ms: now,
+                updated_ms: now,
+                pool: Some("pool.example".into()),
+            })
+            .unwrap();
+        clock.advance_ms(1_000);
+        let now = e.now();
+        e.store
+            .close_pool_period(Some(id), now, "outage: test")
+            .unwrap();
+        let b = e.upstream_pools_body(0, now + 1).unwrap();
+        assert_eq!(b["active"], "pool.example");
+        let pools = b["pools"].as_array().unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(
+            (&pools[1]["name"], &pools[1]["label"], &pools[1]["verified"]),
+            (&json!("b1"), &json!("custom"), &Value::Null)
+        );
+        assert_eq!(pools[0]["pool"], "pool.example:33333");
+        assert_eq!(b["periods"].as_array().unwrap().len(), 1);
+        assert_eq!(b["periods"][0]["end_reason"], "outage: test");
+        let h = e.upstream_body();
+        assert_eq!(h["active_pool"], "pool.example");
+        assert_eq!(h["pools"][1]["label"], "custom");
+        let st = e.upstream_statements_body(0, now + 1).unwrap();
+        let day = &st["days"][0];
+        assert_eq!(day["pools"]["pool.example"]["accepted"], 1);
+        assert_eq!(day["periods"][0]["pool"], "pool.example");
+    }
+
+    /// A hub that cycles through dead pools raises the backup alert once per
+    /// outage, and a failback's gap raises no outage alert.
+    #[test]
+    fn backup_and_failback_alerts_are_not_repeated() {
+        let (mut e, clock) = pools_engine(2);
+        e.upstream_link_down("refused");
+        for _ in 0..6 {
+            clock.advance_ms(60_000);
+            e.upstream_next_pool();
+            e.upstream_link_down("refused");
+        }
+        assert_eq!(e.metrics.upstream_failovers, 6);
+        let backup_alerts =
+            |e: &Engine| e.alerts.iter().filter(|a| a.contains("on backup")).count();
+        assert_eq!(backup_alerts(&e), 1);
+        // A pool takes a job: the next outage may alert again.
+        clock.advance_ms(60_000);
+        e.upstream_next_pool();
+        e.upstream_took_job();
+        e.upstream_link_down("refused");
+        clock.advance_ms(60_000);
+        e.upstream_next_pool();
+        assert_eq!(backup_alerts(&e), 2);
+        let (mut e, clock, chain) = on_backup();
+        let outages = |e: &Engine| {
+            e.alerts
+                .iter()
+                .filter(|a| a.starts_with("upstream outage"))
+                .count()
+        };
+        let before = outages(&e);
+        fail_back(&mut e, &clock, &chain);
+        assert_eq!(outages(&e), before, "{:?}", e.alerts);
+    }
+
+    /// The doubling counts a failback that failed once: a later failover off
+    /// a primary the hub reached by wrapping around does not double it again.
+    #[test]
+    fn a_wrap_around_to_the_primary_is_not_a_failback() {
+        let (mut e, clock, chain) = on_backup();
+        fail_back(&mut e, &clock, &chain);
+        e.upstream_link_down("refused");
+        clock.advance_ms(60_000);
+        assert_eq!(e.upstream_next_pool(), 1);
+        assert_eq!(e.upstream_failback_wait_ms(), 600_000);
+        // The backup fails too: around to the primary, which fails again.
+        e.upstream_link_down("refused");
+        clock.advance_ms(60_000);
+        assert_eq!(e.upstream_next_pool(), 0);
+        e.upstream_link_down("refused");
+        clock.advance_ms(60_000);
+        assert_eq!(e.upstream_next_pool(), 1);
+        assert_eq!(e.upstream_failback_wait_ms(), 600_000);
+    }
+
+    /// A pool's name is a metrics label: quoted, it cannot break `/metrics`.
+    #[test]
+    fn a_pool_name_cannot_break_the_metrics() {
+        let (mut e, _) = pools_engine(0);
+        e.cfg.upstream.as_mut().unwrap().name = Some("we\"ird".into());
+        assert!(e
+            .metrics_text()
+            .contains("hb_upstream_active_pool{pool=\"we_ird\",index=\"0\"} 1"));
+    }
+
+    /// A hub restarted while on a backup starts on the primary, and the period
+    /// it was in is closed as "hub stopped".
+    #[test]
+    fn a_restart_on_a_backup_starts_on_the_primary() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-engine-pools-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let (e, clock) = pools_engine(1);
+        let mut cfg = e.cfg.clone();
+        cfg.storage.db_path = Some(path.clone());
+        let chain: Arc<dyn ChainBackend> = Arc::new(MovingTip(std::sync::Mutex::new(1)));
+        {
+            let mut e = Engine::with_clock(
+                cfg.clone(),
+                SigningKey::from_seed("restart-on-backup"),
+                chain.clone(),
+                None,
+                None,
+                clock.clone(),
+            )
+            .unwrap();
+            e.upstream_link_down("refused");
+            clock.advance_ms(60_000);
+            assert_eq!(e.upstream_next_pool(), 1);
+            e.upstream_took_job();
+            assert!(e.store.pool_periods(0, u64::MAX).unwrap()[0]
+                .end_ms
+                .is_none());
+        }
+        clock.advance_ms(1_000);
+        let e = Engine::with_clock(
+            cfg,
+            SigningKey::from_seed("restart-on-backup"),
+            chain,
+            None,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+        assert_eq!(e.upstream_active_pool().0, 0);
+        let periods = e.store.pool_periods(0, u64::MAX).unwrap();
+        assert_eq!(
+            (periods[0].pool.as_str(), periods[0].end_reason.as_deref()),
+            ("b1", Some("hub stopped"))
+        );
+        drop(e);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// No probe on the primary, nor with `failback_secs = 0`.
+    #[test]
+    fn no_probe_on_the_primary_or_with_failback_off() {
+        let (mut e, clock) = pools_engine(1);
+        clock.advance_ms(120_000);
+        assert!(e.upstream_probe_due().is_none());
+        let (mut e, clock, _) = on_backup();
+        e.cfg.upstream.as_mut().unwrap().failback_secs = 0;
+        clock.advance_ms(120_000);
+        assert!(e.upstream_probe_due().is_none());
+    }
+
+    /// TDR 06b §4.5: on a backup, the primary is probed every minute; once
+    /// probes have passed for `failback_secs` the hub fails back at the next
+    /// tip, with an outage for the switch.
+    #[test]
+    fn passing_probes_fail_back_at_the_next_tip() {
+        let (mut e, clock, chain) = on_backup();
+        assert!(
+            e.upstream_probe_due().is_none(),
+            "the first probe is a minute out"
+        );
+        clock.advance_ms(60_000);
+        let p = e.upstream_probe_due().unwrap();
+        assert_eq!(p.name, e.upstream_pools()[0].name);
+        assert!(e.upstream_probe_due().is_none(), "one a minute");
+        e.upstream_probe_result(true);
+        clock.advance_ms(299_000);
+        assert_eq!(e.upstream_switch_due(), None);
+        clock.advance_ms(2_000);
+        assert_eq!(e.upstream_switch_due(), None, "the same tip");
+        chain.mine();
+        let why = e.upstream_switch_due().unwrap();
+        assert_eq!(
+            why,
+            format!("failing back to {}", e.upstream_pools()[0].name)
+        );
+        e.upstream_link_down("ignored: the switch's own reason");
+        assert_eq!(e.sv2.outage.as_ref().unwrap().reason, why);
+        assert_eq!(e.upstream_next_pool(), 0);
+        assert_eq!(
+            (e.metrics.upstream_failbacks, e.metrics.upstream_failovers),
+            (1, 1)
+        );
+    }
+
+    /// A failed probe starts the wait over.
+    #[test]
+    fn a_failed_probe_restarts_the_wait() {
+        let (mut e, clock, chain) = on_backup();
+        clock.advance_ms(60_000);
+        e.upstream_probe_due().unwrap();
+        e.upstream_probe_result(true);
+        clock.advance_ms(200_000);
+        e.upstream_probe_result(false);
+        e.upstream_probe_result(true);
+        clock.advance_ms(200_000);
+        chain.mine();
+        assert_eq!(e.upstream_switch_due(), None);
+        clock.advance_ms(101_000);
+        assert_eq!(e.upstream_switch_due(), None, "the tip the wait ended on");
+        chain.mine();
+        assert!(e.upstream_switch_due().is_some());
+    }
+
+    /// A primary that takes connections but not jobs: each failback that
+    /// ends in a failover within an hour doubles the wait, up to 6 h; a day
+    /// of jobs on the primary sets it back.
+    #[test]
+    fn a_primary_that_fails_after_failback_doubles_the_wait() {
+        let (mut e, clock, chain) = on_backup();
+        assert_eq!(e.upstream_failback_wait_ms(), 300_000);
+        let mut want = 300_000u64;
+        for _ in 0..8 {
+            fail_back(&mut e, &clock, &chain);
+            e.upstream_link_down("refused");
+            clock.advance_ms(60_000);
+            assert_eq!(e.upstream_next_pool(), 1);
+            e.upstream_took_job();
+            want = (want * 2).min(21_600_000);
+            assert_eq!(e.upstream_failback_wait_ms(), want);
+        }
+        assert_eq!(want, 21_600_000);
+        fail_back(&mut e, &clock, &chain);
+        e.upstream_took_job();
+        clock.advance_ms(86_400_000);
+        e.upstream_took_job();
+        assert_eq!(e.upstream_failback_wait_ms(), 300_000);
+    }
+
+    /// One pool: today's behaviour, nothing moves.
+    #[test]
+    fn one_pool_never_moves() {
+        let (mut e, clock) = pools_engine(0);
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(61_000);
+        assert_eq!(e.upstream_switch_due(), None);
+        assert_eq!(e.upstream_next_pool(), 0);
+        assert_eq!(e.metrics.upstream_failovers, 0);
+    }
+
+    /// The active pool's trouble `failover_secs` old moves the hub to the
+    /// next pool, wrapping to the primary after the last backup; one outage
+    /// covers it all.
+    #[test]
+    fn trouble_past_failover_secs_moves_to_the_next_pool_and_wraps() {
+        let (mut e, clock) = pools_engine(2);
+        assert_eq!(e.upstream_next_pool(), 0);
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(59_000);
+        assert_eq!(e.upstream_next_pool(), 0);
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(2_000);
+        assert_eq!(e.upstream_next_pool(), 1);
+        assert_eq!(e.upstream_active_pool().1.name, "b1");
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(59_000);
+        assert_eq!(
+            e.upstream_next_pool(),
+            1,
+            "the new pool has its own failover_secs"
+        );
+        clock.advance_ms(1_000);
+        assert_eq!(e.upstream_next_pool(), 2);
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(60_000);
+        assert_eq!(e.upstream_next_pool(), 0);
+        assert_eq!(e.metrics.upstream_failovers, 3);
+        assert_eq!(e.store.outages(0, u64::MAX).unwrap().len(), 1);
+    }
+
+    /// A pool that takes the session but refuses its job sets: the session
+    /// is asked to end, and the hub moves on.
+    #[test]
+    fn a_failing_job_set_in_a_session_asks_to_switch() {
+        let (mut e, clock) = pools_engine(1);
+        e.upstream_link_up(channel()).unwrap();
+        e.upstream_set_failed([1; 32], JobStage::Declare, "invalid-job");
+        assert!(e.sv2.outage.is_some());
+        clock.advance_ms(59_000);
+        assert_eq!(e.upstream_switch_due(), None);
+        clock.advance_ms(1_000);
+        assert_eq!(
+            e.upstream_switch_due().as_deref(),
+            Some("failing over to b1")
+        );
+        e.upstream_link_down("failing over to b1");
+        assert_eq!(e.upstream_next_pool(), 1);
+        assert_eq!(e.metrics.upstream_failovers, 1);
     }
 }

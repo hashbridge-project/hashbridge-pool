@@ -1,0 +1,3 @@
+# SV2 pools the HashBridge project has run a hub against on signet, compiled into
+# hb-hub and the auditor. pools/README.md says what that means, what each field
+# is, and how to propose a pool. No pool has been vetted on signet yet.

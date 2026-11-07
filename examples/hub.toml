@@ -71,6 +71,8 @@ auto_share_interval_secs = 10        # the share chain's target spacing, seconds
 # mines them as custom jobs on one extended channel under its account. Needs a port with
 # path = "upstream" or "split". Unset, upstream jobs are solo jobs paying the hub.
 # [upstream]
+# name = "examplepool"                # the primary pool's name in the terms and logs (default: the
+#                                     # host of pool). pools/CHAIN.toml lists the vetted pools
 # pool = "pool.example:33333"         # the pool's SV2 mining port
 # jds = "pool.example:33334"          # its Job Declarator Server
 # authority_pubkey = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"   # base58check
@@ -80,8 +82,13 @@ auto_share_interval_secs = 10        # the share chain's target spacing, seconds
 #                                     # the upstream ports' min_difficulty allows, then vardiff.
 #                                     # Also the least a re-target asks for (UpdateChannel) when the
 #                                     # pool's difficulty is under a port's min_difficulty
-# outage_solo_secs = 600              # pool or JDS down, or custom jobs refused: solo jobs this
-#                                     # long, then split ports mine the federation until it is back
+# outage_solo_secs = 600              # no pool takes custom jobs: solo jobs this long from the
+#                                     # outage's start, then every port mines the federation until
+#                                     # a pool takes jobs again
+# failover_secs = 60                  # the active pool has this long to take a job after its
+#                                     # trouble began, then the hub moves to the next pool
+# failback_secs = 300                 # on a backup, the primary must pass the hub's probes this
+#                                     # long before the hub goes back to it; 0: never on its own
 # token_pool = 2                      # mining-job tokens kept on hand
 # commit_root = true                  # OP_RETURN "HBR1" || upstream root in each coinbase
 # connect_timeout_secs = 10
@@ -98,6 +105,15 @@ auto_share_interval_secs = 10        # the share chain's target spacing, seconds
 #                                     # where the pool pays the hub (default: identity.payout_address)
 # settle_days = 1                     # a UTC day's obligations are credited this many days after it
 # allow_miner_accounts = false        # arrangement 2, not built
+# [[upstream.backup]]                 # backup pools, tried in this order (at most 8); each in
+#                                     # the terms, so adding one takes effect in them 24 h later
+# name = "otherpool"
+# pool = "other.example:3333"
+# jds = "other.example:3334"
+# authority_pubkey = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72"
+# user_identity = "hub1"
+# scheme = "fpps"
+# pool_fee_bps = 300                  # miners are owed net of the primary's fee, whatever pool
 
 [ledger]
 alpha_fp = "18446462598732840960"    # 1 - 2^-16, published in GET /hub

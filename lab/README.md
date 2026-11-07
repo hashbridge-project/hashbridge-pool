@@ -345,6 +345,13 @@ cd lab && docker compose --profile sv2 rm -sf fpps-sim pool-bitcoind sv2-pool &&
 Nothing is published on the host. Query the monitoring API from inside:
 `docker compose --profile sv2 exec -T pool-bitcoind curl -s http://sv2-pool:9090/api/v1/clients`.
 
+**A backup pool (TDR 06b).** `lab/sv2-backup-up.sh` starts `sv2-pool-b` (profile
+`sv2-backup`), a second `pool_sv2` on the same `pool-bitcoind` with its own key
+(`sv2/authority-b.pub`, `sv2/pool-b.toml`), and prints the `[[upstream.backup]]`
+table for the hub's config. `docker compose stop sv2-pool` then fails the hub over to
+it within about `failover_secs`; `start` again and the hub goes back once the primary
+has passed its probes for `failback_secs`, at the next block.
+
 ```bash
 lab/sv2-test-miner.sh 150 4 full-template
 ```

@@ -719,6 +719,19 @@
     };
   }
 
+  /**
+   * The upstream pool a hub mines for, from `/hub`'s `upstream`: its name and
+   * label (vetted or custom, TDR 06b), and which backup it is; null without
+   * pools.
+   */
+  function upstreamPool(u) {
+    if (!u || !Array.isArray(u.pools) || u.pools.length === 0) return null;
+    const i = Math.max(0, u.pools.findIndex((p) => p.name === u.active_pool));
+    const p = u.pools[i];
+    const backup = i > 0 ? `, backup ${i} of ${u.pools.length - 1}` : '';
+    return `${p.name} (${p.label})${backup}`;
+  }
+
   const HB = {
     hex, unhex, concat, eq, utf8,
     sha256, sha256d, taggedHash, TAGS,
@@ -728,7 +741,7 @@
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
-    tomlString, pacer,
+    tomlString, pacer, upstreamPool,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;
   else root.HB = HB;

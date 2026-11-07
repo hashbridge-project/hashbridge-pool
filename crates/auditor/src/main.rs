@@ -184,6 +184,9 @@ struct RulesCfg {
     /// The most days after an upstream day a hub's terms may put its settlement
     /// (default 7, the most a hub takes).
     max_settle_days: Option<u32>,
+    /// The most of a UTC day's outage time, as the hub lists it, that rule 10
+    /// leaves out (default 21,600 s, 6 h): work in outage time past it counts.
+    max_outage_secs_per_day: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -410,6 +413,7 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
             max_unpaid_sats: f.rules.max_unpaid_sats,
             max_interval_days: f.rules.max_interval_days,
             max_settle_days: f.rules.max_settle_days,
+            max_outage_secs_per_day: f.rules.max_outage_secs_per_day,
             genesis_share_hash: network.map(|n| n.1),
             clock: Default::default(),
         },
@@ -474,6 +478,12 @@ fn print(r: &Report) {
             serde_json::to_string(st).unwrap().trim_matches('"')
         );
     }
+    for (i, p) in r.upstream_pools.iter().enumerate() {
+        println!(
+            "upstream pool {i} {} ({}): {}",
+            p.name, p.mining_url, p.label
+        );
+    }
     if let Some(sp) = &r.split {
         println!("split {} (rule 10)", sp.declared);
         for d in &sp.days {
@@ -516,10 +526,16 @@ fn print(r: &Report) {
         }
         for o in &sp.outages {
             println!(
-                "  outage {} .. {} left out: {}",
+                "  outage listed {} .. {}: {}",
                 o.start_ms,
                 o.end_ms.map_or("open".to_string(), |e| e.to_string()),
                 o.reason
+            );
+        }
+        if !sp.outages.is_empty() {
+            println!(
+                "  (at most {} s of each day's listed outage time is left out, the earliest: max_outage_secs_per_day)",
+                sp.max_outage_secs_per_day
             );
         }
         for n in &sp.notes {

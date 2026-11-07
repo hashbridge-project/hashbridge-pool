@@ -24,12 +24,16 @@
 //!
 //! `an_outage_falls_back_to_solo_then_to_the_federation`: refused
 //! declarations open an outage: upstream jobs become solo jobs at once,
-//! after `outage_solo_secs` split sessions (`split=50` and `path=upstream`)
-//! mine the federation only while the upstream port keeps mining solo, and
-//! the first custom job the pool takes again ends it and routes the split
-//! sessions back. A refused custom job, a `stale-chain-tip` that repeats
-//! after its retry on the new tip, and a dropped connection (with the
-//! reconnect) are outages too; each is recorded and served.
+//! after `outage_solo_secs` every session (`split=50` and `path=upstream` on
+//! the split port, and the upstream port's, TDR 06b §4.6) mines the
+//! federation only, and the first custom job the pool takes again ends it
+//! and routes them all back. A refused custom job, a `stale-chain-tip` that
+//! repeats after its retry on the new tip, and a dropped connection (with
+//! the reconnect) are outages too; each is recorded and served.
+//!
+//! Backup pools (TDR 06b), against two or three mock pools:
+//! `a_dead_primary_fails_over_to_each_backup`,
+//! `the_hub_fails_back_to_its_primary`, `every_pool_down_routes_every_port`.
 
 use fed_sidecar::federation::ChainView;
 use harness::chain::SimChain;
@@ -37,7 +41,7 @@ use harness::devnet::p2wpkh_for;
 use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
 use harness::sv2_sim::{self, PrefixChange, Refuse, Sim, SimConfig};
-use hub_api::config::{SplitSetting, StratumCfg};
+use hub_api::config::{HubConfig, SplitSetting, StratumCfg};
 use hub_api::engine::{DuplicateBy, Job, SubmitError, SubmitParams};
 use hub_api::state::{PoolShareRow, PoolVerdict};
 use hub_api::{api, fedwatch, node_link, stratum, sv2_upstream, Engine, SharedEngine};
@@ -74,7 +78,10 @@ fn port(listen: String, path: &str) -> StratumCfg {
 struct Hub {
     engine: SharedEngine,
     chain: Arc<SimChain>,
+    /// The primary pool, `sims[0]`.
     sim: Arc<Sim>,
+    /// The primary, then the backups (`b1`, `b2`, ...).
+    sims: Vec<Arc<Sim>>,
     api_url: String,
     split_port: String,
     up_port: String,
@@ -87,8 +94,23 @@ struct Hub {
 /// A hub mining its upstream path for the mock pool, its federation path on
 /// the pool simulator (`node`) or standalone.
 async fn start(scfg: SimConfig, bits: u32, node: bool) -> Hub {
+    start_with(vec![scfg], bits, node, |_| {}).await
+}
+
+/// A hub mining for a mock pool per `scfgs`, the first the primary and the
+/// others its backups `b1`, `b2`, ...; `tweak` adjusts its config last.
+async fn start_with(
+    scfgs: Vec<SimConfig>,
+    bits: u32,
+    node: bool,
+    tweak: impl FnOnce(&mut HubConfig),
+) -> Hub {
     let chain = Arc::new(SimChain::new(bits, 2));
-    let sim = sv2_sim::start(&chain, scfg).await.unwrap();
+    let mut sims = Vec::new();
+    for scfg in scfgs {
+        sims.push(sv2_sim::start(&chain, scfg).await.unwrap());
+    }
+    let sim = sims[0].clone();
     let mut cfg = hub_config(None, "normal", 1);
     let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -102,7 +124,12 @@ async fn start(scfg: SimConfig, bits: u32, node: bool) -> Hub {
     // (TDR 06 §5.4); these workers name their split.
     cfg.split.default = SplitSetting::Percent(0);
     cfg.wallet.coinbase_maturity = 2;
-    cfg.upstream = Some(sv2_sim::upstream_cfg(&sim, USER));
+    let mut up = sv2_sim::upstream_cfg(&sim, USER);
+    for (i, s) in sims.iter().enumerate().skip(1) {
+        up.backup
+            .push(sv2_sim::backup_cfg(s, &format!("b{i}"), USER));
+    }
+    cfg.upstream = Some(up);
     let mut node_info = None;
     if node {
         let stats = Arc::new(Mutex::new(PoolStats::default()));
@@ -124,6 +151,7 @@ async fn start(scfg: SimConfig, bits: u32, node: bool) -> Hub {
         cfg.sidecar.node_token = Some(TOKEN.into());
         node_info = Some((node_api, stats));
     }
+    tweak(&mut cfg);
     cfg.validate().unwrap();
     let key = cfg.hub_key().unwrap();
     let hub_npub = key.pubkey();
@@ -172,6 +200,7 @@ async fn start(scfg: SimConfig, bits: u32, node: bool) -> Hub {
         engine,
         chain,
         sim,
+        sims,
         api_url,
         split_port,
         up_port,
@@ -282,6 +311,16 @@ impl Hub {
     /// Run the auditor for `m` on `path` (with the node's share chain on the
     /// federation path).
     async fn audit(&self, path: Path, m: &Miner) -> auditor::Report {
+        self.audit_with(path, m, |_| {}).await
+    }
+
+    /// [`Self::audit`] with the config `tweak` leaves.
+    async fn audit_with(
+        &self,
+        path: Path,
+        m: &Miner,
+        tweak: impl FnOnce(&mut auditor::AuditConfig) + Send + 'static,
+    ) -> auditor::Report {
         let (chain, api_url, hub_npub) = (self.chain.clone(), self.api_url.clone(), self.hub_npub);
         let node = self.node.as_ref().map(|n| n.0.clone());
         let (id, script, accepted) = (
@@ -297,30 +336,29 @@ impl Hub {
                     pool_sim::SIM_PARAMS,
                 );
             }
-            auditor::audit(
-                &auditor::AuditConfig {
-                    miner_npub: id,
-                    miner_key: None,
-                    hub_npub,
-                    expected_script: Some(script),
-                    donation_bps: None,
-                    accepted_shares: Some(accepted),
-                    grace_blocks: 0,
-                    credit_tolerance_ppm: 0,
-                    chain: "regtest".into(),
-                    path,
-                    known_terms: vec![],
-                    federation_id: None,
-                    split: None,
-                    max_unpaid_sats: None,
-                    max_interval_days: None,
-                    max_settle_days: None,
-                    genesis_share_hash: None,
-                    clock: Default::default(),
-                },
-                &src,
-            )
-            .unwrap()
+            let mut cfg = auditor::AuditConfig {
+                miner_npub: id,
+                miner_key: None,
+                hub_npub,
+                expected_script: Some(script),
+                donation_bps: None,
+                accepted_shares: Some(accepted),
+                grace_blocks: 0,
+                credit_tolerance_ppm: 0,
+                chain: "regtest".into(),
+                path,
+                known_terms: vec![],
+                federation_id: None,
+                split: None,
+                max_unpaid_sats: None,
+                max_interval_days: None,
+                max_settle_days: None,
+                max_outage_secs_per_day: None,
+                genesis_share_hash: None,
+                clock: Default::default(),
+            };
+            tweak(&mut cfg);
+            auditor::audit(&cfg, &src).unwrap()
         })
         .await
         .unwrap()
@@ -991,8 +1029,8 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
         hub.rows().iter().all(|r| r.job_id < solo_job),
         "no pool share for a solo job"
     );
-    // Past the solo window: split sessions mine the federation only, both
-    // `split=50` and `path=upstream`; the upstream port keeps mining solo.
+    // Past the solo window: every session mines the federation only, both
+    // `split=50` and `path=upstream` and the upstream port's (TDR 06b §4.6).
     hub.wait(10, "federation routing", |h| {
         h.engine.lock().unwrap().upstream_routes_federation()
     })
@@ -1001,7 +1039,11 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
     assert!(routed >= o.start_ms + 3_000);
     tokio::time::sleep(Duration::from_secs(4)).await;
     let settled = routed + 1_500;
-    for (who, m) in [("split=50", &half), ("path=upstream", &up)] {
+    for (who, m) in [
+        ("split=50", &half),
+        ("path=upstream", &up),
+        ("the upstream port", &solo),
+    ] {
         let (fed, upstream) = hub.receipts_after(&m.id, settled);
         assert_eq!(
             upstream, 0,
@@ -1009,10 +1051,6 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
         );
         assert!(fed > 0, "{who} did not mine the federation");
     }
-    assert!(
-        hub.receipts_after(&solo.id, settled).1 > 0,
-        "the upstream port stopped"
-    );
     {
         let hubv = hub.get("/hub").await;
         let u = &hubv.body["upstream"];
@@ -1029,16 +1067,19 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
         .await;
     let back = now_ms();
     assert!(hub.newest_upstream().unwrap().1, "a custom job");
-    hub.wait(20, "split sessions back upstream", |h| {
+    hub.wait(20, "sessions back upstream", |h| {
         h.receipts_after(&half.id, back + 1_000).1 > 0
             && h.receipts_after(&up.id, back + 1_000).1 > 0
+            && h.receipts_after(&solo.id, back + 1_000).1 > 0
     })
     .await;
-    assert_eq!(
-        hub.receipts_after(&up.id, back + 1_000).0,
-        0,
-        "path=upstream is upstream again"
-    );
+    for (who, m) in [("path=upstream", &up), ("the upstream port", &solo)] {
+        assert_eq!(
+            hub.receipts_after(&m.id, back + 1_000).0,
+            0,
+            "{who} is upstream again"
+        );
+    }
     {
         let rows = hub
             .engine
@@ -1191,6 +1232,342 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
     for rule in 1..=4u8 {
         assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
+}
+
+/// A mock pool's config for the backup-pool tests: one share in eight to the
+/// pool, small batches.
+fn pool_scfg() -> SimConfig {
+    SimConfig {
+        channel_target: Some(sv2_sim::target_for(POOL_DIFF)),
+        share_batch_size: 3,
+        ..Default::default()
+    }
+}
+
+/// A mock pool that stops: its mining port refuses new connections and
+/// drops the ones it has.
+fn stop_pool(s: &Sim) {
+    s.update_faults(|f| f.refuse_setup = Some((sv2_link::Conn::Pool, "down".into())));
+    s.disconnect(sv2_link::Conn::Pool);
+}
+
+fn active_pool(h: &Hub) -> usize {
+    h.engine.lock().unwrap().upstream_active_pool().0
+}
+
+/// TDR 06b §4.4: the primary stops and the hub is on backup 1 within
+/// `failover_secs` plus a connect, its pool shares going to it; backup 1
+/// stops too and the hub is on backup 2. Each gap is one outage, and the
+/// periods show where the hub was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_primary_fails_over_to_each_backup() {
+    let hub = start_with(
+        vec![pool_scfg(), pool_scfg(), pool_scfg()],
+        bits_for(1.0),
+        false,
+        |c| {
+            let u = c.upstream.as_mut().unwrap();
+            u.failover_secs = 2;
+            u.outage_solo_secs = 30;
+        },
+    )
+    .await;
+    let _m = hub.miner(&hub.up_port.clone(), b"failover-miner", "x", 1);
+    hub.wait(60, "accepted pool shares on the primary", |h| {
+        accepted_rows(h) >= 3
+    })
+    .await;
+    let primary = hub.engine.lock().unwrap().upstream_active_pool().1.name;
+    assert!(hub
+        .rows()
+        .iter()
+        .all(|r| r.pool.as_deref() == Some(primary.as_str())));
+    let custom = |h: &Hub| h.newest_upstream().is_some_and(|(_, sv2)| sv2);
+
+    stop_pool(&hub.sims[0]);
+    hub.wait(15, "the hub on backup 1", |h| {
+        active_pool(h) == 1 && custom(h)
+    })
+    .await;
+    hub.wait(30, "pool shares accepted by backup 1", |h| {
+        h.rows()
+            .iter()
+            .any(|r| r.pool.as_deref() == Some("b1") && r.verdict == PoolVerdict::Accepted)
+            && h.sims[1].log().accepted_shares() > 0
+    })
+    .await;
+
+    stop_pool(&hub.sims[1]);
+    hub.wait(15, "the hub on backup 2", |h| {
+        active_pool(h) == 2 && custom(h)
+    })
+    .await;
+    assert_eq!(hub.engine.lock().unwrap().metrics.upstream_failovers, 2);
+    let (outages, periods) = {
+        let e = hub.engine.lock().unwrap();
+        (
+            e.store().outages(0, u64::MAX).unwrap(),
+            e.store().pool_periods(0, u64::MAX).unwrap(),
+        )
+    };
+    assert_eq!(outages.len(), 2, "{outages:?}");
+    assert!(outages
+        .iter()
+        .all(|o| o.end_ms.is_some() && o.routed_ms.is_none()));
+    assert_eq!(
+        periods.iter().map(|p| p.pool.as_str()).collect::<Vec<_>>(),
+        [primary.as_str(), "b1", "b2"]
+    );
+    assert!(periods[0]
+        .end_reason
+        .as_deref()
+        .unwrap()
+        .starts_with("outage: "));
+    assert!(periods[1]
+        .end_reason
+        .as_deref()
+        .unwrap()
+        .starts_with("outage: "));
+    assert_eq!(periods[2].end_ms, None);
+    let metrics = hub.get_text("/metrics").await;
+    assert!(metrics.contains("hb_upstream_active_pool{pool=\"b2\",index=\"2\"} 1"));
+    assert!(metrics.contains("hb_upstream_failovers_total 2"));
+    // Signed, and as the store has it.
+    let pools = hub.get("/upstream/pools?from=0").await;
+    assert_eq!(pools.body["active"], "b2");
+    assert_eq!(pools.body["pools"].as_array().unwrap().len(), 3);
+    assert_eq!(pools.body["pools"][1]["label"], "custom");
+    assert_eq!(pools.body["periods"].as_array().unwrap().len(), 3);
+    let hubv = hub.get("/hub").await;
+    assert_eq!(hubv.body["upstream"]["active_pool"], "b2");
+}
+
+/// TDR 06b §4.5: on a backup, the hub probes its primary; once the primary
+/// is back and has passed the probes for `failback_secs`, the hub goes back
+/// to it at the next tip, with a short outage for the switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hub_fails_back_to_its_primary() {
+    let hub = start_with(vec![pool_scfg(), pool_scfg()], bits_for(1.0), false, |c| {
+        let u = c.upstream.as_mut().unwrap();
+        u.failover_secs = 2;
+        u.failback_secs = 3;
+        u.outage_solo_secs = 30;
+    })
+    .await;
+    hub.engine.lock().unwrap().sv2.probe.interval_ms = 1_000;
+    let _m = hub.miner(&hub.up_port.clone(), b"failback-miner", "x", 1);
+    let custom = |h: &Hub| h.newest_upstream().is_some_and(|(_, sv2)| sv2);
+    hub.wait(60, "custom jobs on the primary", |h| {
+        active_pool(h) == 0 && custom(h)
+    })
+    .await;
+    let primary = hub.engine.lock().unwrap().upstream_active_pool().1.name;
+    stop_pool(&hub.sims[0]);
+    hub.wait(15, "the hub on backup 1", |h| {
+        active_pool(h) == 1 && custom(h)
+    })
+    .await;
+    // Still down: no failback.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    hub.chain.advance(1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(active_pool(&hub), 1);
+    // Back: passing probes for 3 s, then the next tip.
+    hub.sims[0].update_faults(|f| f.refuse_setup = None);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(active_pool(&hub), 1, "waits for a tip");
+    hub.chain.advance(1);
+    hub.wait(20, "the hub back on the primary", |h| {
+        active_pool(h) == 0 && custom(h)
+    })
+    .await;
+    let outages = hub
+        .engine
+        .lock()
+        .unwrap()
+        .store()
+        .outages(0, u64::MAX)
+        .unwrap();
+    let back = outages.last().unwrap();
+    assert_eq!(back.reason, format!("failing back to {primary}"));
+    let lasted = back.end_ms.unwrap() - back.start_ms;
+    assert!(lasted < 10_000, "the switch took {lasted} ms");
+    let metrics = hub.get_text("/metrics").await;
+    assert!(
+        metrics.contains("hb_upstream_failbacks_total 1"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("hb_upstream_failovers_total 1"));
+}
+
+/// TDR 06b §4.6: every pool down past `outage_solo_secs`. The hub cycles
+/// through its pools in one outage, and a miner on the upstream port mines
+/// the federation until a pool takes jobs again, then upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_pool_down_routes_every_port() {
+    let hub = start_with(
+        vec![pool_scfg(), pool_scfg(), pool_scfg()],
+        bits_for(1.0),
+        false,
+        |c| {
+            let u = c.upstream.as_mut().unwrap();
+            u.failover_secs = 1;
+            u.outage_solo_secs = 6;
+        },
+    )
+    .await;
+    let m = hub.miner(&hub.up_port.clone(), b"all-down-miner", "x", 1);
+    let custom = |h: &Hub| h.newest_upstream().is_some_and(|(_, sv2)| sv2);
+    hub.wait(60, "custom jobs on the primary", |h| {
+        custom(h) && h.receipts_after(&m.id, 0).1 > 0
+    })
+    .await;
+    for s in &hub.sims {
+        stop_pool(s);
+    }
+    hub.wait(30, "federation routing", |h| {
+        h.engine.lock().unwrap().upstream_routes_federation()
+    })
+    .await;
+    let routed = hub
+        .engine
+        .lock()
+        .unwrap()
+        .sv2
+        .outage
+        .clone()
+        .unwrap()
+        .routed_ms
+        .unwrap();
+    hub.wait(20, "the upstream port's miner on the federation", |h| {
+        h.receipts_after(&m.id, routed + 1_500).0 > 0
+    })
+    .await;
+    assert_eq!(hub.receipts_after(&m.id, routed + 1_500).1, 0);
+    hub.wait(20, "a full cycle through the pools", |h| {
+        h.engine.lock().unwrap().metrics.upstream_failovers >= 3
+    })
+    .await;
+    assert_eq!(
+        hub.engine
+            .lock()
+            .unwrap()
+            .store()
+            .outages(0, u64::MAX)
+            .unwrap()
+            .len(),
+        1,
+        "one outage while every pool is down"
+    );
+    // The primary is back: the outage ends and the miner mines upstream.
+    hub.sims[0].update_faults(|f| f.refuse_setup = None);
+    hub.wait(30, "the outage's end", |h| {
+        h.engine.lock().unwrap().sv2.outage.is_none()
+    })
+    .await;
+    let back = now_ms();
+    hub.wait(20, "the upstream port's miner upstream again", |h| {
+        h.receipts_after(&m.id, back + 1_000).1 > 0
+    })
+    .await;
+    assert_eq!(hub.receipts_after(&m.id, back + 1_000).0, 0);
+}
+
+/// TDR 06b §4.9: a hub that declares an outage while its pool takes jobs,
+/// routing its upstream-only miners to the federation (`fake_outage`), is
+/// caught by rule 10 once the outage passes the miner's cap; a real outage
+/// under the cap passes rule 10 for the same miner (split=100).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fake_outage_is_caught_by_rule_10_and_a_real_outage_passes() {
+    use hub_api::split::Split;
+    let split_100 = |cap: Option<u64>| {
+        move |c: &mut auditor::AuditConfig| {
+            c.split = Some(Split::Fixed(10_000));
+            c.accepted_shares = None;
+            c.max_outage_secs_per_day = cap;
+        }
+    };
+    let rule_10 = |r: &auditor::Report| {
+        r.failures
+            .iter()
+            .filter(|f| f.rule == 10)
+            .map(|f| f.detail.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // The cheat: every port to the federation from the first custom job on.
+    let hub = start_with(vec![pool_scfg()], bits_for(1.0), false, |c| {
+        c.cheats.fake_outage = true;
+    })
+    .await;
+    let m = hub.miner(&hub.up_port.clone(), b"fake-outage-miner", "x", 2);
+    hub.wait(180, "900 federation receipts", |h| {
+        h.receipts_after(&m.id, 0).0 >= 900
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        let o = e.sv2.outage.clone().expect("an outage");
+        assert_eq!(
+            (o.reason.as_str(), o.routed_ms),
+            ("link lost: fake", Some(o.start_ms))
+        );
+        assert!(e.metrics.upstream_jobs_active > 0, "the pool takes jobs");
+    }
+    let r = hub
+        .audit_with(Path::Federation, &m, split_100(Some(1)))
+        .await;
+    let fails = rule_10(&r);
+    assert!(
+        fails
+            .iter()
+            .any(|d| d.contains("of outage that day") && d.contains("max_outage_secs_per_day 1")),
+        "{:?} {:?}",
+        r.failures,
+        r.split
+    );
+    // Under the default 6 h every receipt is in the outage's left-out time.
+    let r = hub.audit_with(Path::Federation, &m, split_100(None)).await;
+    assert!(rule_10(&r).is_empty(), "{:?}", r.failures);
+    hub.stop.store(true, Ordering::SeqCst);
+
+    // An honest hub: a real outage of a few seconds, routed, then the pool back.
+    let hub = start_with(vec![pool_scfg()], bits_for(1.0), false, |c| {
+        c.upstream.as_mut().unwrap().outage_solo_secs = 3;
+    })
+    .await;
+    let m = hub.miner(&hub.up_port.clone(), b"real-outage-miner", "x", 2);
+    let custom = |h: &Hub| h.newest_upstream().is_some_and(|(_, sv2)| sv2);
+    hub.wait(60, "custom jobs", custom).await;
+    hub.sim
+        .update_faults(|f| f.refuse_declare = Some(Refuse::every("invalid-job")));
+    hub.wait(20, "federation routing", |h| {
+        h.engine.lock().unwrap().upstream_routes_federation()
+    })
+    .await;
+    hub.wait(20, "federation receipts", |h| {
+        h.receipts_after(&m.id, 0).0 > 0
+    })
+    .await;
+    hub.sim.update_faults(|f| f.refuse_declare = None);
+    hub.wait(20, "the outage's end", |h| {
+        h.engine.lock().unwrap().sv2.outage.is_none()
+    })
+    .await;
+    let back = now_ms();
+    hub.wait(120, "600 upstream receipts after the outage", |h| {
+        h.receipts_after(&m.id, back).1 >= 600
+    })
+    .await;
+    let r = hub.audit_with(Path::Federation, &m, split_100(None)).await;
+    assert!(rule_10(&r).is_empty(), "{:?}", r.failures);
+    let sp = r.split.as_ref().expect("rule 10 ran");
+    assert!(
+        sp.days
+            .iter()
+            .any(|d| d.fails == Some(false) && d.left_out > 0),
+        "{sp:?}"
+    );
 }
 
 /// A share on `job` at `ntime` that meets the session difficulty but not

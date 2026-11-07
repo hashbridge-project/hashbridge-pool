@@ -15,8 +15,13 @@
 //! receipts among them. Receipts inside the outages the hub's statements
 //! list (`/upstream/outages`, the intervals `/upstream/statements` shows)
 //! are left out, as the hub's routing leaves them out, and the outages are
-//! reported. Days older than the hub's receipt retention are not judged:
-//! one path's receipts may be pruned before the other's.
+//! reported. Only the hub says when an outage happened, so at most the
+//! miner's cap of each UTC day's outage time is left out
+//! (`[rules] max_outage_secs_per_day`, 6 h by default, TDR 06b §4.9;
+//! `hubledger::outage`): receipts in outage time past it count, and a hub
+//! that invents outages to move work off its split fails. Days older than
+//! the hub's receipt retention are not judged: one path's receipts may be
+//! pruned before the other's.
 
 use crate::sources::{SourceError, Sources};
 use crate::{str_u64, verified, AuditConfig};
@@ -25,6 +30,7 @@ use hub_api::split::Split;
 use hubledger::fpps::{self as hf, TermsVersion};
 use hubledger::keyrot::HubKeys;
 use hubledger::nostr::Event;
+use hubledger::outage;
 use hubledger::split_auto::{self as sa, ShareFacts, ShareSource};
 use hubledger::target::{share_weight, U256};
 use hubledger::types::Receipt;
@@ -56,22 +62,40 @@ pub struct Tally {
     pub left_out: u32,
 }
 
+/// The intervals left out of the listed `outages` under a cap of
+/// `cap_secs` a UTC day, and each day's listed outage time (ms); an open
+/// outage runs to `until_ms` ([`hubledger::outage`]).
+pub fn spans(
+    outages: &[Outage],
+    cap_secs: u64,
+    until_ms: u64,
+) -> (Vec<(u64, u64)>, BTreeMap<u64, u64>) {
+    let list: Vec<outage::OutageSpan> = outages
+        .iter()
+        .map(|o| outage::OutageSpan {
+            start_ms: o.start_ms,
+            end_ms: o.end_ms,
+        })
+        .collect();
+    (
+        outage::left_out(&list, cap_secs.saturating_mul(1000), until_ms),
+        outage::per_day(&list, until_ms),
+    )
+}
+
 /// The miner's work per UTC day from its receipts on each path, given as
-/// `(unix_ms, local_target)`, leaving out those in `outages` (`[start,
-/// end)`, `end` `None` while open).
+/// `(unix_ms, local_target)`, leaving out those in `left_out` (sorted,
+/// disjoint `[from, to)`, [`spans`]).
 pub fn tally(
     federation: &[(u64, u32)],
     upstream: &[(u64, u32)],
-    outages: &[(u64, Option<u64>)],
+    left_out: &[(u64, u64)],
 ) -> BTreeMap<u64, Tally> {
     let mut out: BTreeMap<u64, Tally> = BTreeMap::new();
     for (i, list) in [federation, upstream].into_iter().enumerate() {
         for &(ms, target) in list {
             let t = out.entry(ms / DAY_MS).or_default();
-            if outages
-                .iter()
-                .any(|&(s, e)| ms >= s && e.is_none_or(|e| ms < e))
-            {
+            if outage::is_left_out(left_out, ms) {
                 t.left_out += 1;
                 continue;
             }
@@ -148,6 +172,12 @@ pub struct SplitDay {
     pub receipts: u32,
     /// Receipts inside outages, left out.
     pub left_out: u32,
+    /// The outage time the hub listed on the day, and how much of it was
+    /// left out (at most the cap), seconds.
+    #[serde(default)]
+    pub outage_secs: u64,
+    #[serde(default)]
+    pub left_out_secs: u64,
     #[serde(with = "u128_str")]
     pub work_federation: u128,
     #[serde(with = "u128_str")]
@@ -170,6 +200,9 @@ pub struct SplitReport {
     pub days: Vec<SplitDay>,
     /// The outages the hub listed, whose receipts were left out.
     pub outages: Vec<Outage>,
+    /// The most outage time a day left out (`max_outage_secs_per_day`).
+    #[serde(default)]
+    pub max_outage_secs_per_day: u64,
     /// The 30-day check.
     pub period: Option<PeriodCheck>,
     /// Why days were not judged.
@@ -285,18 +318,6 @@ pub(crate) fn check(
     upstream: &[Receipt],
 ) -> Result<Checked> {
     let outages = outages(cfg, src)?;
-    let spans: Vec<(u64, Option<u64>)> = outages.iter().map(|o| (o.start_ms, o.end_ms)).collect();
-    let pick = |rs: &[Receipt]| -> Vec<(u64, u32)> {
-        rs.iter().map(|r| (r.unix_ms, r.local_target)).collect()
-    };
-    let days = tally(&pick(federation), &pick(upstream), &spans);
-    let mut report = SplitReport {
-        declared: declared.label(),
-        outages,
-        ..Default::default()
-    };
-    let mut failures = Vec::new();
-    let mut judged = 0usize;
     // Days past the hub's receipt retention are not judged. The receipts are dated
     // no more than a day past this auditor's clock (rule 2), so none moves it on.
     let newest_ms = federation
@@ -305,7 +326,34 @@ pub(crate) fn check(
         .map(|r| r.unix_ms)
         .max()
         .unwrap_or(0);
-    let now_day = cfg.clock.now_ms().max(newest_ms) / DAY_MS;
+    let now_ms = cfg.clock.now_ms().max(newest_ms);
+    let cap_secs = cfg
+        .max_outage_secs_per_day
+        .unwrap_or(outage::MAX_OUTAGE_SECS_PER_DAY);
+    let (left, outage_ms) = spans(&outages, cap_secs, now_ms.saturating_add(1));
+    let pick = |rs: &[Receipt]| -> Vec<(u64, u32)> {
+        rs.iter().map(|r| (r.unix_ms, r.local_target)).collect()
+    };
+    let days = tally(&pick(federation), &pick(upstream), &left);
+    let left_ms = outage::per_day(
+        &left
+            .iter()
+            .map(|&(s, e)| outage::OutageSpan {
+                start_ms: s,
+                end_ms: Some(e),
+            })
+            .collect::<Vec<_>>(),
+        now_ms,
+    );
+    let mut report = SplitReport {
+        declared: declared.label(),
+        outages,
+        max_outage_secs_per_day: cap_secs,
+        ..Default::default()
+    };
+    let mut failures = Vec::new();
+    let mut judged = 0usize;
+    let now_day = now_ms / DAY_MS;
     let retention = retention_days.max(1);
     let oldest = now_day.saturating_sub(retention - 1);
     // `split=auto`: the terms and the share chain.
@@ -368,11 +416,13 @@ pub(crate) fn check(
         if let Some(s) = target {
             with_target.push((day, *t, s));
         }
+        let outage_secs = outage_ms.get(&day).copied().unwrap_or(0) / 1000;
+        let left_out_secs = left_ms.get(&day).copied().unwrap_or(0) / 1000;
         if let Some(f) = fails {
             judged += 1;
             if f {
                 failures.push(format!(
-                    "{}: {:.2}% of the miner's work went upstream ({} receipts{}), its split is {:.2}%",
+                    "{}: {:.2}% of the miner's work went upstream ({} receipts{}), its split is {:.2}%{}",
                     label(day),
                     bps_of(t.work[1], w).unwrap_or(0) as f64 / 100.0,
                     t.receipts,
@@ -381,7 +431,15 @@ pub(crate) fn check(
                     } else {
                         String::new()
                     },
-                    target.unwrap_or(0) as f64 / 100.0
+                    target.unwrap_or(0) as f64 / 100.0,
+                    if outage_secs > cap_secs {
+                        format!(
+                            "; the hub listed {outage_secs} s of outage that day, \
+                             {left_out_secs} s left out (max_outage_secs_per_day {cap_secs})"
+                        )
+                    } else {
+                        String::new()
+                    }
                 ));
             }
         }
@@ -389,6 +447,8 @@ pub(crate) fn check(
             day,
             receipts: t.receipts,
             left_out: t.left_out,
+            outage_secs,
+            left_out_secs,
             work_federation: t.work[0],
             work_upstream: t.work[1],
             upstream_bps: bps_of(t.work[1], w),
@@ -467,11 +527,73 @@ mod tests {
             .chain([(at(D + 1, 0), T1)])
             .collect();
         // An outage over the first two minutes of D, and one still open.
-        let outages = [(at(D, 0), Some(at(D, 2))), (at(D + 1, 0), None)];
-        let t = tally(&fed, &up, &outages);
+        let outages = [
+            Outage {
+                start_ms: at(D, 0),
+                end_ms: Some(at(D, 2)),
+                reason: "a".into(),
+            },
+            Outage {
+                start_ms: at(D + 1, 0),
+                end_ms: None,
+                reason: "b".into(),
+            },
+        ];
+        let (left, per_day) = spans(&outages, 21_600, at(D + 1, 5));
+        assert_eq!(per_day[&D], 120_000);
+        assert_eq!(
+            left,
+            vec![(at(D, 0), at(D, 2)), (at(D + 1, 0), at(D + 1, 5))]
+        );
+        let t = tally(&fed, &up, &left);
         assert_eq!(t[&D].work, [4 << 16, 2 << 16]);
         assert_eq!((t[&D].receipts, t[&D].left_out), (6, 4));
         assert_eq!((t[&(D + 1)].receipts, t[&(D + 1)].left_out), (0, 1));
+    }
+
+    /// TDR 06b §4.9: at most the miner's cap of a day's listed outage time
+    /// is left out, the earliest; receipts in outage time past it count, so
+    /// a split=100 miner moved to the federation for ten hours fails the
+    /// day under the 6 h default, and passes under a 12 h cap.
+    #[test]
+    fn the_cap_counts_outage_time_past_six_hours() {
+        let h = 3_600_000;
+        let start = D * DAY_MS + h;
+        let outages = [Outage {
+            start_ms: start,
+            end_ms: Some(start + 10 * h),
+            reason: "link lost: down".into(),
+        }];
+        // 600 federation receipts over the outage, 600 upstream outside it.
+        let fed: Vec<(u64, u32)> = (0..600).map(|i| (start + i * 60_000, T1)).collect();
+        let up: Vec<(u64, u32)> = (0..600)
+            .map(|i| (start + 10 * h + 1_000 + i * 10_000, T1))
+            .collect();
+        let (left, per_day) = spans(&outages, 21_600, D * DAY_MS + DAY_MS);
+        assert_eq!(per_day[&D], 10 * h);
+        assert_eq!(left, vec![(start, start + 6 * h)]);
+        let t = tally(&fed, &up, &left);
+        assert_eq!((t[&D].receipts, t[&D].left_out), (840, 360));
+        assert_eq!(day_fails(&t[&D], 10_000), Some(true));
+        let (left, _) = spans(&outages, 43_200, D * DAY_MS + DAY_MS);
+        let t = tally(&fed, &up, &left);
+        assert_eq!((t[&D].receipts, t[&D].left_out), (600, 600));
+        assert_eq!(day_fails(&t[&D], 10_000), Some(false));
+    }
+
+    /// One outage from the epoch to the end of time costs the auditor a
+    /// piece a day up to its clock, not 2^64 ms of days.
+    #[test]
+    fn a_hostile_outage_list_is_held_to_the_clock() {
+        let outages = [Outage {
+            start_ms: 0,
+            end_ms: Some(u64::MAX),
+            reason: "forever".into(),
+        }];
+        let (left, per_day) = spans(&outages, 21_600, D * DAY_MS + 5);
+        assert_eq!(per_day.len() as u64, D + 1);
+        assert_eq!(left.len() as u64, D + 1);
+        assert_eq!(left.last(), Some(&(D * DAY_MS, D * DAY_MS + 5)));
     }
 
     #[test]

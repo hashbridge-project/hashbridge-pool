@@ -36,16 +36,25 @@
 //!   times in a row; a repeat, or one with no newer tip, is a failure, as is
 //!   every other refusal or timeout and the link going down. A failure opens
 //!   an outage (TDR 06 §5.2): upstream jobs are solo jobs paying the hub for
-//!   `outage_solo_secs`, then split ports route all work to the federation,
-//!   until a custom job is active again. Each outage is recorded
-//!   (`upstream_outages`, `/upstream/outages`, `/upstream/statements`).
+//!   `outage_solo_secs`, then every port, split and upstream alike, routes
+//!   all work to the federation (TDR 06b §4.6), until a custom job is active
+//!   again. Each outage is recorded (`upstream_outages`, `/upstream/outages`,
+//!   `/upstream/statements`).
+//! - **Pools** (TDR 06b). `[upstream]` names a primary and its backups. Each
+//!   session is with the active pool ([`crate::Engine::upstream_next_pool`]);
+//!   when the active pool has had no custom job for `failover_secs` since its
+//!   trouble began, the hub moves to the next, and back to the primary from a
+//!   backup once [`probe_loop`]'s probes of it have passed for
+//!   `failback_secs`, at the next tip. One outage runs from the first trouble
+//!   to the first custom job any pool takes; `upstream_pool_periods` record
+//!   which pool the hub mined for, and each pool share names its pool.
 //!
 //! The pool sends a custom-work client no jobs and no tip updates, so a
 //! silent pool looks healthy: outages show only through the per-job-set
 //! round trip and its timeouts (TDR 06a §0 item 7).
 
 use crate::chain::Template;
-use crate::config::UpstreamCfg;
+use crate::config::{PoolCfg, UpstreamCfg};
 use crate::engine::{Engine, JobNotify};
 use crate::SharedEngine;
 use anyhow::{anyhow, ensure, Result};
@@ -301,6 +310,26 @@ pub struct LinkState {
     pub min_ntime: Option<(Hash32, u32)>,
     /// The open outage.
     pub outage: Option<crate::state::OutageRow>,
+    /// The pool the hub mines for, an index into `UpstreamCfg::pools`: the
+    /// primary (0) at start (TDR 06b §4.4).
+    pub active: usize,
+    /// The pool the run loop moves to next, and whether it is a failback,
+    /// decided while a session was up (`Engine::upstream_switch_due`).
+    pub next_active: Option<(usize, bool)>,
+    /// When the active pool's trouble began, or when the hub moved to it,
+    /// until it takes a custom job.
+    pub trouble_ms: Option<u64>,
+    /// The open `upstream_pool_periods` row.
+    pub period: Option<i64>,
+    /// Why the hub is ending the session itself: the outage it opens says so.
+    pub switching: Option<String>,
+    /// The "on a backup" alert was raised in this outage.
+    pub backup_alerted: bool,
+    /// Probing the primary from a backup, and the failback's wait.
+    pub probe: Probe,
+    /// The outages of the current UTC day, for the routing balance's cap
+    /// (`Engine::outage_left_out`).
+    pub day_outages: Vec<hubledger::outage::OutageSpan>,
     /// Pool shares queued or sent and awaiting a verdict, by tag.
     pub pending: std::collections::HashMap<u64, crate::state::PoolShareRow>,
     pub outbox: Vec<Outgoing>,
@@ -320,6 +349,50 @@ pub struct LinkState {
     pub retarget_pending: bool,
 }
 
+/// How often the primary is probed while the hub mines for a backup.
+pub const PROBE_INTERVAL_MS: u64 = 60_000;
+/// A failback that ends in a failover within this long doubles the next
+/// failback's wait...
+pub const FAILBACK_FLAP_MS: u64 = 3_600_000;
+/// ...up to this...
+pub const FAILBACK_MAX_WAIT_MS: u64 = 21_600_000;
+/// ...until the primary has kept its jobs this long (TDR 06b §4.5).
+pub const FAILBACK_RESET_MS: u64 = 86_400_000;
+
+/// The hub's probes of the primary while it mines for a backup, and when it
+/// goes back (TDR 06b §4.5). A probe is a whole connection, both handshakes,
+/// the channel and a first token, then closed: it proves the pool and its
+/// JDS take the hub, not that they take its job sets, which only a failback
+/// finds out; so a failback that fails soon makes the next one wait longer.
+#[derive(Debug, Default)]
+pub struct Probe {
+    /// When the next probe is due.
+    pub next_ms: u64,
+    /// Since when every probe has passed.
+    pub ok_since: Option<u64>,
+    /// The failback's wait now, ms; 0 is `failback_secs`.
+    pub wait_ms: u64,
+    /// The tip when the wait was over: the hub fails back at the next one.
+    pub ready_tip: Option<Hash32>,
+    /// When the hub last failed back.
+    pub failed_back_ms: Option<u64>,
+    /// Since when the primary has taken jobs with no trouble.
+    pub primary_since: Option<u64>,
+    /// The probe interval; 0 is [`PROBE_INTERVAL_MS`] (tests shorten it).
+    pub interval_ms: u64,
+}
+
+impl Probe {
+    /// When the probe after one at `now` is due.
+    pub fn next_after(&self, now: u64) -> u64 {
+        now + if self.interval_ms > 0 {
+            self.interval_ms
+        } else {
+            PROBE_INTERVAL_MS
+        }
+    }
+}
+
 /// The window over which shares above the pool's difficulty are counted,
 /// and the least time between two re-targets.
 pub const RETARGET_WINDOW_MS: u64 = 60_000;
@@ -328,15 +401,20 @@ pub const RETARGET_WINDOW_MS: u64 = 60_000;
 /// worth do not.
 pub const RETARGET_MIN_SHARES: usize = 16;
 
-/// The `sv2_link` session settings for `[upstream]`. `max_target` is the
-/// easiest target the hub takes ([`Engine::upstream_max_target`]).
-pub fn client_config(cfg: &UpstreamCfg, max_target: Hash32) -> Result<ClientConfig> {
-    let authority = sv2_link::parse_authority_pubkey(&cfg.authority_pubkey)?;
+/// The `sv2_link` session settings for `pool`, one of `[upstream]`'s pools,
+/// with the settings they share. `max_target` is the easiest target the hub
+/// takes ([`Engine::upstream_max_target`]).
+pub fn client_config(
+    cfg: &UpstreamCfg,
+    pool: &PoolCfg,
+    max_target: Hash32,
+) -> Result<ClientConfig> {
+    let authority = sv2_link::parse_authority_pubkey(&pool.authority_pubkey)?;
     let mut c = ClientConfig::new(
-        cfg.pool.clone(),
-        cfg.jds.clone(),
+        pool.pool.clone(),
+        pool.jds.clone(),
         authority,
-        cfg.user_identity.clone(),
+        pool.user_identity.clone(),
     );
     let secs = Duration::from_secs;
     c.nominal_hashrate = cfg.nominal_hashrate as f32;
@@ -364,28 +442,66 @@ async fn on_engine<T: Send + 'static>(
 
 /// Keep the SV2 link up for as long as the hub runs. Run it beside
 /// [`crate::stratum::run_upstream_driver`], which fills outages with solo
-/// jobs; both publish on the upstream feed.
+/// jobs; both publish on the upstream feed. Each session is with the pool
+/// the engine names ([`Engine::upstream_next_pool`]): the primary at start,
+/// the next pool once the active one has had no custom job for
+/// `failover_secs` (TDR 06b §4.4).
 pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>>>) {
     let setup = {
         let e = engine.lock().unwrap();
         e.cfg.upstream.as_ref().map(|u| {
             (
-                client_config(u, e.upstream_max_target()),
+                u.clone(),
+                e.cfg.network.chain.clone(),
                 e.cfg.bitcoind.tip_poll_ms,
             )
         })
     };
-    let (cfg, poll_ms) = match setup {
-        Some((Ok(c), p)) => (c, p),
-        Some((Err(e), _)) => {
-            tracing::error!("upstream SV2 link not started: {e:#}");
-            return;
-        }
-        None => return,
+    let Some((up, chain, poll_ms)) = setup else {
+        return;
     };
-    tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
+    let list = crate::pools::PoolList::builtin(&chain);
+    for (i, p) in up.pools().iter().enumerate() {
+        let label = list.label(&p.pool, &p.jds, &p.authority_pubkey);
+        let role = if i == 0 { "primary" } else { "backup" };
+        tracing::info!(pool = %p.name, endpoint = %p.pool, "upstream {role} pool: {}", crate::pools::describe(&label));
+        if let crate::pools::PoolLabel::Custom { near_miss: Some(_) } = label {
+            tracing::warn!(pool = %p.name, "upstream pool {} is not the vetted pool it shares an endpoint with", p.name);
+        }
+    }
+    if let Some(w) = up.failover_warning() {
+        tracing::warn!("{w}");
+    }
+    if !up.backup.is_empty() {
+        tokio::spawn(probe_loop(engine.clone()));
+    }
     let mut backoff = 1u64;
+    let mut last = None;
     loop {
+        let (i, cfg) = match on_engine(&engine, |e| {
+            let i = e.upstream_next_pool();
+            let (_, pool) = e.upstream_active_pool();
+            let cfg = e
+                .cfg
+                .upstream
+                .as_ref()
+                .map(|u| client_config(u, &pool, e.upstream_max_target()));
+            (i, cfg)
+        })
+        .await
+        {
+            Ok((i, Some(Ok(c)))) => (i, c),
+            Ok((_, Some(Err(e)))) => {
+                tracing::error!("upstream SV2 link not started: {e:#}");
+                return;
+            }
+            Ok((_, None)) | Err(_) => return,
+        };
+        if last != Some(i) {
+            backoff = 1;
+            tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
+        }
+        last = Some(i);
         let started = Instant::now();
         let why = match session(&engine, &jobs, &cfg, poll_ms).await {
             Ok(why) => why,
@@ -396,8 +512,58 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
         if started.elapsed() > Duration::from_secs(60) {
             backoff = 1;
         }
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        // Not past the moment the next pool is due.
+        tokio::time::sleep(Duration::from_secs(backoff.min(up.failover_secs.max(1)))).await;
         backoff = (backoff * 2).min(60);
+    }
+}
+
+/// Probe the primary while the hub mines for a backup (TDR 06b §4.5): when
+/// the engine says one is due, a whole connection (both handshakes, the
+/// channel and a first token), closed at once, outside the engine's lock.
+async fn probe_loop(engine: SharedEngine) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let due = on_engine(&engine, |e| {
+            let pool = e.upstream_probe_due()?;
+            let u = e.cfg.upstream.as_ref()?;
+            Some((
+                pool.name.clone(),
+                client_config(u, &pool, e.upstream_max_target()),
+            ))
+        })
+        .await;
+        let (name, cfg) = match due {
+            Ok(Some(d)) => d,
+            Ok(None) => continue,
+            Err(_) => return,
+        };
+        let ok = match cfg {
+            Ok(cfg) => {
+                let limit = 2 * cfg.connect_timeout + 4 * cfg.reply_timeout;
+                match tokio::time::timeout(limit, sv2_link::connect(cfg)).await {
+                    Ok(Ok((h, _events))) => {
+                        h.close();
+                        true
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(pool = %name, "upstream probe of the primary failed: {e}");
+                        false
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(_) => false,
+        };
+        tracing::debug!(pool = %name, ok, "upstream probe of the primary");
+        if on_engine(&engine, move |e| e.upstream_probe_result(ok))
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -440,12 +606,22 @@ async fn session(
                 // new tip's, and `PushSolution` applies to the latest
                 // declaration. Shares queued after this see the new tip and
                 // are not sent (TDR 06a section 5.4).
-                let (out, due, retarget) = on_engine(engine, |e| {
-                    (e.take_upstream_out(), e.upstream_job_due(), e.upstream_retarget_due())
+                let (out, due, retarget, switch) = on_engine(engine, |e| {
+                    // No job set for a pool the hub is leaving.
+                    let switch = e.upstream_switch_due();
+                    let due = match switch {
+                        Some(_) => Ok(None),
+                        None => e.upstream_job_due(),
+                    };
+                    (e.take_upstream_out(), due, e.upstream_retarget_due(), switch)
                 })
                 .await?;
                 if !send_out(&h, out) {
                     return Ok("the session ended".into());
+                }
+                // The hub moves to another pool (TDR 06b §4.4, §4.5).
+                if let Some(why) = switch {
+                    return Ok(why);
                 }
                 if let Some((hashrate, max_target)) = retarget {
                     if h.update_channel(hashrate, max_target).is_err() {

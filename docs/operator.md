@@ -134,6 +134,40 @@ To mine a share of work for a Stratum V2 pool as well, add `[upstream]` and a `s
 port to `config/hub.toml`, as `examples/hub.toml` describes, and restart the hub. It
 then publishes terms (kind 1383) and owes its miners FPPS on what the pool pays
 (TDR 06). Changing terms takes effect 24 h after publishing, so plan ahead.
+`scripts/hub-up.sh` asks for pools on a new install (`--pool NAME=ACCOUNT` for a vetted
+one).
+
+**You pick your pools, and carry the risk.** The hub owes FPPS on its miners' upstream work
+whatever a pool pays. `pools/<chain>.toml` lists the pools the project has run a hub against
+(`pools/README.md`; none yet): a pool whose endpoints and key match an entry is labelled
+*vetted*, any other *custom*. The label shows in the log at start, `hb-hub config-check`,
+`GET /upstream/pools` and the dashboard; a custom pool works exactly as a vetted one. A
+warning at start names a pool that shares an endpoint with an entry but is not it: check
+its endpoints and key.
+
+**Backups.** Add `[[upstream.backup]]` tables, in the order to try them (at most 8). Each
+pool pays the one `payout_address`: set it in every pool account. Adding, removing or
+reordering a pool, or changing a key or fee, publishes a terms version in force 24 h later;
+the hub mines with the new list at once. What miners are owed reads the primary's fee
+whichever pool the hub is on: a dearer backup costs you the difference.
+
+**Failover and failback.** When the active pool has taken no custom job for `failover_secs`
+(60) since its trouble began, the hub moves to the next pool. From a backup it probes the
+primary each minute, and once the primary has passed for `failback_secs` (300) it goes back
+at the next block, a gap of seconds. A primary that takes the hub's connection but not its
+jobs fails again soon after: each such failback doubles the wait before the next, up to 6 h,
+and a day on the primary resets it. With `failback_secs = 0` the hub does not go back on
+its own: it stays on a backup until that pool fails too (failover then goes on to the next
+pool, round to the primary) or you restart it. `UpstreamOnBackup` fires while the hub mines
+for a backup.
+
+**When no pool takes jobs** for `outage_solo_secs` (600) from the outage's start, every port,
+upstream-only ones too, mines the federation until a pool takes jobs again, so nothing more
+is owed. Keep `failover_secs` × the number of pools under `outage_solo_secs`, or miners move
+before every pool has been tried (the hub warns). Miners' auditors leave out at most 6 h of
+outage a day (rule 10, `max_outage_secs_per_day`): a longer outage fails rule 10 for that day.
+`GET /upstream/pools` lists the periods the hub mined for each pool, and the statements count
+pool shares per pool.
 
 ## The wallet
 
@@ -266,6 +300,7 @@ hub** board, and Prometheus on `127.0.0.1:9090` with the rules in
 | `StandaloneFallback` | Off the federation for more than 5 minutes. Expected while joining |
 | `WindowPayoutUnattributed` | A block paid your address and no window on your node explains it. A few after a known partition are normal; those sats stay with the hub and no rule covers them |
 | `UpstreamLinkDown` | The SV2 pool or its JDS is unreachable |
+| `UpstreamOnBackup` | The hub mines for a backup pool: its primary stopped taking jobs |
 | `RelayDisconnected` | Proofs are not reaching a relay you promised |
 
 `hb_share_rejections_total` counts rejected shares by `reason`: `job_not_found` and `stale` (work on a
@@ -328,6 +363,9 @@ older database holds was sent with `sendmany` and has none. Version 10 adds
 mined standalone and the snapshots its standalone jobs paid, served at
 `GET /federation/fallbacks` (amendment 33); an older database gains them,
 empty, and a fallback open when the hub stopped is closed at its next start.
+Version 11 adds `pool_shares.pool` (the pool a share went to; empty on older rows) and
+`upstream_pool_periods` (TDR 06b): each period the hub mined for a pool, closed at its
+next start if it was open when the hub stopped.
 An older hub build refuses a database of a newer version.
 
 - **Hot path in memory, every share durable.** The score ledger, bindings,

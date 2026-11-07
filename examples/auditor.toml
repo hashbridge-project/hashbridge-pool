@@ -54,6 +54,8 @@ grace_blocks = 1152                      # after maturity: the hub's distributio
 # max_unpaid_sats = 10000000             # the most of your due a hub may hold back unpaid (rule 5)
 # max_interval_days = 7                  # the longest a hub may take to pay a settled upstream day (rule 5)
 # max_settle_days = 7                    # the latest after an upstream day its terms may settle it (rule 5)
+# max_outage_secs_per_day = 21600        # the most of a day's listed upstream outage rule 10 leaves out:
+#                                        # work in outage time past it counts toward your split
 # network_file = "~/.hashbridge/network.toml"  # your copy of networks/<chain>.toml: a hub on another federation is refused
 # terms_file = "~/.hashbridge/terms.json"  # the hub's upstream terms chain, kept between runs (rule 8)
 

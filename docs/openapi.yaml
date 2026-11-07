@@ -172,6 +172,10 @@ paths:
   /upstream/statements:
     get:
       summary: The pool's payments and the hub's obligations by day
+      description: |
+        Per UTC day: the pool shares by verdict, in all and by pool (`pools`, keyed by pool name;
+        `unknown` for rows from before backup pools), the outages, the periods the hub mined for
+        each pool (`periods`), and the FPPS accounting.
       parameters:
         - { $ref: "#/components/parameters/from" }
         - { $ref: "#/components/parameters/to" }
@@ -186,6 +190,19 @@ paths:
   /upstream/outages:
     get:
       summary: Outages of the upstream path (audit rule 10 leaves their work out)
+      parameters:
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+      responses: { "200": { $ref: "#/components/responses/Signed" } }
+  /upstream/pools:
+    get:
+      summary: The upstream pools, primary first, each labelled vetted or custom, the one mined for, and the periods mined for each (TDR 06b)
+      description: |
+        `pools` are the configured pools in order (public config: name, endpoints, authority key,
+        account, scheme, fee), each with `label` (`vetted` when its endpoints and key are an entry
+        of this build's `pools/<chain>.toml`, else `custom`), `verified` (the entry's date) and
+        `near_miss` (an entry sharing one of its endpoints). `active` is the pool the hub mines
+        for. `periods` overlap the window: `pool`, `start_ms`, `end_ms`, `end_reason`.
       parameters:
         - { $ref: "#/components/parameters/from" }
         - { $ref: "#/components/parameters/to" }

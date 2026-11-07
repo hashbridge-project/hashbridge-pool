@@ -18,6 +18,7 @@ What is built, what is simulated, and what is not started, against the spec
 | Sidecar outage → standalone fallback after one missed refresh, and recovery (§9) | `hub_api::engine` | `tests/hub.rs` |
 | Stratum V1 ingress, vardiff, version rolling, alias usernames (§4) | `hub_api::stratum` | devnet; `hb-miner` client |
 | Hub HTTP API with signed envelope, NIP-98 miner pages, rate limit (§9, Reference schemas) | `hub_api::api` | `tests/hub.rs` |
+| Backup upstream pools: failover, failback, the vetted list, every port to the federation in an outage, rule 10's outage cap (TDR 06b, amendment 43) | `hub_api::{sv2_upstream,pools}`, `hubledger::outage`, `auditor::split` | `tests/sv2.rs` (failover, failback, every pool down, `fake_outage`), `tests/fpps.rs` (rules 8 and 9 across a failover), engine unit tests, `scripts/test-hub-up.sh` |
 | Payout bindings (kind 38380): validation, alias first-come, change delay (Phase 1.5) | `hub_api::engine::apply_binding` | `tests/hub.rs` |
 | Mode A distribution with dust carry-forward (§7) | `hub_api::engine::distribute` | devnet: due == received |
 | Auditor: rules 1–10 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U3) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `scripts/devnet-smoke.sh` |
@@ -73,6 +74,9 @@ Software that could be written and is not:
   parameters (2.5): these need a public network to exist first. The parameter files are built
   (amendment 26).
 - A wallet that hands unsigned PSBTs to a signer elsewhere: the BDK wallet's key is hot (amendment 29).
+- Switching upstream pools without a gap (two live sessions), and a probe that proves the primary takes
+  job sets, not only connections (amendment 43): a failback that fails is backed off instead.
+- Vetted pools: every `pools/<chain>.toml` ships empty until a pool is verified (phase plan 4.2).
 
 Not software, and not something a build can finish. Each needs people, money or a decision:
 
@@ -1277,6 +1281,46 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       share (one with none first, oldest first), which it closes. A line is at most 16 KiB and a write
       the client does not take in 30 s closes the connection; a failed accept is logged and the port
       keeps listening, where it closed for good. Jobs are shared (`Arc<Job>`), not copied with their templates at every share.
+43. **Backup upstream pools, the vetted list, and every port to the federation** (TDR 06b; amending
+    TDR 06 §5.2, §5.6 and §5.10, the Reference schemas' `[upstream]` keys and audit rule 10).
+    - **Pools.** `[upstream]` is the primary; `[[upstream.backup]]` tables (at most 8: `name`, `pool`,
+      `jds`, `authority_pubkey`, `user_identity`, `scheme`, `pool_fee_bps`) are tried in order. New
+      `[upstream]` keys: `name` (default the host of `pool`, what the terms carried before),
+      `failover_secs` (60) and `failback_secs` (300; 0 never goes back). Names and endpoints are unique;
+      only FPPS is built. The terms list every pool, primary first; any change to the list is a terms
+      version, in force 24 h later; moving between listed pools publishes nothing; what miners are
+      owed reads the primary's fee whatever pool the hub is on. The hub mines with a pool it has just
+      listed at once.
+    - **Failover.** When the active pool has had no custom job `failover_secs` after its trouble began
+      (a lost link, or a job set refused or timed out), the hub moves to the next pool, wrapping to the
+      primary after the last backup. One outage runs from the first trouble until any pool takes a job;
+      `outage_solo_secs` counts from its start.
+    - **Failback.** On a backup the hub probes the primary every 60 s with a whole connection (both
+      handshakes, the channel and a first token), closed at once. After `failback_secs` of passing
+      probes it goes back at the next tip, break before make, the gap an outage row `failing back to
+      <name>`. Each failback ending in a failover within an hour doubles the next wait, up to 6 h; a day
+      of jobs on the primary resets it.
+    - **Every port to the federation.** Past `outage_solo_secs`, upstream-only ports route all work to
+      the federation too, as split ports did; their passwords are unchanged.
+    - **Records.** Schema 11: `pool_shares.pool`, and `upstream_pool_periods` (`pool`, `start_ms`,
+      `end_ms`, `end_reason`), closed at start like outages. `GET /upstream/pools` (signed): the pools,
+      each labelled, the active one, the periods. `/upstream/statements` counts pool shares per pool and
+      lists the periods per day; `/hub`'s `upstream` gains `active_pool` and `pools`. Metrics
+      `hb_upstream_active_pool{pool,index}`, `hb_upstream_failovers_total`,
+      `hb_upstream_failbacks_total`; alert `UpstreamOnBackup`.
+    - **The vetted list.** `pools/<chain>.toml`, compiled into `hb-hub` and the auditor
+      (`hub_api::pools`); all ship empty. A pool is vetted when its two endpoints and key equal an
+      entry's, else custom; the label informs (logs, `config-check`, `/upstream/pools`, the dashboard,
+      the auditor's report) and never gates. `pools/README.md` says what vetting means.
+    - **Rule 10's cap.** Rule 10 leaves out at most `[rules] max_outage_secs_per_day` (21,600 s) of each
+      UTC day's listed outage time, the earliest, solo and routed alike (`hubledger::outage`): only the
+      hub says when an outage happened, and once upstream-only ports move during one, an invented
+      outage would stop what the hub owes them. Receipts in outage time past the cap count. The hub's
+      routing balance leaves outage work out to the same 6 h. A failure names the outage time listed.
+      The cheat `fake_outage` is caught by it (`tests/sv2.rs`).
+    - **The installer.** `scripts/hub-up.sh` offers the chain's vetted pools, custom ones, and backups
+      (`--pool NAME=ACCOUNT`, `--split-default`); with a pool, port 3333 becomes a split port, `[split]
+      default` auto on a federated hub and 100 on a standalone one. `scripts/test-hub-up.sh` checks it.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

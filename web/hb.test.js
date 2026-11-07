@@ -169,4 +169,12 @@ test('pacer: n requests at once are spread over n / rate seconds', () => {
   assert.deepStrictEqual(slept, []);
 });
 
+test('upstreamPool: the active pool, its label, and which backup', () => {
+  const pools = [{ name: 'a', label: 'vetted' }, { name: 'b', label: 'custom' }];
+  assert.strictEqual(HB.upstreamPool({ active_pool: 'a', pools }), 'a (vetted)');
+  assert.strictEqual(HB.upstreamPool({ active_pool: 'b', pools }), 'b (custom), backup 1 of 1');
+  assert.strictEqual(HB.upstreamPool({ pool: null, jobs: 'solo' }), null);
+  assert.strictEqual(HB.upstreamPool(undefined), null);
+});
+
 console.log(`${n} passed`);

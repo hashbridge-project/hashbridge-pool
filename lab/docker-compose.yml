@@ -96,6 +96,26 @@ services:
       - sv2-ipc:/bitcoin/signet
     restart: unless-stopped
 
+  # A second SRI pool on the same node, the hub's backup pool (TDR 06b),
+  # profile "sv2-backup", brought up by lab/sv2-backup-up.sh (which writes
+  # sv2/pool-b.toml with its own authority key). Hubs reach sv2-pool-b:33333
+  # and :33334. No FPPS pays its accounts: what the hub owes its miners does
+  # not depend on the pool.
+  sv2-pool-b:
+    image: stratumv2/pool_sv2:v0.8.0@sha256:679e08ae5dd99bac01394b0c592c97f45982d0d9d24e03f460ccd1c2592d3a00
+    profiles: [sv2-backup]
+    depends_on: [pool-bitcoind]
+    entrypoint: ["/app/pool_sv2", "--config", "/etc/sv2/pool-b.toml"]
+    stop_signal: SIGINT
+    expose:
+      - "33333"
+      - "33334"
+      - "9090"
+    volumes:
+      - ./sv2:/etc/sv2:ro
+      - sv2-ipc:/bitcoin/signet
+    restart: unless-stopped
+
   # The lab's FPPS pool (TDR 06 §6), started by lab/fpps-up.sh: every period
   # (FPPS_PERIOD_SECS, default a UTC day) it pays each sv2-pool account the FPPS
   # value of its accepted work from the pool wallet and writes JSON statements

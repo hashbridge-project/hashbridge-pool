@@ -259,12 +259,30 @@ pub struct PoolShareRow {
     pub block: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// The pool it was sent to, by its name in `[upstream]` (TDR 06b §4.8);
+    /// `None` on rows from before backup pools.
+    pub pool: Option<String>,
+}
+
+/// An `upstream_pool_periods` row (TDR 06b §4.8): the hub mined for `pool`
+/// from its first custom job at `start_ms` until it left the pool, or an
+/// outage began, at `end_ms`. With the outages, the periods tile the hub's
+/// upstream time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolPeriodRow {
+    pub id: i64,
+    pub pool: String,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    /// Why the hub left it: `outage: <reason>`, `failing over to <name>`,
+    /// `failing back to <name>`, `hub stopped`.
+    pub end_reason: Option<String>,
 }
 
 /// An `upstream_outages` row (TDR 06 §5.2): the pool or its JDS was
 /// unreachable, or refused custom jobs, from `start_ms` until a custom job
 /// was active again at `end_ms`. Upstream jobs were solo jobs paying the hub
-/// from the start, and from `routed_ms` (after `outage_solo_secs`) split ports
+/// from the start, and from `routed_ms` (after `outage_solo_secs`) every port
 /// routed all work to the federation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutageRow {

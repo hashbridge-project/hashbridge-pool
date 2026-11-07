@@ -234,15 +234,21 @@ impl SplitCfg {
     }
 }
 
-/// `[upstream]`: the hub's SV2 link to its upstream pool, a Job Declaration
+/// `[upstream]`: the hub's SV2 link to its upstream pools, a Job Declaration
 /// client in full-template mode (TDR 06 §5.2, §5.10; TDR 06a). Arrangement 1:
-/// one extended channel under the hub's own account, paid FPPS. The pool's
-/// terms (`scheme`, `pool_fee_bps`, `payout_address`, `settle_days`) are
-/// published as the hub's upstream terms (TDR 06 §5.6, kind 1383); backup
-/// pools and arrangement 2 are refused until they are built.
+/// one extended channel under the hub's own account, paid FPPS. The primary
+/// pool's keys are here, its backups in `[[upstream.backup]]`, tried in order
+/// when the active pool stops taking jobs (TDR 06b). The pools and the terms
+/// (`scheme`, `pool_fee_bps`, `payout_address`, `settle_days`) are published
+/// as the hub's upstream terms (TDR 06 §5.6, kind 1383); what miners are owed
+/// reads the primary's fee whichever pool the hub is on. Arrangement 2 is
+/// refused until it is built.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct UpstreamCfg {
+    /// The primary pool's name in the terms and logs. Default: the host of
+    /// `pool`, what the terms carried before names existed.
+    pub name: Option<String>,
     /// The pool's SV2 mining endpoint, `host:port`.
     pub pool: String,
     /// The pool's Job Declarator Server, `host:port`.
@@ -260,10 +266,22 @@ pub struct UpstreamCfg {
     /// first target. 0: the pool starts at the easiest target the hub takes
     /// (the lowest `min_difficulty` of its upstream ports), then vardiff.
     pub nominal_hashrate: f64,
-    /// How long upstream jobs fall back to solo jobs paying the hub when the
-    /// pool or its JDS is unreachable or refuses custom jobs; after that,
-    /// split ports route all work to the federation until the link is back.
+    /// How long upstream jobs fall back to solo jobs paying the hub when no
+    /// pool takes custom jobs (the pool or its JDS unreachable, or refusing
+    /// them), counted from the outage's start whatever pools were tried;
+    /// after that, every port routes all work to the federation until a pool
+    /// takes jobs again.
     pub outage_solo_secs: u64,
+    /// How long the active pool has to take a custom job after its trouble
+    /// began (or after the hub moved to it) before the hub moves to the next
+    /// pool (TDR 06b §4.4). Operational, not a term.
+    pub failover_secs: u64,
+    /// How long the primary must pass the hub's probes, while the hub mines
+    /// for a backup, before the hub goes back to it at the next tip (TDR 06b
+    /// §4.5); 0 never goes back on its own. Operational, not a term.
+    pub failback_secs: u64,
+    /// Backup pools, tried in this order after the primary.
+    pub backup: Vec<PoolCfg>,
     /// Allocated mining-job tokens kept on hand (SRI: a few, not a stockpile).
     pub token_pool: usize,
     /// Put `OP_RETURN "HBR1" || upstream root` in upstream coinbases.
@@ -301,6 +319,7 @@ pub struct UpstreamCfg {
 impl Default for UpstreamCfg {
     fn default() -> Self {
         Self {
+            name: None,
             pool: String::new(),
             jds: String::new(),
             authority_pubkey: String::new(),
@@ -308,6 +327,9 @@ impl Default for UpstreamCfg {
             mode: "full_template".into(),
             nominal_hashrate: 0.0,
             outage_solo_secs: 600,
+            failover_secs: 60,
+            failback_secs: 300,
+            backup: Vec::new(),
             token_pool: 2,
             commit_root: true,
             connect_timeout_secs: 10,
@@ -325,23 +347,157 @@ impl Default for UpstreamCfg {
     }
 }
 
-impl UpstreamCfg {
-    pub fn validate(&self) -> Result<()> {
-        for (key, addr) in [("pool", &self.pool), ("jds", &self.jds)] {
+/// The most backup pools a hub lists: each is in the published terms.
+pub const MAX_BACKUP_POOLS: usize = 8;
+
+fn default_scheme() -> String {
+    "fpps".into()
+}
+
+/// One upstream pool: a `[[upstream.backup]]` table, or the primary's keys of
+/// `[upstream]` ([`UpstreamCfg::pools`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolCfg {
+    /// Unique among the hub's pools: the terms, logs, metrics and records
+    /// name the pool by it.
+    pub name: String,
+    /// The pool's SV2 mining endpoint, `host:port`.
+    pub pool: String,
+    /// Its Job Declarator Server, `host:port`.
+    pub jds: String,
+    /// Its SV2 authority public key (base58check, version 1).
+    pub authority_pubkey: String,
+    /// The hub's account at this pool.
+    pub user_identity: String,
+    /// `fpps`, the only scheme built.
+    #[serde(default = "default_scheme")]
+    pub scheme: String,
+    /// The pool's fee, in basis points. What miners are owed reads the
+    /// primary's, whichever pool the hub is on.
+    #[serde(default)]
+    pub pool_fee_bps: u16,
+}
+
+impl PoolCfg {
+    /// The checks every pool takes; `key` names it in errors (`upstream`,
+    /// `upstream.backup[0]`).
+    pub fn validate(&self, key: &str) -> Result<()> {
+        for (k, addr) in [("pool", &self.pool), ("jds", &self.jds)] {
             match addr.rsplit_once(':') {
                 Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0) => {}
-                _ => bail!("upstream.{key} must be host:port, not {addr:?}"),
+                _ => bail!("{key}.{k} must be host:port, not {addr:?}"),
             }
         }
         sv2_link::parse_authority_pubkey(&self.authority_pubkey)
-            .map_err(|e| anyhow::anyhow!("upstream.authority_pubkey: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{key}.authority_pubkey: {e}"))?;
         let id = self.user_identity.trim();
         if id.is_empty() || id.len() > 255 || id != self.user_identity {
-            bail!("upstream.user_identity must be the hub's pool account, 1 to 255 bytes");
+            bail!("{key}.user_identity must be the hub's pool account, 1 to 255 bytes");
         }
         // SRI reads `sri/...` identities as payout instructions (TDR 06a §4.2).
         if id.starts_with("sri/") {
-            bail!("upstream.user_identity must not use SRI's sri/... payout syntax");
+            bail!("{key}.user_identity must not use SRI's sri/... payout syntax");
+        }
+        match self.scheme.as_str() {
+            "fpps" => {}
+            "pplns" => bail!(
+                "{key}.scheme = \"pplns\" (pass-through) is not built (TDR 06 step 8); use fpps"
+            ),
+            s => bail!("{key}.scheme must be fpps, not {s:?}"),
+        }
+        if self.pool_fee_bps > 10_000 {
+            bail!("{key}.pool_fee_bps must be at most 10000");
+        }
+        Ok(())
+    }
+}
+
+/// A name a config gives a pool: it appears in metrics labels and records.
+fn valid_pool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+impl UpstreamCfg {
+    /// The hub's pools in order: the primary, named `name` or else the host
+    /// of `pool`, then the backups.
+    pub fn pools(&self) -> Vec<PoolCfg> {
+        let name = self.name.clone().unwrap_or_else(|| {
+            self.pool
+                .rsplit_once(':')
+                .map_or(self.pool.as_str(), |(h, _)| h)
+                .to_string()
+        });
+        let primary = PoolCfg {
+            name,
+            pool: self.pool.clone(),
+            jds: self.jds.clone(),
+            authority_pubkey: self.authority_pubkey.clone(),
+            user_identity: self.user_identity.clone(),
+            scheme: self.scheme.clone(),
+            pool_fee_bps: self.pool_fee_bps,
+        };
+        std::iter::once(primary)
+            .chain(self.backup.iter().cloned())
+            .collect()
+    }
+
+    /// Why not every pool is tried before miners move to the federation,
+    /// when it is so: `failover_secs` for each pool is longer than
+    /// `outage_solo_secs`.
+    pub fn failover_warning(&self) -> Option<String> {
+        let n = self.pools().len() as u64;
+        (self.failover_secs.saturating_mul(n) > self.outage_solo_secs).then(|| {
+            format!(
+                "upstream.failover_secs ({}) × {n} pools is more than outage_solo_secs ({}): \
+                 miners move to the federation before every pool has been tried",
+                self.failover_secs, self.outage_solo_secs
+            )
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.name {
+            if !valid_pool_name(name) {
+                bail!(
+                    "upstream.name must be 1 to 64 letters, digits, '.', '_' or '-', not {name:?}"
+                );
+            }
+        }
+        if self.backup.len() > MAX_BACKUP_POOLS {
+            bail!("upstream.backup: at most {MAX_BACKUP_POOLS} backup pools");
+        }
+        let pools = self.pools();
+        for (i, p) in pools.iter().enumerate() {
+            let key = match i {
+                0 => "upstream".to_string(),
+                _ => format!("upstream.backup[{}]", i - 1),
+            };
+            if i > 0 && !valid_pool_name(&p.name) {
+                bail!(
+                    "{key}.name must be 1 to 64 letters, digits, '.', '_' or '-', not {:?}",
+                    p.name
+                );
+            }
+            p.validate(&key)?;
+            if pools[..i].iter().any(|q| q.name == p.name) {
+                bail!(
+                    "{key}.name {:?} is not unique among the upstream pools",
+                    p.name
+                );
+            }
+            if pools[..i].iter().any(|q| q.pool == p.pool) {
+                bail!("the upstream pools name {} more than once", p.pool);
+            }
+        }
+        if !(1..=86_400).contains(&self.failover_secs) {
+            bail!("upstream.failover_secs must be 1 to 86400");
+        }
+        if self.failback_secs > 7 * 86_400 {
+            bail!("upstream.failback_secs must be 0 to 604800");
         }
         match self.mode.as_str() {
             "full_template" => {}
@@ -356,16 +512,6 @@ impl UpstreamCfg {
         }
         if !(1..=16).contains(&self.token_pool) {
             bail!("upstream.token_pool must be 1 to 16");
-        }
-        match self.scheme.as_str() {
-            "fpps" => {}
-            "pplns" => bail!(
-                "upstream.scheme = \"pplns\" (pass-through) is not built (TDR 06 step 8); use fpps"
-            ),
-            s => bail!("upstream.scheme must be fpps, not {s:?}"),
-        }
-        if self.pool_fee_bps > 10_000 {
-            bail!("upstream.pool_fee_bps must be at most 10000");
         }
         if self.settle_days > 7 {
             bail!("upstream.settle_days must be 0 to 7");
@@ -637,6 +783,10 @@ pub struct CheatFlags {
     /// Declare the snapshots sent to the node standalone (`/federation/fallbacks`), so
     /// that rule 7 would leave the work credited on them out.
     pub fake_fallback: bool,
+    /// Declare an upstream outage, routed at once, from the first custom job the
+    /// pool takes, and never end it: every port mines the federation while the
+    /// pool takes jobs (TDR 06b §4.9, rule 10).
+    pub fake_outage: bool,
 }
 
 impl CheatFlags {
@@ -655,6 +805,7 @@ impl CheatFlags {
             || self.skew_split
             || self.equivocate_header
             || self.fake_fallback
+            || self.fake_outage
     }
 }
 
@@ -1095,7 +1246,14 @@ mod tests {
                 "payout_address = \"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\"",
                 "payout_address",
             ),
-            ("split", "backup = []", "unknown field"),
+            ("split", "failover_secs = 0", "failover_secs"),
+            (
+                "split",
+                "failover_secs = 18446744073709551",
+                "failover_secs",
+            ),
+            ("split", "failback_secs = 604801", "failback_secs"),
+            ("split", "name = \"has space\"", "upstream.name"),
             ("split", "token_pool = 0", "token_pool"),
             ("split", "retry_secs = 0", "retry_secs"),
             ("split", "nominal_hashrate = -1.0", "nominal_hashrate"),
@@ -1123,6 +1281,110 @@ mod tests {
             let e = format!("{:#}", with_upstream("split", &lines).unwrap_err());
             assert!(e.contains(says), "{key}: {e}");
         }
+    }
+
+    /// A backup pool's table, `[[upstream.backup]]`.
+    fn backup(name: &str, host: &str) -> String {
+        format!(
+            "[[upstream.backup]]\nname = \"{name}\"\npool = \"{host}:3333\"\njds = \"{host}:3334\"\n\
+             authority_pubkey = \"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\"\n\
+             user_identity = \"hub1\"\npool_fee_bps = 300"
+        )
+    }
+
+    /// TDR 06b §4.1: backups take the seven pool keys, in order after the
+    /// primary; names and endpoints are unique, only FPPS is built, at most
+    /// eight backups.
+    #[test]
+    fn upstream_backups_parse_and_validate() {
+        let parse = |tables: &[String]| {
+            let mut lines: Vec<&str> = POOL.to_vec();
+            lines.extend(tables.iter().map(String::as_str));
+            with_upstream("split", &lines)
+        };
+        let c = parse(&[backup("b1", "b1.example"), backup("b2", "b2.example")]).unwrap();
+        let u = c.upstream.unwrap();
+        let pools = u.pools();
+        assert_eq!(
+            pools.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["pool.example", "b1", "b2"]
+        );
+        assert_eq!(
+            (
+                pools[1].pool.as_str(),
+                pools[1].scheme.as_str(),
+                pools[1].pool_fee_bps
+            ),
+            ("b1.example:3333", "fpps", 300)
+        );
+        assert_eq!((u.failover_secs, u.failback_secs), (60, 300));
+        let nine: Vec<String> = (0..9)
+            .map(|i| backup(&format!("b{i}"), &format!("b{i}.example")))
+            .collect();
+        for (tables, says) in [
+            (
+                vec![backup("b1", "b1.example"), backup("b1", "b2.example")],
+                "not unique",
+            ),
+            (vec![backup("pool.example", "b1.example")], "not unique"),
+            (
+                vec![backup("b1", "b1.example").replace("b1.example:3333", "pool.example:33333")],
+                "more than once",
+            ),
+            (
+                vec![format!(
+                    "{}\nscheme = \"pplns\"",
+                    backup("b1", "b1.example")
+                )],
+                "upstream.backup[0].scheme",
+            ),
+            (
+                vec![format!(
+                    "{}\nmode = \"full_template\"",
+                    backup("b1", "b1.example")
+                )],
+                "unknown field",
+            ),
+            (vec![backup("b 1", "b1.example")], "upstream.backup[0].name"),
+            (nine, "at most 8"),
+        ] {
+            let e = format!("{:#}", parse(&tables).unwrap_err());
+            assert!(e.contains(says), "{tables:?}: {e}");
+        }
+    }
+
+    /// An `[upstream]` written before backups existed parses as one pool,
+    /// named the host of its endpoint (what its terms already say).
+    #[test]
+    fn an_old_upstream_config_is_unchanged() {
+        let c = with_upstream("split", &POOL).unwrap();
+        let u = c.upstream.unwrap();
+        let pools = u.pools();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(
+            (
+                pools[0].name.as_str(),
+                pools[0].pool.as_str(),
+                pools[0].user_identity.as_str()
+            ),
+            ("pool.example", "pool.example:33333", "hub1")
+        );
+        assert_eq!(u.failover_warning(), None);
+        let mut lines = POOL.to_vec();
+        lines.push("name = \"examplepool\"");
+        let u = with_upstream("split", &lines).unwrap().upstream.unwrap();
+        assert_eq!(u.pools()[0].name, "examplepool");
+    }
+
+    /// Not every pool is tried before miners move to the federation: a warning.
+    #[test]
+    fn failover_warning_when_pools_outlast_the_solo_window() {
+        let mut lines = POOL.to_vec();
+        lines.push("failover_secs = 300");
+        let b = [backup("b1", "b1.example"), backup("b2", "b2.example")];
+        lines.extend(b.iter().map(String::as_str));
+        let u = with_upstream("split", &lines).unwrap().upstream.unwrap();
+        assert!(u.failover_warning().unwrap().contains("outage_solo_secs"));
     }
 
     /// TDR 06 §5.4 and §5.10: `[split] default` is auto or a percent, and
@@ -1295,6 +1557,12 @@ mod example_tests {
             ("fpps", 200, 1)
         );
         assert!(u.payout_address.is_some());
+        let pools = u.pools();
+        assert_eq!(
+            pools.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["examplepool", "otherpool"]
+        );
+        assert_eq!((u.failover_secs, u.failback_secs), (60, 300));
         assert_eq!(u, super::UpstreamCfg { ..u.clone() });
     }
 }
