@@ -733,6 +733,16 @@ at once than that cannot build it: the BDK wallet alerts that it is too heavy, a
 Bitcoin Core's funding fails. Splitting a distribution is not built. Many workers on
 one payout address are one output.
 
+**Payouts from many small coins.** A standard transaction also spends at most about
+1,465 P2WPKH coins, and a wallet of many small ones (its own fee coinbases, years of
+pool payments) can hold enough for a distribution and still not fit it in one. The hub
+then merges the wallet's largest coins first, at most 500 to a transaction, each to a new
+change address of the wallet (never the payout address), and pays the distribution once
+a block has the merges. The merges' fees come from the hub's wallet, about what spending
+those coins in the distribution would have cost. Until it is paid, `/health`'s
+`distribution` says what holds it up and `hb_distribution_failing` is 1
+(`DistributionHeld` alerts after an hour).
+
 `ledger_entries` depends on payouts, not shares: a block writes one entry of each kind
 per account it credits (amendment 30), and a payout one per account it pays. The rows
 are kept, and held in memory, for good.

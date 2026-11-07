@@ -233,7 +233,7 @@ CREATE TABLE IF NOT EXISTS hub_shares (
 CREATE INDEX IF NOT EXISTS hub_shares_seq ON hub_shares (snapshot_seq);
 -- What the BDK wallet signed, written before it is sent: a transaction here that the
 -- chain has not confirmed is sent again. Added without a schema bump, since a build
--- without that wallet never touches it.
+-- without that wallet never touched it.
 CREATE TABLE IF NOT EXISTS wallet_txs (
   txid            BLOB PRIMARY KEY,
   raw             BLOB NOT NULL,
@@ -241,6 +241,9 @@ CREATE TABLE IF NOT EXISTS wallet_txs (
   created_ms      INTEGER NOT NULL,
   confirmed       INTEGER NOT NULL DEFAULT 0
 );
+-- What is still to confirm, read under the engine's lock: `bitcoind`'s wallet writes its
+-- coin merges (`consolidation`) here too. Added without a schema bump.
+CREATE INDEX IF NOT EXISTS wallet_txs_unconfirmed ON wallet_txs (kind) WHERE confirmed = 0;
 -- ADR-005: what a hub-share forwarded to a P2Poolv2 node committed. The node's
 -- API gives the share's header but not its coinbase, so the hub keeps both for
 -- auditors (/hubshare). Added without a schema bump: older databases gain the
@@ -2252,6 +2255,30 @@ impl Store {
         self.durably(|tx| Ok(Self::write_wallet_tx(tx, txid, raw, kind, at_ms)?))
     }
 
+    /// Record transactions that merge the wallet's coins before a distribution
+    /// (`ChainBackend::sign_consolidation`), before they leave: all of them or none.
+    pub fn put_consolidations(&mut self, txs: &[(Key32, &[u8])], at_ms: u64) -> Result<()> {
+        self.durably(|tx| {
+            for (txid, raw) in txs {
+                Self::write_wallet_tx(tx, txid, raw, "consolidation", at_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The merges [`Self::put_consolidations`] recorded that the chain has not confirmed, oldest
+    /// first, with when each was signed.
+    pub fn unconfirmed_consolidations(&self) -> Result<Vec<(Key32, Vec<u8>, u64)>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT txid, raw, created_ms FROM wallet_txs
+             WHERE confirmed = 0 AND kind = 'consolidation' ORDER BY created_ms, rowid",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((key(r.get(0)?)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     fn write_wallet_tx(
         c: &Connection,
         txid: &Key32,
@@ -4074,6 +4101,11 @@ mod tests {
                  FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
                  GROUP BY day, verdict, code, target",
                 "pool_shares_created",
+            ),
+            (
+                "SELECT txid, raw, created_ms FROM wallet_txs
+                 WHERE confirmed = 0 AND kind = 'consolidation' ORDER BY created_ms, rowid",
+                "wallet_txs_unconfirmed",
             ),
         ] {
             let plan = plan(sql);

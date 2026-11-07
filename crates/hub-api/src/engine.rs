@@ -38,7 +38,7 @@
 //! `engine::split_auto`, whose loop also reads outside the lock).
 
 use crate::api::ApiError;
-use crate::chain::{ChainBackend, PaymentState, Template};
+use crate::chain::{ChainBackend, PaymentState, Template, TooManyInputs};
 use crate::config::HubConfig;
 use crate::sidecar::SidecarLink;
 use crate::split::{DayWork, Split};
@@ -487,6 +487,9 @@ pub struct Metrics {
     pub upstream_days_settled: u64,
     pub upstream_obligation_sats: u64,
     pub upstream_payments_sats: u64,
+    /// Transactions sent to merge the wallet's coins before a distribution that needed more
+    /// of them than one transaction can spend.
+    pub consolidations: u64,
 }
 
 /// A connected worker's routing on a split port (TDR 06 §5.3), as its
@@ -533,12 +536,15 @@ pub struct Engine {
     /// Snapshots a payout named but the hub no longer has, alerted once each:
     /// a P2Poolv2 window pays the same shares block after block.
     missing_snapshots: HashSet<u32>,
-    /// The height at which distributions were last followed, and those alerted as stuck.
+    /// The height at which distributions were last followed, and those alerted as stuck,
+    /// with the merges of coins made for them.
     distributions_followed_at: Option<u32>,
     stuck_distributions: HashSet<Key32>,
-    /// The height at which `bitcoind`'s wallet last failed to sign a distribution: it is
-    /// asked again at the next block, not at every tick.
+    /// The height at which `bitcoind`'s wallet last failed to sign a distribution, or it
+    /// waited for merged coins: it is asked again at the next block, not at every tick.
     distribution_failed_at: Option<u32>,
+    /// Since when a distribution due has not been signed, and why, as `/health` shows it.
+    distribution_failure: Option<(u64, String)>,
     /// Payout scripts no wallet can pay, alerted once each.
     unpayable_scripts: HashSet<Vec<u8>>,
     last_tip: Option<Hash32>,
@@ -826,6 +832,7 @@ impl Engine {
             distributions_followed_at: None,
             stuck_distributions: HashSet::new(),
             distribution_failed_at: None,
+            distribution_failure: None,
             unpayable_scripts: HashSet::new(),
             last_tip: None,
             last_refresh_ms: 0,
@@ -3296,7 +3303,9 @@ impl Engine {
     ///
     /// Through `bitcoind`'s wallet: signed, recorded with its ledger entries, and only then
     /// sent, so that a crash can delay a payment and cannot make a second one. `tip` is the
-    /// chain's height: one the wallet could not sign is tried again at the next block.
+    /// chain's height: one the wallet could not sign is tried again at the next block. One
+    /// that needs more of the wallet's coins than one transaction can spend has them merged
+    /// first ([`Self::consolidate`]), and is signed once a block has the merges.
     pub fn distribute(&mut self, tip: u32) {
         if self.distribution_failed_at == Some(tip) {
             return;
@@ -3320,15 +3329,26 @@ impl Engine {
                 return;
             }
         }
+        // Signed before a block has its merged coins, it could spend them unconfirmed, and
+        // chain onto transactions of hundreds of inputs past what a node's mempool takes.
+        if !self.follow_consolidations() {
+            self.distribution_failed_at = Some(tip);
+            return;
+        }
         let (txid, raw) = match self.chain.sign_payments(&self.payout_script, &plan.txouts) {
             Ok((txid, raw)) => (Key32(txid), raw),
             Err(e) => {
                 self.distribution_failed_at = Some(tip);
-                self.alert_once(format!("distribution not sent: {e:#}"));
+                if e.is::<TooManyInputs>() {
+                    self.consolidate(&plan, &e);
+                } else {
+                    self.distribution_failing(format!("distribution not sent: {e:#}"));
+                }
                 return;
             }
         };
         self.distribution_failed_at = None;
+        self.distribution_resumed();
         if !self.record_distribution(plan, txid, DistributionTx::Bitcoind(&raw)) {
             if let Err(e) = self.chain.release_payment(&raw) {
                 tracing::warn!("giving back the coins of a distribution not recorded: {e:#}");
@@ -3412,6 +3432,192 @@ impl Engine {
         all
     }
 
+    /// `plan` needs more of `bitcoind`'s wallet's coins than one transaction can spend (`why`):
+    /// its largest coins are merged into a few, recorded before they are sent as a
+    /// distribution is, and followed onto the chain ([`Self::follow_consolidations`]).
+    fn consolidate(&mut self, plan: &DistributionPlan, why: &anyhow::Error) {
+        let sats: u64 = plan.txouts.iter().map(|o| o.value).sum();
+        let merges = match self.chain.sign_consolidation(sats, &self.payout_script) {
+            Ok(m) if m.is_empty() => return self.cannot_consolidate(why, None),
+            Ok(m) => m,
+            Err(e) => return self.cannot_consolidate(why, Some(&e)),
+        };
+        let rows: Vec<(Key32, &[u8])> =
+            merges.iter().map(|m| (Key32(m.txid), &m.raw[..])).collect();
+        if !self.record_consolidations(&rows) {
+            for m in &merges {
+                if let Err(e) = self.chain.release_payment(&m.raw) {
+                    tracing::warn!("giving back the coins of a merge not recorded: {e:#}");
+                }
+            }
+            return;
+        }
+        for m in &merges {
+            if let Err(e) = self.chain.broadcast_payment(&m.raw) {
+                let shown = hubledger::btc::display_hex(&m.txid);
+                tracing::warn!(tx = %shown, "sending a coin merge: {e:#}; it is recorded, and sent at the next block");
+            }
+        }
+        let coins = merges.iter().map(|m| m.inputs).sum();
+        let txids: Vec<Key32> = merges.iter().map(|m| Key32(m.txid)).collect();
+        self.consolidations_sent(sats, coins, &txids);
+    }
+
+    /// See the coins merged for a distribution onto the chain, as [`Self::follow_distributions`]
+    /// does distributions: each sent again at each block until one has it. Whether none is
+    /// left to wait for. One in no block an hour on is alerted, once; one that cannot be sent
+    /// for an hour, its coins most likely spent elsewhere, is alerted and waited for no longer.
+    fn follow_consolidations(&mut self) -> bool {
+        let pending = match self.store.unconfirmed_consolidations() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("reading coin merges: {e:#}");
+                return false;
+            }
+        };
+        let now = self.now();
+        let mut waiting = Vec::new();
+        for (txid, raw, created_ms) in pending {
+            let shown = hubledger::btc::display_hex(&txid.0);
+            let late = now.saturating_sub(created_ms) >= DISTRIBUTION_STUCK_MS;
+            let done = match self.chain.resend_payment(&txid.0, Some(&raw)) {
+                Ok(PaymentState::Confirmed(height)) => Some(Some(height)),
+                Ok(PaymentState::Conflicted) => {
+                    tracing::warn!(tx = %shown, "a coin merge was replaced by a transaction spending its coins");
+                    Some(None)
+                }
+                Ok(PaymentState::Pending) => {
+                    if late && self.stuck_distributions.insert(txid) {
+                        self.alert(format!(
+                            "coin merge {shown} is in no block an hour after it was signed; \
+                             the distribution waits for it, and it is sent again at each block"
+                        ));
+                    }
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(tx = %shown, "following a coin merge: {e:#}");
+                    if late {
+                        self.alert(format!(
+                            "coin merge {shown} could not be sent for an hour ({e:#}): \
+                             the distribution waits for it no longer"
+                        ));
+                        Some(None)
+                    } else {
+                        None
+                    }
+                }
+            };
+            match done {
+                Some(height) => {
+                    let r = self.store.set_wallet_tx_confirmed(&txid, height);
+                    self.check_store("coin merge", r);
+                    self.stuck_distributions.remove(&txid);
+                }
+                None => waiting.push(txid),
+            }
+        }
+        if waiting.is_empty() {
+            return true;
+        }
+        self.awaiting_consolidations(&waiting);
+        false
+    }
+
+    /// Record merges of the wallet's coins ([`ChainBackend::sign_consolidation`]) before they
+    /// are sent. Whether they were written: if not, none may be sent.
+    #[must_use]
+    pub fn record_consolidations(&mut self, merges: &[(Key32, &[u8])]) -> bool {
+        let r = self.store.put_consolidations(merges, self.now());
+        let written = r.is_ok();
+        self.check_store("coin merge", r);
+        if written {
+            self.metrics.consolidations += merges.len() as u64;
+        }
+        written
+    }
+
+    /// The merges of the wallet's coins that no block has yet: their txids.
+    pub fn unconfirmed_consolidations(&self) -> Vec<Key32> {
+        match self.store.unconfirmed_consolidations() {
+            Ok(m) => m.into_iter().map(|(txid, _, _)| txid).collect(),
+            Err(e) => {
+                tracing::error!("reading coin merges: {e:#}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// A distribution of `sats` waits for `txids`, which merge `coins` of the wallet's coins.
+    pub fn consolidations_sent(&mut self, sats: u64, coins: usize, txids: &[Key32]) {
+        let shown: Vec<String> = txids
+            .iter()
+            .map(|t| hubledger::btc::display_hex(&t.0))
+            .collect();
+        tracing::info!(
+            sats,
+            coins,
+            merges = txids.len(),
+            "merging the wallet's coins"
+        );
+        self.distribution_failing(format!(
+            "distribution of {sats} sats needs more of the wallet's coins than one transaction \
+             can spend: merging {coins} of them in {} transactions ({}); it is paid once a block \
+             has them",
+            txids.len(),
+            shown.join(", ")
+        ));
+    }
+
+    /// A distribution its coins could not pay in one transaction (`why`) cannot have them
+    /// merged: merging failed (`e`), or would not help, as the coins it needs fit in one.
+    pub fn cannot_consolidate(&mut self, why: &anyhow::Error, e: Option<&anyhow::Error>) {
+        let merging = match e {
+            Some(e) => format!("merging the wallet's coins failed: {e:#}"),
+            None => "merging the wallet's coins would not help, as the coins it needs fit in \
+                     one transaction"
+                .to_string(),
+        };
+        self.distribution_failing(format!("distribution not sent: {why:#}; {merging}"));
+    }
+
+    /// The distribution due waits for merges of coins, `txids`, to confirm. Said once: what
+    /// started them said why.
+    pub fn awaiting_consolidations(&mut self, txids: &[Key32]) {
+        if self.distribution_failure.is_some() {
+            return;
+        }
+        let shown: Vec<String> = txids
+            .iter()
+            .map(|t| hubledger::btc::display_hex(&t.0))
+            .collect();
+        self.distribution_failing(format!(
+            "distribution waits for {} transactions merging the wallet's coins to confirm ({})",
+            txids.len(),
+            shown.join(", ")
+        ));
+    }
+
+    /// A distribution due could not be signed, for `reason`: alerted when the reason changes,
+    /// not at each try, and shown in `/health` and the metrics until one is signed.
+    pub fn distribution_failing(&mut self, reason: String) {
+        let since = match &self.distribution_failure {
+            Some((_, old)) if *old == reason => return,
+            Some((since, _)) => *since,
+            None => self.now(),
+        };
+        self.alert(reason.clone());
+        self.distribution_failure = Some((since, reason));
+    }
+
+    /// A distribution was signed: whatever held them up has passed.
+    pub fn distribution_resumed(&mut self) {
+        if let Some((since, _)) = self.distribution_failure.take() {
+            let held_ms = self.now().saturating_sub(since);
+            tracing::info!(held_ms, "distributions resumed");
+        }
+    }
+
     /// Distributions `bitcoind`'s wallet signed that no block is known to have yet.
     pub fn unconfirmed_distributions(&self) -> Vec<UnconfirmedDistribution> {
         self.store
@@ -3473,6 +3679,8 @@ impl Engine {
             }
         }
         if outs.is_empty() {
+            // Nothing is due, so nothing is held up.
+            self.distribution_failure = None;
             return None;
         }
         let txouts: Vec<TxOut> = outs
@@ -4442,6 +4650,9 @@ impl Engine {
                 "link": if self.sv2.channel.is_some() { "up" } else { "down" },
                 "outage": self.sv2.outage.as_ref().map(|o| json!({ "since_ms": o.start_ms, "reason": o.reason, "routed_ms": o.routed_ms })),
             })),
+            // A distribution due and not signed: the wallet cannot fund it, or waits for its
+            // coins to be merged.
+            "distribution": self.distribution_failure.as_ref().map(|(since, reason)| json!({ "failing_since_ms": since, "reason": reason })),
             "alerts": self.alerts.iter().rev().take(10).collect::<Vec<_>>(),
         })
     }
@@ -4497,6 +4708,12 @@ impl Engine {
                 self.total_owed_sats()
             ));
         }
+        by_path.push_str(&format!(
+            "# TYPE hb_distribution_failing gauge\nhb_distribution_failing {}\n\
+             # TYPE hb_consolidations_total counter\nhb_consolidations_total {}\n",
+            self.distribution_failure.is_some() as u8,
+            m.consolidations
+        ));
         if self.cfg.upstream.is_some() {
             by_path.push_str(&self.upstream_metrics());
         }

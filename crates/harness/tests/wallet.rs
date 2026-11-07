@@ -3,7 +3,8 @@
 //! one the test mines, of real blocks; `scripts/regtest-smoke.sh` with `BDK=1` does this
 //! against Bitcoin Core, with the auditor reading the result. Without `descriptor_file`,
 //! `bitcoind`'s wallet on a [`SimChain`], recorded before it is sent and followed until a
-//! block has it; `scripts/regtest-smoke.sh` without `BDK` on Core's own wallet.
+//! block has it; `scripts/regtest-smoke.sh` without `BDK` on Core's own wallet. Either wallet
+//! merges its coins first when a distribution needs more of them than one transaction spends.
 
 use anyhow::{Context, Result};
 use bdk_wallet::bitcoin::block::{Header, Version};
@@ -570,11 +571,19 @@ fn with_bitcoind_a_distribution_the_node_lost_is_sent_again() {
 /// A hub on `bitcoind`'s wallet, with 5,000,000 sats in it and its database in `db`, whose ledger
 /// owes miner 1 a million sats.
 fn bitcoind_hub(db: &str) -> (HubConfig, Arc<SimChain>) {
+    owing_bitcoind_hub(db, &[5_000_000], 1_000_000)
+}
+
+/// A hub on `bitcoind`'s wallet, with `coins` in it and its database in `db`, whose ledger owes
+/// miner 1 `owed` sats.
+fn owing_bitcoind_hub(db: &str, coins: &[u64], owed: i64) -> (HubConfig, Arc<SimChain>) {
     let mut cfg = hub_config(Some(db.into()), "normal", 1);
     cfg.wallet.distribution_min_sats = 1_000;
     cfg.validate().unwrap();
     let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
-    chain.pay_external(&cfg.payout_script().unwrap(), 5_000_000);
+    for sats in coins {
+        chain.pay_external(&cfg.payout_script().unwrap(), *sats);
+    }
     chain.advance(1);
     // Started once, so that the database has a ledger to credit.
     let key = cfg.hub_key().unwrap();
@@ -586,7 +595,7 @@ fn bitcoind_hub(db: &str) -> (HubConfig, Arc<SimChain>) {
         npub,
         path: Path::Federation,
         kind: EntryKind::Credit,
-        sats: 1_000_000,
+        sats: owed,
         block_hash: Some(block_hash),
         snapshot_seq: None,
         txid: None,
@@ -596,7 +605,7 @@ fn bitcoind_hub(db: &str) -> (HubConfig, Arc<SimChain>) {
     let payout = WindowPayoutRow {
         block_hash,
         height: 1,
-        total_sats: 1_000_000,
+        total_sats: owed as u64,
         donation_sats: 0,
         received_ms: 0,
         shares: vec![],
@@ -853,6 +862,213 @@ fn with_bitcoind_a_distribution_it_cannot_record_is_not_sent() {
     assert_eq!(chain.spendable(&payout), 5_000_000);
     drop(e);
     cleanup(&db);
+}
+
+/// What `/health` says holds up the distribution due, if anything.
+fn held_up(e: &Engine) -> Option<String> {
+    e.health_body()["distribution"]["reason"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Without `descriptor_file`, a distribution that needs more of `bitcoind`'s wallet's coins than
+/// one transaction can spend, as the miner lab's did on 2026-11-07 (62,051 BTC owed from a wallet
+/// of 16,369 coins, about 1,465 to a transaction), has its largest coins merged first: recorded
+/// before they are sent, and paid to the wallet's change, never to the payout address, where a
+/// payment would read as the upstream pool's. It is signed once a block has the merges, after a
+/// restart too, and paid once. Until then `/health` and the metrics say why, alerted once.
+#[test]
+fn with_bitcoind_a_distribution_of_too_many_coins_merges_them_first() {
+    let db = temp_db("merge");
+    let (cfg, chain) = owing_bitcoind_hub(&db, &[1_000_000; 8], 5_000_000);
+    chain.limit_inputs(3);
+    let payout = cfg.payout_script().unwrap();
+    let key = cfg.hub_key().unwrap();
+    let npub = Key32([1; 32]);
+    let mut e = Engine::new(cfg.clone(), key.clone(), chain.clone(), None, None).unwrap();
+
+    // Five of its eight coins pay it, and a transaction spends three: the five are merged, in
+    // three and two.
+    e.tick();
+    assert!(e.state.distributions.is_empty(), "signed");
+    assert_eq!(e.state.balance(&npub), 5_000_000, "still owed");
+    assert!(chain.payments_to(&script_of(1)).is_empty());
+    let merges = e.unconfirmed_consolidations();
+    assert_eq!(merges.len(), 2);
+    assert_eq!(
+        chain.payments_to(&payout).len(),
+        8,
+        "a merge pays the payout address"
+    );
+    let why = held_up(&e).expect("held up");
+    assert!(why.contains("merging 5 of them in 2 transactions"), "{why}");
+    for m in &merges {
+        assert!(why.contains(&hubledger::btc::display_hex(&m.0)), "{why}");
+    }
+    let metrics = e.metrics_text();
+    assert!(metrics.contains("hb_distribution_failing 1"), "{metrics}");
+    assert!(metrics.contains("hb_consolidations_total 2"), "{metrics}");
+
+    // Nothing more before a block: neither signed nor merged again, after a restart too.
+    let signs = chain.sign_calls();
+    e.tick();
+    assert_eq!(chain.sign_calls(), signs);
+    drop(e);
+    let mut e = Engine::new(cfg, key, chain.clone(), None, None).unwrap();
+    e.tick();
+    assert_eq!(
+        chain.sign_calls(),
+        signs,
+        "signed before a block has the merges"
+    );
+    assert_eq!(e.unconfirmed_consolidations(), merges);
+    let why = held_up(&e).expect("held up after a restart");
+    assert!(why.contains("waits for 2 transactions merging"), "{why}");
+
+    // A block has them: it is signed from the merged coins, and paid once.
+    chain.advance(1);
+    e.tick();
+    let paid = chain.payments_to(&script_of(1));
+    assert_eq!(paid.len(), 1);
+    assert_eq!(paid[0].sats, 5_000_000);
+    assert_eq!(e.state.balance(&npub), 0);
+    assert!(e.unconfirmed_consolidations().is_empty());
+    assert_eq!(held_up(&e), None);
+    assert!(e.metrics_text().contains("hb_distribution_failing 0"));
+    assert_eq!(
+        chain.coins(&payout),
+        vec![1_000_000; 3],
+        "the merged coins paid it"
+    );
+    chain.advance(1);
+    e.tick();
+    assert!(e.unconfirmed_distributions().is_empty(), "confirmed");
+    assert_eq!(chain.payments_to(&script_of(1)).len(), 1, "paid once");
+    let alerts = e.alerts.iter().filter(|a| a.contains("merging")).count();
+    assert_eq!(alerts, 1, "{:?}", e.alerts);
+    assert!(e.storage_error.is_none());
+    drop(e);
+    cleanup(&db);
+}
+
+/// A transaction from outside the wallet, paying `to` each of `values`.
+fn paid_from_outside(to: &ScriptBuf, values: &[u64], seed: u8) -> Transaction {
+    Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bdk_wallet::bitcoin::Txid::from_byte_array([seed; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: values
+            .iter()
+            .map(|v| bdk_wallet::bitcoin::TxOut {
+                value: Amount::from_sat(*v),
+                script_pubkey: to.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// The BDK wallet spends its oldest coins first. When those are too many for one transaction,
+/// a distribution is paid from its largest, at once.
+#[test]
+fn with_a_bdk_wallet_a_distribution_its_oldest_coins_cannot_pay_is_paid_from_its_largest() {
+    let h = hub("largest", 10_000, None);
+    let small = paid_from_outside(&h.payout, &[2_000; 2_000], 1);
+    h.node.mine(&ScriptBuf::new(), 0, vec![small]);
+    let large = paid_from_outside(&h.payout, &[4_000_000], 2);
+    h.node.mine(&ScriptBuf::new(), 0, vec![large]);
+    let a = h.credit(1, 3_500_000);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 1, "the distribution, and no merge");
+    assert_eq!(sent[0].input.len(), 1, "from the largest coin");
+    assert_eq!(h.balance(&a), 0);
+    assert!(h
+        .engine
+        .lock()
+        .unwrap()
+        .unconfirmed_consolidations()
+        .is_empty());
+}
+
+/// When even its largest coins are too many for one transaction, the BDK wallet merges them
+/// first, at most 500 to a transaction, each to its change and never to the payout address. The
+/// distribution waits for a block to have them, and is then paid.
+#[test]
+fn with_a_bdk_wallet_a_distribution_its_largest_coins_cannot_pay_merges_them_first() {
+    let h = hub("merge", 100_000, None);
+    let small = paid_from_outside(&h.payout, &[2_000; 2_000], 1);
+    h.node.mine(&ScriptBuf::new(), 0, vec![small]);
+    let a = h.credit(1, 3_500_000);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+
+    // Its coinbase and 1,700 coins of 2,000 cover it.
+    let merges = h.node.sent();
+    let inputs: Vec<usize> = merges.iter().map(|t| t.input.len()).collect();
+    assert_eq!(inputs, vec![500, 500, 500, 201]);
+    let text = std::fs::read_to_string(h.cfg.wallet.descriptor_file.as_deref().unwrap()).unwrap();
+    let mut lines = text.lines();
+    let (external, change) = (lines.next().unwrap(), lines.next().unwrap());
+    let keys = bdk_wallet::Wallet::create(external.to_string(), change.to_string())
+        .network(bdk_wallet::bitcoin::Network::Regtest)
+        .create_wallet_no_persist()
+        .unwrap();
+    let changes: Vec<ScriptBuf> = (0..10)
+        .map(|i| {
+            keys.peek_address(bdk_wallet::KeychainKind::Internal, i)
+                .script_pubkey()
+        })
+        .collect();
+    for m in &merges {
+        assert_eq!(m.output.len(), 1);
+        assert!(
+            changes.contains(&m.output[0].script_pubkey),
+            "a merge pays {}, not the wallet's change",
+            m.output[0].script_pubkey
+        );
+    }
+    assert_eq!(h.balance(&a), 3_500_000, "still owed");
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(e.state.distributions.is_empty());
+        assert_eq!(e.unconfirmed_consolidations().len(), 4);
+        let why = held_up(&e).expect("held up");
+        assert!(
+            why.contains("merging 1701 of them in 4 transactions"),
+            "{why}"
+        );
+    }
+
+    // With no block it waits.
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(h.node.sent().len(), 4);
+
+    // A block has them: it is paid.
+    h.node.mine(&ScriptBuf::new(), 0, merges);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 5);
+    let tx = &sent[4];
+    assert!(tx.input.len() < 1_000, "{} inputs", tx.input.len());
+    assert!(tx
+        .output
+        .iter()
+        .any(|o| o.script_pubkey.as_bytes() == &script_of(1)[..] && o.value.to_sat() == 3_500_000));
+    assert_eq!(h.balance(&a), 0);
+    let e = h.engine.lock().unwrap();
+    assert!(e.unconfirmed_consolidations().is_empty());
+    assert_eq!(held_up(&e), None);
+    let alerts = e.alerts.iter().filter(|a| a.contains("merging")).count();
+    assert_eq!(alerts, 1, "{:?}", e.alerts);
 }
 
 /// The node prunes blocks the wallet has not read, as when the hub was down longer than the

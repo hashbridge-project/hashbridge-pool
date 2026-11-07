@@ -60,6 +60,37 @@ pub enum PaymentState {
     Conflicted,
 }
 
+/// A payment that needs more of the wallet's coins than one standard transaction can spend
+/// (400,000 weight units, about 1,465 P2WPKH inputs): its coins are merged first
+/// ([`ChainBackend::sign_consolidation`]).
+#[derive(Debug)]
+pub struct TooManyInputs(pub String);
+
+impl std::fmt::Display for TooManyInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "it needs more of the wallet's coins than one transaction can spend ({})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TooManyInputs {}
+
+/// A transaction [`ChainBackend::sign_consolidation`] signed: `inputs` of the wallet's coins,
+/// merged into one of its own.
+#[derive(Debug, Clone)]
+pub struct Consolidation {
+    pub txid: Hash32,
+    pub raw: Vec<u8>,
+    pub inputs: usize,
+}
+
+/// The most coins one transaction of [`ChainBackend::sign_consolidation`] merges: well under
+/// the standard weight for any single-key input (500 P2PKH inputs are about 296,000 weight units).
+pub const CONSOLIDATION_MAX_INPUTS: usize = 500;
+
 pub trait ChainBackend: Send + Sync {
     fn template(&self) -> anyhow::Result<Template>;
     /// `(height, hash)` of the best block.
@@ -69,12 +100,27 @@ pub trait ChainBackend: Send + Sync {
     /// Fund and sign a payment of `outputs` from the hub's matured coinbase funds, its coins
     /// held back from any other payment while the node runs; returns its txid and the
     /// signed transaction. Nothing leaves until [`Self::broadcast_payment`], so that the hub
-    /// can record it first.
+    /// can record it first. One that needs more coins than one transaction can spend fails
+    /// with [`TooManyInputs`].
     fn sign_payments(
         &self,
         from_script: &[u8],
         outputs: &[TxOut],
     ) -> anyhow::Result<(Hash32, Vec<u8>)>;
+    /// For a payment of `sats` that [`Self::sign_payments`] refused with [`TooManyInputs`]:
+    /// the wallet's largest confirmed coins until they cover it, merged at most
+    /// [`CONSOLIDATION_MAX_INPUTS`] to a transaction, each paying all it spends, less its fee,
+    /// to a new change address of the wallet. Never to `avoid_script`, the hub's payout
+    /// script, where any payment but a coinbase reads as one from the upstream pool. Signed
+    /// and held back as `sign_payments`'s are, and sent with [`Self::broadcast_payment`].
+    /// None when merging would not help: the payment's coins already fit in one transaction.
+    fn sign_consolidation(
+        &self,
+        _sats: u64,
+        _avoid_script: &[u8],
+    ) -> anyhow::Result<Vec<Consolidation>> {
+        anyhow::bail!("this chain backend merges no coins")
+    }
     /// Send a payment [`Self::sign_payments`] signed. One the network has already counts as sent.
     fn broadcast_payment(&self, _raw: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("this chain backend sends no payments")

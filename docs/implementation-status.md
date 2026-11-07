@@ -27,7 +27,7 @@ What is built, what is simulated, and what is not started, against the spec
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
 | Miner web UI: Workers, Earnings, Audit and Payouts, compiled into the hub; every response verified in the browser (Phase 1.13) | `web/`, `hub_api::api` (`/ui/`) | `web/hb.test.js` against the BIP-340 vector and `fixtures/v1` |
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
-| bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, distributions signed by its wallet (`walletcreatefundedpsbt`) and sent once recorded | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
+| bitcoind backend: GBT (segwit witness commitment, signet rule), submitblock, distributions signed by its wallet (`fundrawtransaction`, amendment 44) and sent once recorded | `hub_api::bitcoind` | `scripts/regtest-smoke.sh`; the signet miner lab (`lab/`) |
 | Auditor against a standalone hub on a real node: hub blocks found by their coinbase, commitments checked against signed headers, payouts read from raw blocks (rules 1–5) | `auditor::node`, `hubledger::btc::parse_block` | `scripts/regtest-smoke.sh` (honest run passes; `CHEAT=underpay`/`substitute_script` caught by rule 5, `stale_proof` by rule 3); `lab/audit.sh` on the signet lab |
 | The HashBridge node (P2Poolv2 fork, ADR-006): node IPC version 3, the hub serving the node's work, a payee list committed in each hub-share (TDR 05), federated blocks paid from the window (ADR-005 step 3) | `fed_sidecar::node_ipc`, `hub_api::{node_link, fedwatch, p2pool_api}`; the node in `hashbridge-node` | `tests/node.rs` against `harness::pool_sim`; two nodes and the hub on the private signet (`lab/fed-up.sh`) |
 | Auditor for the federation path on a real node: rules 6 (payee lists) and 7 (work conservation, two-sided) from the node's read API and raw blocks | `auditor::node` (`NodeSources`) | `tests/node.rs` (`short_list`, `phantom_miner` caught); `lab/audit.sh` against the signet federation |
@@ -1321,6 +1321,55 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
     - **The installer.** `scripts/hub-up.sh` offers the chain's vetted pools, custom ones, and backups
       (`--pool NAME=ACCOUNT`, `--split-default`); with a pool, port 3333 becomes a split port, `[split]
       default` auto on a federated hub and 100 on a standalone one. `scripts/test-hub-up.sh` checks it.
+
+44. **A distribution its wallet's coins cannot pay in one transaction** (no audit format change, no
+    schema version; the miner lab found it). On 2026-11-07 the lab hub's Core wallet held 199,451 BTC
+    in 16,369 coins, mostly its own fee coinbases, and owed 62,051 BTC in one FPPS distribution: about
+    2,000 coins, where one standard transaction (400,000 weight units) spends about 1,465 P2WPKH coins.
+    Core refused it (-4, "The inputs size exceeds the maximum weight"), the hub asked again at every
+    block, and the miner went unpaid; rule 5 failed.
+    - **Merging.** Through `bitcoind`'s wallet that refusal is told apart (`TooManyInputs`; Core before
+      26 says "Transaction too large"), and the hub merges coins (`ChainBackend::sign_consolidation`):
+      of `listunspent`'s confirmed, unlocked, mature coins, the largest until they cover the
+      distribution, at most 500 to a transaction (well under the weight for any single-key input),
+      each spent whole by `fundrawtransaction` (`add_inputs` false, the fee from its one output) to a
+      new `getrawchangeaddress`. Never to the payout address, where the hub reads any payment that is
+      not a coinbase as one from the upstream pool (`engine/fpps.rs`): a change address equal to it is
+      refused. When one coin already covers it, the weight is the outputs', merging would not help,
+      and the hub says so.
+    - **Recorded, sent, followed.** The merges are written to `wallet_txs` (kind `consolidation`) in one
+      database transaction before any is sent; if the write fails their coins are unlocked. The
+      distribution waits until a block has them all, rather than spend them unconfirmed and chain past
+      what a node's mempool takes. At each block the hub follows them as it does distributions
+      (amendment 32): sent again until a block has them; one in no block an hour on is alerted once; one
+      that cannot be sent for an hour, its coins most likely spent elsewhere, is alerted and waited for
+      no longer. Then the distribution is signed as before, one transaction and one record, so rule 5
+      and amendment 32 are unchanged. The merges' fees come from the hub's wallet, as a distribution's
+      do, and cost about what one transaction spending the same coins would: each coin is spent once
+      either way, plus an input and an output for each merge.
+    - **Raw transactions, not PSBTs** (amending 32). `bitcoind`'s wallet now funds and signs with
+      `createrawtransaction`, `fundrawtransaction` (with `lockUnspents`) and
+      `signrawtransactionwithwallet`, where it used `walletcreatefundedpsbt`, `walletprocesspsbt` and
+      `finalizepsbt`. A PSBT carries each input's whole previous transaction. In the regtest below,
+      each merge of 500 coins paid by one 2,000-output transaction made a 41 MB PSBT, past the 32 MiB
+      a node takes in a request, and the hub's `walletprocesspsbt` call failed. A distribution of many
+      coins paid by a pool's batched payouts would too. The raw calls carry only the transaction.
+      What is signed, locked, recorded and sent is unchanged.
+    - **The BDK wallet** failed the same way: it spends its oldest coins first and refused the result as
+      too heavy. It now tries its largest coins next and, if those are too many as well, merges them as
+      above (`HubWallet::build_consolidations`, to its change keychain), written to `wallet_txs` before
+      they are sent, which its cycle already follows, and waits for a block to have them.
+    - **Seen.** A distribution due and not signed, for whatever reason, is `/health`'s `distribution`
+      (`failing_since_ms`, `reason`) and the metric `hb_distribution_failing`; merges sent count in
+      `hb_consolidations_total`. The hub alerts when the reason changes, not at each try (interleaved
+      with other alerts, the old message repeated at every block). Index `wallet_txs_unconfirmed`,
+      without a schema bump.
+    - **Tests.** `SimChain::limit_inputs` holds a wallet's coins one by one, a few to a transaction:
+      `tests/wallet.rs` pays a distribution needing five coins at three to a transaction, across a
+      restart, and the BDK wallet's two cases on 2,000 coins of 2,000 sats. `FRAGMENTED=1
+      scripts/regtest-smoke.sh` runs it on Bitcoin Core 28.1: the hub's coinbases pay a wallet of their
+      own, its Core wallet holds 2,000 small coins of which the distribution needs about 1,990, and the
+      run passes once the hub has merged them, paid, and passed the audit.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
