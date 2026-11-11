@@ -554,3 +554,18 @@ node had not seen the tip move while the S21 slept). The federation audit passed
 over 61,517 receipts and 197 blocks, Nov 6 at 90.07% upstream against the 90.00% target. The first
 upstream audit failed rule 3 on at least 20 snapshots the hub had listed and then pruned, as its retention may
 (amendment 35); run again, it passed rules 1 to 5, 8 and 9.
+
+On Nov 11 the S21 mined 15 minutes on the wallet-fix build, the first run after the server's unplanned
+reboot on Nov 8 (every container came back on its own). Its blocks carried the signet's median time
+past Nov 7, so the hub settled Nov 7 (978,882,019,409 sats owed) and paid it in one transaction, and
+both audits passed. The node refused 84% of its hub-shares, all "Share timestamp is not greater than
+median time past". That was not new: hour by hour the lab had run 36% to 91% since Nov 3, nine in ten
+on Nov 3. The share chain's difficulty has sat at the floor since genesis, about 72,500 shares behind
+ASERT's 10 s schedule because the chain idles for days, so the S21 finds federation shares several a
+second. A job's share time is the second the node built it in, and the node builds the next job only
+for a new template (every 10 s, or a block), a new confirmed tip or a hub root. Once six shares in a
+row carried the current second, the next job was dead, and as no refused share moves the tip, the hub
+mined it until the next template. The node now holds such work until the clock passes the median
+(`hashbridge-node` CHANGELOG, Fixed). On that build (`hashbridge-node:0.1`, `0.1-before-mtp` the old
+one) the S21 mined 15 minutes more: 2,975 hub-shares, none refused, the share chain 692 shares higher
+against 136 before, and both audits passed again (rules 1 to 7 and 10, and 1 to 5, 8 and 9).
