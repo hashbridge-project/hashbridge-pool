@@ -35,6 +35,31 @@ exit 0
 EOF
 cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
+OUT_FILE=""
+URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) OUT_FILE="$2"; shift 2 ;;
+    --max-filesize|--connect-timeout|--max-time|--proto) shift 2 ;;
+    -*) shift ;;
+    *) URL="$1"; shift ;;
+  esac
+done
+if [ -n "${CURL_FAIL:-}" ]; then exit 22; fi
+if [ -n "$OUT_FILE" ]; then
+  if [ -n "${CURL_DOWNLOAD_FILE:-}" ]; then
+    cp "$CURL_DOWNLOAD_FILE" "$OUT_FILE"
+    exit 0
+  fi
+fi
+case "$URL" in
+  */chain_info)
+    if [ -n "${CURL_CHAIN_INFO:-}" ]; then
+      printf '%s\n' "$CURL_CHAIN_INFO"
+      exit 0
+    fi
+    ;;
+esac
 exit 0
 EOF
 chmod +x "$T/bin/docker" "$T/bin/curl"
@@ -191,10 +216,11 @@ written
 has 'path = "split"' 'default = "auto"' '[sidecar]' 'api_url = "node:46884"' '[upstream]' \
   'params_file = "/etc/hashbridge/network.toml"'
 [ -f "$D/config/node.toml" ] || fail "no config/node.toml written"
-! grep -q 'dns_seed' "$D/config/node.toml" || fail "node.toml contains obsolete dns_seed"
+! grep -qE '^dns_seed[[:space:]]*=' "$D/config/node.toml" || fail "node.toml contains obsolete dns_seed"
+grep -qxF 'dns_seeds = []' "$D/config/node.toml" || fail "node.toml missing dns_seeds = []"
 check
 checked '^# upstream pool 0 vetA: '
-echo "ok e: a federated hub, split=auto and no dns_seed in node.toml"
+echo "ok e: a federated hub, split=auto and dns_seeds = [] in node.toml"
 
 # (f) A name the list does not have.
 run f "$T/pools" "${BASE[@]}" --standalone --pool nosuch=acct
@@ -289,3 +315,89 @@ grep -qE "compose --profile hub run --rm --no-deps --user 0:0 --entrypoint chown
   fail "missing hub /data/hub chown in standalone start"
 ! grep -q "/p2poolv2" "$T/docker-solo.log" || fail "standalone start should not chown node /p2poolv2"
 echo "ok j: hub and node volume chown on start"
+
+# (k) dns_seeds propagation from network.toml + --dns-seed into config/node.toml (deduped).
+cat > "$T/seeded-signet.toml" <<'EOF'
+schema = 1
+chain = "signet"
+share_interval_secs = 10
+asert_halflife_secs = 600
+window_shares = 120960
+maturity_skip = 6048
+uncle_depth = 3
+max_payees = 256
+max_outputs = 500
+dust_sats = 546
+floor_bits = "1b384bd7"
+genesis_time = 1776855600
+genesis_share_hash = "e8c85565a9e955390bab5a2ce462c4c0a322d821c3ad0e1ade393e9c85896703"
+seeds = ["/dns4/seed1.example/tcp/6884"]
+dns_seeds = ["dns1.example:6884", "dns2.example:6884"]
+EOF
+run k_dns "$T/pools" "${BASE[@]}" --params "$T/seeded-signet.toml" --peer /dns4/seed1.example/tcp/6884 --peer /dns4/seed2.example/tcp/6884 --dns-seed dns2.example:6884 --dns-seed dns3.example:6884
+written
+grep -qxF 'dial_peers = ["/dns4/seed1.example/tcp/6884", "/dns4/seed2.example/tcp/6884"]' "$D/config/node.toml" || {
+  cat "$D/config/node.toml" >&2; fail "dial_peers mismatch"; }
+grep -qxF 'dns_seeds = ["dns2.example:6884", "dns3.example:6884", "dns1.example:6884"]' "$D/config/node.toml" || {
+  cat "$D/config/node.toml" >&2; fail "dns_seeds mismatch"; }
+
+# --dns-seed alone satisfies peer requirement without --peer.
+run k_dns_only "$T/pools" "${BASE[@]}" --dns-seed solo-dns.example:6884
+written
+grep -qxF 'dial_peers = []' "$D/config/node.toml" || fail "expected empty dial_peers"
+grep -qxF 'dns_seeds = ["solo-dns.example:6884"]' "$D/config/node.toml" || fail "expected solo-dns in node.toml"
+
+# Malformed --dns-seed is rejected.
+run k_bad_dns "$T/pools" "${BASE[@]}" --dns-seed bad-no-port
+[ "$RC" != 0 ] || fail "hub-up.sh accepted malformed --dns-seed"
+said "a dns seed is host:port"
+echo "ok k: dns_seeds propagation, dedupe, and validation"
+
+# (l) scripts/join.sh --no-start preflight checks and hub-up.sh forwarding.
+run_join() {
+  CASE="$1"; D="$T/$1"
+  local pools="$2"
+  shift 2
+  mkdir -p "$D"
+  cp -r "$REPO/scripts" "$REPO/networks" "$D/"
+  RC=0
+  HB_POOLS_DIR="$pools" bash "$D/scripts/join.sh" "$@" > "$D/out" 2>&1 || RC=$?
+}
+
+# Refuses --first-node and --standalone.
+run_join l_first "$T/pools" --no-start --host h.example --first-node
+[ "$RC" != 0 ] || fail "join.sh accepted --first-node"
+said "--first-node"
+run_join l_solo "$T/pools" --no-start --host h.example --standalone
+[ "$RC" != 0 ] || fail "join.sh accepted --standalone"
+said "--standalone"
+
+# Refuses when both params seeds/dns_seeds and CLI --peer/--dns-seed are empty.
+run_join l_noseeds "$T/pools" --no-start --host h.example
+[ "$RC" != 0 ] || fail "join.sh succeeded with no seeds or peers"
+said "Pass --peer"
+[ ! -f "$D/config/hub.toml" ] || fail "hub.toml written when no seeds existed"
+
+# Succeeds with default chain testnet4 + --peer + --dns-seed.
+run_join l_ok "$T/pools" --no-start --host h.example --peer /dns4/t4.example/tcp/6884 --dns-seed t4dns.example:6884
+written
+has 'chain = "testnet4"' 'params_file = "/etc/hashbridge/network.toml"'
+grep -qxF 'dial_peers = ["/dns4/t4.example/tcp/6884"]' "$D/config/node.toml" || fail "join.sh missing dial_peers"
+grep -qxF 'dns_seeds = ["t4dns.example:6884"]' "$D/config/node.toml" || fail "join.sh missing dns_seeds"
+said '/ui/#/federation'
+check
+
+# --params https://... + --seed-api matching genesis_share_hash succeeds; mismatch fails.
+T4_GENESIS="$(sed -n 's/^genesis_share_hash = "\(.*\)"/\1/p' "$REPO/networks/testnet4.toml" | tr -d '\r')"
+CURL_DOWNLOAD_FILE="$T/seeded-signet.toml" CURL_CHAIN_INFO='{"genesis_blockhash":"e8c85565a9e955390bab5a2ce462c4c0a322d821c3ad0e1ade393e9c85896703"}' \
+  run_join l_url_ok "$T/pools" --no-start --chain signet --host h.example --params https://seed.example/signet.toml --seed-api http://seed.example:46884
+written
+grep -qxF 'dns_seeds = ["dns1.example:6884", "dns2.example:6884"]' "$D/config/node.toml" || fail "join.sh --params URL missing dns_seeds"
+
+CURL_CHAIN_INFO="{\"genesis_blockhash\":\"$(printf '0%.0s' {1..64})\"}" \
+  run_join l_bad_api "$T/pools" --no-start --chain testnet4 --host h.example --peer /dns4/t4.example/tcp/6884 --seed-api http://seed.example:46884
+[ "$RC" != 0 ] || fail "join.sh accepted mismatched --seed-api genesis_blockhash"
+said "genesis_share_hash mismatch"
+said "$T4_GENESIS"
+[ ! -f "$D/config/hub.toml" ] || fail "hub.toml written on --seed-api mismatch"
+echo "ok l: scripts/join.sh preflight, URL params, --seed-api, and forwarding"

@@ -13,6 +13,7 @@
 #   --signet-challenge H  a private signet's challenge, in hex
 #   --host HOST           what miners connect to; also the API's public name
 #   --peer MULTIADDR      a federation node to dial; repeat for more
+#   --dns-seed HOST:PORT  a DNS seed endpoint to resolve; repeat for more
 #   --first-node          start a new federation: there is no share chain to wait for
 #   --params FILE         the network's parameter file, from scripts/new-network.sh;
 #                         networks/CHAIN.toml by default, and its seeds are dialled too
@@ -60,7 +61,7 @@ fi
 NODE_SRC_EXPLICIT=false
 [ -z "${NODE_SRC:-}" ] || NODE_SRC_EXPLICIT=true
 
-CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
+CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); DNS_SEEDS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
 SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
 POOL_ARGS=(); SPLIT_DEFAULT=""
@@ -70,6 +71,44 @@ usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//';
 die() { echo "$*" >&2; exit 1; }
 # What follows goes into TOML strings, .env and URLs: no spaces, quotes or backslashes.
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
+dns_seed_ok() {
+  plain "$1" || return 1
+  if [[ "$1" =~ ^\[[0-9A-Fa-f:]+\]:([0-9]{1,5})$ ]]; then
+    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
+  elif [[ "$1" =~ ^[^]:[]+:([0-9]{1,5})$ ]]; then
+    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
+  else
+    return 1
+  fi
+}
+toml_string_array() {
+  local key="$1" file="$2"
+  tr -d '\r' < "$file" | awk -v key="$key" '
+    BEGIN { in_arr = 0 }
+    !in_arr && $0 ~ ("^[ \t]*" key "[ \t]*=") {
+      sub(/^[^=]*=[ \t]*/, "", $0)
+      in_arr = 1
+    }
+    in_arr {
+      line = $0
+      while (length(line) > 0) {
+        if (match(line, /^[ \t\[]+/)) { line = substr(line, RLENGTH + 1); continue }
+        if (substr(line, 1, 1) == "#") { break }
+        if (substr(line, 1, 1) == "]") { in_arr = 0; break }
+        if (substr(line, 1, 1) == ",") { line = substr(line, 2); continue }
+        if (substr(line, 1, 1) == "\"") {
+          line = substr(line, 2)
+          i = index(line, "\"")
+          if (i == 0) { print "\001"; in_arr = 0; break }
+          print substr(line, 1, i - 1)
+          line = substr(line, i + 1)
+          continue
+        }
+        print "\001"; in_arr = 0; break
+      }
+    }
+  '
+}
 [ $# -gt 0 ] || [ ! -t 0 ] || WIZARD=true
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -82,6 +121,7 @@ while [ $# -gt 0 ]; do
     --signet-challenge) CHALLENGE="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
     --peer) PEERS+=("$2"); shift 2 ;;
+    --dns-seed) DNS_SEEDS+=("$2"); shift 2 ;;
     --first-node) FIRST=true; shift ;;
     --params) PARAMS="$2"; shift 2 ;;
     --standalone) STANDALONE=true; shift ;;
@@ -264,6 +304,7 @@ wizard() {
   [ "$FIRST" = false ] || cmd+=(--first-node)
   [ -z "$PARAMS" ] || cmd+=(--params "$PARAMS")
   for p in "${PEERS[@]+"${PEERS[@]}"}"; do cmd+=(--peer "$p"); done
+  for d in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do cmd+=(--dns-seed "$d"); done
   # A pool entered by hand has no flag: then the command leaves every pool out.
   if [ "$UP_CUSTOM" = false ] && [ ${#UP_NAME[@]} -gt 0 ]; then
     for ((i = 0; i < ${#UP_NAME[@]}; i++)); do cmd+=(--pool "${UP_NAME[i]}=${UP_ACCT[i]}"); done
@@ -330,6 +371,9 @@ for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do
 done
 for p in "${PEERS[@]+"${PEERS[@]}"}"; do
   [[ "$p" =~ ^/[A-Za-z0-9./:_-]+$ ]] || die "a peer is a multiaddr such as /dns4/seed.example/tcp/6884, not $p"
+done
+for d in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do
+  dns_seed_ok "$d" || die "a dns seed is host:port (port 1..65535), not $d"
 done
 [ -z "$HOST" ] || [[ "$HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] ||
   die "--host is a DNS name or an IPv4 address, not $HOST"
@@ -415,12 +459,31 @@ FLOOR_BITS="$(param floor_bits)"
 [[ "$GENESIS_TIME" =~ ^[0-9]{1,12}$ ]] || die "$PARAMS: genesis_time must be whole seconds, not $GENESIS_TIME"
 [[ "$FLOOR_BITS" =~ ^[0-9a-f]{8}$ ]] || die "$PARAMS: floor_bits must be 8 lowercase hex digits, not $FLOOR_BITS"
 if [ "$STANDALONE" = false ]; then
-  # The seeds are one quoted multiaddr after another on one line.
-  while read -r s; do [ -z "$s" ] || PEERS+=("$s"); done \
-    < <(sed -n 's/^seeds = \[\(.*\)\]/\1/p' "$PARAMS" | tr -d '\r" ' | tr ',' '\n')
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    plain "$s" && [[ "$s" =~ ^/[A-Za-z0-9./:_-]+$ ]] || die "$PARAMS: invalid seed multiaddr: $s"
+    PEERS+=("$s")
+  done < <(toml_string_array seeds "$PARAMS")
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    dns_seed_ok "$d" || die "$PARAMS: invalid dns_seed host:port: $d"
+    DNS_SEEDS+=("$d")
+  done < <(toml_string_array dns_seeds "$PARAMS")
+  DEDUP_PEERS=(); SEEN_P=" "
+  for s in "${PEERS[@]+"${PEERS[@]}"}"; do
+    [ -n "$s" ] || continue
+    if [[ "$SEEN_P" != *" $s "* ]]; then DEDUP_PEERS+=("$s"); SEEN_P="$SEEN_P$s "; fi
+  done
+  PEERS=("${DEDUP_PEERS[@]+"${DEDUP_PEERS[@]}"}")
+  DEDUP_DNS=(); SEEN_D=" "
+  for d in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do
+    [ -n "$d" ] || continue
+    if [[ "$SEEN_D" != *" $d "* ]]; then DEDUP_DNS+=("$d"); SEEN_D="$SEEN_D$d "; fi
+  done
+  DNS_SEEDS=("${DEDUP_DNS[@]+"${DEDUP_DNS[@]}"}")
 fi
-if [ "$STANDALONE" = false ] && [ "$FIRST" = false ] && [ ${#PEERS[@]} -eq 0 ]; then
-  echo "Name a federation node with --peer, or use --first-node or --standalone." >&2
+if [ "$STANDALONE" = false ] && [ "$FIRST" = false ] && [ ${#PEERS[@]} -eq 0 ] && [ ${#DNS_SEEDS[@]} -eq 0 ]; then
+  echo "Name a federation node with --peer or --dns-seed, or use --first-node or --standalone." >&2
   exit 1
 fi
 
@@ -662,6 +725,9 @@ if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
   DIAL=""
   for p in "${PEERS[@]+"${PEERS[@]}"}"; do DIAL="$DIAL\"$p\", "; done
   DIAL="${DIAL%, }"
+  DNS_DIAL=""
+  for d in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do DNS_DIAL="$DNS_DIAL\"$d\", "; done
+  DNS_DIAL="${DNS_DIAL%, }"
   SYNC=true; [ "$FIRST" = false ] || SYNC=false
   (umask 077; : > config/node.toml)
   cat > config/node.toml <<CONF
@@ -669,6 +735,7 @@ if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
 [network]
 listen_address = "/ip4/0.0.0.0/tcp/6884"
 dial_peers = [$DIAL]
+dns_seeds = [$DNS_DIAL]
 node_key_file = "/p2poolv2/data/node_key"
 max_pending_incoming = 10
 max_pending_outgoing = 10

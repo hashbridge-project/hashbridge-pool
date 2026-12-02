@@ -109,9 +109,10 @@ server, and `/health` reports the chain tip the hub last read rather than asking
 ### Starting a new chain
 
 `networks/<chain>.toml` holds what every hub on a federation has to agree on, and the seeds to
-find it by. The hub refuses a node on any other share chain, and publishes the file's hash as
-`federation_id`. None of the shipped chains has launched, and `seeds` is empty until someone runs
-a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
+find it by (`seeds` multiaddrs and `dns_seeds` `host:port` endpoints, neither of which is part
+of `federation_id`). The hub refuses a node on any other share chain, and publishes the file's hash as
+`federation_id`. None of the shipped chains has launched, and `seeds` / `dns_seeds` stay empty until
+someone runs a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
 time stays at its floor until its height catches up, one share for every 10 seconds of the gap.
 
 Whoever starts a network picks that time, by building the node for it:
@@ -127,6 +128,27 @@ genesis hash that results: publish it, with your node as a seed, and others join
 standalone. A miner's copy of the file goes in the auditor's `[rules] network_file`: a hub on any
 other federation is then refused. Changing a parameter of a running network has no process yet
 (phase plan 2.5): for now it means a new chain.
+
+### Joining a federation (`scripts/join.sh`)
+
+To join an existing public Testnet4 or Signet federation, use `scripts/join.sh` (defaults to
+`--chain testnet4`). It validates the parameter file (`schema = 1`, chain, `genesis_share_hash`,
+and at least one `seeds` multiaddr, `dns_seeds` entry, `--peer`, or `--dns-seed`), optionally
+checks a live seed node's `GET /chain_info` `genesis_blockhash` via `--seed-api`, writes
+`dial_peers` and `dns_seeds` into `config/node.toml`, and starts the stack via `scripts/hub-up.sh`:
+
+```bash
+scripts/join.sh \
+  --chain testnet4 \
+  --host hub.example \
+  --params https://seed.example/testnet4.toml \
+  --dns-seed seed.testnet4.example:6884 \
+  --seed-api http://seed.example:46884
+```
+
+Both `seeds` and `dns_seeds` in `networks/<chain>.toml` are excluded from `federation_id`, so DNS
+seeds can be added or rotated without changing the federation. Once running, check `/health` and
+the public federation status view at `http://<host>:8080/ui/#/federation` (no login required).
 
 ### Upstream pool
 

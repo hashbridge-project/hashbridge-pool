@@ -1,4 +1,4 @@
-# See README.md. Hashed into federation_id, all but seeds.
+# See README.md. Hashed into federation_id, all but seeds and dns_seeds.
 schema = 1
 chain = "mainnet"
 share_interval_secs = 10
@@ -13,3 +13,4 @@ floor_bits = "1b384bd7"
 genesis_time = 1776855600
 genesis_share_hash = "96d8f631cdb469dfcb18cf606e9c4dde0f6f998a6b0dbdcbe0010207c9bd3cf2"
 seeds = []
+dns_seeds = []

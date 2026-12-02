@@ -732,6 +732,81 @@
     return `${p.name} (${p.label})${backup}`;
   }
 
+  /**
+   * Parse and validate peer hub origins (`http://` or `https://`, no userinfo),
+   * deduplicated in input order. Returns `{ origins, invalid }`.
+   */
+  function parsePeerOrigins(input, limit = 16) {
+    const items = Array.isArray(input)
+      ? input
+      : String(input || '')
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+    const origins = [];
+    const invalid = [];
+    const seen = new Set();
+    for (const raw of items) {
+      if (origins.length >= limit) break;
+      try {
+        const u = new URL(raw);
+        if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || !u.hostname) {
+          invalid.push(raw);
+          continue;
+        }
+        if (!seen.has(u.origin)) {
+          seen.add(u.origin);
+          origins.push(u.origin);
+        }
+      } catch (e) {
+        invalid.push(raw);
+      }
+    }
+    return { origins, invalid };
+  }
+
+  /** Extract `?peers=...` from a hash route (`#/federation?peers=...`) or `location.search`. */
+  function extractPeersQuery(hash, search) {
+    const h = String(hash || '');
+    const qi = h.indexOf('?');
+    if (qi >= 0) {
+      const v = new URLSearchParams(h.slice(qi + 1)).get('peers');
+      if (v != null) return v;
+    }
+    const s = String(search || '');
+    if (s) {
+      const v = new URLSearchParams(s.startsWith('?') ? s.slice(1) : s).get('peers');
+      if (v != null) return v;
+    }
+    return '';
+  }
+
+  /**
+   * Summarize agreement across `local` and `peers` hub snapshots
+   * (`{ origin, chain, federation_id, height, error }`).
+   */
+  function compareFederationPeers(local, peers) {
+    const list = Array.isArray(peers) ? peers : [];
+    const valid = [local, ...list].filter((h) => h && !h.error && h.chain != null);
+    const chains = new Set(valid.map((h) => h.chain));
+    const feds = new Set(valid.map((h) => h.federation_id ?? null));
+    const heights = valid.map((h) => h.height).filter((h) => typeof h === 'number' && Number.isFinite(h));
+    const minHeight = heights.length ? Math.min(...heights) : null;
+    const maxHeight = heights.length ? Math.max(...heights) : null;
+    const heightSpread = heights.length ? maxHeight - minHeight : null;
+    return {
+      comparedCount: list.filter((p) => p && !p.error).length,
+      totalPeers: list.length,
+      chainAgree: valid.length > 0 && chains.size === 1,
+      federationAgree: valid.length > 0 && feds.size === 1,
+      hasFederation: Boolean(local && local.federation_id != null),
+      heightAgree: heights.length > 0 && heightSpread === 0,
+      heightSpread,
+      minHeight,
+      maxHeight,
+    };
+  }
+
   const HB = {
     hex, unhex, concat, eq, utf8,
     sha256, sha256d, taggedHash, TAGS,
@@ -741,7 +816,7 @@
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
-    tomlString, pacer, upstreamPool,
+    tomlString, pacer, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;
   else root.HB = HB;

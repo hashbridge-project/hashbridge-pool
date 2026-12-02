@@ -3,8 +3,8 @@
 //!
 //! The node compiles these in. Its genesis hash commits the start time and the share
 //! floor, so a hub holds its node to the hash in this file, and the federation's id
-//! is a hash of this file. Seeds are left out of the id: adding one changes nothing a
-//! hub has to agree on.
+//! is a hash of this file. Seeds and DNS seeds are left out of the id: adding one
+//! changes nothing a hub has to agree on.
 
 use crate::p2pool::{COINBASE_MATURITY, WINDOW_SHARES};
 use crate::payee::Limits;
@@ -37,12 +37,51 @@ pub struct NetworkParams {
     /// Nodes to dial first, as libp2p multiaddrs.
     #[serde(default)]
     pub seeds: Vec<String>,
+    /// DNS seed endpoints (`host:port`) resolved by the node for peer discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_seeds: Vec<String>,
 }
 
 /// Lowercase hex only: the federation's id hashes these strings as written, so
 /// one spelling of a value, or two hubs on one chain would name two federations.
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a `dns_seeds` entry (`host:port` or `[ipv6]:port`, non-zero port, no
+/// whitespace/control/quotes/backslashes so it cannot inject TOML or fail at startup).
+fn validate_dns_seed(seed: &str) -> Result<(), String> {
+    if seed.is_empty()
+        || seed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(format!(
+            "dns_seeds entry {seed:?} contains invalid characters"
+        ));
+    }
+    let (host, port_str) = seed
+        .rsplit_once(':')
+        .ok_or_else(|| format!("dns_seeds entry {seed:?} must be host:port"))?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("dns_seeds entry {seed:?} has invalid port"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("dns_seeds entry {seed:?} port out of range"))?;
+    if port == 0 {
+        return Err(format!("dns_seeds entry {seed:?} port must be non-zero"));
+    }
+    if host.starts_with('[') {
+        if seed.parse::<std::net::SocketAddr>().is_err() {
+            return Err(format!(
+                "dns_seeds entry {seed:?} is not a valid [ipv6]:port"
+            ));
+        }
+    } else if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+        return Err(format!("dns_seeds entry {seed:?} has invalid host"));
+    }
+    Ok(())
 }
 
 impl NetworkParams {
@@ -59,6 +98,9 @@ impl NetworkParams {
         }
         if !is_hex(&p.genesis_share_hash, 64) {
             return Err("genesis_share_hash: 64 lowercase hex digits".into());
+        }
+        for seed in &p.dns_seeds {
+            validate_dns_seed(seed)?;
         }
         Ok(p)
     }
@@ -98,12 +140,12 @@ impl NetworkParams {
         Ok(())
     }
 
-    /// Hex of TaggedHash("hubledger/federation", canonical_json(the file, less seeds)).
+    /// Hex of TaggedHash("hubledger/federation", canonical_json(the file, less seeds and dns_seeds)).
     pub fn federation_id(&self) -> String {
         let mut v = serde_json::to_value(self).expect("params serialize");
-        v.as_object_mut()
-            .expect("params are a table")
-            .remove("seeds");
+        let obj = v.as_object_mut().expect("params are a table");
+        obj.remove("seeds");
+        obj.remove("dns_seeds");
         hex::encode(tagged_hash(
             "hubledger/federation",
             canonical_json(&v).as_bytes(),
@@ -144,10 +186,57 @@ mod tests {
         assert_ne!(signet.federation_id(), testnet4.federation_id());
         let mut seeded = signet.clone();
         seeded.seeds.push("/dns4/seed.example/tcp/6884".into());
+        seeded.dns_seeds.push("seed.example:6884".into());
         assert_eq!(seeded.federation_id(), signet.federation_id());
+        // Adding or omitting dns_seeds produces the exact same federation_id.
+        let without_dns = SIGNET
+            .lines()
+            .filter(|l| !l.starts_with("dns_seeds"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_without = NetworkParams::parse(&without_dns).unwrap();
+        assert_eq!(parsed_without.federation_id(), signet.federation_id());
+        assert!(parsed_without.dns_seeds.is_empty());
+        let with_dns =
+            format!("{without_dns}\ndns_seeds = [\"dns1.example:6884\", \"[2001:db8::1]:6884\"]\n");
+        let parsed_with = NetworkParams::parse(&with_dns).unwrap();
+        assert_eq!(parsed_with.federation_id(), signet.federation_id());
         let mut later = signet.clone();
         later.genesis_time += 1;
         assert_ne!(later.federation_id(), signet.federation_id());
+    }
+
+    #[test]
+    fn malformed_dns_seeds_are_rejected() {
+        let base = SIGNET
+            .lines()
+            .filter(|l| !l.starts_with("dns_seeds"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for bad in [
+            "",
+            "seed.example",
+            "seed.example:0",
+            "seed.example:65536",
+            "seed.example:abc",
+            ":6884",
+            "seed example:6884",
+            "seed\"quote:6884",
+            "seed\\slash:6884",
+            "seed\nline:6884",
+            "::1:6884",
+            "[not-an-ip]:6884",
+        ] {
+            let escaped = bad
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let text = format!("{base}\ndns_seeds = [\"{escaped}\"]\n");
+            assert!(
+                NetworkParams::parse(&text).is_err(),
+                "expected dns_seed {bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]

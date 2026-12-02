@@ -12,4 +12,7 @@ to the federation. The genesis hash commits only the time and the floor.
 None of these chains has launched. `genesis_time` is what the node's source says until
 someone starts the network: a chain started later mines at its floor until its height
 catches up, one share for every 10 seconds of the gap. `scripts/new-network.sh` starts one
-at the current time and writes its file. `seeds` stays empty until someone runs a seed.
+at the current time and writes its file. `seeds` (libp2p multiaddrs) and `dns_seeds`
+(`host:port` endpoints resolved asynchronously by the node for peer discovery) stay empty
+until someone runs a seed; both are excluded from `federation_id` so seeds can be added or
+rotated without changing the federation.

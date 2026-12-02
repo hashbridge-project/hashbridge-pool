@@ -1,4 +1,4 @@
-# See README.md. Hashed into federation_id, all but seeds.
+# See README.md. Hashed into federation_id, all but seeds and dns_seeds.
 schema = 1
 chain = "signet"
 share_interval_secs = 10
@@ -13,3 +13,4 @@ floor_bits = "1b384bd7"
 genesis_time = 1776855600
 genesis_share_hash = "e8c85565a9e955390bab5a2ce462c4c0a322d821c3ad0e1ade393e9c85896703"
 seeds = []
+dns_seeds = []
