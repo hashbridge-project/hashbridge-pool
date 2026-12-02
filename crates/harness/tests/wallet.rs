@@ -685,6 +685,13 @@ fn with_bitcoind_a_distribution_is_recorded_before_it_is_sent() {
         assert_eq!(paid.len(), 1, "{how:?}: sent once");
         assert_eq!(paid[0].txid, e.state.distributions[0].txid);
         assert_eq!(paid[0].sats, 1_000_000);
+        if !reached {
+            // Sent only now, it is in no block yet: the next is signed once a block has it.
+            assert_eq!(e.state.distributions.len(), 1, "{how:?}: one in flight");
+            assert!(chain.payments_to(&script_of(2)).is_empty());
+            chain.advance(1);
+            e.tick();
+        }
         assert_eq!(e.state.distributions.len(), 2, "{how:?}: then the next");
         assert_eq!(chain.payments_to(&script_of(2)).len(), 1);
         assert_eq!(e.state.balance(&other), 0);
@@ -735,13 +742,19 @@ fn with_bitcoind_a_lost_distribution_is_sent_again_before_another_is_signed() {
         1,
         "the lost one is sent again first"
     );
-    assert_eq!(chain.sign_calls(), signs + 1);
+    // In no block yet: no other is signed until a block has it.
+    assert_eq!(chain.sign_calls(), signs);
     assert!(
         chain.payments_to(&script_of(2)).is_empty(),
         "another paid from its coins"
     );
     assert_eq!(e.state.distributions.len(), 1);
     assert_eq!(e.state.balance(&second), 3_000_000, "still owed");
+    // A block has it: the next is signed, from what its coins left, and cannot be funded.
+    chain.advance(1);
+    e.tick();
+    assert_eq!(chain.sign_calls(), signs + 1);
+    assert!(chain.payments_to(&script_of(2)).is_empty());
     for _ in 0..3 {
         e.tick();
     }
@@ -1818,6 +1831,318 @@ async fn bumped_and_batched_distributions_pass_rule_5() {
             let r = net.audit(i, 1).await.expect("audit runs");
             assert!(r.ok(), "miner {i}: {:?}", r.failures);
             assert!(r.received_sats >= r.expected_sats, "rule 5: {r:?}");
+        }
+    }
+}
+
+/// The live soak's `hub-b` (Bitcoin Core's wallet, `max_outputs_per_tx = 2`,
+/// `rbf_after_blocks = 1`): a round paying five miners in three transactions waits under what
+/// blocks take, is bumped a block later and again, and more becomes owed meanwhile. Then a miner
+/// that had not seen the bumps takes each first transaction. No second round is signed while the
+/// first is in flight: on Bitcoin Core it would have been funded from a bump's unconfirmed
+/// change, which the block taking the first transaction conflicts, and its miners debited and
+/// never paid. It is signed at the block that has the first round; nothing is read as replaced,
+/// and each miner receives what it was owed, once.
+#[test]
+fn with_bitcoind_no_round_is_signed_while_a_bumped_round_is_in_flight() {
+    let mut cfg = hub_config(None, "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.wallet.rbf_after_blocks = 1;
+    cfg.wallet.max_outputs_per_tx = 2;
+    cfg.validate().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&cfg.payout_script().unwrap(), 20_000_000);
+    chain.advance(1);
+    chain.set_fee_rates(1.0, 1_000.0);
+    let key = cfg.hub_key().unwrap();
+    let mut e = Engine::new(cfg, key, chain.clone(), None, None).unwrap();
+    let miners: Vec<Key32> = (1..=5).map(|i| credit(&mut e, i, 1_000_000)).collect();
+    e.tick();
+    let round1: Vec<Key32> = e.state.distributions.iter().map(|d| d.txid).collect();
+    assert_eq!(round1.len(), 3, "five payouts at two to a transaction");
+    assert_eq!(chain.stalled().len(), 3, "under what blocks take");
+    let signs = chain.sign_calls();
+
+    // A block: each is bumped, and its bump waits too. More is owed meanwhile: not paid.
+    chain.advance(1);
+    for i in 1..=5 {
+        credit(&mut e, i, 500_000);
+    }
+    e.tick();
+    for t in &round1 {
+        assert_eq!(e.payment_candidates(t).len(), 2, "bumped");
+    }
+    assert_eq!(
+        chain.sign_calls(),
+        signs,
+        "a second round while the first is in flight"
+    );
+    assert_eq!(e.state.distributions.len(), 3);
+    // Another block, the first round still in flight: bumped again, and still no second round.
+    chain.advance(1);
+    e.tick();
+    for t in &round1 {
+        assert_eq!(e.payment_candidates(t).len(), 3, "bumped again");
+    }
+    assert_eq!(chain.sign_calls(), signs);
+    for m in &miners {
+        assert_eq!(e.state.balance(m), 500_000, "still owed");
+    }
+
+    // A miner that had not seen the bumps takes each first transaction; blocks take any fee
+    // rate from now on.
+    for t in &round1 {
+        chain.mine_stalled(t);
+    }
+    chain.set_fee_rates(1.0, 0.0);
+    chain.advance(1);
+    e.tick();
+    let confirmed_at = chain.height();
+    for (t, d) in round1.iter().zip(&e.state.distributions) {
+        assert_eq!(d.txid, *t, "confirmed as the first transaction");
+    }
+    // The second round, signed at the block that has the first.
+    assert_eq!(chain.sign_calls(), signs + 3, "the second round, in three");
+    assert_eq!(e.state.distributions.len(), 6);
+    let created: Vec<Option<u32>> = e.state.distributions[3..]
+        .iter()
+        .map(|d| e.payment_candidates(&d.txid)[0].meta.created_height)
+        .collect();
+    assert_eq!(created, vec![Some(confirmed_at); 3]);
+    chain.advance(1);
+    e.tick();
+    assert!(e.unconfirmed_distributions().is_empty());
+    assert!(
+        !e.alerts
+            .iter()
+            .any(|a| a.contains("replaced") || a.contains("could not sign")),
+        "{:?}",
+        e.alerts
+    );
+    for (i, m) in (1..=5u8).zip(&miners) {
+        let paid: Vec<u64> = chain
+            .payments_to(&script_of(i))
+            .iter()
+            .map(|p| p.sats)
+            .collect();
+        assert_eq!(
+            paid,
+            vec![1_000_000, 500_000],
+            "miner {i}: paid each round once"
+        );
+        assert_eq!(e.state.balance(m), 0);
+    }
+}
+
+/// The BDK wallet holds a new round while one it sent is in no block, as `bitcoind`'s does: a
+/// distribution bumped a block later, more owed meanwhile, and a block that takes the first
+/// transaction. The second distribution is built only then, from coins that block confirmed, never
+/// from the change of the bump it conflicted.
+#[test]
+fn with_a_bdk_wallet_no_round_is_built_while_a_bumped_one_is_in_flight() {
+    let h = hub_with("bdk-in-flight", 5_000_000, |cfg, _| {
+        cfg.wallet.rbf_after_blocks = 1;
+    });
+    let a = h.credit(1, 1_000_000);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let first = h.node.sent()[0].clone();
+    h.node.mine(&ScriptBuf::new(), 0, vec![]);
+    let b = h.credit(2, 500_000);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let bump = h.node.sent().last().unwrap().clone();
+    assert_ne!(bump.compute_txid(), first.compute_txid(), "bumped");
+    let pays_b = |t: &Transaction| {
+        t.output
+            .iter()
+            .any(|o| o.script_pubkey.as_bytes() == &script_of(2)[..])
+    };
+    assert!(
+        !h.node.sent().iter().any(pays_b),
+        "a second round while the first is in flight"
+    );
+    assert_eq!(h.engine.lock().unwrap().state.distributions.len(), 1);
+    assert_eq!(h.balance(&b), 500_000);
+
+    // A block takes the first transaction: the next round, from what it confirmed.
+    h.node.mine(&ScriptBuf::new(), 0, vec![first.clone()]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let second = h.node.sent().into_iter().find(pays_b).expect("paid");
+    assert!(second
+        .input
+        .iter()
+        .all(|i| i.previous_output.txid != bump.compute_txid()));
+    h.node.mine(&ScriptBuf::new(), 0, vec![second]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let e = h.engine.lock().unwrap();
+    assert!(e.unconfirmed_wallet_txs().is_empty());
+    assert!(
+        !e.alerts.iter().any(|a| a.contains("replaced")),
+        "{:?}",
+        e.alerts
+    );
+    assert_eq!(received(&h.node, &script_of(1)), 1_000_000);
+    assert_eq!(received(&h.node, &script_of(2)), 500_000);
+    assert_eq!((e.state.balance(&a), e.state.balance(&b)), (0, 0));
+}
+
+/// The same on a federation whose blocks take no payment under 1,000 sat/vB while it mines: five
+/// miners of hub 0 paid two to a transaction, every round bumped each block, until a miner takes
+/// each first transaction. No round is signed while one before it is in no block, and the
+/// auditor's rules 1 to 7 pass for every miner, each receiving what it is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bumped_round_whose_first_transactions_confirm_holds_the_next_and_passes_rule_5() {
+    let net = Devnet::start(DevnetConfig {
+        hubs: 2,
+        miners_per_hub: 5,
+        local_difficulty: 1.0 / 16384.0,
+        federation_difficulty: 1.0 / 2048.0,
+        bitcoin_difficulty: 1.0 / 256.0,
+        window_shares: 40,
+        coinbase_maturity: 2,
+        external_block_secs: 1.0,
+        rbf_after_blocks: 1,
+        max_outputs_per_tx: 2,
+        ..Default::default()
+    })
+    .await
+    .expect("devnet starts");
+    net.chain.set_fee_rates(1.0, 1_000.0);
+    net.start_mining();
+    let mined = net
+        .wait_for(Duration::from_secs(120), |n| {
+            n.miners
+                .iter()
+                .filter(|m| m.hub == 0)
+                .all(|m| m.stats.accepted.load(Ordering::Relaxed) >= 3)
+        })
+        .await;
+    assert!(mined, "a miner of hub 0 had no shares accepted");
+    // A round of several transactions in flight and bumped, and more owed meanwhile.
+    let in_flight = net
+        .wait_for(Duration::from_secs(240), |n| {
+            let e = n.hubs[0].engine.lock().unwrap();
+            let pending = e.unconfirmed_distributions();
+            pending.len() >= 2
+                && pending
+                    .iter()
+                    .all(|d| e.payment_candidates(&d.txid).len() >= 2)
+                && n.miners.iter().filter(|m| m.hub == 0).any(|m| {
+                    e.state.balance(&m.key.pubkey()).max(0) as u64
+                        >= e.cfg.wallet.distribution_min_sats
+                })
+        })
+        .await;
+    assert!(
+        in_flight,
+        "hub 0 never had a bumped round in flight with more owed"
+    );
+    // Some blocks more with the round in flight.
+    let h = net.chain.height();
+    assert!(
+        net.wait_for(Duration::from_secs(30), |n| n.chain.height() >= h + 3)
+            .await
+    );
+    net.stop_mining();
+    // A miner that had not seen the bumps takes each first transaction.
+    for hub in &net.hubs {
+        let origins: Vec<Key32> = {
+            let e = hub.engine.lock().unwrap();
+            e.unconfirmed_distributions()
+                .iter()
+                .map(|d| d.txid)
+                .collect()
+        };
+        let stalled = net.chain.stalled();
+        for t in origins.iter().filter(|t| stalled.contains(t)) {
+            net.chain.mine_stalled(t);
+        }
+    }
+    net.chain.set_fee_rates(1.0, 0.0);
+    let h_stop = net.chain.height();
+    assert!(
+        net.wait_for(Duration::from_secs(30), |n| n.chain.height() >= h_stop + 3)
+            .await
+    );
+    let settled = net
+        .wait_for(Duration::from_secs(60), |n| {
+            n.chain.stalled().is_empty()
+                && n.hubs.iter().all(|h| {
+                    let e = h.engine.lock().unwrap();
+                    e.unconfirmed_distributions().is_empty()
+                        && n.miners.iter().filter(|m| m.hub == 0).all(|m| {
+                            (e.state.balance(&m.key.pubkey()).max(0) as u64)
+                                < e.cfg.wallet.distribution_min_sats
+                        })
+                })
+        })
+        .await;
+    assert!(
+        settled,
+        "distributions still waiting: {:?}",
+        net.chain.stalled()
+    );
+    let h = net.chain.height();
+    assert!(
+        net.wait_for(Duration::from_secs(30), |n| n.chain.height() >= h + 4)
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let e = net.hubs[0].engine.lock().unwrap();
+        assert!(
+            !e.alerts
+                .iter()
+                .any(|a| a.contains("replaced") || a.contains("could not sign")),
+            "{:?}",
+            e.alerts
+        );
+        // Each distribution: the height its first transaction was signed at, and the one that
+        // confirmed it.
+        let rows: Vec<(u32, u32)> = {
+            let conn = e.store().conn();
+            let mut q = conn
+                .prepare(
+                    "SELECT c0.created_height, d.confirmed_height FROM distributions d
+                     JOIN tx_candidates c ON c.txid = d.txid
+                     JOIN tx_candidates c0 ON c0.origin = c.origin AND c0.seq = 0",
+                )
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert!(rows.len() >= 2, "{rows:?}");
+        for (signed, _) in &rows {
+            for (before, confirmed) in rows.iter().filter(|(s, _)| s < signed) {
+                assert!(
+                    confirmed <= signed,
+                    "a round signed at {signed} while one signed at {before} was in no block until {confirmed}"
+                );
+            }
+        }
+        // A round confirmed as its first transactions, after their bumps were sent.
+        let first_won: i64 = e
+            .store()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM distributions d WHERE EXISTS
+                   (SELECT 1 FROM tx_candidates c WHERE c.origin = d.txid AND c.seq > 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            first_won >= 2,
+            "{first_won} distributions confirmed as their first"
+        );
+    }
+    for i in 0..net.miners.len() {
+        if net.miners[i].hub == 0 {
+            let r = net.audit(i, 1).await.expect("audit runs");
+            assert!(r.ok(), "miner {i}: {:?}", r.failures);
+            assert_eq!(r.received_sats, r.expected_sats, "rule 5: {r:?}");
         }
     }
 }

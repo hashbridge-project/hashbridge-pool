@@ -1511,11 +1511,23 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       private file the hub writes (`walletcrypt::write_private`) go to `<path>.tmp`, synced, then
       renamed. (M3) `rbf_next_feerate` saturates every step; `fallback_fee_sat_vb` and
       `max_fee_sat_vb` must be finite. (M4) At most `MAX_TXS_PER_ROUND` (24) distribution
-      transactions are signed a block, under Core's 25-transaction unconfirmed chain; the rest wait
-      for the next block. A transaction a later recorded payment spends the change of is still
+      transactions are signed a round, under Core's 25-transaction unconfirmed chain; the rest wait
+      until a block has the round. A transaction a later recorded payment spends the change of is still
       not replaced (that would evict the later one); the later one, a leaf, is bumped, which raises
       the package's fee rate that miners select by; once that leaf reaches `max_feerate_sat_vb` the
-      pair waits. (M5) The key file's hex, the PBKDF2 rounds' intermediate values and a new wallet's
+      pair waits. (Live soak, 3-hub signet, Core wallet with `max_outputs_per_tx = 2` and
+      `rbf_after_blocks = 1`: rule 5 failed on 4 of 5 miners.) One round is in flight at a time:
+      no distribution (`Engine::distribute`) or BDK payment round (`wallet::pay`) is signed while
+      one signed before it is in no block. Signed then, it could be funded from a bump's unconfirmed
+      change, which a block taking the bumped payment's first transaction conflicts, and the ledger
+      counted it paid. A fee bump through `bitcoind` adds only confirmed coins
+      (`fundrawtransaction` `"minconf": 1`; its own inputs, preset, are kept whatever their
+      depth), as BDK's fee-bump coin selection already does, and the BDK wallet sweeps nothing while
+      a bumped transaction waits. Tests: `tests/wallet.rs`
+      `with_bitcoind_no_round_is_signed_while_a_bumped_round_is_in_flight`,
+      `a_bumped_round_whose_first_transactions_confirm_holds_the_next_and_passes_rule_5`,
+      `with_a_bdk_wallet_no_round_is_built_while_a_bumped_one_is_in_flight`;
+      `scripts/core-rbf-check.sh` on Core 28.1. (M5) The key file's hex, the PBKDF2 rounds' intermediate values and a new wallet's
       seed and descriptors are held in `Zeroizing` buffers. Tests: `tests/wallet.rs`
       `a_bump_waiting_for_its_signer_when_the_first_confirms_holds_nothing_up`,
       `a_psbt_whose_file_is_lost_is_written_again_and_a_bad_signature_is_refused`,

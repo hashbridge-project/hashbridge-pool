@@ -727,6 +727,15 @@ const DISTRIBUTIONS_FOLLOWED_PER_BLOCK: usize = 25;
 /// A distribution still in no block this long after it was sent is alerted, once.
 const DISTRIBUTION_STUCK_MS: u64 = 3_600_000;
 
+/// What [`Engine::follow_distributions`] found of the distributions it read.
+#[derive(Debug, Clone, Copy)]
+struct Followed {
+    /// Each was found or sent: `bitcoind` knows its coins are spent.
+    all: bool,
+    /// One is still waiting for a block (sent, or bumped, and in no block yet).
+    in_flight: bool,
+}
+
 /// Refused shares logged a minute with their detail (a duplicate and what it
 /// repeats, a share on a job not found); the rest are counted.
 const SHARE_DETAILS_PER_MINUTE: u32 = 20;
@@ -3882,7 +3891,8 @@ impl Engine {
         // the locks on their coins in memory only: restarted, and having lost one it was
         // sent, it would fund this one from that one's coins, and only one of the two
         // could confirm. Sent again, it holds them as spent.
-        if !self.follow_distributions(usize::MAX, None) {
+        let followed = self.follow_distributions(usize::MAX, None);
+        if !followed.all {
             return;
         }
         // One recorded and still not sent goes first.
@@ -3894,6 +3904,15 @@ impl Engine {
                 return;
             }
         }
+        // One round in flight at a time: the next is signed once a block has every transaction
+        // of this one. `fundrawtransaction` funds a payment from the wallet's unconfirmed change
+        // too, and the change of one a fee bump replaced in this node's mempool can be gone at
+        // the next block: one that took the first transaction (a miner that had not seen the
+        // bump) makes the bump, its change and whatever spent that change conflicted, a
+        // distribution the ledger counts paid and its miners never were.
+        if followed.in_flight {
+            return;
+        }
         // Signed before a block has its merged coins, it could spend them unconfirmed, and
         // chain onto transactions of hundreds of inputs past what a node's mempool takes.
         if !self.follow_consolidations(None) {
@@ -3903,8 +3922,8 @@ impl Engine {
         // More payouts than one transaction carries: several, each a distribution of its own,
         // signed one after another from coins the ones before it hold back. One that cannot be
         // signed leaves its miners and those after it owed; those before it are paid.
-        // At most MAX_TXS_PER_ROUND of them a block: each may spend the change of the one before,
-        // and a node relays no longer chain. The rest are paid at the next block.
+        // At most MAX_TXS_PER_ROUND of them a round: each may spend the change of the one before,
+        // and a node relays no longer chain. The rest are paid once a block has these.
         let chunks = plan.chunks(self.cfg.wallet.max_outputs_per_tx);
         let count = chunks.len();
         let mut left: u64 = chunks.iter().map(DistributionPlan::sats).sum();
@@ -3988,17 +4007,22 @@ impl Engine {
     /// Each transaction the hub signed for it (the first, and each fee bump) is looked for, so
     /// that whichever a block has is the payment, even the first after a bump was sent: never
     /// read as a replacement from outside. Once a block (`tip`), one still in no block
-    /// `rbf_after_blocks` after it was signed is bumped ([`Self::bump_payment`]).
-    fn follow_distributions(&mut self, limit: usize, tip: Option<u32>) -> bool {
+    /// `rbf_after_blocks` after it was signed is bumped ([`Self::bump_payment`]). Whether one
+    /// is still waiting for a block, too: none of a new round is signed until none is.
+    fn follow_distributions(&mut self, limit: usize, tip: Option<u32>) -> Followed {
         let pending = match self.store.unconfirmed_distributions(limit) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!("reading distributions: {e:#}");
-                return false;
+                return Followed {
+                    all: false,
+                    in_flight: true,
+                };
             }
         };
         let now = self.now();
         let mut all = true;
+        let mut in_flight = false;
         for d in pending {
             let txid = d.txid;
             // As Bitcoin Core and block explorers show it.
@@ -4026,11 +4050,13 @@ impl Engine {
                     continue;
                 }
                 Resolved::Pending if !d.sent => {
+                    in_flight = true;
                     let r = self.store.set_distribution_sent(&txid, now);
                     self.check_store("distribution", r);
                     tracing::info!(txid = %shown, "distribution sent");
                 }
                 Resolved::Pending => {
+                    in_flight = true;
                     if let Some(tip) = tip {
                         let payouts = self.distribution_txouts(&txid);
                         self.bump_payment(&txid, "distribution", &candidates, &payouts, tip);
@@ -4054,7 +4080,7 @@ impl Engine {
                 ));
             }
         }
-        all
+        Followed { all, in_flight }
     }
 
     /// `plan` needs more of `bitcoind`'s wallet's coins than one transaction can spend (`why`):
