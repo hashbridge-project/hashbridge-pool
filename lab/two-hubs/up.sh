@@ -141,6 +141,14 @@ node_cfg c '"/dns4/node-a/tcp/6884"' true
 
 [ -s run/project-address ] || cli a -rpcwallet=project getnewaddress donation bech32 | tr -d '\r' > run/project-address
 PROJECT="$(cat run/project-address)"
+# At height 0 bitcoind reports initialblockdownload=true and p2poolv2's preflight sleeps 300s;
+# one fresh-timestamp block on btc-a clears IBD across a, b, and c before the nodes start.
+if [ "$(cli a getblockcount | tr -d '\r')" = 0 ]; then
+  cli a generatetoaddress 1 "$PROJECT" >/dev/null
+  for n in b c; do
+    for _ in $(seq 1 30); do [ "$(cli "$n" getblockcount | tr -d '\r')" -ge 1 ] && break; sleep 1; done
+  done
+fi
 
 hub_cfg() { # name api_port
   local d="run/hub-$1"
