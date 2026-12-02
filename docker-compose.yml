@@ -62,6 +62,7 @@ services:
         HASHBRIDGE_SHARE_FLOOR_BITS: ${HB_SHARE_FLOOR_BITS:-}
     image: ${HB_NODE_IMAGE:-hashbridge-node:0.1}
     depends_on: [bitcoind]
+    user: "${HB_UID:-10001}:${HB_GID:-10001}"
     environment:
       RUST_LOG: info
     ports:

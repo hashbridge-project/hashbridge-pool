@@ -1,7 +1,9 @@
-# Implementation status (v0.1, 2026-10-28; tables updated 2026-11-02)
+# Implementation status (v0.1; tables updated 2026-11-02; Amendments 1–45 and Phase 0 folded into `01` and `03`)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
+
+> **Spec fold status:** Amendments 1–45 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md`. The amendment log below is preserved intact as the historical change record and traceability ledger.
 
 ## Built and tested
 
@@ -94,7 +96,7 @@ two hubs of five rather than one hub of ten.
 Hydrapool integration (0.5 / 1.3) is dropped: ADR-006 cuts Hydrapool accounting from the
 node.
 
-## Spec amendments this build makes (to fold into `01` and `03`)
+## Spec amendments this build makes (folded into `01` and `03`; retained for traceability)
 
 1. **Receipt** gains `path: u8` after `hub_npub` and `d_fp_after: u128` after
    `scale_gen`; scores widen to u128 (Phase plan 1.2 already allowed this).

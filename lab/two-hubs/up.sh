@@ -66,7 +66,6 @@ node_cfg() { # name dial wait_for_chain_sync
 [network]
 listen_address = "/ip4/0.0.0.0/tcp/6884"
 dial_peers = [$2]
-dns_seed = false
 node_key_file = "/p2poolv2/data/node_key"
 max_pending_incoming = 10
 max_pending_outgoing = 10
