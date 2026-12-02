@@ -1261,6 +1261,14 @@ fn with_bitcoind_the_first_transaction_confirming_after_its_bump_is_the_payment(
         "{:?}",
         e.alerts
     );
+    // The coins the bump added stay locked until the first is final: a reorganisation could
+    // still confirm the bump. Then they are given back.
+    assert!(chain.released_bumps().is_empty(), "given back at one block");
+    for _ in 0..hub_api::chain::PAYMENT_FINALITY {
+        chain.advance(1);
+        e.tick();
+    }
+    assert_eq!(chain.released_bumps(), vec![(candidates[1].txid, first)]);
 }
 
 /// With `max_feerate_sat_vb`, the bumps stop at the cap however long it waits.
@@ -1885,6 +1893,12 @@ fn with_bitcoind_no_round_is_signed_while_a_bumped_round_is_in_flight() {
         assert_eq!(e.payment_candidates(t).len(), 3, "bumped again");
     }
     assert_eq!(chain.sign_calls(), signs);
+    // Held for the block: more ticks at the same height look up and send nothing again.
+    let resends = chain.resend_calls();
+    for _ in 0..3 {
+        e.tick();
+    }
+    assert_eq!(chain.resend_calls(), resends, "sent again at each tick");
     for m in &miners {
         assert_eq!(e.state.balance(m), 500_000, "still owed");
     }
@@ -1986,6 +2000,73 @@ fn with_a_bdk_wallet_no_round_is_built_while_a_bumped_one_is_in_flight() {
     assert_eq!((e.state.balance(&a), e.state.balance(&b)), (0, 0));
 }
 
+/// The BDK wallet sweeps nothing to cold storage while a transaction it bumped is in no block: a
+/// block may take either, and the change of the one it passes over is never spendable. Once a
+/// block has it, what is not owed is swept.
+#[test]
+fn with_a_bdk_wallet_nothing_is_swept_while_a_bumped_transaction_waits() {
+    let cold = hubledger::btc::script_to_address(&script_of(9), "regtest").unwrap();
+    let h = hub_with("bdk-bumped-sweep", 5_000_000, |cfg, _| {
+        cfg.wallet.rbf_after_blocks = 1;
+        cfg.wallet.cold_sweep_address = Some(cold.clone());
+    });
+    let to_cold = |t: &Transaction| {
+        t.output
+            .iter()
+            .any(|o| o.script_pubkey.as_bytes() == &script_of(9)[..])
+    };
+    let mut w = h.wallet();
+    // The first round: a distribution and the sweep of the rest, both confirmed.
+    h.credit(1, 1_000_000);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 2, "the distribution and the sweep");
+    assert!(to_cold(&sent[1]));
+    h.node.mine(&ScriptBuf::new(), 0, sent);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.engine.lock().unwrap().unconfirmed_wallet_txs().is_empty());
+
+    // A distribution from what was kept, in no block a block later: bumped.
+    h.credit(2, 20_000);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let first = h.node.sent().last().unwrap().clone();
+    assert!(!to_cold(&first));
+    h.node.mine(&ScriptBuf::new(), 0, vec![]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let origin = Key32(first.compute_txid().to_byte_array());
+    assert_eq!(
+        h.engine.lock().unwrap().payment_candidates(&origin).len(),
+        2
+    );
+
+    // Money from outside, not owed: not swept while the bumped one waits.
+    let before = h.node.sent().len();
+    h.node.mine(
+        &ScriptBuf::new(),
+        0,
+        vec![paid_from_outside(&h.payout, &[1_000_000], 7)],
+    );
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(
+        !h.node.sent()[before..].iter().any(to_cold),
+        "swept while a bumped transaction waits"
+    );
+    // A block takes the first: then it is swept.
+    h.node.mine(&ScriptBuf::new(), 0, vec![first]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let swept: u64 = h
+        .node
+        .sent()
+        .iter()
+        .skip(before)
+        .filter(|t| to_cold(t))
+        .flat_map(|t| t.output.iter())
+        .filter(|o| o.script_pubkey.as_bytes() == &script_of(9)[..])
+        .map(|o| o.value.to_sat())
+        .sum();
+    assert!(swept > 900_000 && swept < 1_000_000, "swept {swept}");
+}
+
 /// The same on a federation whose blocks take no payment under 1,000 sat/vB while it mines: five
 /// miners of hub 0 paid two to a transaction, every round bumped each block, until a miner takes
 /// each first transaction. No round is signed while one before it is in no block, and the
@@ -2067,10 +2148,10 @@ async fn a_bumped_round_whose_first_transactions_confirm_holds_the_next_and_pass
     let settled = net
         .wait_for(Duration::from_secs(60), |n| {
             n.chain.stalled().is_empty()
-                && n.hubs.iter().all(|h| {
+                && n.hubs.iter().enumerate().all(|(i, h)| {
                     let e = h.engine.lock().unwrap();
                     e.unconfirmed_distributions().is_empty()
-                        && n.miners.iter().filter(|m| m.hub == 0).all(|m| {
+                        && n.miners.iter().filter(|m| m.hub == i).all(|m| {
                             (e.state.balance(&m.key.pubkey()).max(0) as u64)
                                 < e.cfg.wallet.distribution_min_sats
                         })

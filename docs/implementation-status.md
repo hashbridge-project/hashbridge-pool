@@ -1523,10 +1523,14 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       counted it paid. A fee bump through `bitcoind` adds only confirmed coins
       (`fundrawtransaction` `"minconf": 1`; its own inputs, preset, are kept whatever their
       depth), as BDK's fee-bump coin selection already does, and the BDK wallet sweeps nothing while
-      a bumped transaction waits. Tests: `tests/wallet.rs`
+      a bumped transaction waits. A distribution held so is asked again at the next block, not at
+      every tick. Once a payment whose fee bump lost is `PAYMENT_FINALITY` deep, the coins that bump
+      added are unlocked in `bitcoind`'s wallet (`Engine::release_losing_bump`), never sooner, as a
+      reorganisation could still confirm the bump. Tests: `tests/wallet.rs`
       `with_bitcoind_no_round_is_signed_while_a_bumped_round_is_in_flight`,
       `a_bumped_round_whose_first_transactions_confirm_holds_the_next_and_passes_rule_5`,
-      `with_a_bdk_wallet_no_round_is_built_while_a_bumped_one_is_in_flight`;
+      `with_a_bdk_wallet_no_round_is_built_while_a_bumped_one_is_in_flight`,
+      `with_a_bdk_wallet_nothing_is_swept_while_a_bumped_transaction_waits`;
       `scripts/core-rbf-check.sh` on Core 28.1. (M5) The key file's hex, the PBKDF2 rounds' intermediate values and a new wallet's
       seed and descriptors are held in `Zeroizing` buffers. Tests: `tests/wallet.rs`
       `a_bump_waiting_for_its_signer_when_the_first_confirms_holds_nothing_up`,

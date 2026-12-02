@@ -627,7 +627,8 @@ pub struct Engine {
     distributions_followed_at: Option<(u32, Hash32)>,
     stuck_distributions: HashSet<Key32>,
     /// The height at which `bitcoind`'s wallet last failed to sign a distribution, or it
-    /// waited for merged coins: it is asked again at the next block, not at every tick.
+    /// waited for merged coins or for a round still in flight: it is asked again at the next
+    /// block, not at every tick.
     distribution_failed_at: Option<u32>,
     /// Since when a distribution due has not been signed, and why, as `/health` shows it.
     distribution_failure: Option<(u64, String)>,
@@ -3911,6 +3912,9 @@ impl Engine {
         // bump) makes the bump, its change and whatever spent that change conflicted, a
         // distribution the ledger counts paid and its miners never were.
         if followed.in_flight {
+            // Nothing changes before the next block: not every tick under the engine's lock,
+            // with a lookup and a resend through `bitcoind` for each one in flight.
+            self.distribution_failed_at = Some(tip);
             return;
         }
         // Signed before a block has its merged coins, it could spend them unconfirmed, and
@@ -4644,7 +4648,7 @@ impl Engine {
     ) -> Vec<(String, Key32)> {
         let shown = hubledger::btc::display_hex(&key.0);
         match confirmed {
-            Some((txid, _, h)) if txid == *key => {
+            Some((txid, raw, h)) if txid == *key => {
                 // Re-mined at another height (a reorganisation while the hub was away), the
                 // height is put right first, final or not.
                 let mut r = if height != Some(h) {
@@ -4652,12 +4656,17 @@ impl Engine {
                 } else {
                     Ok(())
                 };
+                let mut is_final = false;
                 if r.is_ok()
                     && tip.saturating_add(1) >= h.saturating_add(crate::chain::PAYMENT_FINALITY)
                 {
                     r = self.store.payment_final(origin);
+                    is_final = r.is_ok();
                 }
                 self.check_store("payment", r);
+                if is_final {
+                    self.release_losing_bump(&txid, &raw, candidates);
+                }
                 Vec::new()
             }
             Some((txid, raw, h)) => {
@@ -4682,6 +4691,30 @@ impl Engine {
                 let (first_raw, newest_raw) = (first.raw.clone(), newest.raw.clone());
                 self.payment_moved(origin, key, origin, &first_raw, &newest_raw, None)
             }
+        }
+    }
+
+    /// Through `bitcoind`'s wallet, a payment final as `winner` (`raw`) when a fee bump of it
+    /// was signed after it: the coins that bump added, locked in the wallet's memory and spent
+    /// by no transaction a block has, are given back. Each bump spends what the one before it
+    /// spent, so the newest holds them all. Only at finality: a reorganisation before it could
+    /// still confirm the bump.
+    fn release_losing_bump(&self, winner: &Key32, raw: &[u8], candidates: &[Candidate]) {
+        if self.cfg.wallet.descriptor_file.is_some() {
+            return;
+        }
+        let Some(newest) = candidates.last() else {
+            return;
+        };
+        if newest.txid == *winner || !candidates.iter().any(|c| c.txid == *winner) {
+            return;
+        }
+        if let Err(e) = self.chain.release_bump(&newest.raw, raw) {
+            // A restarted node holds no locks: there is nothing to give back.
+            tracing::info!(
+                tx = %hubledger::btc::display_hex(&newest.txid.0),
+                "unlocking the coins a fee bump added: {e:#}"
+            );
         }
     }
 
