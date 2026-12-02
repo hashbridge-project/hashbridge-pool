@@ -1664,6 +1664,7 @@ mod tests {
                 node: None,
                 sv2: sv2.then(|| Sv2Job {
                     session: 1,
+                    pool: "pool.example".into(),
                     sv2_job: 1,
                     pool_job_id: 1,
                     channel_id: 1,

@@ -849,21 +849,37 @@ async fn run_standby(
                 target,
                 missing_tx_rounds,
             } => {
+                let live_info = h.channel_info();
+                if live_info.extranonce_prefix != info.extranonce_prefix
+                    || live_info.extranonce_size != info.extranonce_size
+                    || live_info.pool_outputs != info.pool_outputs
+                {
+                    if redeclares < 2 {
+                        redeclares += 1;
+                        continue;
+                    }
+                    h.close();
+                    return Err("standby channel kept changing".into());
+                }
                 let tip_moved = {
                     let c = chain.clone();
                     tokio::task::spawn_blocking(move || c.tip().is_ok_and(|t| t.1 != prev_hash))
                         .await
                         .unwrap_or(false)
                 };
-                if tip_moved && stale_retries < STALE_TIP_RETRIES {
-                    stale_retries += 1;
-                    continue;
+                if tip_moved {
+                    if stale_retries < STALE_TIP_RETRIES {
+                        stale_retries += 1;
+                        continue;
+                    }
+                    h.close();
+                    return Err("standby tip kept moving".into());
                 }
                 return Ok(StandbyReady {
                     h,
                     events,
                     pool_addr: cfg.pool_addr,
-                    info,
+                    info: live_info,
                     declaring,
                     sv2_job: job_id,
                     pool_job_id,

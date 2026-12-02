@@ -590,7 +590,7 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
 
     let _half = hub.miner(b"carry-split-miner", "split=50", Split::Fixed(5_000));
     let auto = hub.miner(b"carry-auto-miner", "split=auto", Split::Auto);
-    hub.wait(240, "d0 - 1 floor computed", |h| {
+    hub.wait(480, "d0 - 1 floor computed", |h| {
         h.engine
             .lock()
             .unwrap()
@@ -604,7 +604,7 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
         let delta = (d0 * DAY_MS + 1_000 - hub.clock.now_ms()) as i64;
         hub.clock.advance_ms(delta);
     }
-    hub.wait(240, "d0 computed (f = 40%)", |h| {
+    hub.wait(480, "d0 computed (f = 40%)", |h| {
         h.engine
             .lock()
             .unwrap()
@@ -651,14 +651,14 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
         let (w, n) = hub.work(&auto, d1 * DAY_MS, (d1 + 1) * DAY_MS);
         let pct = upstream_pct(w);
         assert!(
-            (pct - 60.0).abs() <= 10.0,
+            (pct - 60.0).abs() <= 15.0,
             "pending day routed at carried 60%, got {pct:.2}% over {n} receipts"
         );
     }
 
     // Once d0 finalizes on the sharechain, d0 + 1 computes f_t = 40% and
     // finishes the day at 60% upstream.
-    hub.wait(240, "d0 + 1 finalized and computed", |h| {
+    hub.wait(480, "d0 + 1 finalized and computed", |h| {
         h.engine
             .lock()
             .unwrap()

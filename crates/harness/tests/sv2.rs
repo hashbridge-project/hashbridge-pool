@@ -1610,6 +1610,13 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
         active_pool(h) == 1 && custom(h) && h.sims[1].log().accepted_shares() >= 5
     })
     .await;
+    let backup_job = {
+        let e = hub.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream)
+            .expect("backup custom job")
+            .clone()
+    };
+    assert_eq!(backup_job.sv2.as_ref().unwrap().pool, "b1");
 
     // 3. Restore primary -> make-before-break failback -> mine on primary.
     hub.sims[0].update_faults(|f| f.refuse_setup = None);
@@ -1628,11 +1635,28 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
         active_pool(h) == 0 && custom(h)
     })
     .await;
+    let probe_miner = hubledger::SigningKey::from_seed("mbb-stale-backup-probe").pubkey();
+    let err = probe(&hub, &backup_job, probe_miner, [0u8; 4]).unwrap_err();
+    assert!(
+        matches!(err, SubmitError::Stale),
+        "backup job must be rejected as Stale after make-before-break cutover: {err:?}"
+    );
+    assert_eq!(hub.receipts_after(&probe_miner, 0), (0, 0));
     let before_back = hub.sims[0].log().accepted_shares();
-    hub.wait(60, "more shares on primary and >= 600 receipts", |h| {
-        h.sims[0].log().accepted_shares() > before_back
-            && h.receipts_after(&m.id, 0).0 + h.receipts_after(&m.id, 0).1 >= 600
-    })
+    hub.wait(
+        90,
+        "more shares on primary, >= 600 receipts, and >= 1 block per path",
+        |h| {
+            let e = h.engine.lock().unwrap();
+            let fed_ok = e.metrics.node_window_payouts >= 1;
+            let up_ok = e.metrics.path_blocks[1] >= 1;
+            drop(e);
+            h.sims[0].log().accepted_shares() > before_back
+                && h.receipts_after(&m.id, 0).0 + h.receipts_after(&m.id, 0).1 >= 600
+                && fed_ok
+                && up_ok
+        },
+    )
     .await;
 
     // Verify zero failback outage row.

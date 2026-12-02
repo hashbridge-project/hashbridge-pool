@@ -76,8 +76,9 @@ Software that could be written and is not:
   parameters (2.5): these need a public network to exist first. The parameter files are built
   (amendment 26).
 - A wallet that hands unsigned PSBTs to a signer elsewhere: the BDK wallet's key is hot (amendment 29).
-- Switching upstream pools without a gap (two live sessions), and a probe that proves the primary takes
-  job sets, not only connections (amendment 43): a failback that fails is backed off instead.
+- Switching to a backup pool without an outage gap when the active pool stops taking jobs
+  (amendment 43); primary failback uses make-before-break and full job-declaring probes
+  (amendment 48).
 - Vetted pools: every `pools/<chain>.toml` ships empty until a pool is verified (phase plan 4.2).
 
 Not software, and not something a build can finish. Each needs people, money or a decision:
@@ -1528,6 +1529,42 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       payment. `SimChain` now signs transactions in Bitcoin's serialization (its txid their hash),
       so the hub reads their outputs as it reads Core's, and `SimChain::reorg_payments` returns a
       reorganised block's payments, with the rest of their group, to its mempool.
+
+48. **Make-before-break primary failback, job-declaring primary probe, and `split=auto` midnight
+    carry** (amending amendments 20 and 43; no audit format change, no schema version).
+    - **Full job-declaring primary probe (`sv2_upstream`).** While mining on a backup, `probe_loop`
+      no longer stops at `sv2_link::connect`: after both Noise handshakes, channel open, and the
+      first token succeed, it reads a fresh `Template` off the engine lock (`Engine::chain_backend`),
+      builds a non-committing `JobSet` (`root = None`), sends `DeclareMiningJob`, and waits (bounded
+      by `declare_timeout + custom_job_timeout`) for `Event::JobActive` (redeclaring once on a
+      channel change, and failing on `JobFailed`, `Disconnected`, or timeout) before closing the
+      probe session. A primary whose JDS or `bitcoind` is wedged (`stale-chain-tip`,
+      `invalid-mining-job-token`) is rejected before any failback starts.
+    - **Make-before-break primary failback (`sv2_upstream`, `engine`).** Once primary probes pass
+      for `failback_secs` (plus any flap backoff) and a new tip arrives (`upstream_failback_due`),
+      the backup session keeps mining uninterrupted while `run_standby` opens a standby primary
+      session, freezes an upstream snapshot (`upstream_standby_prepare`), declares, and activates the
+      primary's first real committed custom job. Only after `Event::JobActive` succeeds (with
+      unchanged channel extranonce/outputs and an unmoved `cached_tip`) does
+      `Engine::upstream_failback_cutover` atomically switch `Engine` to the primary session, close
+      the backup `upstream_pool_periods` row and open the primary one at the same timestamp with
+      zero `upstream_outages` gap, publish the new primary `JobNotify`, drain remaining backup
+      outbox shares/solutions (`upstream_finish_backup_out`), and close the old backup `Sv2Handle`.
+      Post-cutover regular shares on old backup jobs are refused as `Stale` (`sv2_superseded`),
+      while late block-level shares still submit to `bitcoind` first and attribute `pool_shares.pool`
+      from `Sv2Job::pool`. Standby failures before activation leave the backup uninterrupted and
+      double `Probe::wait_ms` (`FAILBACK_FLAP_MS`..`FAILBACK_MAX_WAIT_MS`, with generation gating
+      against stale in-flight probes); fail-stopped hubs (`storage_error`) skip probing/failback.
+    - **`split=auto` midnight carry (`engine/split_auto`).** `Engine::auto_today` carries the prior
+      day's computed federation fraction `f_{t-1}` clamped to `[floor_bps, 10000]` while day `t`
+      is `Pending` past 00:00 UTC (hydrated from `store.split_auto_latest()` on restart), falling
+      back to `floor_bps` only when no prior computed day exists, and switching to `1 - f_t` once
+      day `t` finalizes. Tests: `sv2_upstream::tests::probe_primary_rejects_failed_declarations_and_handles_redeclare`,
+      `engine::tests::failed_standby_failback_keeps_backup_and_backs_off`,
+      `split_auto::tests::midnight_carry_persists_across_restart_and_clamps_to_floor`,
+      `tests/sv2.rs` (`the_hub_fails_back_to_its_primary`,
+      `make_before_break_failback_passes_fpps_and_audit_rules`), and
+      `tests/split_auto.rs::midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10`.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
