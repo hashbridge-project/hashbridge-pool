@@ -1,407 +1,708 @@
 # Reference schemas
 
-The byte- and key-level contracts a developer would otherwise have to invent: configuration, storage, Nostr events and the hub API. Everything here is a first version; the Phase 0 code reading (TDR) may change the parts marked *provisional*, and every change lands here and in the fixtures in the same PR.
+The byte- and key-level contracts between crates, hub, node, miner, auditor, and relays: configuration files, SQLite schema v11, auditor state format v2, the seven Nostr event kinds, and the signed hub HTTP API. Consolidated from the live Rust implementation (`hubledger`, `fed-sidecar`, `hub-api`, `auditor`), `docs/openapi.yaml`, `docs/nip-draft.md`, and Amendments 1–45.
 
 ## Config schema
 
-Four files. Each key is tagged **C** (consensus: every hub on the federation must agree, lives in `params.toml` or is committed in shares), **P** (hub policy: published in `GET /hub`, auditors read it) or **O** (operational: local only). A key that changes meaning gets a migration (definition of done, Phase plan).
+Five files. Every config struct uses `#[serde(deny_unknown_fields)]`: unknown keys or unimplemented draft keys are a load-time error, never silently ignored. Each key is tagged **C** (consensus: every hub on a federation must agree), **P** (hub policy: published in `GET /hub` or kind `1383`, audited), or **O** (operational: local only). `hb-hub config-check` validates the configuration and prints secrets blanked.
 
-**`params.toml` — federation consensus parameters.** Hashed (SHA-256 of the canonical file) into `federation_id`; committed in the genesis share; changed only through the version-bit process.
+### 1. `networks/<chain>.toml` — federation launch parameters (`fed_sidecar::network::NetworkParams`)
 
-``` toml
-schema = 1                           # C  this file's format
+Hashed via `TaggedHash("hubledger/federation", canonical_json(file_without_seeds))` into `federation_id` (pinned in `fixtures/v1/network-params.json` and `pyledger`). `hb-hub` checks its compiled payout constants against this file (`check_build`) and refuses any `hashbridge-node` whose `Welcome` names a different `network` or `genesis_share_hash`.
+
+```toml
+schema = 1                           # C  must be 1
 chain = "mainnet"                    # C  mainnet | testnet4 | signet | regtest
-network_magic = "0x48425030"         # C  P2P magic for this federation
-share_version = 1                    # C  share block format; v1 = P2Poolv2 + hub_ledger_root
-share_interval_secs = 10             # C  retarget goal
-window_shares = 25920                # C  PPLNS window, provisional
-uncle_depth = 3                      # C  provisional
-max_outputs = 256                    # C  coinbase outputs to hubs, provisional
-dust_sats = 1000                     # C  below this an output is not created
-project_address = "bc1q..."          # C  donation recipient; a consensus parameter
-genesis_share_hash = "<hex>"         # C
-seeds = ["seed1.example:9333", "seed2.example:9333", "seed3.example:9333"]   # O-ish, shipped with the file
-activation_threshold_pct = 75        # C  version-bit activation
-activation_window_shares = 2016      # C
+share_interval_secs = 10             # C  ASERT retarget goal
+asert_halflife_secs = 600            # C  ASERT difficulty halflife (seconds)
+window_shares = 120960               # C  PPLNS window (~14 days)
+maturity_skip = 6048                 # C  maturity skip (~16.8 hours)
+uncle_depth = 3                      # C  max uncle reference depth
+max_payees = 256                     # C  max entries in a share's payee list
+max_outputs = 500                    # C  max total payout-script coinbase outputs; smallest payee-only outputs fold when total exceeds this (fallbacks never fold)
+dust_sats = 10000                    # C  10000 on mainnet; 546 on test networks
+floor_bits = "1b384bd7"              # C  easiest share target (8 lowercase hex digits)
+genesis_time = 1776855600            # C  ASERT anchor timestamp (Unix seconds)
+genesis_share_hash = "<64 lowercase hex>"  # C  commits genesis_time & floor_bits
+seeds = []                           # O  libp2p multiaddrs (excluded from federation_id)
 ```
 
-**`hub.toml` — the share engine.**
+*(Draft keys `network_magic`, `share_version`, `project_address`, `activation_threshold_pct`, and `activation_window_shares` are not part of the schema and are rejected.)*
 
-``` toml
+### 2. `pools/<chain>.toml` — vetted upstream SV2 pool list (`hub_api::pools::PoolEntry`)
+
+Compiled into `hb-hub` and `auditor` for `mainnet`, `signet`, and `testnet4` (all currently ship empty until pools pass `pools/README.md` verification; regtest has none). A configured pool is labelled **`vetted`** when its `pool`, `jds`, and `authority_pubkey` match one entry; otherwise **`custom`** (with a `near_miss` warning if one endpoint matches). Labels inform only and never gate connections.
+
+```toml
+[[pool]]
+name = "examplepool"                 # unique in file
+mining_url = "pool.example:3333"     # host:port
+jds_url = "pool.example:3334"        # host:port
+authority_pubkey = "9auq..."         # base58check v1 SV2 authority pubkey
+scheme = "fpps"                      # only "fpps" is accepted
+pool_fee_bps = 250                   # 0..=10000
+verified = "2026-12-01"              # YYYY-MM-DD
+verified_with = "0.2.0"              # HashBridge version
+signup = "https://pool.example"      # optional
+notes = ""                           # optional
+```
+
+### 3. `hub.toml` — the hub daemon (`hub_api::config::HubConfig`)
+
+```toml
 [network]
-chain = "mainnet"                    # C  must equal params.toml
-params_file = "/etc/hashbridge/params.toml"   # C
+chain = "mainnet"                    # C  mainnet | testnet4 | testnet | signet | regtest (default "regtest")
+params_file = "/etc/hashbridge/networks/mainnet.toml"  # C  optional; pins federation_id & genesis
 
 [bitcoind]
-rpc_url = "http://127.0.0.1:8332"    # O
-rpc_cookie = "/data/bitcoin/.cookie" # O  or rpc_user + rpc_password
-zmq_hashblock = "tcp://127.0.0.1:28332"       # O  new-block push; required
-template_source = "gbt"              # O  gbt | ipc (Core IPC / sv2-tp)
-template_refresh_secs = 30           # O  job-set refresh; also a snapshot cadence
+rpc_url = "http://127.0.0.1:8332"    # O  default "http://127.0.0.1:18443"
+rpc_cookie = "/data/bitcoin/.cookie" # O  optional; or rpc_user + rpc_password
+rpc_user = ""                        # O  optional
+rpc_password = ""                    # O  optional
+wallet = "hub"                       # O  optional; bitcoind wallet for Mode A when [wallet] descriptor_file unset
+template_refresh_secs = 30           # O  job-set refresh & snapshot cadence
+tip_poll_ms = 1000                   # O  new-block polling interval (ms)
 
 [identity]
-hub_nsec_file = "/secrets/hub.nsec"  # O  hot key: receipts, snapshots, API, Nostr
-payout_script = "bc1q..."            # C  per hub; committed in every share
-payout_change_delay_blocks = 144     # P  new script takes effect after this many blocks
-fee_bps = 100                        # P  hub fee, 0–200 suggested
-donation_bps = 100                   # P  project donation default; 0 disables
-relays = ["wss://relay.example"]     # P  where the hub publishes
+hub_nsec_file = "/secrets/hub.nsec"  # O  path to hub nsec or 64 hex chars (hot signing key)
+# hub_nsec = ""                      # O  inline key (devnets only)
+payout_address = "bc1q..."           # C  segwit address (or payout_script hex); committed in shares
+# payout_script = ""                 # C  optional hex scriptPubKey alternative to payout_address
+payout_change_delay_blocks = 144     # P  blocks before a miner's binding script change takes effect
+fee_bps = 100                        # P  hub fee (0..=10000; 0-200 suggested)
+donation_bps = 100                   # P  default project donation rate (0 disables)
+project_address = "bc1q..."          # P  optional; donation recipient (no donation charged if unset)
+relays = ["wss://relay.example"]     # P  NIP-01 relays (policy: at least two)
 
-[[stratum]]                           # one table per listener; two listeners = two paths
-listen = "0.0.0.0:3333"              # O
-path = "federation"                  # P  federation | upstream
-version_rolling = true               # O
-vardiff_target_secs = 15             # O  one local share per worker per this interval
-vardiff_min = 1024                   # O
-vardiff_max = 0                      # O  0 = no cap
-alias_usernames = true               # P  accept alias.worker as well as npub.worker
+[[stratum]]                          # one or more listeners
+listen = "0.0.0.0:3333"              # O  default "0.0.0.0:3333"
+path = "split"                       # P  "federation" | "upstream" | "split" (default "federation")
+version_rolling = true               # O  ASICBoost
+vardiff_target_secs = 15             # O  target seconds per local share per worker
+start_difficulty = 1024.0            # O  initial session difficulty
+min_difficulty = 0.0000152587890625  # O  floor under difficulty ceilings (default 1/65536)
+max_difficulty = 0.0                 # O  0.0 = no cap (still capped by path ceiling)
+alias_usernames = true               # P  accept registered alias.worker usernames
+max_sessions = 50000                 # O  evicts longest-idle (no accepted share first) when full; 0 = OS fd limit
+max_sessions_per_ip = 0              # O  0 = off; IPv6 counted per /64
+max_workers_per_session = 4096       # O  0 = no cap
+authorize_timeout_secs = 60          # O  close unauthorized connections after N secs; 0 = never
+idle_timeout_secs = 600              # O  never under 5 * vardiff_target_secs; 0 = never
 
-[[stratum]]
-listen = "0.0.0.0:3334"
-path = "upstream"
+[split]                              # per-worker split defaults; published in kind 1383 terms with [upstream]
+default = "auto"                     # P  "auto" or integer upstream percent 0..=100 ("auto" needs [upstream] + [sidecar] api_url)
+auto_target_blocks_per_month = 10    # P  hb-auto-1 target block rate per 30 days
+auto_floor_bps = 1000                # P  hb-auto-1 minimum federation fraction (basis points)
+auto_share_interval_secs = 10        # P  sharechain target spacing for hb-auto-1
 
-[upstream]                            # only used by path = "upstream" listeners
-jd_client_endpoint = "127.0.0.1:34265"       # O  SRI jd_client
-pool = "stratum2+tcp://pool.example:3336/<pubkey>" # O
-account = "<upstream account>"       # O
+[upstream]                           # optional; requires a "split" or "upstream" [[stratum]] port
+name = "primary"                     # P  optional (defaults to host of `pool`; 1-64 [A-Za-z0-9._-])
+pool = "pool.example:3333"           # P  SV2 mining endpoint (host:port)
+jds = "pool.example:3334"            # P  SV2 Job Declarator Server (host:port)
+authority_pubkey = "9auq..."         # P  base58check v1 SV2 authority key
+user_identity = "hub-account"        # P  hub's pool account (1-255 bytes; "sri/..." refused)
+mode = "full_template"               # O  must be "full_template" ("coinbase_only" refused)
+nominal_hashrate = 0.0               # O  initial channel hashrate hint in h/s (0 = start at min_difficulty)
+outage_solo_secs = 600               # P  solo fallback window before every port routes to federation
+failover_secs = 60                   # O  1..=86400; trouble duration before moving to next pool
+failback_secs = 300                  # O  0..=604800; passing probe window before returning to primary (0 = stay)
+token_pool = 2                       # O  1..=16 allocated mining-job tokens
+commit_root = true                   # P  include OP_RETURN "HBR1" || upstream_root in upstream coinbase
+connect_timeout_secs = 10            # O  >= 1
+reply_timeout_secs = 10              # O  >= 1
+declare_timeout_secs = 10            # O  >= 1
+custom_job_timeout_secs = 10         # O  >= 1
+share_ack_timeout_secs = 600         # O  >= 1
+retry_secs = 5                       # O  >= 1
+scheme = "fpps"                      # P  must be "fpps" ("pplns" refused)
+pool_fee_bps = 0                     # P  0..=10000; primary fee governs miner FPPS obligation
+payout_address = "bc1q..."           # P  optional; defaults to hub payout script
+settle_days = 1                      # P  0..=7 days after UTC day close to settle FPPS
+allow_miner_accounts = false         # P  must be false (arrangement 2 not built)
+
+[[upstream.backup]]                  # optional, up to 8 backups tried in order
+name = "backup-1"                    # P  unique across primary + backups
+pool = "backup.example:3333"         # P  unique across primary + backups
+jds = "backup.example:3334"          # P  host:port
+authority_pubkey = "9auq..."         # P  base58check v1
+user_identity = "hub-account-2"      # P  1-255 bytes; "sri/..." refused
+scheme = "fpps"                      # P  default "fpps"
+pool_fee_bps = 150                   # P  default 0
 
 [ledger]
-alpha_fp = "18446462598732840960"    # P  Q64.64 as a decimal string; published, auditors reuse it
-window_local_shares = 0              # P  0 = derive as 3 x expected hub-share interval
-rescale_log2_threshold = 32          # P  rescale when D_fp < 2^32
-upstream_ledger = true               # P  keep a second score table for the upstream path
+alpha_fp = "18446462598732840960"    # P  Q64.64 decimal string (default 1 - 2^-16)
+rescale_log2_threshold = 32          # P  rescale when D_fp < 2^threshold
 
-[retention]
-shares = "max(2 windows, 24h)"       # O
-receipts_days_after_maturity = 30    # P  auditors depend on it; publish
-snapshots = "referenced"             # O  unreferenced pruned once their job set is stale
-
-[sidecar]
-socket = "/run/hashbridge/sidecar.sock"      # O
-fallback_after_missed_refreshes = 1  # P  then standalone coinbase + alert
+[sidecar]                            # Hub IPC v3 + node read API (replaces legacy socket/stratum_url)
+fallback_after_missed_refreshes = 1  # P  missed refreshes before standalone fallback
+node_url = "127.0.0.1:7070"          # O  optional; hashbridge-node Hub IPC v3 host:port (unset = standalone)
+node_token = "<shared secret>"       # O  optional; matches hashbridge-node [hub_ipc] token
+api_url = "http://127.0.0.1:46884"   # O  optional; hashbridge-node REST read API (needed for fedwatch & split=auto)
+api_user = ""                        # O  optional Basic auth user
+api_password = ""                    # O  optional Basic auth password
 
 [wallet]
-descriptor_file = "/secrets/wallet.desc"     # O  BDK descriptor, separate from bitcoind's wallet
-distribution_interval_days = 7       # P
-distribution_min_sats = 50000        # P  pay a miner once pending balance crosses this
-fee_target_blocks = 6                # O
-cold_sweep_script = ""               # O  hub fee swept here when set
+distribution_interval_days = 7.0     # P  max days between Mode A payouts
+distribution_min_sats = 50000        # P  pay miner when balance reaches this
+dust_sats = 1000                     # P  carry forward balances below this
+coinbase_maturity = 100              # P  confirmations before spending coinbase (auditor caps at 100)
+descriptor_file = ""                 # O  optional BDK hot descriptor file (unset = use bitcoind.wallet)
+state_file = ""                      # O  optional BDK persistence file
+birth_height = 0                     # O  optional BDK scan start height (required on restore)
+fee_target_blocks = 6                # O  estimatesmartfee target
+fallback_fee_sat_vb = 2.0            # O  sat/vB when node has no fee estimate
+max_fee_sat_vb = 200.0               # O  defer distributions above this fee rate
+cold_sweep_address = ""              # O  optional BDK sweep destination (replaces cold_sweep_script)
+cold_sweep_min_sats = 1000000        # O  minimum surplus before sweeping
+cold_keep_sats = 1000000             # O  reserve kept in hot wallet for tx fees
 
 [api]
-listen = "0.0.0.0:8080"              # O  put Caddy in front for TLS
-public_base_url = "https://hub.example"      # P
-nip98_for_miner_pages = true         # P
-rate_limit_rps = 20                  # O
-
-[mint]                                # mode B only
-enabled = false                      # P
-cdk_mintd_url = "http://127.0.0.1:3338"      # O
-unit = "ehash"                       # P
-
-[metrics]
-prometheus_listen = "0.0.0.0:9090"   # O
-```
-
-**`sidecar.toml` — the federation node.**
-
-``` toml
-[network]
-chain = "mainnet"                    # C
-params_file = "/etc/hashbridge/params.toml"   # C
-
-[p2p]
-listen = "0.0.0.0:9333"              # O
-max_peers = 1000                     # O  P2Poolv2's design target
-pinned_peers = []                    # O  always-connect peers; at least one out-of-band
-ban_score_threshold = 100            # O
-
-[bitcoind]                            # the same node as the hub
-rpc_url = "http://127.0.0.1:8332"
-rpc_cookie = "/data/bitcoin/.cookie"
-zmq_hashblock = "tcp://127.0.0.1:28332"
-
-[hub]
-socket = "/run/hashbridge/sidecar.sock"      # O
-hub_npub = "npub1..."                # P  must match hub.toml's key
-payout_script = "bc1q..."            # C  must match hub.toml
-
-[validation]
-proposal_validate_new_hub_blocks = 3 # P  full proposal-mode validation until a hub has this many accepted blocks
-proposal_sample_rate = 0.05          # P  then sample this fraction
+listen = "0.0.0.0:8080"              # O  serves API, /ui/, /health, and /metrics
+public_base_url = "https://hub.example"  # P  http(s) URL announced in /hub; NIP-98 origin fallback
+nip98_for_miner_pages = true         # P  require NIP-98 on /miner/:miner & /upstream/days/:miner
+rate_limit_rps = 20                  # O  requests/s per IPv4 or IPv6 /64 (0 = off)
+trusted_proxies = ["caddy"]          # O  IPs, CIDRs, or hostnames (re-resolved every 30 s) for X-Forwarded-For
 
 [storage]
-data_dir = "/data/sidecar"           # O
-prune_shares_after_window = true     # O
-snapshot_retention = "referenced"    # O
-
-[metrics]
-prometheus_listen = "0.0.0.0:9091"
+db_path = "/data/hub/hub.db"         # O  optional (unset = in-memory SQLite for tests)
+synchronous = "normal"               # O  "normal" | "full" (distributions/sweeps/consolidations always use FULL)
+retention_shares = "max(2 windows, 24h)"  # O  "<N>m|<N>h|<N>d" or "max(N windows, <dur>)"
+receipts_days_after_maturity = 30    # P  days kept after paying block maturity / FPPS settlement
+hub_share_days = 90                  # P  days kept for hub_shares & hub_share_proofs (0 = keep, else >= 30)
 ```
 
-**`auditor.toml` — the miner-side verifier.**
+*(Note: `[retention]`, `[mint]`, and `[metrics]` from the original draft are not top-level tables in `HubConfig`. Prometheus metrics are served at `GET /metrics` on `[api] listen`, retention settings live in `[storage]`, and `[cheats]` is reserved exclusively for `crates/harness`. Legacy `[sidecar] stratum_url`, `stratum_user`, `stratum_password`, and `[split] auto_upstream_bps` are explicitly rejected with migration hints.)*
 
-``` toml
+### 4. `node.toml` — the HashBridge sharechain node (`hashbridge-node`, replacing `sidecar.toml`)
+
+`hashbridge-node` (MIT OR Apache-2.0 P2Poolv2 fork) owns the libp2p sharechain, RocksDB store (`PayeeLists` CF), Bitcoin template construction, Hub IPC v3 server, and read-only REST API. Example generated by `scripts/hub-up.sh`:
+
+```toml
+[network]
+listen_address = "/ip4/0.0.0.0/tcp/6884"
+dial_peers = ["/dns4/seed1.example/tcp/6884"]
+dns_seed = false
+node_key_file = "/p2poolv2/data/node_key"
+max_pending_incoming = 10
+max_pending_outgoing = 10
+max_established_incoming = 50
+max_established_outgoing = 50
+max_established_per_peer = 2
+max_workbase_per_second = 10
+max_userworkbase_per_second = 10
+max_miningshare_per_second = 100
+max_inventory_per_second = 100
+max_transaction_per_second = 100
+max_requests_per_second = 100
+dial_timeout_secs = 30
+
+[store]
+path = "/p2poolv2/data/store.db"
+
+[stratum]
+zmqpubhashblock = "tcp://bitcoind:28332"
+network = "bitcoin"                  # bitcoin | testnet4 | signet | regtest
+version_mask = "1fffffe0"
+pool_signature = "HashBridge-node/36-bytes/HBR1+root.."
+
+[bitcoinrpc]
+url = "http://bitcoind:8332"
+username = "hb"
+password = "<secret>"
+
+[logging]
+file = "/p2poolv2/logs/p2pool.log"
+console = true
+level = "info"
+
+[api]
+hostname = "0.0.0.0"
+port = 46884
+
+[hub_ipc]
+listen = "tcp://0.0.0.0:7070"
+token = "<shared secret matching hub.toml [sidecar] node_token>"
+wait_for_chain_sync = true           # false only on the first node bootstrapping a new chain
+```
+
+### 5. `auditor.toml` — the miner-side verifier (`crates/auditor/src/main.rs`)
+
+```toml
 [miner]
-npub = "npub1..."
-nsec_file = "~/.hashbridge/miner.nsec"       # for NIP-98 requests and evidence signing
-payout_script = "bc1q..."            # what the binding should say
-donation_bps = 100                   # what the binding should say
+npub = "npub1..."                    # optional; omit for an address miner (derived from payout_address/script)
+nsec_file = "~/.hashbridge/miner.nsec"  # optional; signs NIP-98 requests & kind 1381 evidence
+payout_address = "bc1q..."           # optional; or payout_script (hex)
+# payout_script = ""
+donation_bps = 100                   # optional; defaults to hub's first-seen rate
+chain = "mainnet"                    # default "regtest"
+path = "federation"                  # optional; "federation" (default) | "upstream" (overridden by --path)
+split = "auto"                       # optional; "auto" or 0..=100 (enables Rule 10 on federation audit; --split)
 
 [hub]
 api_base = "https://hub.example"
-hub_npub = "npub1..."
+hub_npub = "npub1..."                # any key in the hub's rotation chain
 
-[sources]
-sharechain = "http://127.0.0.1:9334" # a sidecar's read API, or a public explorer
-bitcoin = "http://127.0.0.1:8332"    # bitcoind RPC, or an Esplora base URL
-relays = ["wss://relay.example"]
+[sources]                            # set EXACTLY ONE of: network, [sources.bitcoind], or [sources.esplora]
+# network = "http://127.0.0.1:3330"  # devnet combined read API
+relays = ["wss://relay.example"]     # Rule 3 equivocation checks, hidden kind-1382 checks, evidence publishing
+
+[sources.bitcoind]                   # option A: miner's own Bitcoin node
+rpc_url = "http://127.0.0.1:8332"
+rpc_cookie = "/data/bitcoin/.cookie" # or rpc_user + rpc_password
+# rpc_user = ""
+# rpc_password = ""
+from_height = 880000                 # first height to scan
+p2pool_api = "http://hub.example:46884"  # optional; hashbridge-node read API for federated blocks & split=auto
+# p2pool_user = ""
+# p2pool_password = ""
+
+# [sources.esplora]                  # option B: Esplora HTTP API (rebuilds headers, verifies PoW/retargets/merkle)
+# url = "https://blockstream.info/api"
+# from_height = 880000
+# anchor_height = 880000             # optional known block pinning mainnet/signet difficulty
+# anchor_hash = "<64 hex display order>"
+# p2pool_api = "http://hub.example:46884"
+# p2pool_user = ""
+# p2pool_password = ""
 
 [rules]
-credit_tolerance_ppm = 10            # rule 2 rounding tolerance
-max_snapshot_lag = 2                 # rule 1: receipts must appear within this many snapshots
+credit_tolerance_ppm = 0             # Rule 2 rounding tolerance (ppm)
+grace_blocks = 144                   # blocks past maturity/settlement before unpaid balance fails Rule 5
+terms_file = "~/.hashbridge/terms.json"     # optional legacy terms cache
+network_file = "/etc/hashbridge/networks/mainnet.toml"  # optional; pins federation_id & genesis_share_hash
+state_file = "~/.hashbridge/auditor-state.json"         # format v2: scan cache + pinned hub policy/terms/dues
+max_unpaid_sats = 10000000           # cap on hub's distribution_min_sats tolerance
+max_interval_days = 7                # cap on hub's distribution_interval_days for upstream dues
+max_settle_days = 7                  # cap on hub's terms settle_days for upstream dues
+max_outage_secs_per_day = 21600      # Rule 10 cap on excluded outage time per UTC day (6 h)
 
 [alerts]
-webhook = ""
-exit_nonzero_on_violation = true
+webhook = ""                         # POSTs report or {hub_npub, miner_npub, path, checked_ms, hub_fault}
+exit_nonzero_on_violation = true     # exit 2 on rule fail or hub_fault; exit 1 on auditor/network error
 
 [evidence]
-publish = true
-relays = ["wss://relay.example"]
+publish = false                      # publish kind 1381 evidence to [sources] relays on failure
 ```
-
-**Rules that apply to every file.** Unknown keys are an error, not a warning. Every key has a default except secrets, `payout_script` and `project_address`. The hub refuses to start if `params.toml`’s hash differs from the sidecar’s, if `payout_script` differs between hub and sidecar, or if a **C** key in `hub.toml` disagrees with `params.toml`. `hb-hub config check` prints the resolved config with each key’s tag.
 
 ## Database schema
 
-Engine: whatever Hydrapool uses (TDR 02-hub decides; the DDL below is portable SQL). Three principles: receipts, snapshots and ledger entries are append-only; scores are stored as 39-digit decimal strings or 16-byte blobs so u128 survives every driver; every table a miner can audit has a `path` column so federation and upstream ledgers never mix.
+### Hub SQLite schema v11 (`crates/hub-api/src/store.rs`)
 
-**Hub.**
+SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'11'`). Opening an older database (versions 1–10) upgrades it in place; opening a database with a higher version than the binary knows is refused. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, and UTXO consolidations (`put_wallet_tx`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
 
-``` sql
--- identity
-CREATE TABLE miners (
-  npub            BLOB(32) PRIMARY KEY,
-  alias           TEXT UNIQUE,              -- optional short username
+```sql
+-- hub identity, key rotations, metadata
+CREATE TABLE IF NOT EXISTS key_rotations (
+  n            INTEGER PRIMARY KEY,
+  rotation     TEXT NOT NULL,
+  confirmation TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_meta (
+  key             TEXT PRIMARY KEY,
+  value           TEXT NOT NULL
+);
+
+-- miners, aliases, bindings
+-- Address miners store event_id = address_miner_id (32 bytes) and raw_event = 'null' (JSON null).
+CREATE TABLE IF NOT EXISTS miners (
+  npub            BLOB PRIMARY KEY,
+  alias           TEXT,
   first_seen_ms   INTEGER NOT NULL,
   last_seen_ms    INTEGER NOT NULL
 );
-CREATE TABLE bindings (                      -- one row per accepted binding event
-  event_id        BLOB(32) PRIMARY KEY,
-  npub            BLOB(32) NOT NULL REFERENCES miners,
+CREATE TABLE IF NOT EXISTS aliases (
+  alias           TEXT PRIMARY KEY,
+  npub            BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bindings (
+  event_id        BLOB PRIMARY KEY,
+  npub            BLOB NOT NULL,
   payout_script   BLOB NOT NULL,
-  donation_bps    INTEGER,                  -- NULL = hub default
+  donation_bps    INTEGER,
   alias           TEXT,
   created_ms      INTEGER NOT NULL,
-  effective_block INTEGER NOT NULL,         -- change-delay rule
-  raw_event       TEXT NOT NULL             -- the signed JSON, for evidence
+  effective_block INTEGER NOT NULL,
+  raw_event       TEXT NOT NULL
 );
-CREATE INDEX bindings_npub_eff ON bindings (npub, effective_block DESC);
+CREATE INDEX IF NOT EXISTS bindings_npub_eff ON bindings (npub, effective_block DESC);
+CREATE TABLE IF NOT EXISTS binding_state (
+  npub            BLOB PRIMARY KEY,
+  active_event    BLOB,
+  pending_event   BLOB
+);
 
--- stratum
-CREATE TABLE workers (
+-- stratum workers and shares
+CREATE TABLE IF NOT EXISTS workers (
   id              INTEGER PRIMARY KEY,
-  npub            BLOB(32) NOT NULL REFERENCES miners,
+  npub            BLOB NOT NULL,
   name            TEXT NOT NULL,
   path            TEXT NOT NULL CHECK (path IN ('federation','upstream')),
-  local_target    BLOB(32) NOT NULL,        -- current vardiff
+  local_target    INTEGER NOT NULL DEFAULT 0,
   last_share_ms   INTEGER,
+  accepted        INTEGER NOT NULL DEFAULT 0,
+  stale           INTEGER NOT NULL DEFAULT 0,
+  rejected        INTEGER NOT NULL DEFAULT 0,
+  best_share_diff REAL NOT NULL DEFAULT 0,
   UNIQUE (npub, name, path)
 );
-CREATE TABLE shares (
+CREATE TABLE IF NOT EXISTS shares (
   id              INTEGER PRIMARY KEY,
-  worker_id       INTEGER NOT NULL REFERENCES workers,
+  worker_id       INTEGER NOT NULL,
   path            TEXT NOT NULL,
-  job_id          BLOB(8) NOT NULL,
+  job_id          INTEGER NOT NULL,
   template_id     INTEGER NOT NULL,
   version         INTEGER NOT NULL,
   ntime           INTEGER NOT NULL,
   nonce           INTEGER NOT NULL,
   extranonce2     BLOB NOT NULL,
-  share_hash      BLOB(32) NOT NULL UNIQUE, -- double-SHA256 of the header
-  local_target    BLOB(32) NOT NULL,
-  weight          INTEGER NOT NULL,         -- floor(2^16 * T_diff1 / target)
-  snapshot_seq    INTEGER NOT NULL,         -- latest snapshot when accepted
+  share_hash      BLOB NOT NULL UNIQUE,
+  local_target    INTEGER NOT NULL,        -- compact nBits u32
+  weight          INTEGER NOT NULL,        -- floor(2^16 * T_diff1 / target)
+  snapshot_seq    INTEGER NOT NULL,
   meets_federation INTEGER NOT NULL DEFAULT 0,
   meets_bitcoin   INTEGER NOT NULL DEFAULT 0,
   accepted_ms     INTEGER NOT NULL,
-  UNIQUE (job_id, version, ntime, nonce, extranonce2)   -- the dedupe key
+  UNIQUE (job_id, version, ntime, nonce, extranonce2)
 );
-CREATE INDEX shares_worker_time ON shares (worker_id, accepted_ms);
+CREATE INDEX IF NOT EXISTS shares_worker_time ON shares (worker_id, accepted_ms);
+CREATE INDEX IF NOT EXISTS shares_path_id ON shares (path, id);
 
--- ledger
-CREATE TABLE scores (
-  npub            BLOB(32) NOT NULL REFERENCES miners,
+-- per-path PPLNS score ledger, receipts, versioned snapshots, rescales
+CREATE TABLE IF NOT EXISTS scores (
+  npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
-  stored_score    TEXT NOT NULL,            -- u128 as decimal string
+  stored_score    TEXT NOT NULL,           -- u128 decimal string
   PRIMARY KEY (npub, path)
 );
-CREATE TABLE ledger_state (                  -- one row per path
+CREATE TABLE IF NOT EXISTS ledger_state (
   path            TEXT PRIMARY KEY,
-  d_fp            TEXT NOT NULL,            -- Q64.64 as decimal string
+  d_fp            TEXT NOT NULL,           -- Q64.64 decimal string
   scale_gen       INTEGER NOT NULL,
   total_stored    TEXT NOT NULL,
   next_snapshot_seq INTEGER NOT NULL
 );
-CREATE TABLE receipts (                      -- append-only
-  share_hash      BLOB(32) PRIMARY KEY REFERENCES shares (share_hash),
-  npub            BLOB(32) NOT NULL,
+CREATE TABLE IF NOT EXISTS receipts (
+  seq             INTEGER PRIMARY KEY,     -- monotonic API paging cursor
+  share_hash      BLOB NOT NULL UNIQUE,
+  npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
   snapshot_seq    INTEGER NOT NULL,
   scale_gen       INTEGER NOT NULL,
+  local_target    INTEGER NOT NULL,        -- compact nBits u32
+  d_fp_after      TEXT NOT NULL,
   stored_score_after TEXT NOT NULL,
   total_stored_after TEXT NOT NULL,
   unix_ms         INTEGER NOT NULL,
-  sig             BLOB(64) NOT NULL
+  sig             BLOB NOT NULL
 );
-CREATE INDEX receipts_npub_seq ON receipts (npub, snapshot_seq);
-CREATE TABLE snapshots (
+CREATE INDEX IF NOT EXISTS receipts_npub_path_seq ON receipts (npub, path, seq);
+CREATE INDEX IF NOT EXISTS receipts_upstream_work ON receipts (unix_ms, npub, local_target)
+  WHERE path = 'upstream';
+CREATE TABLE IF NOT EXISTS snapshots (
   snapshot_seq    INTEGER NOT NULL,
   path            TEXT NOT NULL,
   scale_gen       INTEGER NOT NULL,
   d_at_snapshot   TEXT NOT NULL,
   total_stored    TEXT NOT NULL,
   leaf_count      INTEGER NOT NULL,
-  tree_root       BLOB(32) NOT NULL,
-  hub_ledger_root BLOB(32) NOT NULL,
-  donation_bps_committed INTEGER NOT NULL,  -- score-weighted average at the snapshot
+  tree_root       BLOB NOT NULL,
+  hub_ledger_root BLOB NOT NULL,
+  donation_bps_committed INTEGER NOT NULL,
   template_id     INTEGER NOT NULL,
   taken_at_ms     INTEGER NOT NULL,
-  leaves          BLOB NOT NULL,            -- canonical serialized leaves, sorted by npub
-  referenced_by   BLOB(32),                 -- hub-share hash once referenced; NULL = prunable
+  leaves          BLOB NOT NULL,           -- CompactSize(n) || canonical leaves for `version`
+  referenced_by   BLOB,                    -- hub-share/block hash once referenced; NULL = prunable
+  version         INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (snapshot_seq, path)
 );
-CREATE INDEX snapshots_prunable ON snapshots (referenced_by) WHERE referenced_by IS NULL;
-CREATE TABLE rescales (
+CREATE INDEX IF NOT EXISTS snapshots_prunable ON snapshots (template_id) WHERE referenced_by IS NULL;
+CREATE TABLE IF NOT EXISTS rescales (
   path            TEXT NOT NULL,
   scale_gen_new   INTEGER NOT NULL,
   scale_gen_old   INTEGER NOT NULL,
   factor_fp       TEXT NOT NULL,
   at_snapshot_seq INTEGER NOT NULL,
-  sig             BLOB(64) NOT NULL,
+  sig             BLOB NOT NULL,
   PRIMARY KEY (path, scale_gen_new)
 );
 
--- federation and payouts
-CREATE TABLE hub_shares (
-  share_hash      BLOB(32) PRIMARY KEY REFERENCES shares (share_hash),
+-- federation hub-shares, proofs, fallbacks, standalone blocks
+CREATE TABLE IF NOT EXISTS hub_shares (
+  share_hash      BLOB PRIMARY KEY,
   snapshot_seq    INTEGER NOT NULL,
   height          INTEGER NOT NULL,
   sent_ms         INTEGER NOT NULL,
   acked           INTEGER NOT NULL DEFAULT 0,
   accepted        INTEGER,
   reason          TEXT,
-  block_hash      BLOB(32)                  -- set when it was also a block
+  block_hash      BLOB
 );
-CREATE TABLE window_payouts (                -- one row per block that paid this hub
-  block_hash      BLOB(32) PRIMARY KEY,
-  path            TEXT NOT NULL,            -- federation; upstream payments use the same table with the pool's reference
+CREATE INDEX IF NOT EXISTS hub_shares_seq ON hub_shares (snapshot_seq);
+CREATE TABLE IF NOT EXISTS hub_share_proofs (
+  share_hash      BLOB PRIMARY KEY,
+  header          BLOB NOT NULL,           -- 80-byte Bitcoin header
+  coinbase        BLOB NOT NULL,           -- raw coinbase tx
+  branch          BLOB NOT NULL            -- merkle branch hashes
+);
+CREATE TABLE IF NOT EXISTS federation_fallbacks (
+  id              INTEGER PRIMARY KEY,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  reason          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fallback_snapshots (
+  snapshot_seq    INTEGER PRIMARY KEY,
+  fallback_id     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS standalone_blocks (
+  block_hash      BLOB PRIMARY KEY,
+  height          INTEGER NOT NULL,
+  value           INTEGER NOT NULL,
+  snapshot_seq    INTEGER NOT NULL,
+  paid            INTEGER NOT NULL DEFAULT 0,
+  path            TEXT NOT NULL DEFAULT 'federation'
+);
+
+-- payouts, accounting ledger, distributions, wallet txs
+CREATE TABLE IF NOT EXISTS window_payouts (
+  block_hash      BLOB PRIMARY KEY,
+  path            TEXT NOT NULL,
   height          INTEGER,
   total_sats      INTEGER NOT NULL,
   donation_sats   INTEGER NOT NULL,
   received_ms     INTEGER NOT NULL,
   matured_ms      INTEGER
 );
-CREATE TABLE payout_shares (                 -- V_s per hub-share for that block
-  block_hash      BLOB(32) NOT NULL REFERENCES window_payouts,
-  share_hash      BLOB(32) NOT NULL,
+CREATE TABLE IF NOT EXISTS payout_shares (
+  block_hash      BLOB NOT NULL,
+  share_hash      BLOB NOT NULL,
   snapshot_seq    INTEGER NOT NULL,
   sats            INTEGER NOT NULL,
   PRIMARY KEY (block_hash, share_hash)
 );
-CREATE TABLE ledger_entries (                -- append-only; a miner's balance is SUM(sats)
+CREATE TABLE IF NOT EXISTS ledger_entries (
   id              INTEGER PRIMARY KEY,
-  npub            BLOB(32) NOT NULL,
+  npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
   kind            TEXT NOT NULL CHECK (kind IN ('credit','hub_fee','donation','payout','dust_carry')),
-  sats            INTEGER NOT NULL,         -- negative for fee, donation, payout
-  block_hash      BLOB(32),
+  sats            INTEGER NOT NULL,
+  block_hash      BLOB,
   snapshot_seq    INTEGER,
-  txid            BLOB(32),
-  created_ms      INTEGER NOT NULL
+  txid            BLOB,
+  created_ms      INTEGER NOT NULL,
+  period_day      INTEGER                  -- UTC day number for upstream FPPS entries
 );
-CREATE INDEX entries_npub ON ledger_entries (npub, created_ms);
-CREATE TABLE distributions (
-  txid            BLOB(32) PRIMARY KEY,
+CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
+CREATE INDEX IF NOT EXISTS entries_block ON ledger_entries (block_hash)
+  WHERE block_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS distributions (
+  txid            BLOB PRIMARY KEY,
   created_ms      INTEGER NOT NULL,
   broadcast_ms    INTEGER,
   confirmed_height INTEGER,
   fee_sats        INTEGER NOT NULL,
-  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced'))
+  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced')),
+  raw             BLOB                     -- signed raw tx from bitcoind wallet (BDK uses wallet_txs)
 );
-CREATE TABLE distribution_outputs (
-  txid            BLOB(32) NOT NULL REFERENCES distributions,
+CREATE TABLE IF NOT EXISTS distribution_outputs (
+  txid            BLOB NOT NULL,
   vout            INTEGER NOT NULL,
-  npub            BLOB(32) NOT NULL,
+  npub            BLOB NOT NULL,
+  script          BLOB NOT NULL,
   sats            INTEGER NOT NULL,
   PRIMARY KEY (txid, vout)
 );
-
--- mode B only
-CREATE TABLE ehash_keysets (
-  keyset_id       TEXT PRIMARY KEY,
-  path            TEXT NOT NULL,
-  opened_snapshot INTEGER NOT NULL,
-  closed_share    BLOB(32),                 -- hub-share that closed it
-  units_issued    INTEGER NOT NULL DEFAULT 0,
-  paid_block      BLOB(32),
-  sats_per_unit_fp TEXT                     -- set at redemption
+CREATE INDEX IF NOT EXISTS distribution_outputs_npub ON distribution_outputs (npub);
+CREATE TABLE IF NOT EXISTS wallet_txs (
+  txid            BLOB PRIMARY KEY,
+  raw             BLOB NOT NULL,
+  kind            TEXT NOT NULL,           -- 'distribution' | 'sweep' | 'consolidation'
+  created_ms      INTEGER NOT NULL,
+  confirmed       INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE ehash_issued (
-  share_hash      BLOB(32) PRIMARY KEY,
-  npub            BLOB(32) NOT NULL,
-  keyset_id       TEXT NOT NULL REFERENCES ehash_keysets,
-  blinded_message BLOB NOT NULL,
-  blinded_sig     BLOB,
-  issued_ms       INTEGER NOT NULL
+CREATE INDEX IF NOT EXISTS wallet_txs_unconfirmed ON wallet_txs (kind) WHERE confirmed = 0;
+CREATE TABLE IF NOT EXISTS pay_scripts (
+  npub            BLOB PRIMARY KEY,
+  script          BLOB NOT NULL
+);
+
+-- SV2 upstream shares, outages, backup pool periods, FPPS settlement, split=auto
+CREATE TABLE IF NOT EXISTS pool_shares (
+  share_hash      BLOB PRIMARY KEY,
+  job_id          INTEGER NOT NULL,
+  pool_job_id     INTEGER NOT NULL,
+  channel_id      INTEGER NOT NULL,
+  target          INTEGER NOT NULL,        -- compact pool target nBits
+  seq             INTEGER,
+  verdict         TEXT NOT NULL CHECK (verdict IN
+                    ('pending','submitted','accepted','rejected','unconfirmed','dropped')),
+  code            TEXT,
+  ack_seq         INTEGER,
+  block           INTEGER NOT NULL DEFAULT 0,
+  created_ms      INTEGER NOT NULL,
+  updated_ms      INTEGER NOT NULL,
+  pool            TEXT                     -- pool name (NULL for pre-schema-11 rows)
+);
+CREATE INDEX IF NOT EXISTS pool_shares_created ON pool_shares (created_ms);
+CREATE TABLE IF NOT EXISTS upstream_outages (
+  id              INTEGER PRIMARY KEY,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  routed_ms       INTEGER,                 -- when routing moved to federation
+  reason          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_pool_periods (
+  id              INTEGER PRIMARY KEY,
+  pool            TEXT NOT NULL,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  end_reason      TEXT
+);
+CREATE TABLE IF NOT EXISTS upstream_terms (
+  seq             INTEGER PRIMARY KEY,
+  event_id        TEXT NOT NULL UNIQUE,
+  created_at      INTEGER NOT NULL,
+  effective_from  INTEGER NOT NULL,
+  raw_event       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_rates (
+  day             INTEGER PRIMARY KEY,
+  source          TEXT NOT NULL CHECK (source IN ('day','previous','tip')),
+  from_day        INTEGER NOT NULL,
+  blocks          INTEGER NOT NULL,
+  first_height    INTEGER,
+  last_height     INTEGER,
+  subsidy_sats    INTEGER NOT NULL,
+  fees_sats       INTEGER NOT NULL,
+  reward_sats     INTEGER NOT NULL,
+  bits            INTEGER NOT NULL,
+  settled_ms      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upstream_days (
+  day             INTEGER NOT NULL,
+  npub            BLOB NOT NULL,
+  terms_seq       INTEGER NOT NULL,
+  work            TEXT NOT NULL,           -- u128 decimal share_weight sum
+  receipts        INTEGER NOT NULL,
+  snapshot_seq    INTEGER,
+  donation_bps    INTEGER NOT NULL,
+  value_sats      INTEGER NOT NULL,
+  gross_sats      INTEGER NOT NULL,
+  donation_sats   INTEGER NOT NULL,
+  fee_sats        INTEGER NOT NULL,
+  net_sats        INTEGER NOT NULL,
+  settled_ms      INTEGER NOT NULL,
+  PRIMARY KEY (day, npub, terms_seq)
+);
+CREATE INDEX IF NOT EXISTS upstream_days_npub ON upstream_days (npub, day);
+CREATE TABLE IF NOT EXISTS upstream_payments (
+  txid            BLOB NOT NULL,
+  vout            INTEGER NOT NULL,
+  sats            INTEGER NOT NULL,
+  height          INTEGER NOT NULL,
+  block_hash      BLOB NOT NULL,
+  block_time      INTEGER NOT NULL,
+  day             INTEGER NOT NULL,
+  seen_ms         INTEGER NOT NULL,
+  PRIMARY KEY (txid, vout)
+);
+CREATE TABLE IF NOT EXISTS block_rewards (
+  height          INTEGER PRIMARY KEY,
+  block_hash      BLOB NOT NULL,
+  block_time      INTEGER NOT NULL,
+  subsidy         INTEGER NOT NULL,
+  totalfee        INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS split_auto (
+  day             INTEGER PRIMARY KEY,
+  from_day        INTEGER NOT NULL,
+  terms_seq       INTEGER NOT NULL,
+  share_interval_s INTEGER NOT NULL,
+  target_blocks_per_month INTEGER NOT NULL,
+  floor_bps       INTEGER NOT NULL,
+  lo_height       INTEGER NOT NULL,
+  hi_height       INTEGER NOT NULL,
+  shares          INTEGER NOT NULL,
+  left_out        INTEGER NOT NULL,
+  first_height    INTEGER,
+  first_time      INTEGER,
+  last_height     INTEGER,
+  last_time       INTEGER,
+  mean_q64        TEXT,
+  expected_milli  TEXT,
+  f_bps           INTEGER NOT NULL,
+  computed_ms     INTEGER NOT NULL
 );
 ```
 
-**Sidecar** (beside P2Poolv2’s own share-block store, which it owns):
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
-``` sql
-CREATE TABLE referenced_snapshots (snapshot_seq INTEGER, path TEXT, share_hash BLOB(32), PRIMARY KEY (snapshot_seq, path));
-CREATE TABLE window_payout_log (block_hash BLOB(32) PRIMARY KEY, computed_ms INTEGER, coinbase_hex TEXT, total_sats INTEGER, donation_sats INTEGER, outputs_json TEXT);
-CREATE TABLE peer_scores (peer_id TEXT PRIMARY KEY, ban_score INTEGER, last_seen_ms INTEGER);
+**Retention jobs:**
+- **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot).
+- **Periodic:** deletes `receipts` `receipts_days_after_maturity` days after their paying block matured (federation) or UTC day settled (upstream); deletes `hub_shares` and `hub_share_proofs` older than `[storage] hub_share_days` (default 90, except blocks); deletes `block_rewards` once no unsettled FPPS day can count them; evicts unworked bindings older than 30 days (or oldest above 5,000) and releases expired aliases after 30 days.
+- **Never deleted:** `ledger_entries`, `distributions`, `distribution_outputs`, `window_payouts`, `payout_shares`, `rescales`, `key_rotations`, `upstream_terms`, `upstream_rates`, `upstream_days`, `split_auto`, `federation_fallbacks`, or referenced snapshots.
+
+### `hashbridge-node` storage
+
+`hashbridge-node` uses its own RocksDB database (`[store] path`), adding the `PayeeLists` column family (populated when storing share bodies and pruned with share bodies) and removing P2Poolv2's six sharechain-transaction column families.
+
+### Auditor state file (`[rules] state_file`, JSON format v2, `auditor::state`)
+
+Replaces the draft SQLite auditor cache. Locked via `{file}.lock` (`flock` on Unix) and written atomically via temp file + rename:
+
+```json
+{
+  "version": 2,
+  "scan": { "...": "cached hub-share proofs & scanned chain blocks up to 12 below tip" },
+  "audit": {
+    "hub": "<hub pubkey hex>",
+    "first_seen": {
+      "seen_ms": 1761600000000,
+      "fee_bps": 100,
+      "donation_bps": 100,
+      "tolerance_sats": 50000,
+      "receipts_retention_days": 30,
+      "interval_s": 604800
+    },
+    "terms_read": { "signed_at_ms": 1761600000000, "ids": ["<event_id>"] },
+    "upstream_seen_ms": 1761600000000,
+    "upstream_dues": {
+      "miner": "<miner id hex>",
+      "days": [{ "day": 20390, "terms_seq": 1, "net_sats": 123456, "receipts": 500 }]
+    }
+  }
+}
 ```
-
-**Auditor** (local cache plus verdicts):
-
-``` sql
-CREATE TABLE receipts_cache  (share_hash BLOB(32) PRIMARY KEY, raw BLOB, snapshot_seq INTEGER, scale_gen INTEGER, stored_score_after TEXT, verified INTEGER);
-CREATE TABLE snapshots_cache (snapshot_seq INTEGER PRIMARY KEY, header BLOB, leaf BLOB, path_json TEXT, committed_root BLOB(32), source TEXT);
-CREATE TABLE verdicts (snapshot_seq INTEGER, rule INTEGER, passed INTEGER, detail TEXT, checked_ms INTEGER, PRIMARY KEY (snapshot_seq, rule));
-CREATE TABLE evidence (event_id BLOB(32) PRIMARY KEY, rule INTEGER, snapshot_seq INTEGER, published_ms INTEGER, raw_event TEXT);
-```
-
-**Retention jobs.** Hourly: delete `shares` older than `retention.shares` that are not referenced by `hub_shares`; delete `snapshots` with `referenced_by IS NULL` whose `template_id` is stale. Daily: delete `receipts` older than `receipts_days_after_maturity` past the maturity of the last block that paid their epoch. Never delete `ledger_entries`, `distributions`, `window_payouts`, `rescales` or referenced snapshots. Sizing: at 2,000 workers and one share per 15 s per worker, `shares` grows ~133 rows/s, about 2.3 GB/day at ~200 bytes per row before indexes, which is why the retention window is short and `receipts` carry the audit, not `shares`.
 
 ## Nostr event schemas
 
-Six event kinds. Kind numbers are *provisional* (chosen inside NIP-01’s ranges: 1xxx regular, 3xxxx addressable) until the NIP draft in Phase 3.6 is registered. All binary fields are lowercase hex. `content` carries the canonical serialized struct (Section 6 of the spec) where one exists, so a verifier hashes the bytes, not the JSON.
+Seven provisional NIP-01 event kinds (documented in `docs/nip-draft.md`). Binary values are lowercase hex; `content` carries canonical struct bytes (Spec §6) or canonical JSON where specified.
 
-| Kind  | Name             | Signed by                           | Replaceability | `d` tag                 |
-|-------|------------------|-------------------------------------|----------------|-------------------------|
-| 38380 | Payout binding   | Miner                               | Addressable    | hub npub, or `any`      |
-| 38381 | Snapshot header  | Hub                                 | Addressable    | `<path>:<snapshot_seq>` |
-| 38382 | Hub announcement | Hub                                 | Addressable    | `hub`                   |
-| 1380  | Rescale          | Hub                                 | Regular        | —                       |
-| 1381  | Evidence         | Miner (auditor)                     | Regular        | —                       |
-| 1382  | Key rotation     | Hub (old key), confirmed by new key | Regular        | —                       |
+| Kind | Name | Signed by | Replaceability | `d` tag |
+| --- | --- | --- | --- | --- |
+| `38380` | Payout binding | Miner | Addressable | hub pubkey (hex or npub), or `any` |
+| `38381` | Snapshot header | Hub | Addressable | `<path>:<snapshot_seq>` |
+| `38382` | Hub announcement | Hub | Addressable | `hub` |
+| `1380` | Rescale | Hub | Regular | — |
+| `1381` | Evidence | Miner (auditor) | Regular | — |
+| `1382` | Key rotation + confirmation | Old hub key, then new hub key | Regular | — |
+| `1383` | Upstream terms | Hub | Regular | — |
 
-**38380 — Payout binding.** The hub applies the most recent event whose `created_at` is at least `payout_change_delay_blocks` old in block terms; a newer one is queued. A binding with `d = any` applies to every hub unless a hub-specific one exists.
+**`38380` — Payout binding.** Bounds enforced on `POST /binding` and relays (Amendment 40): ≤ 4,096 bytes serialized JSON, ≤ 16 tags, empty `content`, `created_at <= hub_now + 600 s`, standard script (P2PKH, P2SH, P2WPKH, P2WSH, P2TR) agreeing with `addr`, ≤ 6 applied per hour per key, ≤ 5,000 unworked keys (30-day retention; oldest by hub clock evicted when full), `alias` 3–24 chars `[a-z0-9-]` (not parseable as an address, unique per hub, held 30 days after release; omitted `alias` keeps existing alias), `donation_bps` optional `0..=10000`, optional `["public", "true"]`, `payout_change_delay_blocks` applied to script changes (refused while hub has no tip).
 
-``` json
+```json
 {
   "kind": 38380,
   "pubkey": "<miner x-only pubkey hex>",
   "created_at": 1761600000,
   "tags": [
-    ["d", "<hub npub hex>"],
-    ["p", "<hub npub hex>"],
-    ["script", "<scriptPubKey hex>"],
+    ["d", "<hub pubkey hex or 'any'>"],
+    ["p", "<hub pubkey hex>"],
+    ["script", "<standard scriptPubKey hex>"],
     ["addr", "bc1q..."],
     ["donation_bps", "100"],
     ["alias", "example-farm"],
+    ["public", "false"],
     ["chain", "mainnet"]
   ],
   "content": "",
@@ -409,11 +710,9 @@ Six event kinds. Kind numbers are *provisional* (chosen inside NIP-01’s ranges
 }
 ```
 
-Rules: `script` and `addr` must agree; `alias` is 3–24 characters `[a-z0-9-]`, unique per hub, first-come; `donation_bps` optional, 0–10000; a hub ignores events older than any it has already applied for that npub.
+**`38381` — Snapshot header.** Published for every upstream snapshot and every referenced federation snapshot (unreferenced federation snapshots are skipped after a 10-minute grace window). `content` is canonical `SnapshotHeader` bytes (117 B v1 or 118 B v2) in lowercase hex; `created_at = taken_at_ms / 1000`.
 
-**38381 — Snapshot header.** Published for every snapshot a hub-share references (and optionally for all), so proofs survive the hub going offline. `content` is the canonical `SnapshotHeader` bytes; the tags duplicate its fields for relay-side filtering.
-
-``` json
+```json
 {
   "kind": 38381,
   "pubkey": "<hub pubkey hex>",
@@ -426,91 +725,119 @@ Rules: `script` and `addr` must agree; `alias` is 3–24 characters `[a-z0-9-]`,
     ["tree_root", "<hex>"],
     ["total_stored", "<decimal u128>"],
     ["leaf_count", "412"],
-    ["share", "<hub-share hash hex, when referenced>"],
-    ["chain", "mainnet"]
+    ["chain", "mainnet"],
+    ["share", "<hub-share hash hex, when referenced>"]
   ],
   "content": "<SnapshotHeader hex>"
 }
 ```
 
-**38382 — Hub announcement.** The same fields as `GET /hub`, so a miner can discover and compare hubs through relays alone.
+**`38382` — Hub announcement.** Re-published whenever tags change or every 24 h.
 
-``` json
+```json
 {
   "kind": 38382,
   "tags": [
     ["d", "hub"],
     ["api", "https://hub.example"],
-    ["stratum", "federation", "stratum+tcp://hub.example:3333"],
-    ["stratum", "upstream", "stratum+tcp://hub.example:3334"],
     ["fee_bps", "100"],
     ["donation_bps", "100"],
     ["project_address", "bc1q..."],
     ["payout_mode", "A"],
-    ["federation_id", "<params hash hex>"],
+    ["federation_id", "<hex>"],
     ["chain", "mainnet"],
-    ["version", "0.3.0"],
+    ["version", "0.1.0"],
+    ["stratum", "split", "0.0.0.0:3333"],
     ["relay", "wss://relay.example"]
   ],
   "content": ""
 }
 ```
 
-**1380 — Rescale.** `content` is the canonical signed `Rescale` struct; tags: `path`, `scale_gen_old`, `scale_gen_new`, `factor_fp` (decimal), `at_seq`.
+**`1380` — Rescale.** `content` is canonical signed `Rescale` bytes (121 B) in hex. Tags: `["path", ...]`, `["scale_gen_old", ...]`, `["scale_gen_new", ...]`, `["factor_fp", "<decimal u128>"]`, `["at_seq", "<at_snapshot_seq>"]`.
 
-**1381 — Evidence.** Published by an auditor when a rule fails. Everything needed to re-run the check is inside; nothing requires the hub’s cooperation to verify.
+**`1381` — Evidence.** Published by `auditor` when a rule fails (`[evidence] publish = true`). Tags: `["p", "<hub pubkey>"]`, `["rule", "1".."10"]`, `["path", "federation"|"upstream"]`, `["seq", ...]`, optional `["share", ...]`, `["block", ...]`, `["chain", ...]`. `content` is self-contained JSON with receipts, headers, proofs, expected vs received values, and notes.
 
-``` json
+**`1382` — Key rotation (`hubledger::keyrot`, Amendment 22).** A pair of events, both required:
+- *Rotation (signed by old hub key):* empty `content`; tags `["new_pubkey", "<hex>"]`, `["effective_seq", "<federation seq>"]`, `["effective_seq_upstream", "<upstream seq>"]`, `["chain", "<chain>"]`.
+- *Confirmation (signed by new hub key):* empty `content`; tag `["e", "<rotation event id>"]`.
+
+**`1383` — Upstream terms (`hubledger::fpps`, Amendments 19, 20, 43).** Hash-chained by `prev`. Tags: `["seq", "<1..>"]`, `["effective_from", "<unix_s>"]`, `["method", "hb-fpps-1"]`, `["chain", "<chain>"]`, and (for `seq > 1`) `["prev", "<prev event id>"]`. Version 1 takes effect at `created_at`; every later version takes effect `>= created_at + 86400`. `content` is canonical JSON of `Terms`:
+
+```json
 {
-  "kind": 1381,
-  "pubkey": "<miner pubkey hex>",
-  "tags": [
-    ["p", "<hub pubkey hex>"],
-    ["rule", "5"],
-    ["path", "federation"],
-    ["seq", "184233"],
-    ["share", "<hub-share hash hex>"],
-    ["block", "<block hash hex>"],
-    ["chain", "mainnet"]
+  "seq": 1,
+  "prev": null,
+  "effective_from": 1761600000,
+  "pools": [
+    {
+      "name": "primary",
+      "mining_url": "pool.example:3333",
+      "jds_url": "pool.example:3334",
+      "authority_pubkey": "9auq...",
+      "user_identity": "hub-account",
+      "scheme": "fpps",
+      "pool_fee_bps": 200
+    }
   ],
-  "content": "{\"receipts\":[\"<hex>\"],\"header\":\"<hex>\",\"leaf\":\"<hex>\",\"path\":[{\"h\":\"<hex>\",\"side\":\"L\"}],\"binding_event\":\"<json>\",\"expected_sats\":12345,\"received_sats\":0,\"txids\":[],\"note\":\"no payout within policy window\"}"
+  "arrangements": [1],
+  "hub_fee_bps": 100,
+  "donation_bps": 100,
+  "settle_days": 1,
+  "fpps_method": "hb-fpps-1",
+  "payout_address": "bc1q...",
+  "split": {
+    "default": "auto",
+    "share_interval_s": 10,
+    "target_blocks_per_month": 10,
+    "floor_bps": 1000
+  }
 }
 ```
 
-**1382 — Key rotation.** Signed by the old hub key with tags `new_pubkey`, `effective_seq`; the new key publishes the same event id in a `["e", ...]`-tagged confirmation. Auditors accept receipts from the new key only after both exist.
-
-**Relay policy.** A hub publishes to at least two relays it lists in `GET /hub` and 38382; auditors read from those plus their own. Hubs should run one relay themselves (any NIP-01 relay) so evidence against them cannot be censored by a relay they choose.
-
 ## API schemas
 
-JSON over HTTPS. Every successful response is wrapped in a signed envelope so an auditor can keep it as evidence; the signature is over the canonical JSON (RFC 8785) of `body`. Errors are not signed.
+JSON over HTTP(S) (`crates/hub-api/src/api.rs`, `docs/openapi.yaml`). Every successful JSON response except `GET /health` is wrapped in a signed `Envelope` (`api_version = 1`):
 
-``` json
-{ "hub_npub": "<hex>", "api_version": 1, "signed_at_ms": 1761600000000, "body": { }, "sig": "<BIP-340 hex over TaggedHash('hubledger/api', canonical_json(body) || signed_at_ms_le64)>" }
+```json
+{
+  "hub_npub": "<hex>",
+  "api_version": 1,
+  "signed_at_ms": 1761600000000,
+  "body": {},
+  "sig": "<BIP-340 hex over TaggedHash('hubledger/api', canonical_json(body) || signed_at_ms_le64)>"
+}
 ```
 
-``` json
-{ "error": { "code": "not_found", "message": "no snapshot 184233 on path federation" } }
-```
+Errors are unsigned: `{ "error": { "code": "<code_str>", "message": "<detail>" } }`.
+Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` (404), `gone` (410, pruned), `rate_limited` (429 + `Retry-After: 1`), `mode_disabled` (501), `internal` (500). Request bodies are capped at 64 KiB (`POST /binding` at 16 KiB wire / 4 KiB event JSON; 413 on excess). Window queries (`from`, `to` in ms) clamp any timestamp more than 24 h ahead of the hub's clock. `{miner}` accepts `npub1...`, 64-hex ledger id, or a Bitcoin address on the hub's chain.
 
-Codes: `bad_request`, `unauthorized`, `not_found`, `gone` (pruned), `rate_limited`, `mode_disabled` (e.g. ehash on a mode A hub), `internal`. Pagination uses `?limit=` (max 1000) and an opaque `next` cursor in the body.
+**Authentication (NIP-98, Amendment 41):** `GET /miner/{miner}` and `GET /upstream/days/{miner}` require `Authorization: Nostr <base64 kind-27235>` signed by the miner unless `[api] nip98_for_miner_pages = false`, the miner is an address miner, or its binding sets `["public", "true"]`. The NIP-98 `u` tag must match the request path and query; if the query carries `hub=<hex|npub>` naming any key in the hub's rotation chain, any origin in `u` is accepted; if `hub=` names another key, it is refused; without `hub=`, `u`'s origin must match `[api] public_base_url` or a loopback origin.
 
-**Authentication.** Public: `/hub`, `/ledger/*`, `/proof/*`, `/rescales`, `/receipts/*` (receipts are public by design; they contain no amounts, only scores). NIP-98: `/miner/*` and `/ehash/*` require an `Authorization: Nostr <base64 event>` header per NIP-98 signed by the npub in the path, unless the miner has opted in to a public page via a `["public", "true"]` tag in its binding.
-
-| Endpoint                                   | Body                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-|--------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `GET /hub`                                 | `{ npub, chain, federation_id, params_hash, api_version, software_version, fee_bps, donation_bps, project_address, payout_mode: "A"|"B", distribution: { interval_days, min_sats, dust_sats }, payout_change_delay_blocks, template_source, template_policy: { node: "core"|"knots", options: {} }, stratum: { federation: "host:port", upstream: "host:port"|null }, upstream_pool: string|null, relays: [], seeds: [], mint_url: string|null, receipts_retention_days, alpha_fp }`                                                                                                                |
-| `GET /miner/{npub}`                        | `{ npub, alias, binding: { event_id, script, addr, donation_bps, effective_block, pending: {…}|null }, ledgers: { federation: { stored_score, real_score, share_of_hub, snapshot_seq, scale_gen }, upstream: {…}|null }, workers: [ { name, path, online, last_share_ms, hashrate_5m, hashrate_1h, hashrate_24h, accepted, stale, rejected, best_share_diff } ], balance: { pending_sats, by_block: [ { block_hash, path, sats, matured } ] }, payouts: [ { txid, vout, sats, confirmed_height } ], receipts_recent: [ Receipt ], audit: { last_run_ms, rules: { "1": "pass"|"fail"|"n/a", … } } }` |
-| `GET /ledger/{seq}?path=`                  | `{ header: SnapshotHeader, header_hex, hub_ledger_root, referenced_by: share_hash|null, donation_bps_committed }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `GET /proof/{seq}/{npub}?path=`            | `{ snapshot_seq, leaf: { npub, payout_script, stored_score }, leaf_hex, path: [ { h, side: "L"|"R" } ], tree_root, header_hex }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `GET /receipts/{npub}?path=&since=&limit=` | `{ receipts: [ { share_hash, path, snapshot_seq, scale_gen, stored_score_after, total_stored_after, unix_ms, sig, hex } ], next }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `GET /rescales?path=`                      | `{ rescales: [ { scale_gen_old, scale_gen_new, factor_fp, at_snapshot_seq, sig, hex } ] }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `GET /window/{block_hash}`                 | `{ block_hash, height, total_sats, donation_sats, shares: [ { share_hash, snapshot_seq, sats } ] }` — what the hub was paid, per hub-share                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `GET /health`                              | `{ ok, bitcoind: { synced, height, pruned }, sidecar: { connected, peers, tip }, last_snapshot_ms, last_hub_share_ms, path_status: {…} }` (unsigned; for monitoring)                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `POST /ehash/blind`                        | Request `{ keyset_id, blinded_messages: [ hex ] }` (max 1000). Body `{ accepted, keyset_id, open_until_share: null|share_hash }`. Mode B only                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `GET /ehash/{npub}?keyset=`                | `{ keyset_id, status: "open"|"closed"|"paid", sats_per_unit_fp, signatures: [ { share_hash, blinded_sig } ], liabilities_units }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `POST /binding`                            | Optional convenience: the hub accepts a signed 38380 event directly and relays it; same validation as from relays                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-
-**Canonical structs on the wire.** Wherever a `_hex` field appears it is the canonical serialization from Section 6 of the spec, and the JSON fields beside it are a convenience; verifiers hash the hex. u128 values are decimal strings. Hashes and keys are lowercase hex; scripts are hex `scriptPubKey`.
-
-**Versioning.** `api_version` is a major number; a hub serves one version. Clients send `Accept: application/vnd.hashbridge.v1+json`; a mismatch returns `bad_request` with the versions the hub speaks. The OpenAPI document generated in Phase 1.4 is the normative source once it exists; this table is its seed.
+| Endpoint | Body (inside signed `Envelope`, unless noted) |
+| --- | --- |
+| `GET /hub` | `{ npub, pubkey, chain, mode: "federated"\|"standalone", federation_id, params_hash, genesis_share_hash, api_version, software_version, fee_bps, donation_bps, project_script, project_address, donation_owed_sats, payout_mode: "A", payout_script, distribution: { interval_days, min_sats, dust_sats }, coinbase_maturity, hub_share_days, wallet: "bdk"\|"bitcoind", payout_change_delay_blocks, template_source: "gbt", template_policy, stratum: { federation, upstream, split }, split: { default, auto: { available, method, share_interval_s, target_blocks_per_month, floor_bps, terms_seq, today: { day, status, f_bps, upstream_bps } } } \| null, paths: ["federation", ...], upstream: { pool, jds, authority_pubkey, user_identity, mode, commit_root, outage_solo_secs, nominal_hashrate, scheme, arrangements, fpps_method, terms_seq, terms_pending, pool_fee_bps, settle_days, payout_address, settled_through, link, jobs, channel, outage, active_pool, pools: [{ name, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], listen } \| null, upstream_pool, relays, public_base_url, seeds, mint_url: null, receipts_retention_days, alpha_fp, rescale_log2_threshold }` |
+| `GET /key/rotations` | `{ rotations: [{ rotation: Event, confirmation: Event }] }` (oldest first) |
+| `GET /network` | `{ params: NetworkParams, federation_id }` (404 if `[network] params_file` unset) |
+| `GET /miner/{miner}?path=` | *(NIP-98 if private)* `{ npub, alias, binding: { event_id, script, addr, donation_bps, effective_block, pending } \| null, warning, ledgers: { federation: { stored_score, real_score, share_of_hub_ppm, snapshot_seq, scale_gen }, upstream: {...} \| null }, workers: [{ name, path, split, split_upstream_bps, switches, online, last_share_ms, hashrate_5m, hashrate_1h, hashrate_24h, hashrate_is_estimate, accepted, stale, rejected, best_share_diff, work_today: { federation, upstream }, by_path: { federation, upstream } }], balance: { pending_sats, by_path: { federation, upstream }, by_block: [{ block_hash, path, sats, matured }] }, payouts: [{ txid, vout, sats, confirmed_height }], receipts_path, receipts_recent: [ReceiptJson], audit: { last_run_ms, rules } }` |
+| `GET /ledger/{seq}?path=` | `{ header: SnapshotHeader, header_hex, hub_ledger_root, referenced_by, donation_bps_committed }` (410 if pruned) |
+| `GET /snapshots?path=&after=&limit=` | `{ path, snapshots: [{ snapshot_seq, taken_at_ms, hub_ledger_root, referenced_by, event: Event(38381) }], next }` (max `limit = 1000`; served off engine lock) |
+| `GET /proof/{seq}/{miner}?path=` | `{ snapshot_seq, leaf: LedgerLeaf, leaf_hex, path: [{ h, side: "L"\|"R" }], tree_root, header_hex }` (410 if pruned) |
+| `GET /receipts/{miner}?path=&since=&limit=` | `{ path, receipts: [{ seq, share_hash, path, miner_npub, local_target, snapshot_seq, scale_gen, d_fp_after, stored_score_after, total_stored_after, unix_ms, sig, hex }], next }` (max `limit = 1000`) |
+| `GET /rescales?path=` | `{ path, rescales: [{ scale_gen_old, scale_gen_new, factor_fp, at_snapshot_seq, sig, hex }] }` |
+| `GET /window/{block}` | `{ block_hash, path, height, total_sats, donation_sats, matured: bool, shares: [{ share_hash, snapshot_seq, sats }] }` (`block` = 64 hex internal byte order) |
+| `GET /hubshare/{share}` | `{ share_hash, snapshot_seq, accepted, header_hex, coinbase_hex, branch: [hex] }` (served off engine lock) |
+| `GET /hubshares?from_seq=&to_seq=&after=&offset=` | `{ from_seq, to_seq, truncated, next, hub_shares: [{ share_hash, snapshot_seq, accepted, reason }] }` (max 20,000/page; 410 if `after` cursor pruned; served off engine lock) |
+| `POST /hubshares/proofs` | Request `{ shares: [hash_hex] }` (max 500). Body `{ proofs: [HubShareProofJson] }` (omits missing/pruned; served off engine lock) |
+| `GET /federation/fallbacks` | `{ fallbacks: [{ start_ms, end_ms, reason, snapshots: [[lo, hi], ...] }] }` |
+| `GET /upstream/terms` | `{ method: "hb-fpps-1", delay_secs: 86400, in_force, first_day, terms: [{ seq, event_id, created_at, effective_from, status: "in_force"\|"pending"\|"superseded", terms: Terms, event: Event(1383) }] }` (404 without `[upstream]`) |
+| `GET /upstream/days/{miner}?from=&to=` | *(NIP-98 if private)* `{ miner, method: "hb-fpps-1", first_day, settled_through, from_ms, to_ms, days: [{ day, label, rate: DayRate, obligations: [{ terms_seq, work, receipts, snapshot_seq, donation_bps, value_sats, gross_sats, donation_sats, hub_fee_sats, net_sats, settled_ms }], entries: [{ kind, sats, snapshot_seq, created_ms }], credited_sats }] }` |
+| `GET /upstream/statements?from=&to=` | `{ pool, user_identity, method, terms_seq, payout_address, settled_through, from_ms, to_ms, days: [{ day, pool_shares, pools, rejected_by_code, dropped_by_reason, accepted_work, outages, periods, settled, rate, obligation, pool_value_sats, payments, payments_sats, cumulative: { obligation_sats, pool_value_sats, payments_sats, carried_sats } }] }` |
+| `GET /upstream/outages?from=&to=` | `{ from_ms, to_ms, outages: [{ start_ms, end_ms, routed_ms, reason }] }` |
+| `GET /upstream/pools?from=&to=` | `{ from_ms, to_ms, active, pools: [{ name, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], periods: [{ pool, start_ms, end_ms, end_reason }] }` |
+| `GET /split/auto?from=&to=` | `{ method: "hb-auto-1", params: AutoParams, today: { day, status, f_bps, upstream_bps }, from_ms, to_ms, days: [{ day, label, from_day, terms_seq, params, range: { lo, hi }, shares, left_out, first, last, mean_q64, expected_milli, f_bps, upstream_bps, computed_ms }] }` (404 if auto unavailable) |
+| `POST /binding` | Request: signed kind-`38380` `Event` JSON (≤ 4 KiB). Body `{ accepted: true, event_id }` |
+| `POST /ehash/blind`, `GET /ehash/{miner}` | Returns `501 mode_disabled` (Mode B not implemented) |
+| `GET /health` | *(Unsigned)* `{ ok, bitcoind: { reachable, height, read_ms_ago }, sidecar: { configured, standalone_fallback, missed_refreshes }, last_snapshot_ms, last_hub_share_ms, uptime_ms, upstream: { link, outage } \| null, distribution: { failing_since_ms, reason } \| null, alerts: [...] }` |
+| `GET /metrics` | *(Plain text)* Prometheus exposition format |
+| `GET /ui/`, `GET /ui/{file}` | *(Static HTML/JS/CSS)* Embedded miner web UI (`index.html`, `app.js`, `hb.js`, `style.css`) with CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer` |
