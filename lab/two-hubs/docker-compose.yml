@@ -1,7 +1,11 @@
-# Two hubs on one federation (phase plan 2.6's shape, at two rather than three):
-# each hub has its own Bitcoin node and its own HashBridge node, the nodes peer
-# over P2P, and CPU miners mine each hub. Bring up with lab/two-hubs/up.sh; it
-# is separate from the miner lab in lab/docker-compose.yml, on its own chain.
+# Three hubs on one federation (phase plan 2.6's shape): each hub has its own Bitcoin
+# node and its own HashBridge node, the nodes peer over P2P (node-b and node-c dial node-a
+# and find each other by PEX), and CPU miners mine each hub. Each hub pays a different
+# way: hub-a from an encrypted (HBENC1) BDK hot wallet with a cold sweep, hub-b through
+# Bitcoin Core's wallet in batches of two outputs, hub-c from a watch-only BDK wallet whose
+# PSBTs psbt-signer-c signs. Bring up with lab/two-hubs/up.sh; it is separate from the
+# miner lab in lab/docker-compose.yml, on its own chain. The directory and project name
+# keep "two" so older scripts and notes still find it.
 name: hashbridge-two
 services:
   btc-a:
@@ -21,9 +25,18 @@ services:
       - btc-b:/home/bitcoin/.bitcoin
     restart: unless-stopped
 
+  btc-c:
+    image: hashbridge-bitcoind:28.1
+    command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH}", "-addnode=btc-a:38333"]
+    depends_on: [btc-a]
+    volumes:
+      - ./bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
+      - btc-c:/home/bitcoin/.bitcoin
+    restart: unless-stopped
+
   # The chain over Esplora's API, for auditors with no node (ESPLORA=1 audit.sh).
   esplora:
-    image: python:3.12-alpine
+    image: python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
     command: ["python3", "-I", "/esplora-shim.py", "3002"]
     depends_on: [btc-a]
     environment:
@@ -34,13 +47,14 @@ services:
       - ./esplora-shim.py:/esplora-shim.py:ro
     restart: unless-stopped
 
-  # A real NIP-01 relay: both hubs publish here and take bindings from it.
+  # A real NIP-01 relay: every hub publishes here and takes bindings from it.
   relay:
-    image: scsibug/nostr-rs-relay:0.9.0
+    image: scsibug/nostr-rs-relay:0.9.0@sha256:03f54bfbffff80a50db62c9287913bd25a2dec08033b56d2122bc2550363d5c5
     volumes:
       - relay:/usr/src/app/db
     restart: unless-stopped
 
+  # The nodes run as 10001 (p2poolv2); up.sh hands them their volumes before they start.
   node-a:
     image: hashbridge-node:0.1-cpu
     depends_on: [btc-a]
@@ -59,6 +73,17 @@ services:
     volumes:
       - ./run/node-b.toml:/etc/p2poolv2/config.toml:ro
       - node-b:/p2poolv2
+    restart: unless-stopped
+
+  # Dials node-a only: it meets node-b by PEX.
+  node-c:
+    image: hashbridge-node:0.1-cpu
+    depends_on: [btc-c, node-a]
+    environment:
+      RUST_LOG: info
+    volumes:
+      - ./run/node-c.toml:/etc/p2poolv2/config.toml:ro
+      - node-c:/p2poolv2
     restart: unless-stopped
 
   hub-a:
@@ -87,11 +112,43 @@ services:
       - hub-b:/data/hub
     restart: unless-stopped
 
+  # Watch-only: it holds the public descriptors alone and never sees run/signer-c.
+  hub-c:
+    image: ${HUB_IMAGE:-hashbridge:0.1}
+    command: ["hb-hub", "--config", "/etc/hashbridge/hub.toml", "run"]
+    depends_on: [btc-c, node-c]
+    environment:
+      RUST_LOG: info
+    ports:
+      - "8083:8080"
+    volumes:
+      - ./run/hub-c:/etc/hashbridge:ro
+      - hub-c:/data/hub
+      - ./run/psbt-c:/data/psbt
+    restart: unless-stopped
+
+  # Hub C's external signer: signs each PSBT hub-c writes to run/psbt-c, unless
+  # run/psbt-c/PAUSE exists (chaos.sh holds it that way).
+  psbt-signer-c:
+    image: ${HUB_IMAGE:-hashbridge:0.1}
+    command: ["sh", "/psbt-signer.sh"]
+    depends_on: [hub-c]
+    environment:
+      SIGNER_INTERVAL_SECS: ${SIGNER_INTERVAL_SECS:-2}
+    volumes:
+      - ./psbt-signer.sh:/psbt-signer.sh:ro
+      - ./run/signer-c:/etc/signer:ro
+      - ./run/psbt-c:/data/psbt
+    restart: unless-stopped
+
 volumes:
   relay:
   btc-a:
   btc-b:
+  btc-c:
   node-a:
   node-b:
+  node-c:
   hub-a:
   hub-b:
+  hub-c:
