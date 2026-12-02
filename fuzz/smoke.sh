@@ -15,7 +15,7 @@ export MSYS_NO_PATHCONV=1
 
 IMAGE="${HB_FUZZ_IMAGE:-hashbridge-fuzz:nightly}"
 FUZZ_RUNS="${FUZZ_RUNS:-10000}"
-FUZZ_TARGET_DIR="${FUZZ_TARGET_DIR:-/target/wt-m1-hub-fuzz}"
+FUZZ_TARGET_DIR="${FUZZ_TARGET_DIR:-/target/fuzz}"
 FUZZ_ARGS="${FUZZ_ARGS:-}"
 TARGETS="${*:-hubledger_binary ipc_and_payees nostr_and_stratum_text sv2_coinbase}"
 

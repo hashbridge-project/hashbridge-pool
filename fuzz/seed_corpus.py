@@ -6,13 +6,19 @@
 Stdlib only. Writes one file per seed, named by its SHA-256, under
 <out>/<target>/; existing files are left alone, so it can run before every
 fuzz session. Seeds:
-  hubledger_binary        every hex string in fixtures/v1/*.json (receipts,
-                          headers, leaves, rescales, coinbases, blocks), and
-                          each JSON object in them as text
-  ipc_and_payees          the node IPC v3 frames (mode byte 0 and 1: whole
-                          frame for the sidecar decoder, body for the node's)
-  nostr_and_stratum_text  every JSON object holding an event, every string
-                          (keys, npubs, addresses), and Stratum passwords
+  hubledger_binary        a spread of the hex strings in fixtures/v1/*.json
+                          (headers, leaves, coinbases, blocks), whole signed
+                          receipts and rescales (body || sig), and JSON
+                          objects as text
+  ipc_and_payees          mode 0: version-1 sidecar IPC frames built here (and
+                          the node's v3 frames, which it must refuse); mode 1:
+                          the node IPC v3 frame bodies; modes 2 and 3:
+                          pseudo-random structured inputs
+  (any target)            the inputs under fuzz/regressions/<target>/, kept in
+                          git: each once found a false positive or a bug
+  nostr_and_stratum_text  JSON objects holding an event, strings (keys, npubs,
+                          addresses), rotation\nconfirmation pairs, relay
+                          frames and Stratum passwords
   sv2_coinbase            a few pseudo-random inputs of 64 to 4096 bytes, long
                           enough to build a coinbase on the first runs (its
                           input is structured; short inputs stop early)
@@ -55,6 +61,68 @@ def walk(v, strings, objects):
         strings.append(v)
 
 
+def cbor(x):
+    """The CBOR ciborium writes for these values: definite lengths, shortest
+    heads."""
+    def head(major, n):
+        if n < 24:
+            return bytes([major << 5 | n])
+        for ai, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+            if n < 1 << (8 * size):
+                return bytes([major << 5 | ai]) + n.to_bytes(size, "big")
+        raise ValueError(n)
+    if x is None:
+        return b"\xf6"
+    if x is True or x is False:
+        return b"\xf5" if x else b"\xf4"
+    if isinstance(x, int):
+        return head(0, x)
+    if isinstance(x, str):
+        b = x.encode()
+        return head(3, len(b)) + b
+    if isinstance(x, list):
+        return head(4, len(x)) + b"".join(cbor(v) for v in x)
+    if isinstance(x, dict):
+        return head(5, len(x)) + b"".join(cbor(k) + cbor(v) for k, v in x.items())
+    raise TypeError(x)
+
+
+def ipc_v1_frames():
+    """Sidecar IPC (fed_sidecar::ipc, version 1) frames, one per message kind
+    the engine reads from the sidecar or writes to it."""
+    k = lambda c: c * 64
+    msgs = [
+        {"type": "Error", "message": "x"},
+        {"type": "BlockSubmitted", "block_hash": k("1"), "template_id": 7,
+         "bitcoind_result": "accepted"},
+        {"type": "SnapshotReferenced", "snapshot_seq": 4, "share_hash": k("2")},
+        {"type": "HubShareAck", "share_hash": k("3"), "accepted": False,
+         "reason": "stale", "snapshot_seq": 4},
+        {"type": "PeerBlockFound", "block_hash": k("4"), "header": "00" * 80},
+        {"type": "TemplateUpdate", "template_id": 7, "height": 100,
+         "prev_hash": k("5"), "coinbase_value": 5000000000, "mintime": 1700000000,
+         "snapshot_seq": 4, "hub_ledger_root": k("6"), "donation_bps": 50},
+        {"type": "FederationParams", "share_version": 1,
+         "federation_target": 0x207FFFFF, "window_shares": 8640,
+         "uncle_depth": 3, "fee_policy": "none", "project_script": "0014" + "77" * 20},
+        {"type": "CoinbaseSpec", "template_id": 7,
+         "outputs": [{"value": 5000000000, "script": "0014" + "88" * 20}],
+         "commitment": k("9"), "federation_target": 0x207FFFFF},
+        {"type": "WindowPayout", "block_hash": k("a"), "height": 100,
+         "paid": [{"share_hash": k("b"), "snapshot_seq": 4, "sats": 1000},
+                  {"share_hash": k("c"), "snapshot_seq": 5, "sats": 2000,
+                   "paid_on_chain": [[0, 20] + [0x99] * 20]}],
+         "donation_sats": 0, "total_sats": 3000},
+        {"type": "HubShareFound", "template_id": 7, "job_id": 9,
+         "header": "00" * 80, "coinbase_tx": "01000000" + "00" * 60,
+         "merkle_branch": [k("d")], "extranonce1": "00000001",
+         "extranonce2": "0000000000000002", "miner_npub": k("e")},
+    ]
+    for i, m in enumerate(msgs):
+        body = cbor({"v": 1, "id": i, "msg": m})
+        yield len(body).to_bytes(4, "big") + body
+
+
 def spread(values, k=PER_FILE):
     """Up to k distinct values, evenly spread from shortest to longest."""
     vs = sorted(set(values), key=lambda v: (len(v), v))
@@ -63,8 +131,18 @@ def spread(values, k=PER_FILE):
     return [vs[i * (len(vs) - 1) // (k - 1)] for i in range(k)]
 
 
+def noise(tag, size):
+    """size deterministic pseudo-random bytes."""
+    block, data = hashlib.sha256(tag).digest(), b""
+    while len(data) < size:
+        data += block
+        block = hashlib.sha256(block).digest()
+    return data[:size]
+
+
 def main(fixtures, out):
-    n = {"hubledger_binary": 0, "ipc_and_payees": 0, "nostr_and_stratum_text": 0}
+    n = {"hubledger_binary": 0, "ipc_and_payees": 0, "nostr_and_stratum_text": 0,
+         "sv2_coinbase": 0}
 
     def seed(target, data):
         put(out, target, data)
@@ -83,6 +161,16 @@ def main(fixtures, out):
             seed("hubledger_binary", bytes.fromhex(s))
         for s in spread([s for s in strings if len(s) <= 4096]):
             seed("nostr_and_stratum_text", s.encode())
+        # A signed receipt or rescale is its body followed by its signature.
+        for o in objects:
+            if isinstance(o.get("body_hex"), str) and isinstance(o.get("sig"), str):
+                seed("hubledger_binary", bytes.fromhex(o["body_hex"] + o["sig"]))
+        # A key rotation and its confirmation, one per line.
+        for o in objects:
+            if isinstance(o.get("rotation"), dict) and isinstance(o.get("confirmation"), dict):
+                pair = (json.dumps(o["rotation"], separators=(",", ":")) + "\n"
+                        + json.dumps(o["confirmation"], separators=(",", ":")))
+                seed("nostr_and_stratum_text", pair.encode())
         texts = [json.dumps(o, separators=(",", ":")) for o in objects]
         events = [t for t, o in zip(texts, objects) if "sig" in o and "pubkey" in o]
         for t in spread(events):
@@ -91,10 +179,10 @@ def main(fixtures, out):
         for t in spread([t for t in texts if len(t) <= 8192], 10):
             seed("hubledger_binary", t.encode())
     for p in PASSWORDS:
-        put(out, "nostr_and_stratum_text", p.encode())
+        seed("nostr_and_stratum_text", p.encode())
     for m in ['["EOSE","s"]', '["NOTICE","x"]', '["CLOSED","s","why"]',
               '["OK","' + "00" * 32 + '",true,""]']:
-        put(out, "nostr_and_stratum_text", m.encode())
+        seed("nostr_and_stratum_text", m.encode())
 
     with open(os.path.join(fixtures, "node-ipc-v3.txt"), encoding="utf-8") as f:
         for line in f:
@@ -102,16 +190,21 @@ def main(fixtures, out):
             if not line or line.startswith("#"):
                 continue
             frame = bytes.fromhex(line)
-            put(out, "ipc_and_payees", b"\x00" + frame)
-            put(out, "ipc_and_payees", b"\x01" + frame[4:])
-            n["ipc_and_payees"] += 2
-    n["sv2_coinbase"] = 0
+            seed("ipc_and_payees", b"\x00" + frame)
+            seed("ipc_and_payees", b"\x01" + frame[4:])
+    for frame in ipc_v1_frames():
+        seed("ipc_and_payees", b"\x00" + frame)
+    for mode in (2, 3):
+        for i, size in enumerate([32, 96, 256, 1024, 4096]):
+            seed("ipc_and_payees", bytes([mode]) + noise(b"ipc-%d-%d" % (mode, i), size))
     for i, size in enumerate([64, 128, 256, 512, 1024, 4096] * 4):
-        block, data = hashlib.sha256(b"sv2-%d" % i).digest(), b""
-        while len(data) < size:
-            data += block
-            block = hashlib.sha256(block).digest()
-        seed("sv2_coinbase", data[:size])
+        seed("sv2_coinbase", noise(b"sv2-%d" % i, size))
+    regressions = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
+    if os.path.isdir(regressions):
+        for target in sorted(os.listdir(regressions)):
+            for name in sorted(os.listdir(os.path.join(regressions, target))):
+                with open(os.path.join(regressions, target, name), "rb") as f:
+                    seed(target, f.read())
     for t, c in n.items():
         print(f"seed_corpus: {t}: {c} seeds")
 

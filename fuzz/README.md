@@ -25,7 +25,7 @@ Rust, `cargo-fuzz`, `llvm-tools-preview`), seeds `fuzz/corpus/<target>` from
 `fixtures/v1/*.json` and `fixtures/node-ipc-v3.txt` (`fuzz/seed_corpus.py`,
 stdlib only), and runs each target under AddressSanitizer with overflow checks
 and debug assertions on. It builds in the `hb-target` volume under
-`/target/wt-m1-hub-fuzz` (`FUZZ_TARGET_DIR`), away from `/target/.cargo-lock`.
+`/target/fuzz` (`FUZZ_TARGET_DIR`; a worktree building beside others sets its own, such as `/target/wt-<name>`), away from `/target/.cargo-lock`.
 A crash leaves its input in `fuzz/artifacts/<target>/`; replay it with
 `cargo fuzz run <target> fuzz/artifacts/<target>/<file>` in the same image.
 

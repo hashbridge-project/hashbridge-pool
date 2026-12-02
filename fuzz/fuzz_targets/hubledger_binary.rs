@@ -5,7 +5,7 @@
 
 use hubledger::btc;
 use hubledger::canon::{canonical_json, Envelope};
-use hubledger::types::{LedgerLeaf, Receipt, Rescale, SnapshotHeader};
+use hubledger::types::{leaves_from_bytes, LedgerLeaf, Receipt, Rescale, SnapshotHeader};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -14,6 +14,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = Rescale::from_bytes(data);
     let _ = LedgerLeaf::from_bytes(data, 1);
     let _ = LedgerLeaf::from_bytes(data, 2);
+    let _ = leaves_from_bytes(data, 1);
+    let _ = leaves_from_bytes(data, 2);
     // Any other version byte must be refused, not misread.
     if let Some(&v) = data.first() {
         let _ = LedgerLeaf::from_bytes(&data[1..], v);
@@ -23,6 +25,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = txs.len();
     }
     let _ = btc::parse_outputs(data);
+    let _ = btc::parse_coinbase(data);
     let _ = btc::coinbase_script_sig(data);
     let _ = btc::coinbase_height(data);
     let _ = btc::parse_commitment(data);
@@ -36,6 +39,7 @@ fuzz_target!(|data: &[u8]| {
     // Canonical JSON: what a verifier parses back must canonicalize to the very
     // text the hub signed, or signatures over float-bearing bodies break.
     if let Ok(text) = std::str::from_utf8(data) {
+        let _ = btc::prevhash_from_stratum(text);
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
             let c = canonical_json(&v);
             let back: serde_json::Value =

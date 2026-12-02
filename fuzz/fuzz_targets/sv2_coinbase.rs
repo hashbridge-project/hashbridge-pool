@@ -7,8 +7,8 @@
 use arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use sv2_link::coinbase::{
-    parse_outputs, pool_rebuild_coinbase, sha256d, Sv2Coinbase, TxOut, MAX_EXTRANONCE,
-    SEGWIT_SCRIPT_SIG_LEN_OFFSET,
+    jds_rebuild_coinbase, parse_outputs, pool_rebuild_coinbase, sha256d, ParsedTx, Sv2Coinbase,
+    TxOut, MAX_EXTRANONCE, SEGWIT_SCRIPT_SIG_LEN_OFFSET,
 };
 
 fn bytes(u: &mut Unstructured, max: usize) -> Result<Vec<u8>> {
@@ -21,11 +21,16 @@ fn bytes(u: &mut Unstructured, max: usize) -> Result<Vec<u8>> {
 fn outputs(u: &mut Unstructured) -> Result<Vec<TxOut>> {
     let mut outs = Vec::new();
     for _ in 0..u.int_in_range(0..=6)? {
-        // Now and then a script large enough to reach the B0_64K bound.
-        let max = if u.ratio(1u8, 16)? { 70_000 } else { 80 };
+        // Now and then a script large enough to reach the B0_64K bound, made
+        // of one repeated byte so it costs the input three bytes, not 70 000.
+        let script = if u.ratio(1u8, 16)? {
+            vec![u.arbitrary::<u8>()?; u.int_in_range(60_000..=70_000)?]
+        } else {
+            bytes(u, 80)?
+        };
         outs.push(TxOut {
             value: u.arbitrary()?,
-            script: bytes(u, max)?,
+            script,
         });
     }
     Ok(outs)
@@ -74,6 +79,19 @@ fn exercise(cb: &Sv2Coinbase, u: &mut Unstructured) -> Result<()> {
     );
     assert_eq!(parse_outputs(&cb.outputs_bytes()).unwrap(), cb.outputs);
 
+    // The JDS's rebuild from DeclareMiningJob's prefix and suffix: the SegWit
+    // coinbase with N zero bytes where E goes.
+    let (jds, jn) = jds_rebuild_coinbase(&sh, &st).expect("the JDS rebuilds our declaration");
+    assert_eq!(jn, n);
+    assert_eq!(jds, cb.segwit_tx(&vec![0; n]).unwrap());
+    let parsed = ParsedTx::parse(&segwit).expect("our SegWit coinbase parses");
+    assert_eq!(
+        parsed.legacy_bytes(),
+        legacy,
+        "stripping the witness gives the txid bytes"
+    );
+    assert_eq!(parsed.outputs, cb.outputs);
+
     let p = bytes(u, MAX_EXTRANONCE + 4)?;
     let fixed = bytes(u, 8)?;
     match cb.sv1_parts(&p, &fixed) {
@@ -121,6 +139,9 @@ fn run(u: &mut Unstructured) -> Result<()> {
     // The pool's rebuild and the outputs decoder on raw slices.
     let raw = bytes(u, 512)?;
     let _ = parse_outputs(&raw);
+    let _ = ParsedTx::parse(&raw);
+    // jds_rebuild_coinbase is only given what the hub itself declared
+    // (exercise above): on raw bytes its CompactSize could ask for any length.
     let _ = pool_rebuild_coinbase(
         u.arbitrary()?,
         &bytes(u, 120)?,

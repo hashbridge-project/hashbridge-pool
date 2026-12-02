@@ -899,6 +899,7 @@ name = "hashbridge-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "base64 0.22.1",
  "fed-sidecar",
  "hub-api",
  "hubledger",

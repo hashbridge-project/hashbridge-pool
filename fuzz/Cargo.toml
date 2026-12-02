@@ -21,6 +21,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
+base64 = "0.22"
 hubledger = { path = "../crates/hubledger" }
 fed-sidecar = { path = "../crates/fed-sidecar" }
 hub-api = { path = "../crates/hub-api" }

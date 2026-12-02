@@ -11,3 +11,8 @@ data
 **/*.sqlite-*
 # The lab's configs, keys and data; nothing in it is built.
 lab
+# Fuzzing state: corpora grow large, and nothing in them is built.
+fuzz/corpus
+fuzz/artifacts
+fuzz/target
+fuzz/coverage
