@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Bring up the miner lab: private signet bitcoind + standalone HashBridge hub.
-#   lab/up.sh [public-host]      e.g. lab/up.sh 192.168.10.22
+#   lab/up.sh [public-host]      e.g. lab/up.sh 192.168.1.50
 # Idempotent: secrets, wallet and hub.toml are created on the first run only.
 set -euo pipefail
 cd "$(dirname "$0")"
