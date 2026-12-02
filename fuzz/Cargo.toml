@@ -1,0 +1,62 @@
+# Coverage-guided fuzzing of every decoder that reads bytes from someone else
+# (phase plan 2.8, milestone 1), grown from crates/harness/tests/hostile_bytes.rs.
+#
+# A workspace of its own (the empty [workspace] table), so the root workspace,
+# its lockfile and its MSRV 1.88 builds never see this crate: cargo-fuzz needs a
+# nightly toolchain. Run it with fuzz/smoke.sh (Docker) or, with nightly and
+# cargo-fuzz installed, `cargo +nightly fuzz run <target>` from the repo root.
+[package]
+name = "hashbridge-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+hubledger = { path = "../crates/hubledger" }
+fed-sidecar = { path = "../crates/fed-sidecar" }
+hub-api = { path = "../crates/hub-api" }
+sv2-link = { path = "../crates/sv2-link" }
+
+# Overflow is a finding here, as it is in the shipped binaries
+# ([profile.release] overflow-checks in the root workspace).
+[profile.release]
+debug = 1
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "hubledger_binary"
+path = "fuzz_targets/hubledger_binary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_and_payees"
+path = "fuzz_targets/ipc_and_payees.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nostr_and_stratum_text"
+path = "fuzz_targets/nostr_and_stratum_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sv2_coinbase"
+path = "fuzz_targets/sv2_coinbase.rs"
+test = false
+doc = false
+bench = false
