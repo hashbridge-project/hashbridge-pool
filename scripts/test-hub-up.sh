@@ -222,7 +222,7 @@ mkdir -p "$T/node-repo" "$T/node-nongit"
 git -C "$T/node-repo" init -q
 touch "$T/node-repo/README"
 git -C "$T/node-repo" add README
-git -C "$T/node-repo" -c user.name=test -c user.email=test@example.com commit -q -m "node init"
+git -C "$T/node-repo" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false commit -q -m "node init"
 NODE_HEAD="$(git -C "$T/node-repo" rev-parse HEAD)"
 
 # Mismatch fails fast with expected, actual HEAD, and NODE_COMMIT=any hint.
@@ -247,6 +247,22 @@ grep -qxF "NODE_COMMIT='${NODE_HEAD:0:7}'" "$D/.env" || fail ".env missing prefi
 NODE_SRC="$T/node-repo" NODE_COMMIT=any run i_any "$T/pools" "${BASE[@]}" --first-node
 written
 grep -qxF "NODE_COMMIT='any'" "$D/.env" || fail ".env missing NODE_COMMIT='any'"
+grep -qxF "NODE_SRC='$T/node-repo'" "$D/.env" || fail ".env missing NODE_SRC"
+
+# Re-running in the same dir without repeating --node-commit or NODE_SRC reuses .env values.
+run i_any "$T/pools" "${BASE[@]}" --first-node
+written
+NODE_SRC="$T/node-repo" run i_any "$T/pools" "${BASE[@]}" --first-node
+written
+
+# --node-commit any --no-start persisted to .env and reused on subsequent start/re-run without --node-commit.
+NODE_SRC="$T/node-repo" run i_roundtrip "$T/pools" --no-start --chain signet --host h.example --first-node --node-commit any
+written
+grep -qxF "NODE_COMMIT='any'" "$D/.env" || fail ".env missing NODE_COMMIT='any' from --node-commit"
+DOCKER_LOG="$T/docker-rt.log" run i_roundtrip "$T/pools" --chain signet --host h.example --first-node
+written
+grep -qE "compose --profile federation run --rm --no-deps --user 0:0 --entrypoint chown node -R [0-9]+:[0-9]+ /p2poolv2" "$T/docker-rt.log" ||
+  fail "roundtrip start missing node /p2poolv2 chown"
 
 # Non-git NODE_SRC skips the git rev-parse check.
 NODE_SRC="$T/node-nongit" run i_nongit "$T/pools" "${BASE[@]}" --first-node

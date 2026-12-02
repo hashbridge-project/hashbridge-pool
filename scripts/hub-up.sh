@@ -57,6 +57,8 @@ if [ -n "${NODE_COMMIT:-}" ]; then
 else
   NODE_COMMIT="$DEFAULT_NODE_COMMIT"
 fi
+NODE_SRC_EXPLICIT=false
+[ -z "${NODE_SRC:-}" ] || NODE_SRC_EXPLICIT=true
 
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
@@ -292,6 +294,27 @@ wizard() {
   esac
 }
 [ "$WIZARD" = false ] || wizard
+
+env_val() {
+  local line
+  line="$(grep -m1 "^$1=" .env 2>/dev/null || true)"
+  [ -n "$line" ] || return 1
+  line="${line#*=}"
+  line="${line%$'\r'}"
+  case "$line" in
+    \'*\') line="${line#\'}"; line="${line%\'}" ;;
+    \"*\") line="${line#\"}"; line="${line%\"}" ;;
+  esac
+  printf '%s' "$line"
+}
+if [ -f .env ]; then
+  if [ "$NODE_COMMIT_EXPLICIT" = false ] && v="$(env_val NODE_COMMIT)" && [ -n "$v" ]; then
+    NODE_COMMIT="$v"
+  fi
+  if [ "$NODE_SRC_EXPLICIT" = false ] && v="$(env_val NODE_SRC)" && [ -n "$v" ]; then
+    NODE_SRC="$v"
+  fi
+fi
 
 # A private farm keeps what auditing it needs and no more; what was given still counts.
 if [ "$PRIVATE" = true ]; then

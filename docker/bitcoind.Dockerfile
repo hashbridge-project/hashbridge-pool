@@ -13,10 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/SHA256SUMS.asc" \
  && export GNUPGHOME=/tmp/gnupg && mkdir -m 0700 "$GNUPGHOME" \
  && gpg --batch --import /tmp/bitcoin-core-keys/*.gpg \
- && STATUS="$(gpg --batch --status-fd 1 --verify SHA256SUMS.asc SHA256SUMS || true)" \
- && printf '%s\n' "$STATUS" \
- && { ! printf '%s\n' "$STATUS" | grep -qE '^\[GNUPG:\] (BADSIG|REVKEYSIG) '; } \
- && GOOD_SIGS="$(printf '%s\n' "$STATUS" | awk '/^\[GNUPG:\] GOODSIG / {print $3}' | sort -u | wc -l)" \
+ && { gpg --batch --status-file /tmp/gpg.status --verify SHA256SUMS.asc SHA256SUMS || true; } \
+ && ! grep -E '^\[GNUPG:\] (BADSIG|REVKEYSIG) ' /tmp/gpg.status >/dev/null \
+ && GOOD_SIGS="$(awk '/^\[GNUPG:\] GOODSIG / {print $3}' /tmp/gpg.status | sort -u | wc -l)" \
+ && rm -f /tmp/gpg.status \
  && echo "Verified ${GOOD_SIGS} good builder PGP signature(s) on SHA256SUMS" \
  && [ "$GOOD_SIGS" -ge "${MIN_PGP_SIGS}" ] \
  && grep " ${TARBALL}\$" SHA256SUMS | sha256sum -c - \
