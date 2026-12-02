@@ -112,6 +112,9 @@ pub struct Bump<'a> {
     pub prev_fee_sats: Option<u64>,
     /// The hub's payout script, which no change may go to.
     pub avoid_script: &'a [u8],
+    /// `[wallet] max_feerate_sat_vb`: no try of the bump pays more, however BIP-125 rule 4
+    /// would raise it ([`rule4_retry_rate`]).
+    pub max_feerate_sat_vb: u64,
 }
 
 /// What a signed transaction pays in fees ([`ChainBackend::payment_fee`]).
@@ -167,6 +170,17 @@ pub const MAX_TXS_PER_ROUND: usize = 24;
 /// own size (the default incremental relay fee). Whether `new_fee` for `new_vsize` does.
 pub fn pays_for_replacement(prev_fee: u64, new_fee: u64, new_vsize: u64) -> bool {
     new_fee >= prev_fee.saturating_add(new_vsize)
+}
+
+/// A bump tried at `rate` sat/vB came out `vsize` vbytes and short of BIP-125 rule 4 (smaller
+/// than what it replaces, its change dropped, say): the rate to try next, which pays `prev_fee`
+/// and 1 sat/vB of its size more, and at least 1 sat/vB over `rate`. `None` past `max`
+/// (`max_feerate_sat_vb`): the bump is given up rather than signed above the cap.
+pub fn rule4_retry_rate(prev_fee: u64, vsize: u64, rate: f64, max: u64) -> Option<f64> {
+    let next = (prev_fee.saturating_add(vsize) as f64 / vsize.max(1) as f64)
+        .ceil()
+        .max(rate + 1.0);
+    (next.is_finite() && next <= max as f64).then_some(next)
 }
 
 /// Where each of `outs` (script, sats) is among the outputs of `raw`: an output of the same
@@ -459,6 +473,22 @@ mod tests {
         assert!(rbf_next_feerate(&cfg, f64::NAN, 0, 10).is_none());
         assert!(rbf_next_feerate(&cfg, f64::INFINITY, 0, 10).is_none());
         assert!(rbf_next_feerate(&cfg, 2.0, 0, 10).is_some());
+    }
+
+    /// A bump near the cap that shrank short of rule 4 is not retried above the cap.
+    #[test]
+    fn a_rule_4_retry_never_goes_past_the_cap() {
+        // 400 sats replaced; at 9 sat/vB the bump came out 100 vbytes (900 sats): rule 4 wants
+        // 500, so 5 sat/vB, but at least 10.
+        assert_eq!(rule4_retry_rate(400, 100, 9.0, 10), Some(10.0));
+        assert_eq!(
+            rule4_retry_rate(400, 100, 9.5, 10),
+            None,
+            "10.5 is over the cap"
+        );
+        // Rule 4 alone asks 21 sat/vB of a 50-vbyte bump replacing 1,000 sats.
+        assert_eq!(rule4_retry_rate(1_000, 50, 2.0, 20), None);
+        assert_eq!(rule4_retry_rate(1_000, 50, 2.0, 21), Some(21.0));
     }
 
     #[test]

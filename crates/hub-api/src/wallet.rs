@@ -517,6 +517,16 @@ impl HubWallet {
             .transpose()
             .map_err(|e| anyhow!("wallet.cold_sweep_address: {e:?}"))?
             .map(ScriptBuf::from_bytes);
+        // The latest "seen" time the wallet holds, so that what it applies after a restart (a
+        // fee bump moments after a burst of them) is still later than all of it.
+        let last_seen = wallet
+            .transactions()
+            .filter_map(|t| match t.chain_position {
+                ChainPosition::Unconfirmed { last_seen, .. } => last_seen,
+                ChainPosition::Confirmed { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             wallet,
             db,
@@ -527,7 +537,7 @@ impl HubWallet {
             cold_script,
             cycled: false,
             resent_at: None,
-            last_seen: 0,
+            last_seen,
             round_full_at: None,
         })
     }
@@ -1314,7 +1324,6 @@ fn bump(
     let kind = newest.kind.clone();
     let payouts = engine.lock().unwrap().distribution_txouts(origin);
     let shown = Txid::from_byte_array(origin.0);
-    let cap = wallet.cfg.max_feerate_sat_vb as f64;
     let mut made = None;
     for _ in 0..3 {
         let built = match wallet.build_bump(tx, &kind, next, &payouts) {
@@ -1336,11 +1345,9 @@ fn bump(
             break;
         }
         // Smaller than what it replaces (its change dropped, say): the rate that pays for it.
-        next = (prev_fee.saturating_add(vsize) as f64 / vsize.max(1) as f64)
-            .ceil()
-            .max(next + 1.0);
-        if next > cap {
-            break;
+        match crate::chain::rule4_retry_rate(prev_fee, vsize, next, wallet.cfg.max_feerate_sat_vb) {
+            Some(rate) => next = rate,
+            None => break,
         }
     }
     let Some((built, mut meta)) = made else {

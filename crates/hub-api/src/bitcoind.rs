@@ -657,6 +657,12 @@ impl ChainBackend for BitcoindRpc {
             .prev_fee_sats
             .ok_or_else(|| anyhow!("the fee of {txid} is not known: it is not bumped"))?;
         let mut rate = (bump.feerate_sat_vb * 1000.0).ceil() / 1000.0;
+        if rate > bump.max_feerate_sat_vb as f64 {
+            bail!(
+                "a fee bump of {txid} at {rate} sat/vB is over wallet.max_feerate_sat_vb ({})",
+                bump.max_feerate_sat_vb
+            );
+        }
         for _ in 0..3 {
             let (new_txid, raw) = self.bump_at(bump, &tx, rate, prev_fee)?;
             let fee = self.fees.lock().unwrap().get(&new_txid).copied();
@@ -671,9 +677,14 @@ impl ChainBackend for BitcoindRpc {
             // A smaller transaction than the one it replaces (no change, say): the rate that
             // pays the old fee and 1 sat/vB of its own size more.
             self.release_bump(&raw, bump.raw)?;
-            rate = (prev_fee.saturating_add(vsize) as f64 / vsize.max(1) as f64)
-                .ceil()
-                .max(rate + 1.0);
+            rate = crate::chain::rule4_retry_rate(prev_fee, vsize, rate, bump.max_feerate_sat_vb)
+                .ok_or_else(|| {
+                anyhow!(
+                    "a fee bump of {txid} that pays its old fee and 1 sat/vB of its own size \
+                         more would be over wallet.max_feerate_sat_vb ({})",
+                    bump.max_feerate_sat_vb
+                )
+            })?;
         }
         bail!("no fee bump of {txid} pays its old fee and 1 sat/vB of its own size more")
     }

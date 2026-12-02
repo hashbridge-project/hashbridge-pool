@@ -4612,14 +4612,18 @@ impl Engine {
         let shown = hubledger::btc::display_hex(&key.0);
         match confirmed {
             Some((txid, _, h)) if txid == *key => {
-                let r = if tip.saturating_add(1) >= h.saturating_add(crate::chain::PAYMENT_FINALITY)
-                {
-                    self.store.payment_final(origin)
-                } else if height != Some(h) {
+                // Re-mined at another height (a reorganisation while the hub was away), the
+                // height is put right first, final or not.
+                let mut r = if height != Some(h) {
                     self.store.payment_height(origin, key, h)
                 } else {
                     Ok(())
                 };
+                if r.is_ok()
+                    && tip.saturating_add(1) >= h.saturating_add(crate::chain::PAYMENT_FINALITY)
+                {
+                    r = self.store.payment_final(origin);
+                }
                 self.check_store("payment", r);
                 Vec::new()
             }
@@ -4712,6 +4716,7 @@ impl Engine {
             feerate_sat_vb: next,
             prev_fee_sats: Some(prev_fee),
             avoid_script: &self.payout_script,
+            max_feerate_sat_vb: self.cfg.wallet.max_feerate_sat_vb,
         };
         let (txid, raw) = match self.chain.bump_payment(&bump) {
             Ok(b) => b,

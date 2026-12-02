@@ -1101,6 +1101,10 @@ impl ChainBackend for SimChain {
     /// The same payments (or merged coins) at `bump.feerate_sat_vb`, of the same group: at
     /// most one of the group confirms. A distribution's must name the same payouts.
     fn bump_payment(&self, bump: &Bump<'_>) -> Result<(Hash32, Vec<u8>)> {
+        // As Bitcoin Core's wallet is asked: never over the cap.
+        if bump.feerate_sat_vb > bump.max_feerate_sat_vb as f64 {
+            bail!("a fee bump over wallet.max_feerate_sat_vb");
+        }
         let mut g = self.inner.lock().unwrap();
         let replaced = Key32(hubledger::sha256d(bump.raw));
         let Some(p) = g
