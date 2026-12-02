@@ -51,7 +51,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="2d00848929541f9a4d9a87ee2186d32284bed027"
+DEFAULT_NODE_COMMIT="4677d097f34dc5c7c24524f0b4c42239b2279afe"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true
@@ -73,10 +73,13 @@ die() { echo "$*" >&2; exit 1; }
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 dns_seed_ok() {
   plain "$1" || return 1
-  if [[ "$1" =~ ^\[[0-9A-Fa-f:]+\]:([0-9]{1,5})$ ]]; then
-    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
-  elif [[ "$1" =~ ^[^]:[]+:([0-9]{1,5})$ ]]; then
-    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
+  local host="${1%:*}" port="${1##*:}"
+  [[ "$1" == *:* ]] && [[ "$port" =~ ^[0-9]{1,5}$ ]] &&
+    [ $((10#$port)) -ge 1 ] && [ $((10#$port)) -le 65535 ] || return 1
+  if [[ "$host" =~ ^\[([0-9A-Fa-f:]+)\]$ ]]; then
+    [[ "${BASH_REMATCH[1]}" == *:* ]]
+  elif [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+    [ ${#host} -le 253 ]
   else
     return 1
   fi

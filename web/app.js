@@ -100,47 +100,22 @@
     return { body: v.body, signedAt: v.envelope.signed_at_ms };
   }
 
-  async function fetchTextWithTimeout(url, timeoutMs = 8000) {
+  /** GET /health as unauthenticated runtime health JSON (never increments BIP-340 counts). */
+  async function fetchPlainHealth() {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
     try {
-      const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+      const res = await fetch('/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
       const text = await res.text();
       if (!res.ok) throw new ApiError(res.status, 'http_' + res.status, text || `HTTP ${res.status}`);
-      return text;
+      const data = JSON.parse(text);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('/health returned invalid JSON object');
+      }
+      return data;
     } finally {
       if (timer) clearTimeout(timer);
     }
-  }
-
-  /** GET /hub on any origin and verify its BIP-340 envelope and pubkey/npub match. */
-  async function fetchVerifiedHub(origin) {
-    const text = await fetchTextWithTimeout(origin + '/hub');
-    const v = HB.verifyEnvelope(text);
-    if (!v.ok) throw new Error(v.reason || 'bad envelope signature');
-    if (v.envelope.hub_npub !== v.body.pubkey) throw new Error('envelope signer disagrees with /hub pubkey');
-    if (v.body.pubkey !== HB.hex(HB.parsePubkey(v.body.npub))) throw new Error('/hub npub and pubkey disagree');
-    verified.ok++;
-    badge();
-    return { body: v.body, signedAt: v.envelope.signed_at_ms };
-  }
-
-  /** GET /health (plain JSON today, or signed envelope if wrapped). */
-  async function fetchHealth(origin, expectPubkey) {
-    const text = await fetchTextWithTimeout(origin + '/health');
-    const data = JSON.parse(text);
-    if (data && typeof data === 'object' && data.body && data.sig && data.hub_npub && data.signed_at_ms != null) {
-      const v = HB.verifyEnvelope(text);
-      if (!v.ok || (expectPubkey && v.envelope.hub_npub !== expectPubkey)) {
-        verified.bad++;
-        badge();
-        throw new Error(v.ok ? '/health signed by a different key' : v.reason);
-      }
-      verified.ok++;
-      badge();
-      return v.body;
-    }
-    return data;
   }
 
   function badge() {
@@ -778,75 +753,35 @@ auditor -c auditor.toml evidence</pre>
       </div>`;
   }
 
-  // ---- public federation status ----
+  // ---- public federation status (this hub only; cross-origin comparison lives in /ui/federation.html) ----
 
   const isFederationHash = (h) => /^#\/federation(?:\?.*)?$/.test(h || '');
-
-  async function loadPeerHub(origin) {
-    const out = { origin, ok: null, chain: null, mode: null, federation_id: null, height: null, reachable: null, npub: null, error: null };
-    try {
-      const { body } = await fetchVerifiedHub(origin);
-      out.chain = body.chain;
-      out.mode = body.mode;
-      out.federation_id = body.federation_id || null;
-      out.npub = body.npub;
-      try {
-        const health = await fetchHealth(origin, body.pubkey);
-        out.ok = Boolean(health.ok);
-        out.height = health.bitcoind && typeof health.bitcoind.height === 'number' ? health.bitcoind.height : null;
-        out.reachable = health.bitcoind ? Boolean(health.bitcoind.reachable) : null;
-      } catch (he) {
-        out.error = `/health: ${he.message}`;
-      }
-    } catch (e) {
-      out.error = e.message || String(e);
-    }
-    return out;
-  }
 
   async function pageFederation() {
     await loadHub();
     const [healthRes, autoRes] = await Promise.all([
-      fetchHealth(location.origin, hub.pubkey)
+      fetchPlainHealth()
         .then((data) => ({ data, error: null }))
         .catch((e) => ({ data: null, error: e.message })),
       api('/split/auto')
         .then((r) => ({ data: r.body, error: null }))
         .catch((e) => ({ data: null, error: e.status === 404 ? null : e.message, status: e.status })),
     ]);
-    const health = healthRes.data;
-    const auto = autoRes.data;
+    const health = healthRes.data && typeof healthRes.data === 'object' ? healthRes.data : null;
+    const auto = autoRes.data && typeof autoRes.data === 'object' ? autoRes.data : null;
 
-    const rawPeers = HB.extractPeersQuery(location.hash, location.search) || store.get('fed.peers', '');
-    const parsedPeers = HB.parsePeerOrigins(rawPeers);
-    const peerOrigins = parsedPeers.origins.filter((o) => o !== location.origin);
-    const peerResults = await Promise.all(peerOrigins.map(loadPeerHub));
-
-    const localSummary = {
-      origin: location.origin,
-      ok: health ? Boolean(health.ok) : null,
-      chain: hub.chain,
-      mode: hub.mode,
-      federation_id: hub.federation_id || null,
-      height: health && health.bitcoind && typeof health.bitcoind.height === 'number' ? health.bitcoind.height : null,
-      reachable: health && health.bitcoind ? Boolean(health.bitcoind.reachable) : null,
-      npub: hub.npub,
-      error: healthRes.error,
-    };
-    const cmp = HB.compareFederationPeers(localSummary, peerResults);
-
-    const sc = (health && health.sidecar) || {};
-    const bc = (health && health.bitcoind) || {};
-    const upHealth = health && health.upstream;
+    const sc = (health && health.sidecar && typeof health.sidecar === 'object') ? health.sidecar : {};
+    const bc = (health && health.bitcoind && typeof health.bitcoind === 'object') ? health.bitcoind : {};
+    const upHealth = health && health.upstream && typeof health.upstream === 'object' ? health.upstream : null;
     const upPools =
       hub.upstream && Array.isArray(hub.upstream.pools)
         ? hub.upstream.pools.map((p) => `${p.name} (${p.label}${p.name === hub.upstream.active_pool ? ', active' : ''})`).join(', ')
         : 'none';
-    const relaysList = (hub.relays || []).length
+    const relaysList = Array.isArray(hub.relays) && hub.relays.length
       ? hub.relays.map((r) => `<code>${esc(r)}</code>`).join(' ')
       : '<span class="muted">none</span>';
 
-    const autoToday = (auto && auto.today) || (hub.split && hub.split.auto && hub.split.auto.today);
+    const autoToday = (auto && auto.today) || (hub.split && hub.split.auto && hub.split.auto.today) || null;
     const autoSummary = autoToday
       ? `${autoToday.f_bps != null ? bps(autoToday.f_bps) : 'floor'} fed / ${bps(autoToday.upstream_bps)} up`
       : 'n/a';
@@ -872,50 +807,18 @@ auditor -c auditor.toml evidence</pre>
       (a) => `<li>${esc(typeof a === 'string' ? a : JSON.stringify(a))}</li>`,
     );
 
-    const peerRows = [localSummary, ...peerResults].map((p, idx) => {
-      const sigPill = p.error && !p.chain ? pill('fail', 'unverified') : pill('pass', 'verified');
-      const healthPill = p.ok == null ? pill('na', 'unknown') : p.ok ? pill('pass', 'ok') : pill('fail', 'degraded');
-      const note = idx === 0 ? 'this hub' + (p.error ? ` (${p.error})` : '') : p.error || 'ok';
-      return `<tr>
-        <td class="mono">${esc(p.origin)}</td>
-        <td>${sigPill}</td>
-        <td>${esc(p.chain || '—')}</td>
-        <td class="mono">${p.federation_id ? `<span class="trunc" title="${esc(p.federation_id)}">${esc(short(p.federation_id, 12))}</span>` : '<span class="muted">none</span>'}</td>
-        <td>${esc(p.mode || '—')}</td>
-        <td class="num">${p.height != null ? esc(num(p.height)) : '—'}</td>
-        <td>${healthPill}</td>
-        <td class="muted">${esc(note)}</td>
-      </tr>`;
-    });
-
-    const agreePills =
-      peerResults.length > 0
-        ? `<div class="agree-bar">
-            ${pill(cmp.chainAgree ? 'pass' : 'fail', `chain: ${cmp.chainAgree ? 'agree' : 'disagree'}`)}
-            ${pill(cmp.federationAgree ? 'pass' : 'fail', `federation_id: ${cmp.federationAgree ? 'agree' : 'disagree'}`)}
-            ${pill(
-              cmp.heightSpread == null ? 'na' : cmp.heightAgree ? 'pass' : cmp.heightSpread <= 1 ? 'warn' : 'fail',
-              cmp.heightSpread == null
-                ? 'bitcoind height: n/a'
-                : cmp.heightAgree
-                  ? `bitcoind height: agree (${num(cmp.minHeight)})`
-                  : `bitcoind height: spread ${cmp.heightSpread} (${num(cmp.minHeight)}..${num(cmp.maxHeight)})`,
-            )}
-          </div>`
-        : '';
-
     return `
       <div class="stats">
-        ${stat('Hub health', health ? (health.ok ? '<span class="ok">ok</span>' : '<span class="bad">degraded</span>') : '<span class="bad">unreachable</span>', healthRes.error ? esc(healthRes.error) : `uptime ${duration((health.uptime_ms || 0) / 1000)}`)}
+        ${stat('Runtime health', health ? (health.ok ? '<span class="ok">ok</span>' : '<span class="bad">degraded</span>') : '<span class="bad">unreachable</span>', healthRes.error ? esc(healthRes.error) : `unauthenticated · uptime ${duration(Number(health.uptime_ms || 0) / 1000)}`)}
         ${stat('Mode', esc(hub.mode), sc.configured ? (sc.standalone_fallback ? '<span class="warn">standalone fallback</span>' : 'sidecar connected') : 'standalone')}
-        ${stat('Bitcoind height', bc.height != null ? esc(num(bc.height)) : '—', bc.reachable ? `read ${duration((bc.read_ms_ago || 0) / 1000)} ago` : '<span class="bad">unreachable</span>')}
+        ${stat('Bitcoind height', bc.height != null ? esc(num(bc.height)) : '—', bc.reachable ? `read ${duration(Number(bc.read_ms_ago || 0) / 1000)} ago` : '<span class="bad">unreachable</span>')}
         ${stat('split=auto today', esc(autoSummary), autoToday ? esc(autoToday.status) : 'not enabled')}
         ${stat('Last hub-share', health && health.last_hub_share_ms ? esc(ago(health.last_hub_share_ms)) : 'never', health && health.last_snapshot_ms ? `snapshot ${esc(ago(health.last_snapshot_ms))}` : 'no snapshot yet')}
       </div>
 
       <div class="grid2">
         <div class="card">
-          <h2>Hub &amp; federation identity (signed <code>/hub</code>)</h2>
+          <h2>Hub &amp; federation identity (BIP-340 signed <code>/hub</code>)</h2>
           <table>
             <tr><td>Chain</td><td><b>${esc(hub.chain)}</b></td></tr>
             <tr><td>Hub npub</td><td class="mono wrap">${esc(hub.npub)}</td></tr>
@@ -929,12 +832,12 @@ auditor -c auditor.toml evidence</pre>
         </div>
 
         <div class="card">
-          <h2>Live health &amp; sidecar (<code>/health</code>)</h2>
+          <h2>Runtime health &amp; sidecar (unauthenticated <code>/health</code>)</h2>
           ${
             health
               ? `<table>
-                  <tr><td>Status</td><td>${health.ok ? '<span class="ok">ok</span>' : '<span class="bad">not ok</span>'}</td></tr>
-                  <tr><td>Bitcoind</td><td>${bc.reachable ? '<span class="ok">reachable</span>' : '<span class="bad">unreachable</span>'} · height ${bc.height != null ? esc(num(bc.height)) : '—'} · read ${esc(duration((bc.read_ms_ago || 0) / 1000))} ago</td></tr>
+                  <tr><td>Status</td><td>${health.ok ? '<span class="ok">ok</span>' : '<span class="bad">not ok</span>'} <span class="muted">(unauthenticated runtime health)</span></td></tr>
+                  <tr><td>Bitcoind</td><td>${bc.reachable ? '<span class="ok">reachable</span>' : '<span class="bad">unreachable</span>'} · height ${bc.height != null ? esc(num(bc.height)) : '—'} · read ${esc(duration(Number(bc.read_ms_ago || 0) / 1000))} ago</td></tr>
                   <tr><td>Sidecar node</td><td>${sc.configured ? (sc.standalone_fallback ? '<span class="warn">standalone fallback</span>' : '<span class="ok">connected</span>') : 'not configured'}${sc.missed_refreshes ? ` · ${esc(sc.missed_refreshes)} missed refreshes` : ''}</td></tr>
                   <tr><td>Last snapshot</td><td>${health.last_snapshot_ms ? `${esc(ago(health.last_snapshot_ms))} (${esc(time(health.last_snapshot_ms))})` : 'never'}</td></tr>
                   <tr><td>Last hub-share</td><td>${health.last_hub_share_ms ? `${esc(ago(health.last_hub_share_ms))} (${esc(time(health.last_hub_share_ms))})` : 'never'}</td></tr>
@@ -948,10 +851,10 @@ auditor -c auditor.toml evidence</pre>
       </div>
 
       <div class="card">
-        <h2><code>split=auto</code> status (signed <code>/split/auto</code>)</h2>
+        <h2><code>split=auto</code> status (BIP-340 signed <code>/split/auto</code>)</h2>
         ${
-          auto
-            ? `<p>Today (${esc(auto.today && auto.today.day)}): <b>${autoToday && autoToday.f_bps != null ? bps(autoToday.f_bps) : 'floor'}</b> federation / <b>${bps(autoToday.upstream_bps)}</b> upstream (${esc(autoToday.status)}). Target <b>${esc(auto.params.target_blocks_per_month)}</b> blocks / 30 d, floor <b>${bps(auto.params.floor_bps)}</b>.</p>
+          auto && auto.today && auto.params
+            ? `<p>Today (${esc(auto.today.day)}): <b>${autoToday && autoToday.f_bps != null ? bps(autoToday.f_bps) : 'floor'}</b> federation / <b>${bps(autoToday.upstream_bps)}</b> upstream (${esc(autoToday.status)}). Target <b>${esc(auto.params.target_blocks_per_month)}</b> blocks / 30 d, floor <b>${bps(auto.params.floor_bps)}</b>.</p>
                ${table(['UTC day', '#Federation', '#Upstream', '#Shares', '#Left out', '#Expected blocks/mo'], autoRows, 'No completed UTC days computed yet.')}`
             : `<p class="muted">${autoRes.error ? esc(autoRes.error) : 'split=auto is not enabled on this hub (requires [upstream], [sidecar] api_url, and a split Stratum port).'}</p>`
         }
@@ -959,39 +862,9 @@ auditor -c auditor.toml evidence</pre>
 
       <div class="card">
         <h2>Compare peer hubs</h2>
-        <p class="muted">Query other hubs on the same federation directly from this browser (via <code>?peers=https://hub2.example,https://hub3.example</code> or below). Each peer's <code>/hub</code> BIP-340 envelope signature is checked locally.</p>
-        <form id="fed-peers-form" autocomplete="off">
-          <input id="fed-peers" type="text" placeholder="https://hub2.example, https://hub3.example" value="${esc(rawPeers)}" spellcheck="false">
-          <button type="submit">Compare</button>
-          <button id="fed-peers-clear" type="button" class="ghost">Clear</button>
-        </form>
-        ${parsedPeers.invalid.length ? `<p class="error">Ignored invalid peer URL(s) (must be http:// or https:// origins without credentials): ${esc(parsedPeers.invalid.join(', '))}</p>` : ''}
-        ${agreePills}
-        ${table(['Hub origin', 'Envelope', 'Chain', 'Federation ID', 'Mode', '#Bitcoind height', 'Health', 'Notes'], peerRows, 'No hubs.')}
-        <p class="note">Cross-origin peer queries in a browser require the peer hub's proxy to allow CORS (and when opened from a hub's built-in <code>/ui/</code>, CSP <code>connect-src</code> restricts cross-origin fetches unless served behind a shared origin or relaxed proxy).</p>
+        <p class="muted">Cross-origin peer hub comparison runs on the isolated login-free federation page (kept separate from the miner dashboard's strict <code>connect-src 'self'</code> policy).</p>
+        <p><a href="federation.html">Compare peer hubs →</a></p>
       </div>`;
-  }
-
-  function wireFederation() {
-    const form = $('fed-peers-form');
-    const clear = $('fed-peers-clear');
-    if (form) {
-      form.onsubmit = (ev) => {
-        ev.preventDefault();
-        const val = ($('fed-peers').value || '').trim();
-        store.set('fed.peers', val);
-        const nextHash = val ? `#/federation?peers=${encodeURIComponent(val)}` : '#/federation';
-        if (location.hash !== nextHash) location.hash = nextHash;
-        else route();
-      };
-    }
-    if (clear) {
-      clear.onclick = () => {
-        store.set('fed.peers', '');
-        if (location.hash !== '#/federation') location.hash = '#/federation';
-        else route();
-      };
-    }
   }
 
   // ---- router ----
@@ -1001,7 +874,7 @@ auditor -c auditor.toml evidence</pre>
     earnings: [pageEarnings, wireEarnings],
     audit: [pageAudit, wireAudit],
     payouts: [pagePayouts],
-    federation: [pageFederation, wireFederation, true],
+    federation: [pageFederation, null, true],
   };
 
   let renderSeq = 0;
@@ -1044,7 +917,7 @@ auditor -c auditor.toml evidence</pre>
       }
       $('page').hidden = false;
       $('page').innerHTML = '<div class="card muted">Loading and verifying…</div>';
-      render(pageFederation, wireFederation, true);
+      render(pageFederation, null, true);
       return;
     }
     if (!session) {

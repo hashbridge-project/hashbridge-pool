@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>HashBridge Federation Status</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">HashBridge <span class="muted">federation</span></div>
+    <div class="right">
+      <a class="top-link" href="./">Miner sign in</a>
+      <span id="verify-badge" class="badge" title="BIP-340 signatures checked on /hub and /split/auto responses">no responses yet</span>
+      <button id="refresh" class="ghost">Refresh</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main>
+    <section id="hub-strip" class="strip" hidden></section>
+    <section id="page"><div class="card muted">Loading and verifying…</div></section>
+  </main>
+
+  <footer class="muted">
+    <code>/hub</code> and <code>/split/auto</code> are BIP-340 signed envelopes verified in this browser; <code>/health</code> is unauthenticated runtime health.
+  </footer>
+
+  <script src="hb.js"></script>
+  <script src="federation.js"></script>
+</body>
+</html>

@@ -23,10 +23,13 @@ usage() { sed -n '/^#   scripts/,/^# Environment/p' "$0" | sed 's/^# \{0,1\}//';
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 dns_seed_ok() {
   plain "$1" || return 1
-  if [[ "$1" =~ ^\[[0-9A-Fa-f:]+\]:([0-9]{1,5})$ ]]; then
-    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
-  elif [[ "$1" =~ ^[^]:[]+:([0-9]{1,5})$ ]]; then
-    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
+  local host="${1%:*}" port="${1##*:}"
+  [[ "$1" == *:* ]] && [[ "$port" =~ ^[0-9]{1,5}$ ]] &&
+    [ $((10#$port)) -ge 1 ] && [ $((10#$port)) -le 65535 ] || return 1
+  if [[ "$host" =~ ^\[([0-9A-Fa-f:]+)\]$ ]]; then
+    [[ "${BASH_REMATCH[1]}" == *:* ]]
+  elif [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+    [ ${#host} -le 253 ]
   else
     return 1
   fi
@@ -55,7 +58,9 @@ BASE="$ROOT/networks/$CHAIN.toml"
 [ -n "$OUT" ] || { echo "--out is required" >&2; usage; }
 # The hub takes hex in lowercase only: the federation's id hashes it as written.
 FLOOR="$(printf '%s' "$FLOOR" | tr 'A-F' 'a-f')"
+[ -z "$FLOOR" ] || [[ "$FLOOR" =~ ^[0-9a-f]{8}$ ]] || { echo "--floor-bits must be 8 hex digits" >&2; exit 1; }
 [ -n "$TIME" ] || TIME="$(date +%s)"
+[[ "$TIME" =~ ^[0-9]{1,12}$ ]] || { echo "--genesis-time must be whole seconds" >&2; exit 1; }
 [ "$TIME" -le "$(date +%s)" ] || {
   echo "--genesis-time is in the future: no share could follow genesis until then" >&2
   exit 1
@@ -71,19 +76,37 @@ NETWORK="$CHAIN"; [ "$CHAIN" != mainnet ] || NETWORK=bitcoin
 HASH="$(docker run --rm -e RUST_LOG=error --entrypoint p2poolv2_cli "$TAG" genesis --network "$NETWORK" | tr -d '\r' | tail -1 | tr 'A-F' 'a-f')"
 [ "${#HASH}" -eq 64 ] || { echo "the node printed no genesis hash: $HASH" >&2; exit 1; }
 
-LIST=""
-for s in "${SEEDS[@]+"${SEEDS[@]}"}"; do LIST="$LIST\"$s\", "; done
-LIST="${LIST%, }"
+SEED_LIST=""
+for s in "${SEEDS[@]+"${SEEDS[@]}"}"; do SEED_LIST="$SEED_LIST\"$s\", "; done
+SEED_LIST="${SEED_LIST%, }"
 DNS_LIST=""
 for s in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do DNS_LIST="$DNS_LIST\"$s\", "; done
 DNS_LIST="${DNS_LIST%, }"
-sed -e "s/^genesis_time = .*/genesis_time = $TIME/" \
-    -e "s/^genesis_share_hash = .*/genesis_share_hash = \"$HASH\"/" \
-    -e "s|^seeds = .*|seeds = [$LIST]|" \
-    -e "s|^dns_seeds = .*|dns_seeds = [$DNS_LIST]|" \
-    "$BASE" > "$OUT"
-if [ ${#DNS_SEEDS[@]} -gt 0 ] && ! grep -q '^dns_seeds =' "$OUT"; then
-  printf 'dns_seeds = [%s]\n' "$DNS_LIST" >> "$OUT"
-fi
-[ -z "$FLOOR" ] || sed -i "s/^floor_bits = .*/floor_bits = \"$FLOOR\"/" "$OUT"
+NEW_TIME="$TIME" NEW_HASH="$HASH" NEW_FLOOR="$FLOOR" SEED_LIST="$SEED_LIST" DNS_LIST="$DNS_LIST" \
+  awk '
+    BEGIN { seen_seeds = 0; seen_dns = 0 }
+    /^genesis_time[ \t]*=/ { print "genesis_time = " ENVIRON["NEW_TIME"]; next }
+    /^genesis_share_hash[ \t]*=/ { print "genesis_share_hash = \"" ENVIRON["NEW_HASH"] "\""; next }
+    /^floor_bits[ \t]*=/ && ENVIRON["NEW_FLOOR"] != "" { print "floor_bits = \"" ENVIRON["NEW_FLOOR"] "\""; next }
+    /^seeds[ \t]*=/ { print "seeds = [" ENVIRON["SEED_LIST"] "]"; seen_seeds = 1; next }
+    /^#?[ \t]*dns_seeds[ \t]*=/ {
+      seen_dns = 1
+      if (ENVIRON["DNS_LIST"] != "") {
+        print "dns_seeds = [" ENVIRON["DNS_LIST"] "]"
+      } else if ($0 ~ /^dns_seeds[ \t]*=[ \t]*\[.*".*\]/) {
+        print $0
+      } else {
+        print "# dns_seeds = []"
+      }
+      next
+    }
+    { print }
+    END {
+      if (!seen_seeds) print "seeds = [" ENVIRON["SEED_LIST"] "]"
+      if (!seen_dns) {
+        if (ENVIRON["DNS_LIST"] != "") print "dns_seeds = [" ENVIRON["DNS_LIST"] "]"
+        else print "# dns_seeds = []"
+      }
+    }
+  ' "$BASE" > "$OUT"
 echo "Wrote $OUT: chain $CHAIN, genesis $HASH, time $TIME."

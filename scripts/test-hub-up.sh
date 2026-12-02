@@ -40,7 +40,7 @@ URL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) OUT_FILE="$2"; shift 2 ;;
-    --max-filesize|--connect-timeout|--max-time|--proto) shift 2 ;;
+    --max-filesize|--connect-timeout|--max-time|--proto|--max-redirs) shift 2 ;;
     -*) shift ;;
     *) URL="$1"; shift ;;
   esac
@@ -255,7 +255,7 @@ NODE_HEAD="$(git -C "$T/node-repo" rev-parse HEAD)"
 NODE_SRC="$T/node-repo" run i_mismatch "$T/pools" "${BASE[@]}" --first-node
 [ "$RC" != 0 ] || fail "hub-up.sh accepted mismatched NODE_SRC HEAD"
 said "$NODE_HEAD"
-said "expected 2d00848929541f9a4d9a87ee2186d32284bed027"
+said "expected 4677d097f34dc5c7c24524f0b4c42239b2279afe"
 said "NODE_COMMIT=any"
 [ ! -f "$D/config/hub.toml" ] || fail "hub.toml written on NODE_COMMIT mismatch"
 
@@ -347,10 +347,15 @@ written
 grep -qxF 'dial_peers = []' "$D/config/node.toml" || fail "expected empty dial_peers"
 grep -qxF 'dns_seeds = ["solo-dns.example:6884"]' "$D/config/node.toml" || fail "expected solo-dns in node.toml"
 
-# Malformed --dns-seed is rejected.
-run k_bad_dns "$T/pools" "${BASE[@]}" --dns-seed bad-no-port
-[ "$RC" != 0 ] || fail "hub-up.sh accepted malformed --dns-seed"
-said "a dns seed is host:port"
+# Malformed --dns-seed is rejected (including sed/LDH injection attempts).
+for bad_dns in 'bad-no-port' 'x|w/tmp/pwned:1' 'a&b:1' '-bad.example:6884' 'user@host:6884'; do
+  run k_bad_dns "$T/pools" "${BASE[@]}" --dns-seed "$bad_dns"
+  [ "$RC" != 0 ] || fail "hub-up.sh accepted malformed --dns-seed: $bad_dns"
+  said "a dns seed is host:port"
+  RC=0
+  bash "$D/scripts/new-network.sh" --chain signet --out "$D/net.toml" --dns-seed "$bad_dns" > "$D/nn.out" 2>&1 || RC=$?
+  [ "$RC" != 0 ] || fail "new-network.sh accepted malformed --dns-seed: $bad_dns"
+done
 echo "ok k: dns_seeds propagation, dedupe, and validation"
 
 # (l) scripts/join.sh --no-start preflight checks and hub-up.sh forwarding.
@@ -400,4 +405,17 @@ CURL_CHAIN_INFO="{\"genesis_blockhash\":\"$(printf '0%.0s' {1..64})\"}" \
 said "genesis_share_hash mismatch"
 said "$T4_GENESIS"
 [ ! -f "$D/config/hub.toml" ] || fail "hub.toml written on --seed-api mismatch"
+
+# Rejects @ userinfo in --params and --seed-api URLs, and LDH/sed-injection --dns-seed values.
+run_join l_bad_params_at "$T/pools" --no-start --host h.example --params "http://127.0.0.1:80@evil.example/net.toml" --peer /dns4/t4.example/tcp/6884
+[ "$RC" != 0 ] || fail "join.sh accepted @ userinfo in --params"
+said "credentials/@ not allowed"
+
+run_join l_bad_api_at "$T/pools" --no-start --host h.example --peer /dns4/t4.example/tcp/6884 --seed-api "http://user:pass@seed.example:46884"
+[ "$RC" != 0 ] || fail "join.sh accepted @ userinfo in --seed-api"
+said "without credentials"
+
+run_join l_bad_dns "$T/pools" --no-start --host h.example --dns-seed 'x|w/tmp/pwned:1'
+[ "$RC" != 0 ] || fail "join.sh accepted injection --dns-seed"
+said "invalid --dns-seed"
 echo "ok l: scripts/join.sh preflight, URL params, --seed-api, and forwarding"

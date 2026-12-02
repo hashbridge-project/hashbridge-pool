@@ -50,10 +50,13 @@ die() { echo "Error: $*" >&2; exit 1; }
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 dns_seed_ok() {
   plain "$1" || return 1
-  if [[ "$1" =~ ^\[[0-9A-Fa-f:]+\]:([0-9]{1,5})$ ]]; then
-    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
-  elif [[ "$1" =~ ^[^]:[]+:([0-9]{1,5})$ ]]; then
-    [ $((10#${BASH_REMATCH[1]})) -ge 1 ] && [ $((10#${BASH_REMATCH[1]})) -le 65535 ]
+  local host="${1%:*}" port="${1##*:}"
+  [[ "$1" == *:* ]] && [[ "$port" =~ ^[0-9]{1,5}$ ]] &&
+    [ $((10#$port)) -ge 1 ] && [ $((10#$port)) -le 65535 ] || return 1
+  if [[ "$host" =~ ^\[([0-9A-Fa-f:]+)\]$ ]]; then
+    [[ "${BASH_REMATCH[1]}" == *:* ]]
+  elif [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+    [ ${#host} -le 253 ]
   else
     return 1
   fi
@@ -135,19 +138,25 @@ trap cleanup EXIT
 [ -n "$PARAMS" ] || PARAMS="networks/$CHAIN.toml"
 PARAMS_FILE="$PARAMS"
 if [[ "$PARAMS" == https://* ]] || [[ "$PARAMS" == http://* ]]; then
-  plain "$PARAMS" || die "invalid --params URL: $PARAMS"
-  if [[ "$PARAMS" == http://* ]] && [[ ! "$PARAMS" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])([:/]|$) ]] && [ "${HB_ALLOW_INSECURE_PARAMS:-}" != 1 ]; then
-    die "refusing non-localhost http:// --params URL; use https:// (or set HB_ALLOW_INSECURE_PARAMS=1)"
+  plain "$PARAMS" && [[ "$PARAMS" != *@* ]] || die "invalid --params URL (credentials/@ not allowed): $PARAMS"
+  PROTO_FLAG="=https"
+  if [[ "$PARAMS" == https://* ]]; then
+    [[ "$PARAMS" =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/.*)?$ ]] ||
+      die "invalid --params https:// URL: $PARAMS"
+  else
+    PROTO_FLAG="=http,https"
+    if [[ "$PARAMS" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/.*)?$ ]]; then
+      :
+    elif [ "${HB_ALLOW_INSECURE_PARAMS:-}" = 1 ] && [[ "$PARAMS" =~ ^http://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/.*)?$ ]]; then
+      :
+    else
+      die "refusing non-localhost http:// --params URL; use https:// (or set HB_ALLOW_INSECURE_PARAMS=1)"
+    fi
   fi
   PARAMS_FILE="$(mktemp)"
   TMP_FILES+=("$PARAMS_FILE")
-  if [[ "$PARAMS" == https://* ]]; then
-    curl -fsSL --proto '=https' --max-filesize 65536 --connect-timeout 10 --max-time 20 -o "$PARAMS_FILE" "$PARAMS" ||
-      die "failed to download parameter file from $PARAMS"
-  else
-    curl -fsSL --proto '=http' --max-filesize 65536 --connect-timeout 10 --max-time 20 -o "$PARAMS_FILE" "$PARAMS" ||
-      die "failed to download parameter file from $PARAMS"
-  fi
+  curl -fsSL --proto "$PROTO_FLAG" --max-redirs 3 --max-filesize 65536 --connect-timeout 10 --max-time 20 -o "$PARAMS_FILE" "$PARAMS" ||
+    die "failed to download parameter file from $PARAMS"
 fi
 
 [ -f "$PARAMS_FILE" ] || die "parameter file not found: $PARAMS_FILE"
@@ -189,9 +198,13 @@ if [ "$TOTAL_SEEDS" -eq 0 ]; then
 fi
 
 if [ -n "$SEED_API" ]; then
-  [[ "$SEED_API" =~ ^https?://. ]] && plain "$SEED_API" || die "--seed-api must be an http:// or https:// URL, not $SEED_API"
+  plain "$SEED_API" && [[ "$SEED_API" != *@* ]] &&
+    [[ "$SEED_API" =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/.*)?$ ]] ||
+    die "--seed-api must be an http:// or https:// URL without credentials, not $SEED_API"
+  SEED_PROTO="=http,https"
+  [[ "$SEED_API" != https://* ]] || SEED_PROTO="=https"
   SEED_URL="${SEED_API%/}/chain_info"
-  CHAIN_INFO="$(curl -fsSL --max-filesize 65536 --connect-timeout 10 --max-time 15 "$SEED_URL")" ||
+  CHAIN_INFO="$(curl -fsSL --proto "$SEED_PROTO" --max-redirs 3 --max-filesize 65536 --connect-timeout 10 --max-time 15 "$SEED_URL")" ||
     die "failed to query seed node API at $SEED_URL"
   SEED_GENESIS=""
   if command -v python3 >/dev/null 2>&1; then

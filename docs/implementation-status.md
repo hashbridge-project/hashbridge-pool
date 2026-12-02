@@ -1,9 +1,9 @@
-# Implementation status (v0.1; tables updated 2026-12-02; Amendments 1–48 and Phase 0 folded into `01` and `03`)
+# Implementation status (v0.1; tables updated 2026-12-02; Amendments 1–49 and Phase 0 folded into `01` and `03`)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
 
-> **Spec fold status:** Amendments 1–48 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md` (including `auditor` Rule 5 per-block `(snapshot_seq, paid_on_chain)` share grouping aligned with `Engine::begin_payout` under Amendments 30 & 47). The amendment log below is preserved intact as the historical change record and traceability ledger.
+> **Spec fold status:** Amendments 1–49 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md` (including `auditor` Rule 5 per-block `(snapshot_seq, paid_on_chain)` share grouping aligned with `Engine::begin_payout` under Amendments 30 & 47). The amendment log below is preserved intact as the historical change record and traceability ledger.
 
 ## Built and tested
 
@@ -1563,6 +1563,35 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       `tests/sv2.rs` (`the_hub_fails_back_to_its_primary`,
       `make_before_break_failback_passes_fpps_and_audit_rules`), and
       `tests/split_auto.rs::midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10`.
+
+49. **Public Testnet4 bootstrap (`dns_seeds`), `scripts/join.sh`, and isolated `/ui/federation.html`
+    status/comparison view** (Phase Plan 3.1; no audit format change, no schema version).
+    - **Optional `dns_seeds` in `NetworkParams` (`fed_sidecar::network`, `tools/pyledger/pyledger.py`,
+      `networks/*.toml`).** `NetworkParams` adds `#[serde(default, skip_serializing_if = "Vec::is_empty")]
+      pub dns_seeds: Vec<String>` with strict ASCII LDH `host:port` (1..=253 chars, 1..=63 char labels)
+      and `[ipv6]:port` (`Ipv6Addr`, port `1..=65535`) validation. Both `"seeds"` and `"dns_seeds"`
+      are stripped when computing `federation_id()` in Rust and Python (`pyledger.py`), so rotating or
+      adding DNS seeds never changes `federation_id`. Shipped `networks/*.toml` files keep
+      `# dns_seeds = []` commented when empty for rolling-upgrade compatibility with pre-A4
+      `#[serde(deny_unknown_fields)]` parsers, and `networks/testnet4.toml` is cut at
+      `genesis_time = 1796198400` (`genesis_share_hash = "90e2b7d6bc805f33247c18b2ae5ad3d0e33ca3f0eab647c2c3d895f2c3dd2e26"`).
+    - **One-command federation join (`scripts/join.sh`, `scripts/hub-up.sh`, `scripts/new-network.sh`).**
+      `scripts/join.sh` (defaulting `--chain testnet4`) refuses `--first-node` / `--standalone`,
+      validates local or HTTPS `--params` files (rejecting `@` userinfo and forcing `--proto` +
+      `--max-redirs 3`), requires at least one seed (`seeds`, `dns_seeds`, `--peer`, or `--dns-seed`),
+      optionally verifies a live seed node's `GET /chain_info` `genesis_blockhash` via `--seed-api`,
+      and forwards to `scripts/hub-up.sh`, which propagates both `dial_peers` and `dns_seeds` into
+      `config/node.toml`. `scripts/new-network.sh` uses `awk` (`ENVIRON[...]`) instead of `sed` to
+      prevent pattern injection.
+    - **Public CORS & isolated `/ui/federation.html` (`hub_api::api`, `web/`).** Read-only public
+      endpoints (`/hub`, `/network`, `/split/auto`, `/health`) emit `Access-Control-Allow-Origin: *`,
+      while private/authenticated routes do not. `index.html` retains strict `UI_CSP`
+      (`connect-src 'self'`) to protect in-memory miner `nsec` sessions and renders local hub status
+      at `#/federation` with a link to `/ui/federation.html`. The login-free `/ui/federation.html` +
+      `web/federation.js` page (served with `FEDERATION_CSP` allowing `connect-src 'self' https: http:`
+      and zero `nsec` input) performs cross-hub comparisons across `?peers=...`, verifying BIP-340
+      envelopes on `/hub` and `/split/auto` while labeling plain `/health` honestly as unauthenticated
+      runtime health.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

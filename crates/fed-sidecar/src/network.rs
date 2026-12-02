@@ -48,8 +48,8 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Validates a `dns_seeds` entry (`host:port` or `[ipv6]:port`, non-zero port, no
-/// whitespace/control/quotes/backslashes so it cannot inject TOML or fail at startup).
+/// Validates a `dns_seeds` entry (`host:port` with strict ASCII LDH labels or `[ipv6]:port`,
+/// non-zero port, no whitespace/control/quotes/backslashes so it cannot inject TOML or fail at startup).
 fn validate_dns_seed(seed: &str) -> Result<(), String> {
     if seed.is_empty()
         || seed
@@ -73,13 +73,31 @@ fn validate_dns_seed(seed: &str) -> Result<(), String> {
         return Err(format!("dns_seeds entry {seed:?} port must be non-zero"));
     }
     if host.starts_with('[') {
-        if seed.parse::<std::net::SocketAddr>().is_err() {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| format!("dns_seeds entry {seed:?} is not a valid [ipv6]:port"))?;
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(format!(
                 "dns_seeds entry {seed:?} is not a valid [ipv6]:port"
             ));
         }
-    } else if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
-        return Err(format!("dns_seeds entry {seed:?} has invalid host"));
+    } else {
+        if host.is_empty() || host.len() > 253 {
+            return Err(format!("dns_seeds entry {seed:?} has invalid host length"));
+        }
+        for label in host.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(format!("dns_seeds entry {seed:?} has invalid LDH host"));
+            }
+        }
     }
     Ok(())
 }
@@ -226,6 +244,13 @@ mod tests {
             "seed\nline:6884",
             "::1:6884",
             "[not-an-ip]:6884",
+            "[fe80::1%eth0]:6884",
+            "x|w/tmp/pwned:1",
+            "a&b:1",
+            "user@host:6884",
+            "-bad.example:6884",
+            "bad-.example:6884",
+            "a..b:6884",
         ] {
             let escaped = bad
                 .replace('\\', "\\\\")
