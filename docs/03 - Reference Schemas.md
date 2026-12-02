@@ -294,7 +294,7 @@ publish = false                      # publish kind 1381 evidence to [sources] r
 
 ## Database schema
 
-### Hub SQLite schema v12 (`crates/hub-api/src/store.rs`)
+### Hub SQLite schema v13 (`crates/hub-api/src/store.rs`)
 
 SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'13'`). Opening an older database (versions 1–12) upgrades it in place; opening a database with a higher version than the binary knows is refused. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, UTXO consolidations (`put_wallet_tx`), fee bumps (`put_bump`), PSBTs for the external signer (`put_psbt`) and their signed answers (`finish_psbt`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
 
@@ -537,6 +537,15 @@ CREATE TABLE IF NOT EXISTS tx_candidates (
   created_ms      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tx_candidates_origin ON tx_candidates (origin, seq);
+-- Schema 13: a payment with candidates confirmed and not yet PAYMENT_FINALITY (6) blocks deep,
+-- watched at each block: `txid` is what its rows are keyed by now. A reorganisation re-keys it
+-- to the candidate the new chain has, or back to `origin`, unconfirmed, to send again and bump.
+CREATE TABLE IF NOT EXISTS payment_watch (
+  origin          BLOB PRIMARY KEY,
+  txid            BLOB NOT NULL,
+  kind            TEXT NOT NULL,
+  confirmed_height INTEGER
+);
 -- Schema 13: what the external signer ([wallet] psbt_dir) has yet to sign, recorded before
 -- `<kind>-<txid>.psbt` is written. A distribution is in `distributions` as 'psbt', its ledger
 -- entries written, until the answer is checked against `psbt` and recorded as signed.
@@ -694,7 +703,7 @@ CREATE TABLE IF NOT EXISTS split_auto (
 );
 ```
 
-**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
 **Retention jobs:**
 - **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot while within retention).

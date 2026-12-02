@@ -137,14 +137,73 @@ pub fn rbf_next_feerate(
     if !prev.is_finite() || prev <= 0.0 {
         return None;
     }
+    // `as` saturates a float too large for u64; every step after it saturates too, so that no
+    // fee rate, however wild, can overflow (release builds check).
     let prev_m = (prev * 1000.0).round() as u64;
     let max_m = cfg.max_feerate_sat_vb.saturating_mul(1000);
-    let stepped = prev_m.saturating_mul(10_000 + u64::from(cfg.rbf_step_bps)) / 10_000;
+    let stepped =
+        prev_m.saturating_mul(10_000u64.saturating_add(u64::from(cfg.rbf_step_bps))) / 10_000;
     // At least 1 sat/vB over the old rate rounded up, as wallets reckon the increment.
-    let least = prev_m.div_ceil(1000) * 1000 + 1000;
+    let least = prev_m
+        .div_ceil(1000)
+        .saturating_mul(1000)
+        .saturating_add(1000);
     let next = stepped.max(least).min(max_m);
     // Capped short of what a replacement must add: it would not relay.
     (next >= least).then_some(next as f64 / 1000.0)
+}
+
+/// How deep a block must be before a payment it confirmed is taken as final: until then the hub
+/// keeps watching the payment's transactions, so that a reorganisation that takes its block away
+/// re-keys it to the one the new chain has, or sends it again and bumps it.
+pub const PAYMENT_FINALITY: u32 = 6;
+
+/// The most distribution transactions signed in one round. Each may spend the change of the one
+/// before it, and Bitcoin Core relays no chain of more than 25 unconfirmed transactions; the rest
+/// are paid at the next block.
+pub const MAX_TXS_PER_ROUND: usize = 24;
+
+/// BIP-125 rule 4: a replacement pays at least the fee of what it replaces plus 1 sat/vB of its
+/// own size (the default incremental relay fee). Whether `new_fee` for `new_vsize` does.
+pub fn pays_for_replacement(prev_fee: u64, new_fee: u64, new_vsize: u64) -> bool {
+    new_fee >= prev_fee.saturating_add(new_vsize)
+}
+
+/// Where each of `outs` (script, sats) is among the outputs of `raw`: an output of the same
+/// script and amount not taken by another, or else the one output paying that script. `None`
+/// when `raw` is not a transaction, one is not found, or two would share an index (miners on one
+/// script, whose amounts `bitcoind`'s wallet adds into one output).
+pub fn match_vouts(raw: &[u8], outs: &[(&[u8], u64)]) -> Option<Vec<u32>> {
+    let tx = tx_of(raw)?;
+    let mut taken = vec![false; tx.outputs.len()];
+    let mut vouts = Vec::with_capacity(outs.len());
+    for (script, sats) in outs {
+        let exact = tx
+            .outputs
+            .iter()
+            .enumerate()
+            .position(|(i, o)| !taken[i] && o.script == *script && o.value == *sats);
+        let i = match exact {
+            Some(i) => i,
+            None => {
+                let mut paying = tx
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.script == *script);
+                match (paying.next(), paying.next()) {
+                    (Some((i, _)), None) => i,
+                    _ => return None,
+                }
+            }
+        };
+        if taken[i] {
+            return None;
+        }
+        taken[i] = true;
+        vouts.push(i as u32);
+    }
+    Some(vouts)
 }
 
 /// The most coins one transaction of [`ChainBackend::sign_consolidation`] merges: well under
@@ -188,6 +247,11 @@ pub trait ChainBackend: Send + Sync {
     /// Give back the coins of a payment signed and never to be sent.
     fn release_payment(&self, _raw: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("this chain backend sends no payments")
+    }
+    /// Give back the coins a fee bump `raw` added to those of `replaced`, the transaction it was
+    /// to replace, when it is never to be sent: `replaced` still spends its own.
+    fn release_bump(&self, _raw: &[u8], _replaced: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("this chain backend bumps no fees")
     }
     /// Where the payment `txid` stands, sent again if no block has it yet: from `raw`, the
     /// signed transaction, if the wallet has never seen it sent.
@@ -379,6 +443,28 @@ mod tests {
             ..cfg
         };
         assert_eq!(rbf_next_feerate(&off, 2.0, 100, 1_000), None);
+    }
+
+    #[test]
+    fn a_wild_fee_rate_cannot_overflow_a_bump() {
+        let cfg = crate::config::WalletCfg {
+            rbf_after_blocks: 1,
+            rbf_step_bps: u32::MAX,
+            max_feerate_sat_vb: u64::MAX,
+            ..Default::default()
+        };
+        // Saturated, not overflowed (release builds check overflow and would panic).
+        let _ = rbf_next_feerate(&cfg, 1e300, 0, 10);
+        let _ = rbf_next_feerate(&cfg, f64::MAX, u32::MAX, u32::MAX);
+        assert!(rbf_next_feerate(&cfg, f64::NAN, 0, 10).is_none());
+        assert!(rbf_next_feerate(&cfg, f64::INFINITY, 0, 10).is_none());
+        assert!(rbf_next_feerate(&cfg, 2.0, 0, 10).is_some());
+    }
+
+    #[test]
+    fn a_replacement_pays_for_its_own_size_over_the_old_fee() {
+        assert!(pays_for_replacement(1_000, 1_200, 200));
+        assert!(!pays_for_replacement(1_000, 1_199, 200));
     }
 
     /// An empty block's commitment is the hash of the coinbase's zero wtxid

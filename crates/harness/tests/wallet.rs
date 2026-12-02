@@ -154,7 +154,7 @@ fn hub(name: &str, funds: u64, cold: Option<&str>) -> Hub {
     std::fs::create_dir_all(&dir).unwrap();
     let (external, change) = wallet::new_descriptors("regtest").unwrap();
     let file = dir.join("wallet.desc");
-    std::fs::write(&file, format!("{external}\n{change}\n")).unwrap();
+    std::fs::write(&file, format!("{}\n{}\n", *external, *change)).unwrap();
     let address = wallet::first_address(&external, &change, "regtest").unwrap();
 
     let mut cfg = hub_config(None, "normal", 1);
@@ -1223,6 +1223,19 @@ fn with_bitcoind_the_first_transaction_confirming_after_its_bump_is_the_payment(
     e.tick();
     assert!(e.unconfirmed_distributions().is_empty());
     assert_eq!(e.state.distributions[0].txid, first, "confirmed as itself");
+    // Kept as the first, not as the bump the hub was sending: its raw and its fee.
+    let c0 = candidates[0].clone();
+    let (raw, fee): (Vec<u8>, i64) = e
+        .store()
+        .conn()
+        .query_row(
+            "SELECT raw, fee_sats FROM distributions WHERE txid = ?1",
+            [&first.0[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(raw, c0.raw, "the first's transaction, not the bump's");
+    assert_eq!(Some(fee as u64), c0.meta.fee_sats);
     let paid = chain.payments_to(&script_of(1));
     assert_eq!(paid.len(), 1, "paid once");
     assert_eq!(paid[0].txid, first);
@@ -1799,5 +1812,357 @@ async fn bumped_and_batched_distributions_pass_rule_5() {
             assert!(r.ok(), "miner {i}: {:?}", r.failures);
             assert!(r.received_sats >= r.expected_sats, "rule 5: {r:?}");
         }
+    }
+}
+
+// ---- Review fixes (B1-B7, M2, M4) ----
+
+/// The watch-only hub of [`a_watch_only_hub_pays_through_its_external_signer_and_refuses_a_tampered_answer`],
+/// with `rbf_after_blocks`: its private descriptors, for signing, and its PSBT directory.
+fn watch_only_hub(name: &str, rbf_after: u32) -> (Hub, String, std::path::PathBuf) {
+    let mut private = String::new();
+    let h = hub_with(name, 5_000_000, |cfg, dir| {
+        let plain = cfg.wallet.descriptor_file.clone().unwrap();
+        private = std::fs::read_to_string(&plain).unwrap();
+        let mut lines = private.lines();
+        let (ext, chg) = (lines.next().unwrap(), lines.next().unwrap());
+        let (pub_ext, pub_chg) = wallet::public_descriptors(ext, chg, "regtest").unwrap();
+        let public = dir.join("wallet.pub.desc");
+        std::fs::write(&public, format!("{pub_ext}\n{pub_chg}\n")).unwrap();
+        cfg.wallet.descriptor_file = Some(public.to_str().unwrap().into());
+        cfg.wallet.psbt_dir = Some(dir.join("psbt").to_str().unwrap().into());
+        cfg.wallet.rbf_after_blocks = rbf_after;
+    });
+    let dir = std::path::PathBuf::from(h.cfg.wallet.psbt_dir.as_deref().unwrap());
+    (h, private, dir)
+}
+
+/// The one PSBT waiting for the signer: its kind, txid as explorers show it, and file.
+fn waiting_psbt(h: &Hub, dir: &std::path::Path) -> (String, String, std::path::PathBuf) {
+    let pending = h.engine.lock().unwrap().pending_psbts();
+    assert_eq!(pending.len(), 1, "one PSBT waits");
+    let id = bdk_wallet::bitcoin::Txid::from_byte_array(pending[0].txid.0).to_string();
+    let kind = pending[0].kind.clone();
+    let path = dir.join(format!("{kind}-{id}.psbt"));
+    (kind, id, path)
+}
+
+/// B1. A watch-only hub's first transaction confirms while its fee bump waits for the signer:
+/// the bump's PSBT is dropped (its row and its file), a signature for it dropped in afterwards
+/// is ignored, and the hub goes on to the next distribution rather than waiting forever.
+#[test]
+fn a_bump_waiting_for_its_signer_when_the_first_confirms_holds_nothing_up() {
+    let (h, private, dir) = watch_only_hub("b1", 2);
+    h.credit(1, 1_000_000);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let (_, id, path) = waiting_psbt(&h, &dir);
+    let signed = wallet::sign_psbt(&private, &std::fs::read(&path).unwrap()).unwrap();
+    std::fs::write(dir.join(format!("distribution-{id}.signed.psbt")), signed).unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let first = h.node.sent()[0].clone();
+    assert_eq!(first.compute_txid().to_string(), id);
+    for _ in 0..2 {
+        h.node.mine(&ScriptBuf::new(), 0, vec![]);
+        wallet::cycle(&h.engine, &mut w).unwrap();
+    }
+    let (kind, bump_id, bump_path) = waiting_psbt(&h, &dir);
+    assert_eq!(kind, "bump");
+    assert!(bump_path.exists());
+    let bump_unsigned = std::fs::read(&bump_path).unwrap();
+
+    // The first confirms: the bump waits for nothing now.
+    h.node.mine(&ScriptBuf::new(), 0, vec![first.clone()]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.engine.lock().unwrap().pending_psbts().is_empty());
+    assert!(!bump_path.exists(), "its PSBT file removed");
+    // Its signature, arriving late, is ignored.
+    let late = wallet::sign_psbt(&private, &bump_unsigned).unwrap();
+    std::fs::write(dir.join(format!("bump-{bump_id}.signed.psbt")), late).unwrap();
+    let b = h.credit(2, 700_000);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(
+        h.node
+            .sent()
+            .iter()
+            .all(|t| t.compute_txid() == first.compute_txid()),
+        "the late bump was sent"
+    );
+    let (kind, _, _) = waiting_psbt(&h, &dir);
+    assert_eq!(kind, "distribution", "the next distribution goes ahead");
+    assert_eq!(h.balance(&b), 0, "recorded");
+    let e = h.engine.lock().unwrap();
+    assert!(
+        e.unconfirmed_wallet_txs().is_empty(),
+        "the first is confirmed"
+    );
+    assert_eq!(
+        e.state.distributions[0].txid.0,
+        first.compute_txid().to_byte_array()
+    );
+}
+
+/// B2 and M2. A PSBT recorded whose file is gone (the hub stopped before writing it, or the
+/// directory was cleared) is written out again. An answer whose signature does not verify, or
+/// one too large to read, is refused and set aside before anything is recorded; a good one is
+/// then taken.
+#[test]
+fn a_psbt_whose_file_is_lost_is_written_again_and_a_bad_signature_is_refused() {
+    let (h, private, dir) = watch_only_hub("b2", 0);
+    h.credit(1, 1_000_000);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let (_, id, path) = waiting_psbt(&h, &dir);
+    let unsigned = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), unsigned, "written out again");
+
+    // Signed, but a signature replaced: it finalizes, and does not verify.
+    let signed = wallet::sign_psbt(&private, &unsigned).unwrap();
+    let mut bad = bdk_wallet::bitcoin::Psbt::deserialize(&signed).unwrap();
+    for input in &mut bad.inputs {
+        for sig in input.partial_sigs.values_mut() {
+            sig.signature =
+                bdk_wallet::bitcoin::secp256k1::ecdsa::Signature::from_compact(&[1; 64]).unwrap();
+        }
+    }
+    let answer = dir.join(format!("distribution-{id}.signed.psbt"));
+    std::fs::write(&answer, bad.serialize()).unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.node.sent().is_empty(), "a bad signature sent");
+    assert!(h
+        .engine
+        .lock()
+        .unwrap()
+        .alerts
+        .iter()
+        .any(|a| a.contains("does not verify")));
+    assert!(!answer.exists());
+    assert!(
+        h.engine.lock().unwrap().unconfirmed_wallet_txs().is_empty(),
+        "nothing recorded"
+    );
+
+    // Too large to read.
+    let raw = dir.join(format!("distribution-{id}.raw"));
+    std::fs::File::create(&raw)
+        .unwrap()
+        .set_len(33 << 20)
+        .unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert!(h.node.sent().is_empty());
+    assert!(!raw.exists(), "set aside");
+
+    std::fs::write(&answer, signed).unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(h.node.sent().len(), 1);
+    assert_eq!(h.node.sent()[0].compute_txid().to_string(), id);
+}
+
+/// B3. Through `bitcoind`'s wallet, which orders a transaction's outputs its own way and a fee
+/// bump's differently: confirmed as the bump, every miner's page names the output that pays it
+/// in the bump, in memory, in the database and after a restart, and is paid exactly once.
+#[test]
+fn with_bitcoind_a_bump_ordering_its_outputs_differently_keeps_each_miners_vout() {
+    let db = temp_db("shuffled");
+    let mut cfg = hub_config(Some(db.clone()), "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.wallet.rbf_after_blocks = 1;
+    cfg.validate().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&cfg.payout_script().unwrap(), 50_000_000);
+    chain.advance(1);
+    chain.shuffle_outputs();
+    chain.set_fee_rates(1.0, 1.5);
+    let key = cfg.hub_key().unwrap();
+    let mut e = Engine::new(cfg.clone(), key.clone(), chain.clone(), None, None).unwrap();
+    let miners: Vec<(Key32, u64)> = (1..=5u8)
+        .map(|i| (credit(&mut e, i, 100_000 * i as i64), 100_000 * i as u64))
+        .collect();
+    e.tick();
+    let first = e.state.distributions[0].txid;
+    chain.advance(1);
+    e.tick();
+    assert_eq!(e.payment_candidates(&first).len(), 2, "bumped");
+    chain.advance(1);
+    e.tick();
+    assert!(e.unconfirmed_distributions().is_empty());
+    let bump = e.state.distributions[0].txid;
+    assert_ne!(bump, first);
+    let check = |e: &Engine| {
+        for (i, (npub, owed)) in miners.iter().enumerate() {
+            let paid = chain.payments_to(&script_of(i as u8 + 1));
+            assert_eq!(paid.len(), 1, "miner {i} paid once");
+            assert_eq!((paid[0].txid, paid[0].sats), (bump, *owed), "miner {i}");
+            let shown = hubledger::btc::display_hex(&bump.0);
+            assert_eq!(
+                page_payouts(e, npub),
+                vec![(shown, paid[0].vout as u64)],
+                "miner {i}: the output that pays it"
+            );
+            let out = e.state.distributions[0]
+                .outputs
+                .iter()
+                .find(|o| o.npub == *npub)
+                .unwrap();
+            assert_eq!(out.vout, paid[0].vout, "miner {i} in memory");
+        }
+    };
+    check(&e);
+    // The bump did order them differently.
+    let vouts: Vec<u32> = (1..=5u8)
+        .map(|i| chain.payments_to(&script_of(i))[0].vout)
+        .collect();
+    assert_ne!(vouts, vec![0, 1, 2, 3, 4], "{vouts:?}");
+    drop(e);
+    let e = Engine::new(cfg, key, chain.clone(), None, None).unwrap();
+    check(&e);
+    drop(e);
+    cleanup(&db);
+}
+
+/// B7, through `bitcoind`'s wallet. Confirmed as its bump, a distribution is watched until final.
+/// A reorganisation that orphans the bump's block and confirms the first instead re-keys it to
+/// the first; one that confirms neither puts it back to sending and bumping, and it confirms
+/// again. The miner is paid once either way, and its page names what a block has.
+#[test]
+fn with_bitcoind_a_reorganisation_after_one_confirmation_is_followed() {
+    for first_wins in [true, false] {
+        let (mut e, chain) = stuck_bitcoind_hub(&[5_000_000], 1.0, 1.5, 1);
+        let npub = credit(&mut e, 1, 1_000_000);
+        e.tick();
+        let first = e.state.distributions[0].txid;
+        chain.advance(1);
+        e.tick();
+        let bump = e.payment_candidates(&first)[1].txid;
+        chain.advance(1);
+        e.tick();
+        assert_eq!(e.state.distributions[0].txid, bump, "confirmed as the bump");
+        assert_eq!(e.watched_payments().len(), 1, "watched until final");
+
+        // The bump's block is taken away; nothing confirms on its own.
+        chain.set_fee_rates(1.0, 1_000.0);
+        chain.reorg_payments(1);
+        if first_wins {
+            chain.mine_stalled(&first);
+        }
+        chain.advance(1);
+        e.tick();
+        if first_wins {
+            assert_eq!(
+                e.state.distributions[0].txid, first,
+                "re-keyed to the first"
+            );
+            assert!(e.unconfirmed_distributions().is_empty());
+        } else {
+            assert_eq!(
+                e.state.distributions[0].txid, first,
+                "back under its first txid"
+            );
+            assert_eq!(e.unconfirmed_distributions().len(), 1, "followed again");
+            assert!(e.alerts.iter().any(|a| a.contains("left the chain")));
+            // Sent again, bumped as it waits, and confirmed once blocks take it.
+            chain.set_fee_rates(1.0, 1.5);
+            chain.advance(1);
+            e.tick();
+            chain.advance(1);
+            e.tick();
+            assert!(e.unconfirmed_distributions().is_empty(), "confirmed again");
+        }
+        let paid = chain.payments_to(&script_of(1));
+        assert_eq!(paid.len(), 1, "paid once");
+        assert_eq!(e.state.distributions[0].txid, paid[0].txid);
+        assert_eq!(
+            page_payouts(&e, &npub),
+            vec![(
+                hubledger::btc::display_hex(&paid[0].txid.0),
+                paid[0].vout as u64
+            )]
+        );
+        assert!(
+            !e.alerts.iter().any(|a| a.contains("replaced")),
+            "{:?}",
+            e.alerts
+        );
+        // Final after six blocks: no longer watched.
+        for _ in 0..6 {
+            chain.advance(1);
+            e.tick();
+        }
+        assert!(e.watched_payments().is_empty());
+    }
+}
+
+/// B7, through the BDK wallet: confirmed as its bump, whose block a reorganisation replaces with
+/// one holding the first. The distribution is re-keyed to the first, and the miner paid once.
+#[test]
+fn with_a_bdk_wallet_a_reorganisation_confirming_the_first_is_followed() {
+    let h = hub_with("bdk-reorg", 5_000_000, |cfg, _| {
+        cfg.wallet.rbf_after_blocks = 2;
+    });
+    let npub = h.credit(1, 1_000_000);
+    let mut w = h.wallet();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let first = h.node.sent()[0].clone();
+    for _ in 0..2 {
+        h.node.mine(&ScriptBuf::new(), 0, vec![]);
+        wallet::cycle(&h.engine, &mut w).unwrap();
+    }
+    let bump = h.node.sent().last().unwrap().clone();
+    assert_ne!(bump.compute_txid(), first.compute_txid());
+    h.node.mine(&ScriptBuf::new(), 0, vec![bump.clone()]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(h.engine.lock().unwrap().watched_payments().len(), 1);
+    // Its block replaced by one with the first.
+    let height = h.node.tip().unwrap() as usize;
+    h.node.blocks.lock().unwrap().truncate(height);
+    h.node
+        .mine(&ScriptBuf::from_bytes(vec![0x51]), 0, vec![first.clone()]);
+    h.node.mine(&ScriptBuf::new(), 0, vec![]);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let e = h.engine.lock().unwrap();
+    assert_eq!(
+        e.state.distributions[0].txid.0,
+        first.compute_txid().to_byte_array()
+    );
+    let page = e.miner_body(Path::Federation, &npub);
+    assert_eq!(page["payouts"][0]["txid"], first.compute_txid().to_string());
+    assert_eq!(
+        received(&h.node, &script_of(1)),
+        1_000_000,
+        "rule 5: paid once"
+    );
+    assert!(e.unconfirmed_wallet_txs().is_empty());
+}
+
+/// M4. More distribution transactions than one round signs (a node relays no chain of more
+/// than 25 unconfirmed): 24 now, the rest at the next block, every miner paid once.
+#[test]
+fn with_bitcoind_at_most_twenty_four_distribution_transactions_a_block() {
+    let mut cfg = hub_config(None, "normal", 1);
+    cfg.wallet.distribution_min_sats = 1_000;
+    cfg.wallet.max_outputs_per_tx = 1;
+    cfg.validate().unwrap();
+    let chain = Arc::new(SimChain::new(bits_for(1.0), 2));
+    chain.pay_external(&cfg.payout_script().unwrap(), 50_000_000);
+    chain.advance(1);
+    let key = cfg.hub_key().unwrap();
+    let mut e = Engine::new(cfg, key, chain.clone(), None, None).unwrap();
+    for i in 1..=30u8 {
+        credit(&mut e, i, 10_000);
+    }
+    e.tick();
+    e.tick();
+    assert_eq!(
+        e.state.distributions.len(),
+        24,
+        "one round, however many ticks"
+    );
+    chain.advance(1);
+    e.tick();
+    assert_eq!(e.state.distributions.len(), 30);
+    for i in 1..=30u8 {
+        assert_eq!(chain.payments_to(&script_of(i)).len(), 1, "miner {i}");
     }
 }

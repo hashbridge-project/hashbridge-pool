@@ -92,12 +92,27 @@ pub fn read_key_file(path: &str) -> Result<Zeroizing<Vec<u8>>> {
 pub fn new_key_file(path: &std::path::Path) -> Result<()> {
     let mut key = Zeroizing::new([0u8; 32]);
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key[..]);
-    write_private(path, hex::encode(&key[..]).as_bytes())
+    let text = Zeroizing::new(hex::encode(&key[..]));
+    write_private(path, text.as_bytes())
 }
 
-/// Write `bytes` to a new file only its owner can read.
+/// Write `bytes` to a new file only its owner can read, whole or not at all: written to
+/// `<path>.tmp` (mode 0600), synced, then renamed onto `path`, so that a crash leaves no
+/// half-written file where a reader (the hub's watch on `psbt_dir`, a restart reading a
+/// descriptor) would find it. Refused if `path` exists.
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    if path.exists() {
+        bail!("{} exists", path.display());
+    }
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} is not a file name", path.display()))?;
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    // One left by a crash.
+    let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -105,10 +120,18 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?
-        .write_all(bytes)?;
+    let mut f = options
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        // The rename itself, on disk.
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
     Ok(())
 }
 
@@ -118,13 +141,13 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<[u8
     let mut e = keyed.clone();
     e.input(salt);
     e.input(&1u32.to_be_bytes());
-    let mut u = hmac::Hmac::<sha256::Hash>::from_engine(e).to_byte_array();
-    let mut out = Zeroizing::new(u);
+    let mut u = Zeroizing::new(hmac::Hmac::<sha256::Hash>::from_engine(e).to_byte_array());
+    let mut out = Zeroizing::new(*u);
     for _ in 1..rounds {
         let mut e = keyed.clone();
-        e.input(&u);
-        u = hmac::Hmac::<sha256::Hash>::from_engine(e).to_byte_array();
-        for (o, x) in out.iter_mut().zip(u) {
+        e.input(&u[..]);
+        *u = hmac::Hmac::<sha256::Hash>::from_engine(e).to_byte_array();
+        for (o, x) in out.iter_mut().zip(u.iter()) {
             *o ^= x;
         }
     }

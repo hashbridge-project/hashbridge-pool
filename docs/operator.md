@@ -212,7 +212,9 @@ obligations only when they settle. A sweep the hub cannot write to its database 
 miners are owed, up to `max_feerate_sat_vb` (500). Each bump is written to the database before it is
 sent. Whichever of a payment's transactions a block takes, the first or a bump, is the payment: the
 miner's page shows that txid, and the hub never reads its own bump as a replacement from outside.
-Coin merges are bumped the same way. A transaction a later payment spends the change of is not
+Coin merges are bumped the same way. A payment stays watched until it is 6 blocks deep: if a
+reorganisation takes its block, the hub follows whichever of its transactions the new chain has, or
+sends it again and bumps it, and alerts. At most 24 distribution transactions are signed a block. A transaction a later payment spends the change of is not
 replaced, which would evict that payment: the later one is bumped instead, which pulls both in.
 `hb_rbf_bumps_total` counts them. `rbf_after_blocks = 0` turns this off.
 

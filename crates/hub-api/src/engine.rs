@@ -622,7 +622,7 @@ pub struct Engine {
     missing_snapshots: HashSet<u32>,
     /// The height at which distributions were last followed, and those alerted as stuck,
     /// with the merges of coins made for them.
-    distributions_followed_at: Option<u32>,
+    distributions_followed_at: Option<(u32, Hash32)>,
     stuck_distributions: HashSet<Key32>,
     /// The height at which `bitcoind`'s wallet last failed to sign a distribution, or it
     /// waited for merged coins: it is asked again at the next block, not at every tick.
@@ -758,6 +758,16 @@ fn u32_hex(v: u32) -> String {
 
 /// The index of the output paying each of `scripts` in the signed transaction `raw`, when
 /// each is paid by exactly one output and no two are the same: `None` otherwise.
+/// Where a payment through `bitcoind`'s wallet stands ([`Engine::resolve_payment`]).
+enum Resolved {
+    /// A block has this one of its transactions, at this height.
+    Confirmed(Key32, Vec<u8>, u32),
+    Pending,
+    /// A transaction the hub did not sign spent its coins.
+    Replaced,
+    Failed(anyhow::Error),
+}
+
 fn output_indexes(raw: &[u8], scripts: &[&[u8]]) -> Option<Vec<u32>> {
     if scripts.iter().collect::<HashSet<_>>().len() != scripts.len() {
         return None;
@@ -3039,7 +3049,8 @@ impl Engine {
                 }
             }
         }
-        let tip_height = self.read_tip().map(|t| t.0).unwrap_or(0);
+        let tip_read = self.read_tip().ok();
+        let tip_height = tip_read.map(|t| t.0).unwrap_or(0);
         let mut activated = Vec::new();
         for (npub, b) in self.state.bindings.iter_mut() {
             if b.pending
@@ -3110,8 +3121,12 @@ impl Engine {
         }
         // A BDK wallet pays on its own thread: it must not read the chain under this lock.
         if self.cfg.wallet.descriptor_file.is_none() {
-            if self.distributions_followed_at != Some(tip_height) {
-                self.distributions_followed_at = Some(tip_height);
+            // Once per tip: a reorganisation to a block at the same height is a new tip too.
+            let tip_id = tip_read;
+            if self.distributions_followed_at != tip_id {
+                self.distributions_followed_at = tip_id;
+                // A payment a reorganisation took from the chain is followed again first.
+                self.watch_payments(tip_height);
                 self.follow_distributions(DISTRIBUTIONS_FOLLOWED_PER_BLOCK, Some(tip_height));
                 // Coin merges a distribution waits for are bumped too, once a block.
                 self.follow_consolidations(Some(tip_height));
@@ -3881,10 +3896,23 @@ impl Engine {
         // More payouts than one transaction carries: several, each a distribution of its own,
         // signed one after another from coins the ones before it hold back. One that cannot be
         // signed leaves its miners and those after it owed; those before it are paid.
+        // At most MAX_TXS_PER_ROUND of them a block: each may spend the change of the one before,
+        // and a node relays no longer chain. The rest are paid at the next block.
         let chunks = plan.chunks(self.cfg.wallet.max_outputs_per_tx);
         let count = chunks.len();
         let mut left: u64 = chunks.iter().map(DistributionPlan::sats).sum();
-        for (i, chunk) in chunks.into_iter().enumerate() {
+        if count > crate::chain::MAX_TXS_PER_ROUND {
+            self.distribution_failed_at = Some(tip);
+            tracing::info!(
+                transactions = count,
+                "a distribution of more transactions than one round signs: the rest at the next block"
+            );
+        }
+        for (i, chunk) in chunks
+            .into_iter()
+            .enumerate()
+            .take(crate::chain::MAX_TXS_PER_ROUND)
+        {
             let part = if count > 1 {
                 format!(" (transaction {} of {count})", i + 1)
             } else {
@@ -3905,7 +3933,9 @@ impl Engine {
             };
             left = left.saturating_sub(sats);
             if i == 0 {
-                self.distribution_failed_at = None;
+                if count <= crate::chain::MAX_TXS_PER_ROUND {
+                    self.distribution_failed_at = None;
+                }
                 self.distribution_resumed();
             }
             let fee = self.chain.payment_fee(&raw).ok().flatten();
@@ -3967,28 +3997,19 @@ impl Engine {
             // As Bitcoin Core and block explorers show it.
             let shown = hubledger::btc::display_hex(&txid.0);
             let candidates = self.payment_candidates(&txid);
-            if let Some((winner, raw, height)) = self.candidate_mined(&candidates) {
-                self.payment_confirmed(&txid, &winner, &raw, Some(height));
-                continue;
-            }
-            // The newest is the one to send again.
-            let (now_txid, now_raw) = match candidates.last() {
-                Some(c) if candidates.len() > 1 => (c.txid, Some(c.raw.clone())),
-                _ => (txid, d.raw.clone()),
-            };
-            match self.chain.resend_payment(&now_txid.0, now_raw.as_deref()) {
-                Ok(PaymentState::Confirmed(height)) if now_txid != txid => {
-                    let raw = now_raw.unwrap_or_default();
-                    self.payment_confirmed(&txid, &now_txid, &raw, Some(height));
+            match self.resolve_payment(&txid, &candidates, d.raw.as_deref()) {
+                // One the hub kept candidates for is confirmed as whichever a block has.
+                Resolved::Confirmed(winner, raw, height) if !candidates.is_empty() => {
+                    self.payment_confirmed(&txid, &winner, &raw, height);
                     continue;
                 }
-                Ok(PaymentState::Confirmed(height)) => {
+                Resolved::Confirmed(_, _, height) => {
                     let r = self.store.set_distribution_mined(&txid, Some(height));
                     self.check_store("distribution", r);
                     self.stuck_distributions.remove(&txid);
                     continue;
                 }
-                Ok(PaymentState::Conflicted) => {
+                Resolved::Replaced => {
                     let r = self.store.set_distribution_mined(&txid, None);
                     self.check_store("distribution", r);
                     self.alert(format!(
@@ -3997,18 +4018,18 @@ impl Engine {
                     ));
                     continue;
                 }
-                Ok(PaymentState::Pending) if !d.sent => {
+                Resolved::Pending if !d.sent => {
                     let r = self.store.set_distribution_sent(&txid, now);
                     self.check_store("distribution", r);
                     tracing::info!(txid = %shown, "distribution sent");
                 }
-                Ok(PaymentState::Pending) => {
+                Resolved::Pending => {
                     if let Some(tip) = tip {
                         let payouts = self.distribution_txouts(&txid);
                         self.bump_payment(&txid, "distribution", &candidates, &payouts, tip);
                     }
                 }
-                Err(e) => {
+                Resolved::Failed(e) => {
                     tracing::warn!(tx = %shown, "following a distribution: {e:#}");
                     // One sent with `sendmany` before the hub kept transactions has none
                     // to send again. One that has failed to go for an hour is alerted below
@@ -4088,25 +4109,17 @@ impl Engine {
             let shown = hubledger::btc::display_hex(&txid.0);
             let late = now.saturating_sub(created_ms) >= DISTRIBUTION_STUCK_MS;
             let candidates = self.payment_candidates(&txid);
-            if let Some((winner, raw, height)) = self.candidate_mined(&candidates) {
-                self.payment_confirmed(&txid, &winner, &raw, Some(height));
-                continue;
-            }
-            let now_txid = match candidates.last() {
-                Some(c) if candidates.len() > 1 => c.txid,
-                _ => txid,
-            };
-            let done = match self.chain.resend_payment(&now_txid.0, Some(&raw)) {
-                Ok(PaymentState::Confirmed(height)) if now_txid != txid => {
-                    self.payment_confirmed(&txid, &now_txid, &raw, Some(height));
+            let done = match self.resolve_payment(&txid, &candidates, Some(&raw)) {
+                Resolved::Confirmed(winner, raw, height) if !candidates.is_empty() => {
+                    self.payment_confirmed(&txid, &winner, &raw, height);
                     continue;
                 }
-                Ok(PaymentState::Confirmed(height)) => Some(Some(height)),
-                Ok(PaymentState::Conflicted) => {
+                Resolved::Confirmed(_, _, height) => Some(Some(height)),
+                Resolved::Replaced => {
                     tracing::warn!(tx = %shown, "a coin merge was replaced by a transaction spending its coins");
                     Some(None)
                 }
-                Ok(PaymentState::Pending) => {
+                Resolved::Pending => {
                     if let Some(tip) = tip {
                         self.bump_payment(&txid, "consolidation", &candidates, &[], tip);
                     }
@@ -4118,7 +4131,7 @@ impl Engine {
                     }
                     None
                 }
-                Err(e) => {
+                Resolved::Failed(e) => {
                     tracing::warn!(tx = %shown, "following a coin merge: {e:#}");
                     if late {
                         self.alert(format!(
@@ -4493,6 +4506,156 @@ impl Engine {
         })
     }
 
+    /// Through `bitcoind`'s wallet: where the payment `origin` stands, its newest transaction
+    /// (`raw` when it has no candidates) sent again if no block has it. One the node calls
+    /// conflicted is replaced only if every transaction the hub signed for it is: a block may
+    /// have taken the first after a bump was sent, or the newest may conflict with an older one
+    /// still live, which is then the one sent.
+    fn resolve_payment(
+        &mut self,
+        origin: &Key32,
+        candidates: &[Candidate],
+        raw: Option<&[u8]>,
+    ) -> Resolved {
+        if let Some((winner, raw, height)) = self.candidate_mined(candidates) {
+            return Resolved::Confirmed(winner, raw, height);
+        }
+        let (live, live_raw) = match candidates.last() {
+            Some(c) if candidates.len() > 1 => (c.txid, Some(c.raw.clone())),
+            _ => (*origin, raw.map(<[u8]>::to_vec)),
+        };
+        match self.chain.resend_payment(&live.0, live_raw.as_deref()) {
+            Ok(PaymentState::Confirmed(h)) => {
+                Resolved::Confirmed(live, live_raw.unwrap_or_default(), h)
+            }
+            Ok(PaymentState::Pending) => Resolved::Pending,
+            Ok(PaymentState::Conflicted) if candidates.len() > 1 => {
+                let mut live_left = false;
+                for c in candidates.iter().rev().filter(|c| c.txid != live) {
+                    match self.chain.payment_status(&c.txid.0) {
+                        Ok(PaymentState::Confirmed(h)) => {
+                            return Resolved::Confirmed(c.txid, c.raw.clone(), h)
+                        }
+                        Ok(PaymentState::Conflicted) => {}
+                        // Not known to be conflicted: kept, and sent if none is yet.
+                        Ok(PaymentState::Pending) | Err(_) if live_left => {}
+                        Ok(PaymentState::Pending) | Err(_) => {
+                            live_left = true;
+                            match self.chain.resend_payment(&c.txid.0, Some(&c.raw)) {
+                                Ok(PaymentState::Confirmed(h)) => {
+                                    return Resolved::Confirmed(c.txid, c.raw.clone(), h)
+                                }
+                                Ok(PaymentState::Conflicted) => live_left = false,
+                                Ok(PaymentState::Pending) | Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                if live_left {
+                    Resolved::Pending
+                } else {
+                    Resolved::Replaced
+                }
+            }
+            Ok(PaymentState::Conflicted) => Resolved::Replaced,
+            Err(e) => Resolved::Failed(e),
+        }
+    }
+
+    /// Through `bitcoind`'s wallet, at each block: each payment confirmed and not yet final
+    /// ([`crate::chain::PAYMENT_FINALITY`]) looked up again, in case a reorganisation took its
+    /// block ([`Self::settle_watched`]).
+    fn watch_payments(&mut self, tip: u32) {
+        let watched = self.store.watched_payments().unwrap_or_else(|e| {
+            tracing::error!("reading payments not yet final: {e:#}");
+            Vec::new()
+        });
+        for (origin, key, _, height) in watched {
+            let candidates = self.payment_candidates(&origin);
+            let mut confirmed: Option<(Key32, Vec<u8>, u32)> = None;
+            let mut unknown = false;
+            for c in &candidates {
+                match self.chain.payment_status(&c.txid.0) {
+                    Ok(PaymentState::Confirmed(h)) => {
+                        if c.txid == key || confirmed.is_none() {
+                            confirmed = Some((c.txid, c.raw.clone(), h));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(tx = %hubledger::btc::display_hex(&c.txid.0), "looking up a payment: {e:#}");
+                        unknown = true;
+                    }
+                }
+            }
+            self.settle_watched(&origin, &key, height, confirmed, unknown, &candidates, tip);
+        }
+    }
+
+    /// A payment confirmed as `key` at `height`, not yet final, looked up again at `tip`:
+    /// `confirmed` is which of its `candidates` a block has now, if any (`unknown`: some could
+    /// not be looked up). Still `key`: final once deep enough. Another: re-keyed to it, as a
+    /// reorganisation made it the payment. None: no longer confirmed, so re-keyed to its first
+    /// transaction and sent again from its newest, and bumped as it waits. Whatever it dropped
+    /// that waited for the external signer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_watched(
+        &mut self,
+        origin: &Key32,
+        key: &Key32,
+        height: Option<u32>,
+        confirmed: Option<(Key32, Vec<u8>, u32)>,
+        unknown: bool,
+        candidates: &[Candidate],
+        tip: u32,
+    ) -> Vec<(String, Key32)> {
+        let shown = hubledger::btc::display_hex(&key.0);
+        match confirmed {
+            Some((txid, _, h)) if txid == *key => {
+                let r = if tip.saturating_add(1) >= h.saturating_add(crate::chain::PAYMENT_FINALITY)
+                {
+                    self.store.payment_final(origin)
+                } else if height != Some(h) {
+                    self.store.payment_height(origin, key, h)
+                } else {
+                    Ok(())
+                };
+                self.check_store("payment", r);
+                Vec::new()
+            }
+            Some((txid, raw, h)) => {
+                tracing::warn!(
+                    from = %shown,
+                    tx = %hubledger::btc::display_hex(&txid.0),
+                    "a reorganisation confirmed another of a payment's transactions"
+                );
+                self.payment_moved(origin, key, &txid, &raw, &raw, Some(h))
+            }
+            None if unknown || candidates.is_empty() => Vec::new(),
+            None => {
+                let newest = candidates.last().expect("not empty");
+                let first = candidates
+                    .iter()
+                    .find(|c| c.txid == *origin)
+                    .unwrap_or(newest);
+                self.alert(format!(
+                    "payment {shown} left the chain in a reorganisation: it is sent again, and \
+                     bumped if it waits"
+                ));
+                let (first_raw, newest_raw) = (first.raw.clone(), newest.raw.clone());
+                self.payment_moved(origin, key, origin, &first_raw, &newest_raw, None)
+            }
+        }
+    }
+
+    /// Payments confirmed and not yet final: `(origin, txid keyed by now, kind, height)`.
+    pub fn watched_payments(&self) -> Vec<crate::store::WatchedPayment> {
+        self.store.watched_payments().unwrap_or_else(|e| {
+            tracing::error!("reading payments not yet final: {e:#}");
+            Vec::new()
+        })
+    }
+
     /// A distribution's payouts, as its transaction pays them: what a fee bump pays again.
     pub fn distribution_txouts(&self, txid: &Key32) -> Vec<TxOut> {
         self.state
@@ -4524,12 +4687,16 @@ impl Engine {
         payouts: &[TxOut],
         tip: u32,
     ) {
-        // One recorded before the hub kept its fee rate is not bumped.
+        // One recorded before the hub kept its fee rate and fee is not bumped: BIP-125's rules
+        // are reckoned from both.
         let Some(newest) = candidates.last() else {
             return;
         };
-        let (Some(rate), Some(height)) = (newest.meta.feerate_sat_vb, newest.meta.created_height)
-        else {
+        let (Some(rate), Some(height), Some(prev_fee)) = (
+            newest.meta.feerate_sat_vb,
+            newest.meta.created_height,
+            newest.meta.fee_sats,
+        ) else {
             return;
         };
         let Some(next) = crate::chain::rbf_next_feerate(&self.cfg.wallet, rate, height, tip) else {
@@ -4543,7 +4710,7 @@ impl Engine {
             raw: &newest.raw,
             payouts,
             feerate_sat_vb: next,
-            prev_fee_sats: newest.meta.fee_sats,
+            prev_fee_sats: Some(prev_fee),
             avoid_script: &self.payout_script,
         };
         let (txid, raw) = match self.chain.bump_payment(&bump) {
@@ -4558,6 +4725,26 @@ impl Engine {
             }
         };
         let fee = self.chain.payment_fee(&raw).ok().flatten();
+        let release = |e: &Self| {
+            // Only what the bump added: the transaction it was to replace still spends its own.
+            if let Err(err) = e.chain.release_bump(&raw, &newest.raw) {
+                tracing::warn!("giving back the coins of a fee bump not sent: {err:#}");
+            }
+        };
+        // BIP-125 rule 4: at least the old fee and 1 sat/vB of its own size more.
+        if let Some(f) = fee {
+            let vsize =
+                (f.fee_sats as f64 / f.feerate_sat_vb.max(f64::MIN_POSITIVE)).round() as u64;
+            if !crate::chain::pays_for_replacement(prev_fee, f.fee_sats, vsize) {
+                release(self);
+                self.alert_once(format!(
+                    "{kind} {shown}: its fee bump pays {} sats for {vsize} vbytes, under the {} \
+                     sats it replaces and 1 sat/vB more: not sent",
+                    f.fee_sats, prev_fee
+                ));
+                return;
+            }
+        }
         let meta = CandidateMeta {
             feerate_sat_vb: Some(fee.map_or(next, |f| f.feerate_sat_vb)),
             fee_sats: fee.map(|f| f.fee_sats),
@@ -4565,9 +4752,7 @@ impl Engine {
         };
         let txid = Key32(txid);
         if !self.record_bump(origin, kind, &txid, &raw, meta) {
-            if let Err(e) = self.chain.release_payment(&raw) {
-                tracing::warn!("giving back the coins of a fee bump not recorded: {e:#}");
-            }
+            release(self);
             return;
         }
         let bumped = hubledger::btc::display_hex(&txid.0);
@@ -4603,57 +4788,73 @@ impl Engine {
         written
     }
 
-    /// A block has `winner`, one of the transactions signed for the payment `origin`: it is
-    /// confirmed as that one, its outputs re-indexed in `winner` (`raw`), at `height`.
+    /// A block has `winner`, one of the transactions signed for the payment `origin` (keyed by
+    /// `origin` until now), at `height`: it is confirmed as that one ([`Self::payment_moved`]).
     pub fn payment_confirmed(
         &mut self,
         origin: &Key32,
         winner: &Key32,
         raw: &[u8],
+        height: u32,
+    ) -> Vec<(String, Key32)> {
+        self.payment_moved(origin, origin, winner, raw, raw, Some(height))
+    }
+
+    /// The payment `origin`, keyed by `from`, is keyed by `to` (`to_raw`) from now on, sent
+    /// again from `send_raw`: confirmed at `height`, or no longer confirmed (`None`). Its
+    /// outputs are matched to where `to_raw` pays them, in the database and in memory alike
+    /// ([`Store::set_payment`]). What it dropped that waited for the external signer.
+    pub fn payment_moved(
+        &mut self,
+        origin: &Key32,
+        from: &Key32,
+        to: &Key32,
+        to_raw: &[u8],
+        send_raw: &[u8],
         height: Option<u32>,
-    ) {
-        let vouts = (winner != origin)
-            .then(|| {
-                let d = self
-                    .state
-                    .distributions
-                    .iter()
-                    .find(|d| d.txid == *origin)?;
-                let scripts: Vec<&[u8]> = d.outputs.iter().map(|o| &o.script[..]).collect();
-                output_indexes(raw, &scripts)
-            })
-            .flatten();
-        let r = self
+    ) -> Vec<(String, Key32)> {
+        let dropped = match self
             .store
-            .confirm_payment(origin, winner, raw, height, vouts.as_deref());
-        self.check_store("payment", r);
-        self.stuck_distributions.remove(origin);
-        if winner == origin {
-            return;
+            .set_payment(origin, from, to, to_raw, send_raw, height)
+        {
+            Ok(d) => d,
+            Err(e) => {
+                self.storage_failed("payment", e);
+                return Vec::new();
+            }
+        };
+        if height.is_some() {
+            self.stuck_distributions.remove(origin);
         }
         for d in self
             .state
             .distributions
             .iter_mut()
-            .filter(|d| d.txid == *origin)
+            .filter(|d| d.txid == *from)
         {
-            d.txid = *winner;
-            if let Some(v) = &vouts {
+            d.txid = *to;
+            let wanted: Vec<(&[u8], u64)> =
+                d.outputs.iter().map(|o| (&o.script[..], o.sats)).collect();
+            if let Some(v) = crate::chain::match_vouts(to_raw, &wanted) {
                 for (o, vout) in d.outputs.iter_mut().zip(v) {
-                    o.vout = *vout;
+                    o.vout = vout;
                 }
             }
         }
-        for entry in self.state.ledger_entries.iter_mut() {
-            if entry.txid == Some(*origin) {
-                entry.txid = Some(*winner);
+        if to != from {
+            for entry in self.state.ledger_entries.iter_mut() {
+                if entry.txid == Some(*from) {
+                    entry.txid = Some(*to);
+                }
             }
+            tracing::info!(
+                from = %hubledger::btc::display_hex(&from.0),
+                tx = %hubledger::btc::display_hex(&to.0),
+                confirmed = height.is_some(),
+                "a payment re-keyed to another of its transactions"
+            );
         }
-        tracing::info!(
-            origin = %hubledger::btc::display_hex(&origin.0),
-            tx = %hubledger::btc::display_hex(&winner.0),
-            "a payment confirmed as one of its fee bumps"
-        );
+        dropped
     }
 
     /// Record a transaction built for the external signer (`[wallet] psbt_dir`): a coin merge,
@@ -4686,14 +4887,19 @@ impl Engine {
     /// `p` came back signed and checked as `raw`: recorded before it is sent. Whether it was
     /// written: if not, it must not be sent.
     #[must_use]
-    pub fn finish_psbt(&mut self, p: &PendingPsbt, raw: &[u8]) -> bool {
-        let r = self.store.finish_psbt(p, raw, self.now());
-        let written = r.is_ok();
-        self.check_store("signed transaction", r);
-        if written && p.kind == "bump" {
-            self.metrics.rbf_bumps += 1;
+    pub fn finish_psbt(&mut self, p: &PendingPsbt, raw: &[u8]) -> Option<bool> {
+        match self.store.finish_psbt(p, raw, self.now()) {
+            Ok(recorded) => {
+                if recorded && p.kind == "bump" {
+                    self.metrics.rbf_bumps += 1;
+                }
+                Some(recorded)
+            }
+            Err(e) => {
+                self.storage_failed("signed transaction", e);
+                None
+            }
         }
-        written
     }
 
     /// What the ledger's accounts are owed.

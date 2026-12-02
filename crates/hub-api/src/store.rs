@@ -341,6 +341,15 @@ CREATE TABLE IF NOT EXISTS tx_candidates (
   created_ms      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tx_candidates_origin ON tx_candidates (origin, seq);
+-- Schema 13: a payment with candidates a block has confirmed, watched until it is
+-- PAYMENT_FINALITY blocks deep: `txid` is the transaction its rows are keyed by now. A
+-- reorganisation re-keys it to the candidate the new chain has, or back to `origin`, unconfirmed.
+CREATE TABLE IF NOT EXISTS payment_watch (
+  origin          BLOB PRIMARY KEY,
+  txid            BLOB NOT NULL,
+  kind            TEXT NOT NULL,
+  confirmed_height INTEGER
+);
 -- Schema 13: transactions built for an external signer (`[wallet] psbt_dir`) and not yet
 -- signed. `kind` is distribution, consolidation, sweep or bump; a bump's `origin` is the
 -- payment it replaces a transaction of.
@@ -645,6 +654,10 @@ pub struct UnconfirmedDistribution {
     /// The signed transaction; `None` for one sent before the hub kept it (`sendmany`).
     pub raw: Option<Vec<u8>>,
 }
+
+/// A payment confirmed and not yet final ([`Store::watched_payments`]): `(origin, the txid its
+/// rows are keyed by now, kind, confirmed height)`.
+pub type WatchedPayment = (Key32, Key32, String, Option<u32>);
 
 /// A payout to a miner ([`Store::miner_payouts`]): `(txid, vout, sats, confirmed height)`.
 pub type MinerPayout = (Key32, u32, u64, Option<u32>);
@@ -2748,68 +2761,189 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// A block has `winner`, one of the transactions signed for the payment `origin` (at
-    /// `height` when known): the payment is confirmed as `winner`. A distribution, its outputs
-    /// (at `vouts`, their indexes in `winner`, when given), its ledger entries and its
-    /// `wallet_txs` row take `winner`'s txid, which is what explorers show.
-    pub fn confirm_payment(
+    /// The payment `origin`, whose rows are keyed by `from` now, is keyed by `to` (one of its
+    /// transactions, `to_raw`) from now on: confirmed at `height`, or, with `None`, no longer
+    /// confirmed (a reorganisation took its block), and so to send again and bump. Its
+    /// `distributions` row (with `to`'s fee, and `raw` kept to `send_raw`, the transaction to
+    /// send again), its `distribution_outputs` (each matched to its output in `to_raw` by script
+    /// and amount, [`crate::chain::match_vouts`]), its payout `ledger_entries` and its `wallet_txs`
+    /// row follow, so that `/miner` shows what explorers show. A confirmed payment with
+    /// candidates is watched ([`Self::watched_payments`]) until it is final. Whatever of it still
+    /// waits for the external signer is dropped: its rows, returned as `(kind, txid)` so that their
+    /// files can go too.
+    pub fn set_payment(
         &mut self,
         origin: &Key32,
-        winner: &Key32,
-        winner_raw: &[u8],
+        from: &Key32,
+        to: &Key32,
+        to_raw: &[u8],
+        send_raw: &[u8],
         height: Option<u32>,
-        vouts: Option<&[u32]>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, Key32)>> {
         self.durably(|tx| {
-            if winner != origin {
+            if to != from {
                 tx.execute(
-                    "UPDATE distributions SET txid = ?2,
-                       raw = CASE WHEN raw IS NULL THEN NULL ELSE ?3 END
-                     WHERE txid = ?1",
-                    params![blob(origin), blob(winner), winner_raw],
+                    "UPDATE distributions SET txid = ?2 WHERE txid = ?1",
+                    params![blob(from), blob(to)],
                 )?;
                 tx.execute(
                     "UPDATE ledger_entries SET txid = ?2 WHERE txid = ?1",
-                    params![blob(origin), blob(winner)],
+                    params![blob(from), blob(to)],
                 )?;
                 tx.execute(
-                    "UPDATE wallet_txs SET txid = ?2, raw = ?3 WHERE txid = ?1",
-                    params![blob(origin), blob(winner), winner_raw],
+                    "UPDATE wallet_txs SET txid = ?2 WHERE txid = ?1",
+                    params![blob(from), blob(to)],
                 )?;
-                let outs: Vec<(u32, Vec<u8>, Vec<u8>, i64)> = {
-                    let mut q = tx.prepare(
-                        "SELECT vout, npub, script, sats FROM distribution_outputs
-                         WHERE txid = ?1 ORDER BY vout",
-                    )?;
-                    let rows = q.query_map(params![blob(origin)], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                    })?;
-                    rows.collect::<rusqlite::Result<_>>()?
-                };
+            }
+            // Its outputs, where `to` pays them. Each row is matched on its own, by script and
+            // amount: `bitcoind`'s wallet orders a transaction's outputs its own way, and a fee
+            // bump's differently from the first's.
+            let outs: Vec<(u32, Vec<u8>, Vec<u8>, i64)> = {
+                let mut q = tx.prepare(
+                    "SELECT vout, npub, script, sats FROM distribution_outputs
+                     WHERE txid = ?1 ORDER BY vout",
+                )?;
+                let rows = q.query_map(params![blob(from)], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if !outs.is_empty() {
+                let wanted: Vec<(&[u8], u64)> =
+                    outs.iter().map(|o| (&o.2[..], o.3 as u64)).collect();
+                let vouts = crate::chain::match_vouts(to_raw, &wanted);
                 tx.execute(
                     "DELETE FROM distribution_outputs WHERE txid = ?1",
-                    params![blob(origin)],
+                    params![blob(from)],
                 )?;
-                for (i, (vout, npub, script, sats)) in outs.into_iter().enumerate() {
-                    let vout = vouts.and_then(|v| v.get(i).copied()).unwrap_or(vout);
+                for (i, (vout, npub, script, sats)) in outs.iter().enumerate() {
+                    let vout = vouts.as_ref().map_or(*vout, |v| v[i]);
                     tx.execute(
                         "INSERT INTO distribution_outputs (txid, vout, npub, script, sats)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![blob(winner), vout, npub, script, sats],
+                        params![blob(to), vout, npub, script, sats],
                     )?;
                 }
             }
+            // What it is sent again from, and what it paid in fees: `to`'s, whichever it is.
+            let fee: Option<i64> = tx
+                .query_row(
+                    "SELECT fee_sats FROM tx_candidates WHERE txid = ?1",
+                    params![blob(to)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
             tx.execute(
-                "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
-                params![blob(winner)],
-            )?;
-            tx.execute(
-                "UPDATE distributions SET status = 'confirmed', confirmed_height = ?2
+                "UPDATE distributions SET raw = CASE WHEN raw IS NULL THEN NULL ELSE ?2 END,
+                   fee_sats = COALESCE(?3, fee_sats)
                  WHERE txid = ?1",
-                params![blob(winner), height],
+                params![blob(to), send_raw, fee],
             )?;
-            Ok(())
+            tx.execute(
+                "UPDATE wallet_txs SET raw = ?2 WHERE txid = ?1",
+                params![blob(to), send_raw],
+            )?;
+            let watched: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM tx_candidates WHERE origin = ?1)",
+                params![blob(origin)],
+                |r| r.get(0),
+            )?;
+            match height {
+                Some(h) => {
+                    tx.execute(
+                        "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
+                        params![blob(to)],
+                    )?;
+                    tx.execute(
+                        "UPDATE distributions SET status = 'confirmed', confirmed_height = ?2
+                         WHERE txid = ?1",
+                        params![blob(to), h],
+                    )?;
+                    if watched {
+                        let kind: String = tx
+                            .query_row(
+                                "SELECT kind FROM tx_candidates WHERE origin = ?1 ORDER BY seq",
+                                params![blob(origin)],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .unwrap_or_else(|| "distribution".into());
+                        tx.execute(
+                            "INSERT OR REPLACE INTO payment_watch (origin, txid, kind, confirmed_height)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![blob(origin), blob(to), kind, h],
+                        )?;
+                    }
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE wallet_txs SET confirmed = 0 WHERE txid = ?1",
+                        params![blob(to)],
+                    )?;
+                    tx.execute(
+                        "UPDATE distributions SET status = 'broadcast', confirmed_height = NULL
+                         WHERE txid = ?1 AND status = 'confirmed'",
+                        params![blob(to)],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM payment_watch WHERE origin = ?1",
+                        params![blob(origin)],
+                    )?;
+                }
+            }
+            // Nothing of a confirmed payment waits for the signer any longer.
+            let mut dropped = Vec::new();
+            if height.is_some() {
+                let keys = [origin, from, to];
+                let mut q = tx.prepare(
+                    "SELECT kind, txid FROM wallet_psbts
+                     WHERE origin IN (?1, ?2, ?3) OR txid IN (?1, ?2, ?3)",
+                )?;
+                let rows = q.query_map(
+                    params![blob(keys[0]), blob(keys[1]), blob(keys[2])],
+                    |r| Ok((r.get::<_, String>(0)?, key(r.get(1)?)?)),
+                )?;
+                dropped = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                for (_, t) in &dropped {
+                    tx.execute("DELETE FROM wallet_psbts WHERE txid = ?1", params![blob(t)])?;
+                }
+            }
+            Ok(dropped)
         })
+    }
+
+    /// Payments confirmed and not yet final ([`WatchedPayment`]).
+    pub fn watched_payments(&self) -> Result<Vec<WatchedPayment>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT origin, txid, kind, confirmed_height FROM payment_watch ORDER BY rowid",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((key(r.get(0)?)?, key(r.get(1)?)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The payment `origin` is final: no longer watched.
+    pub fn payment_final(&mut self, origin: &Key32) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM payment_watch WHERE origin = ?1",
+            params![blob(origin)],
+        )?;
+        Ok(())
+    }
+
+    /// The payment `origin`, still confirmed, now at `height`.
+    pub fn payment_height(&mut self, origin: &Key32, txid: &Key32, height: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payment_watch SET confirmed_height = ?2 WHERE origin = ?1",
+            params![blob(origin), height],
+        )?;
+        self.conn.execute(
+            "UPDATE distributions SET confirmed_height = ?2 WHERE txid = ?1",
+            params![blob(txid), height],
+        )?;
+        Ok(())
     }
 
     /// Record a transaction (not a distribution) built for the external signer, before its PSBT
@@ -2879,9 +3013,25 @@ impl Store {
     /// The external signer signed `p`, which is `raw` once finalized and checked: recorded as
     /// signed transactions are, durably, before it is sent. A distribution goes from `psbt` to
     /// `broadcast`, a bump becomes its payment's newest candidate.
-    pub fn finish_psbt(&mut self, p: &PendingPsbt, raw: &[u8], at_ms: u64) -> Result<()> {
+    /// Whether it was recorded: a bump of a payment that is no longer waiting (a block has one
+    /// of its transactions, or it was replaced) is not, and its row is dropped.
+    pub fn finish_psbt(&mut self, p: &PendingPsbt, raw: &[u8], at_ms: u64) -> Result<bool> {
         self.durably(|tx| {
             if p.kind == "bump" {
+                let waiting: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM wallet_txs WHERE txid = ?1 AND confirmed = 0)
+                       AND NOT EXISTS (SELECT 1 FROM distributions WHERE txid = ?1
+                                       AND status IN ('confirmed', 'replaced'))",
+                    params![blob(&p.origin)],
+                    |r| r.get(0),
+                )?;
+                if !waiting {
+                    tx.execute(
+                        "DELETE FROM wallet_psbts WHERE txid = ?1",
+                        params![blob(&p.txid)],
+                    )?;
+                    return Ok(false);
+                }
                 let kind: String = tx
                     .query_row(
                         "SELECT kind FROM wallet_txs WHERE txid = ?1",
@@ -2904,7 +3054,7 @@ impl Store {
                 "DELETE FROM wallet_psbts WHERE txid = ?1",
                 params![blob(&p.txid)],
             )?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -3402,6 +3552,13 @@ impl Store {
     /// A distribution confirmed at `height`, or replaced (`None`) by a transaction that
     /// spent its coins.
     pub fn set_distribution_mined(&mut self, txid: &Key32, height: Option<u32>) -> Result<()> {
+        if height.is_none() {
+            // Nothing of a replaced payment is signed any more.
+            self.conn.execute(
+                "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
+                params![blob(txid)],
+            )?;
+        }
         self.conn.execute(
             "UPDATE distributions SET status = ?2, confirmed_height = ?3 WHERE txid = ?1",
             params![
@@ -6590,7 +6747,24 @@ mod tests {
         );
         assert_eq!(s.candidates(&Key32([3; 32])).unwrap().len(), 1);
 
-        // A fee bump of the first: its newest candidate, and what it is sent from.
+        // A fee bump of the first, a transaction paying the miner at output 3 (the first paid it
+        // at 0): its newest candidate, and what it is sent from.
+        let bump_raw = {
+            let mut t = vec![2, 0, 0, 0, 1];
+            t.extend([0u8; 36]);
+            t.extend([0, 0xfd, 0xff, 0xff, 0xff, 4]);
+            for (sats, script) in [
+                (1_000u64, 0x52u8),
+                (1_000, 0x53),
+                (1_000, 0x54),
+                (5_000, 0x51),
+            ] {
+                t.extend(sats.to_le_bytes());
+                t.extend([1, script]);
+            }
+            t.extend([0; 4]);
+            t
+        };
         let bumped = CandidateMeta {
             feerate_sat_vb: Some(3.0),
             fee_sats: Some(600),
@@ -6600,7 +6774,7 @@ mod tests {
             &Key32([1; 32]),
             "distribution",
             &Key32([5; 32]),
-            &[0xbb],
+            &bump_raw,
             bumped,
             10,
         )
@@ -6615,17 +6789,41 @@ mod tests {
             (c[0].txid, c[0].seq, c[0].meta),
             (Key32([5; 32]), 1, bumped)
         );
-        assert_eq!(pending(&s)[0], (1, false, Some(vec![0xbb])));
-
-        // Confirmed as the bump: re-keyed to it, its output at the bump's index.
-        s.confirm_payment(
+        assert_eq!(pending(&s)[0], (1, false, Some(bump_raw.clone())));
+        // A bump of it waiting for the external signer.
+        s.put_psbt(
+            &Key32([6; 32]),
+            "bump",
             &Key32([1; 32]),
-            &Key32([5; 32]),
-            &[0xbb],
-            Some(7),
-            Some(&[3]),
+            &[0x70],
+            bumped,
+            10,
         )
         .unwrap();
+
+        // Confirmed as the bump: re-keyed to it, its output where the bump pays it, watched
+        // until final, and the bump waiting for its signer dropped.
+        let dropped = s
+            .set_payment(
+                &Key32([1; 32]),
+                &Key32([1; 32]),
+                &Key32([5; 32]),
+                &bump_raw,
+                &bump_raw,
+                Some(7),
+            )
+            .unwrap();
+        assert_eq!(dropped, vec![("bump".to_string(), Key32([6; 32]))]);
+        assert!(s.pending_psbts().unwrap().iter().all(|p| p.kind != "bump"));
+        assert_eq!(
+            s.watched_payments().unwrap(),
+            vec![(
+                Key32([1; 32]),
+                Key32([5; 32]),
+                "distribution".to_string(),
+                Some(7)
+            )]
+        );
         assert_eq!(
             s.miner_payouts(&miner).unwrap()[0],
             (Key32([5; 32]), 3, 5_000, Some(7))
@@ -6640,6 +6838,29 @@ mod tests {
             .unwrap();
         assert_eq!(entry_txid, vec![5; 32]);
         assert_eq!(pending(&s), vec![(2, true, None)]);
+        let fee: i64 = s
+            .conn
+            .query_row(
+                "SELECT fee_sats FROM distributions WHERE txid = ?1",
+                params![blob(&Key32([5; 32]))],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fee, 600, "the bump's fee");
+
+        // A reorganisation takes its block: back under its first txid, to send again.
+        s.set_payment(
+            &Key32([1; 32]),
+            &Key32([5; 32]),
+            &Key32([1; 32]),
+            &[0xaa],
+            &bump_raw,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pending(&s)[0], (1, true, Some(bump_raw.clone())));
+        assert!(s.watched_payments().unwrap().is_empty());
+        assert_eq!(s.miner_payouts(&miner).unwrap()[0].0, Key32([1; 32]));
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));
         }

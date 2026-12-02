@@ -914,7 +914,9 @@ impl HubConfig {
                 bail!("wallet.cold_keep_sats is under 10,000: a sweep's fee comes out of it");
             }
         }
-        if !(self.wallet.fallback_fee_sat_vb > 0.0
+        if !(self.wallet.fallback_fee_sat_vb.is_finite()
+            && self.wallet.max_fee_sat_vb.is_finite()
+            && self.wallet.fallback_fee_sat_vb > 0.0
             && self.wallet.max_fee_sat_vb >= self.wallet.fallback_fee_sat_vb)
         {
             bail!("wallet: fallback_fee_sat_vb above 0, and max_fee_sat_vb at least that");

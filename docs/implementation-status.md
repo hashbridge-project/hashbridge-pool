@@ -1474,7 +1474,60 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       to a transaction, whose every miner passes the auditor. Not run on Bitcoin Core: the
       `fundrawtransaction` fee bump (preset inputs already spent in the mempool, `fee_rate`) is
       written to Core's documented behaviour, and `scripts/regtest-smoke.sh` does not yet stall a
-      payment to exercise it.
+      payment to exercise it (see the review fixes below: `scripts/core-rbf-check.sh` now runs it on
+      Core 28.1).
+    - **Review fixes** (second-model review of `b7625eb`). (B1) A payment confirmed drops what of it
+      waits for the external signer (`wallet_psbts` rows of its first txid or the one confirmed, and
+      their files), and a replaced one too; a signed bump whose payment no longer waits is dropped,
+      not recorded (`Store::finish_psbt` returns whether it recorded), so a bump PSBT outrun by its
+      first transaction cannot hold up every later payment. (B2) A recorded PSBT whose file, and
+      any answer, is missing from `psbt_dir` is written out again each cycle (written aside, synced,
+      renamed). (B3) Confirmed as another of its transactions, each `distribution_outputs` row is
+      matched on its own to the output paying its script and amount in that transaction
+      (`chain::match_vouts`), in the database and in memory: `bitcoind`'s wallet orders a fee bump's
+      outputs its own way, and the rows had been zipped by position. (B4) The BDK wallet gives each
+      transaction it applies a "seen" time later than the last, so that a fee bump applied in the
+      same second as what it replaces always wins its conflict in the wallet's view. (B5) A bump is
+      not made without the fee of what it replaces (a merge's fee had been taken as 0, which would
+      pay the new fee twice); it must pay that fee plus 1 sat/vB of its own size (BIP-125 rule 4,
+      `chain::pays_for_replacement`), its rate raised to that when a smaller transaction would not
+      (in `BitcoindRpc::bump_payment`, the engine and the BDK wallet alike); and one not sent gives
+      back only the coins it added (`ChainBackend::release_bump`), never those the transaction it
+      was to replace still spends, as `fundrawtransaction`'s own failure path does too. The review
+      asked whether Core refuses `fundrawtransaction` with preset inputs already spent in the
+      mempool: it does not. `scripts/core-rbf-check.sh` runs the hub's exact RPC sequence (a
+      distribution and a coin merge, each bumped from 1 to 3 sat/vB) on Bitcoin Core 28.1 regtest:
+      both replacements are accepted, and once mined Core reports the originals at -1
+      confirmations, which the hub reads as conflicted. (B6) A newest transaction the node calls
+      conflicted marks the payment replaced only if every transaction signed for it is: each is
+      asked again, one confirmed is the payment, one still live is sent. Confirmed as its first
+      transaction after a bump was recorded, the payment takes back the first's `raw` and fee.
+      (B7) A payment confirmed is watched (`payment_watch`, schema 13) until it is
+      `PAYMENT_FINALITY` (6) blocks deep. A reorganisation that confirms another of its
+      transactions re-keys it to that one; one that confirms none puts it back under its first
+      txid, unconfirmed, sent again and bumped, and alerts. The engine follows at each new tip, not
+      each new height, so a reorganisation to a block at the same height is seen. (M2) A signer's
+      answer larger than 32 MiB is refused unread; each input's signature is verified against the
+      coin it spends (P2WPKH, SIGHASH_ALL) before anything is recorded; `hb-hub sign-psbt` and every
+      private file the hub writes (`walletcrypt::write_private`) go to `<path>.tmp`, synced, then
+      renamed. (M3) `rbf_next_feerate` saturates every step; `fallback_fee_sat_vb` and
+      `max_fee_sat_vb` must be finite. (M4) At most `MAX_TXS_PER_ROUND` (24) distribution
+      transactions are signed a block, under Core's 25-transaction unconfirmed chain; the rest wait
+      for the next block. A transaction a later recorded payment spends the change of is still
+      not replaced (that would evict the later one); the later one, a leaf, is bumped, which raises
+      the package's fee rate that miners select by; once that leaf reaches `max_feerate_sat_vb` the
+      pair waits. (M5) The key file's hex, the PBKDF2 rounds' intermediate values and a new wallet's
+      seed and descriptors are held in `Zeroizing` buffers. Tests: `tests/wallet.rs`
+      `a_bump_waiting_for_its_signer_when_the_first_confirms_holds_nothing_up`,
+      `a_psbt_whose_file_is_lost_is_written_again_and_a_bad_signature_is_refused`,
+      `with_bitcoind_a_bump_ordering_its_outputs_differently_keeps_each_miners_vout` (five miners,
+      `SimChain::shuffle_outputs`, across a restart), `with_bitcoind_a_reorganisation_after_one_confirmation_is_followed`
+      (the first confirmed instead, or neither), `with_a_bdk_wallet_a_reorganisation_confirming_the_first_is_followed`,
+      `with_bitcoind_at_most_twenty_four_distribution_transactions_a_block`, the race test checking
+      the first's `raw` and fee, and `store`'s migration test re-keying, watching and reverting a
+      payment. `SimChain` now signs transactions in Bitcoin's serialization (its txid their hash),
+      so the hub reads their outputs as it reads Core's, and `SimChain::reorg_payments` returns a
+      reorganised block's payments, with the rest of their group, to its mempool.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

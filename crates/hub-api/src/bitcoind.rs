@@ -94,6 +94,18 @@ impl BitcoindRpc {
         outputs: Value,
         options: Value,
     ) -> Result<(Hash32, Vec<u8>)> {
+        self.fund_and_sign_keeping(inputs, outputs, options, None)
+    }
+
+    /// [`Self::fund_and_sign`]; a transaction not signed has its coins unlocked, but for those
+    /// `replaced` (a decoded transaction a fee bump was to replace) spends, which stay its own.
+    fn fund_and_sign_keeping(
+        &self,
+        inputs: Value,
+        outputs: Value,
+        options: Value,
+        replaced: Option<&Value>,
+    ) -> Result<(Hash32, Vec<u8>)> {
         // BIP-125: every payment the hub signs can be replaced by one paying more fee.
         let unfunded = self.call(
             "createrawtransaction",
@@ -129,7 +141,7 @@ impl BitcoindRpc {
         if signed.is_err() {
             let unlocked = self
                 .call("decoderawtransaction", json!([funded]), false)
-                .and_then(|tx| self.unlock_inputs(&tx));
+                .and_then(|tx| self.unlock_inputs_but(&tx, replaced));
             if let Err(e) = unlocked {
                 tracing::warn!("unlocking the coins of a transaction not signed: {e:#}");
             }
@@ -199,14 +211,112 @@ impl BitcoindRpc {
 
     /// Unlock the coins a decoded transaction (`decoderawtransaction`'s) spends.
     fn unlock_inputs(&self, tx: &Value) -> Result<()> {
+        self.unlock_inputs_but(tx, None)
+    }
+
+    /// Unlock the coins a decoded transaction spends, but for those `kept` (another decoded
+    /// transaction) spends too: a fee bump not sent gives back only what it added, and the
+    /// transaction it was to replace keeps its own coins locked.
+    fn unlock_inputs_but(&self, tx: &Value, kept: Option<&Value>) -> Result<()> {
+        let outpoint = |i: &Value| {
+            (
+                i["txid"].as_str().unwrap_or("").to_string(),
+                i["vout"].as_u64(),
+            )
+        };
+        let keep: std::collections::HashSet<(String, Option<u64>)> = kept
+            .and_then(|k| k["vin"].as_array())
+            .into_iter()
+            .flatten()
+            .map(outpoint)
+            .collect();
         let coins: Vec<Value> = tx["vin"]
             .as_array()
             .ok_or_else(|| anyhow!("a decoded transaction with no vin"))?
             .iter()
+            .filter(|i| !keep.contains(&outpoint(i)))
             .map(|i| json!({ "txid": i["txid"], "vout": i["vout"] }))
             .collect();
+        if coins.is_empty() {
+            return Ok(());
+        }
         self.call("lockunspent", json!([true, coins]), true)?;
         Ok(())
+    }
+
+    /// One try of [`ChainBackend::bump_payment`] at `rate` sat/vB, for the decoded `tx` it
+    /// replaces, which paid `prev_fee`.
+    fn bump_at(
+        &self,
+        bump: &Bump<'_>,
+        tx: &Value,
+        rate: f64,
+        prev_fee: u64,
+    ) -> Result<(Hash32, Vec<u8>)> {
+        let inputs: Vec<Value> = tx["vin"]
+            .as_array()
+            .ok_or_else(|| anyhow!("a decoded transaction with no vin"))?
+            .iter()
+            .map(|i| json!({ "txid": i["txid"], "vout": i["vout"], "sequence": 0xffff_fffdu32 }))
+            .collect();
+        let (outputs, options, kept) = if bump.payouts.is_empty() {
+            let out = tx["vout"]
+                .as_array()
+                .and_then(|v| v.first())
+                .ok_or_else(|| anyhow!("a coin merge with no output"))?;
+            let address = out["scriptPubKey"]["address"]
+                .as_str()
+                .ok_or_else(|| anyhow!("a coin merge to no address"))?
+                .to_string();
+            let value = rpc_sats(&out["value"]).ok_or_else(|| anyhow!("a coin merge's value"))?;
+            let all = value.saturating_add(prev_fee);
+            let mut o = serde_json::Map::new();
+            o.insert(address, rpc_btc(all));
+            let options = json!({
+                "add_inputs": false,
+                "subtractFeeFromOutputs": [0],
+                "lockUnspents": true,
+                "replaceable": true,
+                "fee_rate": rate,
+            });
+            (Value::Object(o), options, BTreeMap::new())
+        } else {
+            let kept = self.outputs_by_address(bump.payouts)?;
+            let o: serde_json::Map<String, Value> =
+                kept.iter().map(|(a, s)| (a.clone(), rpc_btc(*s))).collect();
+            let options = json!({
+                "add_inputs": true,
+                "lockUnspents": true,
+                "replaceable": true,
+                "fee_rate": rate,
+            });
+            (Value::Object(o), options, kept)
+        };
+        let (new_txid, raw) =
+            self.fund_and_sign_keeping(json!(inputs), outputs, options, Some(tx))?;
+        // What was signed pays each payout exactly, and its change, if any, not to the payout
+        // address.
+        let signed = self.call("decoderawtransaction", json!([hex::encode(&raw)]), false)?;
+        let mut paid: BTreeMap<String, u64> = BTreeMap::new();
+        for o in signed["vout"].as_array().into_iter().flatten() {
+            let a = o["scriptPubKey"]["address"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            *paid.entry(a).or_default() += rpc_sats(&o["value"]).unwrap_or(0);
+        }
+        let avoid = script_to_address(bump.avoid_script, &self.chain).ok();
+        let extra: Vec<&String> = paid.keys().filter(|a| !kept.contains_key(*a)).collect();
+        let wrong = kept.iter().any(|(a, s)| paid.get(a) != Some(s))
+            || (!kept.is_empty() && extra.len() > 1)
+            || extra.iter().any(|a| Some(a.as_str()) == avoid.as_deref());
+        if wrong {
+            if let Err(e) = self.unlock_inputs_but(&signed, Some(tx)) {
+                tracing::warn!("unlocking the coins of a fee bump refused: {e:#}");
+            }
+            bail!("bitcoind's wallet signed a fee bump that does not pay what the original paid");
+        }
+        Ok((new_txid, raw))
     }
 
     fn call(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
@@ -541,70 +651,41 @@ impl ChainBackend for BitcoindRpc {
                 bail!("{txid} has descendants in the mempool: they are bumped instead");
             }
         }
-        let inputs: Vec<Value> = tx["vin"]
-            .as_array()
-            .ok_or_else(|| anyhow!("a decoded transaction with no vin"))?
-            .iter()
-            .map(|i| json!({ "txid": i["txid"], "vout": i["vout"], "sequence": 0xffff_fffdu32 }))
-            .collect();
-        let rate = (bump.feerate_sat_vb * 1000.0).ceil() / 1000.0;
-        let (outputs, options, kept) = if bump.payouts.is_empty() {
-            let out = tx["vout"]
-                .as_array()
-                .and_then(|v| v.first())
-                .ok_or_else(|| anyhow!("a coin merge with no output"))?;
-            let address = out["scriptPubKey"]["address"]
-                .as_str()
-                .ok_or_else(|| anyhow!("a coin merge to no address"))?
-                .to_string();
-            let value = rpc_sats(&out["value"]).ok_or_else(|| anyhow!("a coin merge's value"))?;
-            let all = value + bump.prev_fee_sats.unwrap_or(0);
-            let mut o = serde_json::Map::new();
-            o.insert(address, rpc_btc(all));
-            let options = json!({
-                "add_inputs": false,
-                "subtractFeeFromOutputs": [0],
-                "lockUnspents": true,
-                "replaceable": true,
-                "fee_rate": rate,
-            });
-            (Value::Object(o), options, BTreeMap::new())
-        } else {
-            let kept = self.outputs_by_address(bump.payouts)?;
-            let o: serde_json::Map<String, Value> =
-                kept.iter().map(|(a, s)| (a.clone(), rpc_btc(*s))).collect();
-            let options = json!({
-                "add_inputs": true,
-                "lockUnspents": true,
-                "replaceable": true,
-                "fee_rate": rate,
-            });
-            (Value::Object(o), options, kept)
-        };
-        let (new_txid, raw) = self.fund_and_sign(json!(inputs), outputs, options)?;
-        // What was signed pays each payout exactly, and its change, if any, not to the payout
-        // address.
-        let signed = self.call("decoderawtransaction", json!([hex::encode(&raw)]), false)?;
-        let mut paid: BTreeMap<String, u64> = BTreeMap::new();
-        for o in signed["vout"].as_array().into_iter().flatten() {
-            let a = o["scriptPubKey"]["address"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            *paid.entry(a).or_default() += rpc_sats(&o["value"]).unwrap_or(0);
-        }
-        let avoid = script_to_address(bump.avoid_script, &self.chain).ok();
-        let extra: Vec<&String> = paid.keys().filter(|a| !kept.contains_key(*a)).collect();
-        let wrong = kept.iter().any(|(a, s)| paid.get(a) != Some(s))
-            || (!kept.is_empty() && extra.len() > 1)
-            || extra.iter().any(|a| Some(a.as_str()) == avoid.as_deref());
-        if wrong {
-            if let Err(e) = self.release_payment(&raw) {
-                tracing::warn!("unlocking the coins of a fee bump refused: {e:#}");
+        // BIP-125's rules are reckoned from the fee it replaces: not known, no bump. (A merge's
+        // fee comes from its one output: taking it as 0 would pay the new fee twice.)
+        let prev_fee = bump
+            .prev_fee_sats
+            .ok_or_else(|| anyhow!("the fee of {txid} is not known: it is not bumped"))?;
+        let mut rate = (bump.feerate_sat_vb * 1000.0).ceil() / 1000.0;
+        for _ in 0..3 {
+            let (new_txid, raw) = self.bump_at(bump, &tx, rate, prev_fee)?;
+            let fee = self.fees.lock().unwrap().get(&new_txid).copied();
+            let Some(fee) = fee else {
+                return Ok((new_txid, raw));
+            };
+            let vsize =
+                (fee.fee_sats as f64 / fee.feerate_sat_vb.max(f64::MIN_POSITIVE)).round() as u64;
+            if crate::chain::pays_for_replacement(prev_fee, fee.fee_sats, vsize) {
+                return Ok((new_txid, raw));
             }
-            bail!("bitcoind's wallet signed a fee bump that does not pay what the original paid");
+            // A smaller transaction than the one it replaces (no change, say): the rate that
+            // pays the old fee and 1 sat/vB of its own size more.
+            self.release_bump(&raw, bump.raw)?;
+            rate = (prev_fee.saturating_add(vsize) as f64 / vsize.max(1) as f64)
+                .ceil()
+                .max(rate + 1.0);
         }
-        Ok((new_txid, raw))
+        bail!("no fee bump of {txid} pays its old fee and 1 sat/vB of its own size more")
+    }
+
+    fn release_bump(&self, raw: &[u8], replaced: &[u8]) -> Result<()> {
+        let tx = self.call("decoderawtransaction", json!([hex::encode(raw)]), false)?;
+        let old = self.call(
+            "decoderawtransaction",
+            json!([hex::encode(replaced)]),
+            false,
+        )?;
+        self.unlock_inputs_but(&tx, Some(&old))
     }
 
     /// The wallet keeps what it sent, and Core resends it by itself only every 12 to 36

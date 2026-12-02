@@ -237,7 +237,7 @@ fn new_wallet(
     }
     let (external, change) = hub_api::wallet::new_descriptors(chain)?;
     let address = hub_api::wallet::first_address(&external, &change, chain)?;
-    let text = zeroize::Zeroizing::new(format!("{external}\n{change}\n"));
+    let text = zeroize::Zeroizing::new(format!("{}\n{}\n", *external, *change));
     match secret {
         Some(s) => {
             let sealed = hub_api::walletcrypt::encrypt(text.as_bytes(), s)?;
