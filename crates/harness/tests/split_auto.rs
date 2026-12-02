@@ -568,3 +568,167 @@ async fn skew_split_is_caught_by_rule_10() {
         assert_eq!(r.rules[&8], auditor::Status::Pass, "{who}");
     }
 }
+
+/// Across 00:00 UTC, while day `t`'s sharechain window is still Pending,
+/// `split=auto` carries yesterday's `1 − f_{t-1}` (60% upstream) instead of
+/// dropping to `1 − floor_bps` (90%), switches to `1 − f_t` once finalized,
+/// falls back to `1 − floor_bps` only when no prior day exists, and passes
+/// Audit Rules 1-10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10() {
+    use hub_api::engine::split_auto::AutoToday;
+
+    let d0 = hubledger::util::now_ms() / DAY_MS + 1;
+    let hub = start(CheatFlags::default(), d0 * DAY_MS - 300_000).await;
+    // Day 1 (d0 - 1) before any prior day exists: falls back to 1 - floor_bps (90%).
+    assert_eq!(
+        hub.engine.lock().unwrap().auto_today(),
+        AutoToday::Pending {
+            upstream_bps: 9_000
+        }
+    );
+
+    let _half = hub.miner(b"carry-split-miner", "split=50", Split::Fixed(5_000));
+    let auto = hub.miner(b"carry-auto-miner", "split=auto", Split::Auto);
+    hub.wait(480, "d0 - 1 floor computed", |h| {
+        h.engine
+            .lock()
+            .unwrap()
+            .store()
+            .split_auto_latest()
+            .unwrap()
+            .is_some_and(|r| r.auto.day == d0 - 1 && r.auto.f_bps == 1_000)
+    })
+    .await;
+    if hub.clock.now_ms() < d0 * DAY_MS {
+        let delta = (d0 * DAY_MS + 1_000 - hub.clock.now_ms()) as i64;
+        hub.clock.advance_ms(delta);
+    }
+    hub.wait(480, "d0 computed (f = 40%)", |h| {
+        h.engine
+            .lock()
+            .unwrap()
+            .store()
+            .split_auto_latest()
+            .unwrap()
+            .is_some_and(|r| r.auto.day == d0 && r.auto.f_bps == 4_000)
+    })
+    .await;
+    hub.wait(300, "receipts on d0", |h| {
+        h.work(&auto, d0 * DAY_MS, (d0 + 1) * DAY_MS).1 >= DAY_RECEIPTS
+    })
+    .await;
+
+    // Cross midnight into d0 + 1: d0 is not final yet, so auto_today() must
+    // be Pending carrying 1 - f_{d0} = 6_000 (not 9_000!).
+    let d1 = d0 + 1;
+    hub.clock.advance_ms(DAY_MS as i64);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(
+            e.auto_today(),
+            AutoToday::Pending {
+                upstream_bps: 6_000
+            },
+            "must carry 1 - f_{{t-1}} while d0+1 is pending"
+        );
+    }
+    let hubv = hub.get("/hub").await;
+    assert_eq!(hubv.body["split"]["auto"]["today"]["status"], "pending");
+    assert_eq!(
+        hubv.body["split"]["auto"]["today"]["f_bps"],
+        serde_json::Value::Null
+    );
+    assert_eq!(hubv.body["split"]["auto"]["today"]["upstream_bps"], 6_000);
+
+    // Mine receipts while d0 + 1 is Pending (NOT_FINAL_RETRY_MS is 10 s).
+    hub.wait(90, "receipts on d0 + 1 while pending", |h| {
+        h.work(&auto, d1 * DAY_MS, (d1 + 1) * DAY_MS).1 >= 40
+    })
+    .await;
+    {
+        let (w, n) = hub.work(&auto, d1 * DAY_MS, (d1 + 1) * DAY_MS);
+        let pct = upstream_pct(w);
+        assert!(
+            (pct - 60.0).abs() <= 15.0,
+            "pending day routed at carried 60%, got {pct:.2}% over {n} receipts"
+        );
+    }
+
+    // Once d0 finalizes on the sharechain, d0 + 1 computes f_t = 40% and
+    // finishes the day at 60% upstream.
+    hub.wait(480, "d0 + 1 finalized and computed", |h| {
+        h.engine
+            .lock()
+            .unwrap()
+            .store()
+            .split_auto_latest()
+            .unwrap()
+            .is_some_and(|r| r.auto.day == d1 && r.auto.f_bps == 4_000)
+    })
+    .await;
+    assert_eq!(
+        hub.engine.lock().unwrap().auto_today(),
+        AutoToday::Computed {
+            f_bps: 4_000,
+            upstream_bps: 6_000
+        }
+    );
+    hub.wait(300, "full receipts on d0 + 1", |h| {
+        h.work(&auto, d1 * DAY_MS, u64::MAX / 2).1 >= DAY_RECEIPTS
+    })
+    .await;
+
+    // Close d0 + 1, settle FPPS, pay hub, and pass Rules 1-10.
+    hub.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    hub.clock.advance_ms(DAY_MS as i64);
+    hub.chain.advance_with_fees(12, 25_000);
+    hub.wait(60, "days settled through d0 + 1", |h| {
+        h.engine.lock().unwrap().store().last_settled_day().unwrap() == Some(d1)
+    })
+    .await;
+    let st = hub.get("/upstream/statements").await;
+    let owed: u64 = st.body["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["settled"] == true)
+        .map(|d| d["obligation"]["value_sats"].as_u64().unwrap())
+        .sum();
+    assert!(owed > 0);
+    hub.chain.pay_external(&hub.hub_script, owed);
+    hub.chain.advance(1);
+    hub.wait(60, "pool payment read and miner paid", |h| {
+        let e = h.engine.lock().unwrap();
+        let paid: u64 = e
+            .store()
+            .upstream_payments(0, u64::MAX / 2)
+            .unwrap()
+            .iter()
+            .map(|p| p.sats)
+            .sum();
+        paid == owed && e.state.balance(&auto.id) == 0
+    })
+    .await;
+
+    let r_fed = hub.audit(Path::Federation, &auto, 0).await;
+    assert!(r_fed.ok(), "federation audit: {:?}", r_fed.failures);
+    for rule in [1u8, 2, 3, 4, 5, 6, 10] {
+        assert_eq!(r_fed.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+    assert_ne!(r_fed.rules[&7], auditor::Status::Fail);
+    let sp = r_fed.split.as_ref().unwrap();
+    for day in [d0, d1] {
+        let row = sp.days.iter().find(|d| d.day == day).unwrap();
+        assert_eq!(row.fails, Some(false), "day {day}: {row:?}");
+        assert_eq!(row.target_bps, Some(6_000), "day {day}");
+        assert_eq!(row.f_bps, Some(4_000), "day {day}");
+    }
+    let r_up = hub.audit(Path::Upstream, &auto, 0).await;
+    assert!(r_up.ok(), "upstream audit: {:?}", r_up.failures);
+    for rule in [1u8, 2, 3, 4, 5, 8, 9] {
+        assert_eq!(r_up.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+}

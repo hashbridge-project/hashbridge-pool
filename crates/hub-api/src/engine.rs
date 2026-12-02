@@ -196,6 +196,8 @@ pub struct Job {
 pub struct Sv2Job {
     /// The SV2 session that set it; shares go only to that session.
     pub session: u64,
+    /// The pool name this custom job belongs to (for `pool_shares`).
+    pub pool: String,
     /// The session's id for the job set.
     pub sv2_job: u64,
     pub pool_job_id: u32,
@@ -2490,14 +2492,19 @@ impl Engine {
         (job.template.mintime, hi)
     }
 
-    /// An upstream custom job the pool has staled: SRI stales a channel's
-    /// earlier jobs when a job set moves its `min_ntime`
-    /// ([`sv2_upstream::min_ntime`]), so a newer custom job of the same
-    /// session on the same tip with another `min_ntime` stales this one.
+    /// An upstream custom job the pool no longer accepts: either its SV2
+    /// session is no longer live (e.g. after make-before-break failback or
+    /// link drop), or SRI stales a channel's earlier jobs when a job set
+    /// moves its `min_ntime` ([`sv2_upstream::min_ntime`]), so a newer custom
+    /// job of the same session on the same tip with another `min_ntime`
+    /// stales this one.
     fn sv2_superseded(&self, job: &Job) -> bool {
         let Some(s) = &job.sv2 else {
             return false;
         };
+        if s.session != self.sv2.session || self.sv2.channel.is_none() {
+            return true;
+        }
         use std::ops::Bound::{Excluded, Unbounded};
         self.jobs
             .range((Excluded(job.job_id), Unbounded))
@@ -5979,6 +5986,8 @@ impl Engine {
     pub fn upstream_link_down(&mut self, why: &str) {
         let was_up = self.sv2.channel.take().is_some();
         self.sv2.declaring = None;
+        self.sv2.standby_in_flight = false;
+        self.sv2.probe.failback_gen = self.sv2.probe.failback_gen.wrapping_add(1);
         for o in std::mem::take(&mut self.sv2.outbox) {
             if let Outgoing::Share { tag, .. } = o {
                 self.pool_share_final(tag, PoolVerdict::Dropped, Some("link-down".into()), None);
@@ -6007,6 +6016,12 @@ impl Engine {
         self.upstream_outage_begin(&reason);
     }
 
+    /// A handle to the hub's Bitcoin backend, for off-lock template reads
+    /// during upstream probes and standby failback.
+    pub(crate) fn chain_backend(&self) -> Arc<dyn ChainBackend> {
+        self.chain.clone()
+    }
+
     /// The configured pools, the primary first; none without `[upstream]`.
     pub fn upstream_pools(&self) -> Vec<crate::config::PoolCfg> {
         self.cfg
@@ -6033,24 +6048,17 @@ impl Engine {
             .then_some((self.sv2.active + 1) % n)
     }
 
-    /// Whether the session should end so that the hub moves to another
-    /// pool, and why; the session loop polls it. The run loop then moves
-    /// ([`Self::upstream_next_pool`]).
+    /// Whether the active session should end to fail over to another pool, and
+    /// why; the session loop polls it, and the run loop then moves
+    /// ([`Self::upstream_next_pool`]). Primary failback does not tear down the
+    /// backup session here: it uses make-before-break ([`Self::upstream_failback_due`]).
     pub fn upstream_switch_due(&mut self) -> Option<String> {
         if let Some(why) = &self.sv2.switching {
             return Some(why.clone());
         }
-        let (next, back) = match self.upstream_failover_due() {
-            Some(n) => (n, false),
-            None if self.upstream_failback_ready() => (0, true),
-            None => return None,
-        };
-        let why = format!(
-            "failing {} to {}",
-            if back { "back" } else { "over" },
-            self.upstream_pools()[next].name
-        );
-        self.sv2.next_active = Some((next, back));
+        let next = self.upstream_failover_due()?;
+        let why = format!("failing over to {}", self.upstream_pools()[next].name);
+        self.sv2.next_active = Some((next, false));
         self.sv2.switching = Some(why.clone());
         Some(why)
     }
@@ -6118,11 +6126,13 @@ impl Engine {
         }
         self.sv2.active = next;
         self.sv2.trouble_ms = Some(now);
+        self.sv2.standby_in_flight = false;
         let p = &mut self.sv2.probe;
         p.ok_since = None;
         p.ready_tip = None;
         p.primary_since = None;
         p.next_ms = p.next_after(now);
+        p.failback_gen = p.failback_gen.wrapping_add(1);
     }
 
     /// How long the primary must pass probes before the hub fails back to
@@ -6142,8 +6152,11 @@ impl Engine {
     /// its own, and a probe is due (each [`sv2_upstream::PROBE_INTERVAL_MS`]).
     /// The probe runs outside the engine's lock.
     pub fn upstream_probe_due(&mut self) -> Option<crate::config::PoolCfg> {
+        if self.storage_error.is_some() {
+            return None;
+        }
         let u = self.cfg.upstream.as_ref()?;
-        if self.sv2.active == 0 || u.failback_secs == 0 {
+        if self.sv2.active == 0 || u.failback_secs == 0 || self.sv2.standby_in_flight {
             return None;
         }
         let now = self.now();
@@ -6152,17 +6165,22 @@ impl Engine {
             return None;
         }
         p.next_ms = p.next_after(now);
+        p.probe_gen = p.failback_gen;
         self.upstream_pools().into_iter().next()
     }
 
     /// A probe of the primary passed or failed; a failure starts the wait
-    /// over. Ignored once the hub is back on the primary.
+    /// over. Ignored once the hub is back on the primary or if a failback
+    /// attempt ran while the probe was in flight.
     pub fn upstream_probe_result(&mut self, ok: bool) {
         if self.sv2.active == 0 {
             return;
         }
         let now = self.now();
         let p = &mut self.sv2.probe;
+        if p.probe_gen != p.failback_gen {
+            return;
+        }
         match ok {
             true => {
                 p.ok_since.get_or_insert(now);
@@ -6202,10 +6220,276 @@ impl Engine {
         }
     }
 
+    /// Whether a make-before-break standby primary failback should start while
+    /// the backup session keeps mining uninterrupted.
+    pub fn upstream_failback_due(
+        &mut self,
+    ) -> Option<(
+        String,
+        sv2_link::client::ClientConfig,
+        Arc<dyn ChainBackend>,
+    )> {
+        if self.storage_error.is_some()
+            || self.sv2.standby_in_flight
+            || self.sv2.channel.is_none()
+            || self.sv2.switching.is_some()
+            || !self.upstream_failback_ready()
+        {
+            return None;
+        }
+        let u = self.cfg.upstream.as_ref()?;
+        let pool = self.upstream_pools().into_iter().next()?;
+        let cfg = match sv2_upstream::client_config(u, &pool, self.upstream_max_target()) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(pool = %pool.name, "upstream failback config invalid: {e:#}");
+                return None;
+            }
+        };
+        self.sv2.standby_in_flight = true;
+        Some((pool.name, cfg, self.chain.clone()))
+    }
+
+    /// Freeze an upstream snapshot and build the primary's first committed
+    /// custom job set for a standby failback connection without disturbing the
+    /// active backup session's `sv2` state.
+    pub fn upstream_standby_prepare(
+        &mut self,
+        info: &ChannelInfo,
+        mut template: Template,
+    ) -> anyhow::Result<sv2_upstream::Declaring> {
+        if let Some(e) = &self.storage_error {
+            anyhow::bail!("hub stopped: {e}");
+        }
+        anyhow::ensure!(
+            self.sv2.active != 0 && self.sv2.channel.is_some(),
+            "backup session is no longer active"
+        );
+        anyhow::ensure!(
+            info.extranonce_size >= MINER_EXTRANONCE,
+            "the pool lets the hub roll {} extranonce bytes; it needs {MINER_EXTRANONCE}",
+            info.extranonce_size
+        );
+        anyhow::ensure!(
+            !info.pool_outputs.is_empty(),
+            "the JDS gave no coinbase outputs"
+        );
+        let template_id = self.state.next_template_id;
+        self.state.next_template_id += 1;
+        let header = self.take_snapshot(Path::Upstream, template_id)?;
+        let root = Key32(header.hub_ledger_root());
+        let min_ntime = template.curtime;
+        let commit_root = self.cfg.upstream.as_ref().is_some_and(|u| u.commit_root);
+        let set = sv2_upstream::build_job_set(
+            &template,
+            info,
+            commit_root.then_some(&root.0),
+            min_ntime,
+        )?;
+        template.mintime = min_ntime;
+        template.curtime = template.curtime.max(min_ntime);
+        self.metrics.upstream_declared += 1;
+        Ok(sv2_upstream::Declaring {
+            session: 0,
+            template_id,
+            snapshot_seq: header.snapshot_seq,
+            template,
+            set,
+            sv2_job: None,
+        })
+    }
+
+    /// Atomically cut over from the live backup session to a standby primary
+    /// session whose first custom job just activated (`Event::JobActive`).
+    /// Closes the backup `upstream_pool_periods` row and opens the primary one
+    /// with zero `upstream_outages` gap. Returns `(new_session, notify,
+    /// backup_outbox, outbox_share_tags)`.
+    pub fn upstream_failback_cutover(
+        &mut self,
+        info: ChannelInfo,
+        d: sv2_upstream::Declaring,
+        sv2_job: u64,
+        pool_job_id: u32,
+        target: Hash32,
+        missing_tx_rounds: u32,
+    ) -> anyhow::Result<(u64, JobNotify, Vec<Outgoing>, Vec<u64>)> {
+        self.sv2.standby_in_flight = false;
+        if let Some(e) = &self.storage_error {
+            anyhow::bail!("hub stopped: {e}");
+        }
+        anyhow::ensure!(
+            self.sv2.active != 0 && self.sv2.channel.is_some(),
+            "backup session is no longer active"
+        );
+        if info.extranonce_size < MINER_EXTRANONCE {
+            let msg = format!(
+                "the pool lets the hub roll {} extranonce bytes; it needs {MINER_EXTRANONCE}",
+                info.extranonce_size
+            );
+            self.upstream_failback_failed(&msg);
+            anyhow::bail!("{msg}");
+        }
+        if info.pool_outputs.is_empty() {
+            let msg = "the JDS gave no coinbase outputs";
+            self.upstream_failback_failed(msg);
+            anyhow::bail!("{msg}");
+        }
+        if self
+            .cached_tip()
+            .is_some_and(|(_, t)| t != d.template.prev_hash)
+        {
+            let msg = "tip moved before failback cutover";
+            self.upstream_failback_failed(msg);
+            anyhow::bail!("{msg}");
+        }
+
+        let now = self.now();
+        let pools = self.upstream_pools();
+        let (from, to) = (&pools[self.sv2.active], &pools[0]);
+        let why = format!("failing back to {}", to.name);
+
+        let backup_out = std::mem::take(&mut self.sv2.outbox);
+        let mut out_tags = Vec::new();
+        for o in &backup_out {
+            if let Outgoing::Share { tag, .. } = o {
+                out_tags.push(*tag);
+            }
+        }
+        let tags: Vec<u64> = self
+            .sv2
+            .pending
+            .keys()
+            .copied()
+            .filter(|t| !out_tags.contains(t))
+            .collect();
+        for tag in tags {
+            self.pool_share_final(tag, PoolVerdict::Unconfirmed, Some("failback".into()), None);
+        }
+
+        self.upstream_close_period_at(now, &why);
+        tracing::info!(from = %from.name, to = %to.name, pool = %to.pool, "upstream: {why}");
+        self.metrics.upstream_failbacks += 1;
+        self.sv2.active = 0;
+        self.sv2.next_active = None;
+        self.sv2.switching = None;
+        self.sv2.trouble_ms = None;
+        self.sv2.retarget_pending = false;
+        self.sv2.capped.clear();
+
+        let p = &mut self.sv2.probe;
+        p.ok_since = None;
+        p.ready_tip = None;
+        p.failed_back_ms = Some(now);
+        p.primary_since = Some(now);
+        p.next_ms = p.next_after(now);
+        p.failback_gen = p.failback_gen.wrapping_add(1);
+
+        self.sv2.session += 1;
+        let new_session = self.sv2.session;
+        self.sv2.channel = Some(info.clone());
+        self.sv2.declaring = None;
+        self.sv2.declared_tip = Some(d.template.prev_hash);
+        self.sv2.redeclare = false;
+        self.sv2.stale_retries = 0;
+        self.sv2.min_ntime = Some((d.template.prev_hash, d.set.request.min_ntime));
+        self.sv2.next_ms = now + self.cfg.bitcoind.template_refresh_secs * 1000;
+        self.metrics.upstream_sessions += 1;
+        self.metrics.upstream_missing_tx_rounds += missing_tx_rounds as u64;
+
+        tracing::info!(
+            channel = info.channel_id,
+            prefix = %hex::encode(&info.extranonce_prefix),
+            extranonce_size = info.extranonce_size,
+            difficulty = sv2_link::coinbase::target_to_difficulty(&info.target),
+            "upstream SV2 link cut over to primary"
+        );
+
+        let pool_target = U256::from_little_endian(&target);
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        let job = Job {
+            job_id,
+            path: Path::Upstream,
+            template_id: d.template_id,
+            snapshot_seq: d.snapshot_seq,
+            fed_bits: d.template.bits,
+            branch: btc::merkle_branch(&d.template.txids),
+            coinb1: d.set.coinb1,
+            coinb2: d.set.coinb2,
+            template: d.template,
+            federated: false,
+            clean: true,
+            node: None,
+            sv2: Some(Sv2Job {
+                session: new_session,
+                pool: to.name.clone(),
+                sv2_job,
+                pool_job_id,
+                channel_id: info.channel_id,
+                pool_target,
+                pool_bits: to_compact(pool_target),
+                fixed: d.set.fixed,
+                min_ntime: d.set.request.min_ntime,
+            }),
+        };
+        self.upstream_tip = Some(job.template.prev_hash);
+        let notify = JobNotify {
+            max_difficulty: Some(difficulty_from_target(pool_target)),
+            ..Self::notify_for(&job)
+        };
+        self.insert_job(job);
+        self.upstream_refresh_ms = now;
+        self.metrics.upstream_jobs_active += 1;
+        self.upstream_took_job_at(now);
+        self.persist();
+        Ok((new_session, notify, backup_out, out_tags))
+    }
+
+    /// Finalize backup outbox shares drained during make-before-break cutover.
+    pub fn upstream_finish_backup_out(&mut self, tags: &[u64], sent: bool) {
+        let (verdict, code) = if sent {
+            (PoolVerdict::Unconfirmed, "failback")
+        } else {
+            (PoolVerdict::Dropped, "link-down")
+        };
+        for &tag in tags {
+            self.pool_share_final(tag, verdict, Some(code.into()), None);
+        }
+    }
+
+    /// A standby primary failback attempt failed before activation: keep the
+    /// backup session running uninterrupted and apply exponential flap backoff.
+    pub fn upstream_failback_failed(&mut self, why: &str) {
+        self.sv2.standby_in_flight = false;
+        if self.sv2.active == 0 {
+            return;
+        }
+        let now = self.now();
+        let next_wait =
+            (self.upstream_failback_wait_ms() * 2).min(sv2_upstream::FAILBACK_MAX_WAIT_MS);
+        let p = &mut self.sv2.probe;
+        p.wait_ms = next_wait;
+        p.ok_since = None;
+        p.ready_tip = None;
+        p.failed_back_ms = None;
+        p.next_ms = p.next_after(now);
+        p.failback_gen = p.failback_gen.wrapping_add(1);
+        tracing::warn!(
+            wait_s = next_wait / 1000,
+            reason = %why,
+            "upstream: primary failback failed before activation; keeping backup session"
+        );
+    }
+
     /// The active pool took a custom job: its trouble is over, an outage
     /// ends, its period opens; on the primary, a day of jobs sets the
     /// failback's wait back to `failback_secs`.
     fn upstream_took_job(&mut self) {
+        let now = self.now();
+        self.upstream_took_job_at(now);
+    }
+
+    fn upstream_took_job_at(&mut self, now: u64) {
         self.sv2.backup_alerted = false;
         if self.cfg.cheats.fake_outage {
             // The cheat: an outage while the pool takes jobs, routed at once.
@@ -6222,7 +6506,6 @@ impl Engine {
             self.upstream_outage_end();
         }
         self.sv2.trouble_ms = None;
-        let now = self.now();
         if self.sv2.period.is_none() {
             let (_, pool) = self.upstream_active_pool();
             match self.store.open_pool_period(&pool.name, now) {
@@ -6240,8 +6523,12 @@ impl Engine {
 
     /// Close the open pool period, if any, for `why`.
     fn upstream_close_period(&mut self, why: &str) {
+        let now = self.now();
+        self.upstream_close_period_at(now, why);
+    }
+
+    fn upstream_close_period_at(&mut self, now: u64, why: &str) {
         if let Some(id) = self.sv2.period.take() {
-            let now = self.now();
             let r = self.store.close_pool_period(Some(id), now, why).map(|_| ());
             self.check_store("upstream pool period", r);
         }
@@ -6488,6 +6775,7 @@ impl Engine {
             return None;
         }
         let channel_id = self.sv2.channel.as_ref()?.channel_id;
+        let pool_name = self.upstream_active_pool().1.name;
         let pool_target = U256::from_little_endian(&target);
         let clean = self.upstream_tip != Some(d.template.prev_hash);
         let job_id = self.next_job_id;
@@ -6507,6 +6795,7 @@ impl Engine {
             node: None,
             sv2: Some(Sv2Job {
                 session: d.session,
+                pool: pool_name,
                 sv2_job,
                 pool_job_id,
                 channel_id,
@@ -6723,7 +7012,7 @@ impl Engine {
             block,
             created_ms: now,
             updated_ms: now,
-            pool: Some(self.upstream_active_pool().1.name),
+            pool: Some(s.pool.clone()),
         };
         let skip = if s.session != self.sv2.session || self.sv2.channel.is_none() {
             Some("link-down")
@@ -7394,6 +7683,24 @@ mod tests {
         }
     }
 
+    /// A minimal template on `chain`'s current tip for make-before-break unit tests.
+    fn template_on(chain: &MovingTip) -> Template {
+        let (height, prev_hash) = chain.tip().unwrap();
+        Template {
+            height: height + 1,
+            prev_hash,
+            version: 0x2000_0000,
+            bits: 0x207f_ffff,
+            curtime: 1_761_900_000,
+            mintime: 1_761_890_000,
+            coinbase_value: 312_500_000,
+            txids: vec![],
+            wtxids: vec![],
+            txs: vec![],
+            witness_commitment: Some(crate::chain::witness_commitment_script(&[])),
+        }
+    }
+
     /// An engine with one backup, on it since the primary failed, on a chain
     /// whose tip the test moves.
     fn on_backup() -> (Engine, Clock, Arc<MovingTip>) {
@@ -7405,25 +7712,30 @@ mod tests {
         e.upstream_link_down("connection refused");
         clock.advance_ms(60_000);
         assert_eq!(e.upstream_next_pool(), 1);
+        e.upstream_link_up(channel()).unwrap();
         e.upstream_took_job();
         (e, clock, chain)
     }
 
-    /// Probes pass from `at` until the wait is over: the hub fails back at
-    /// the next tip.
+    /// Probes pass until the wait is over: the hub fails back at the next
+    /// tip via make-before-break with zero outage.
     fn fail_back(e: &mut Engine, clock: &Clock, chain: &MovingTip) {
         clock.advance_ms(60_000);
         assert!(e.upstream_probe_due().is_some());
         e.upstream_probe_result(true);
         clock.advance_ms(e.upstream_failback_wait_ms() as i64);
-        assert_eq!(e.upstream_switch_due(), None, "waits for a tip");
+        assert!(e.upstream_failback_due().is_none(), "waits for a tip");
         chain.mine();
-        assert!(e
-            .upstream_switch_due()
-            .unwrap()
-            .starts_with("failing back to "));
-        e.upstream_link_down("failing back");
-        assert_eq!(e.upstream_next_pool(), 0);
+        assert_eq!(e.upstream_switch_due(), None, "no break-before-make");
+        assert!(e.upstream_failback_due().is_some());
+        let info = channel();
+        let d = e
+            .upstream_standby_prepare(&info, template_on(chain))
+            .unwrap();
+        e.upstream_failback_cutover(info, d, 1, 1, [0xff; 32], 0)
+            .unwrap();
+        assert_eq!(e.upstream_active_pool().0, 0);
+        assert!(e.sv2.outage.is_none());
     }
 
     /// TDR 06b §4.9: the routing balance leaves out outage work only up to
@@ -7587,6 +7899,7 @@ mod tests {
             e.upstream_link_down("refused");
             clock.advance_ms(60_000);
             assert_eq!(e.upstream_next_pool(), 1);
+            e.upstream_link_up(channel()).unwrap();
             e.upstream_took_job();
             assert!(e.store.pool_periods(0, u64::MAX).unwrap()[0]
                 .end_ms
@@ -7628,10 +7941,11 @@ mod tests {
 
     /// TDR 06b §4.5: on a backup, the primary is probed every minute; once
     /// probes have passed for `failback_secs` the hub fails back at the next
-    /// tip, with an outage for the switch.
+    /// tip via make-before-break with zero outage row.
     #[test]
     fn passing_probes_fail_back_at_the_next_tip() {
         let (mut e, clock, chain) = on_backup();
+        let outages_before = e.store.outages(0, u64::MAX).unwrap().len();
         assert!(
             e.upstream_probe_due().is_none(),
             "the first probe is a minute out"
@@ -7642,18 +7956,38 @@ mod tests {
         assert!(e.upstream_probe_due().is_none(), "one a minute");
         e.upstream_probe_result(true);
         clock.advance_ms(299_000);
-        assert_eq!(e.upstream_switch_due(), None);
+        assert!(e.upstream_failback_due().is_none());
         clock.advance_ms(2_000);
-        assert_eq!(e.upstream_switch_due(), None, "the same tip");
+        assert!(e.upstream_failback_due().is_none(), "the same tip");
         chain.mine();
-        let why = e.upstream_switch_due().unwrap();
-        assert_eq!(
-            why,
-            format!("failing back to {}", e.upstream_pools()[0].name)
+        assert_eq!(e.upstream_switch_due(), None);
+        assert!(e.upstream_failback_due().is_some());
+        assert!(
+            e.upstream_probe_due().is_none(),
+            "no probes while standby is in flight"
         );
-        e.upstream_link_down("ignored: the switch's own reason");
-        assert_eq!(e.sv2.outage.as_ref().unwrap().reason, why);
-        assert_eq!(e.upstream_next_pool(), 0);
+        let info = channel();
+        let d = e
+            .upstream_standby_prepare(&info, template_on(&chain))
+            .unwrap();
+        let (_, notify, _, _) = e
+            .upstream_failback_cutover(info, d, 1, 1, [0xff; 32], 0)
+            .unwrap();
+        assert!(notify.clean);
+        assert_eq!(e.upstream_active_pool().0, 0);
+        assert!(e.sv2.outage.is_none());
+        assert_eq!(
+            e.store.outages(0, u64::MAX).unwrap().len(),
+            outages_before,
+            "zero outage gap on failback"
+        );
+        let periods = e.store.pool_periods(0, u64::MAX).unwrap();
+        assert_eq!(periods.len(), 2);
+        assert_eq!(
+            periods[0].end_reason.as_deref(),
+            Some(format!("failing back to {}", e.upstream_pools()[0].name).as_str())
+        );
+        assert_eq!(periods[0].end_ms, Some(periods[1].start_ms));
         assert_eq!(
             (e.metrics.upstream_failbacks, e.metrics.upstream_failovers),
             (1, 1)
@@ -7672,11 +8006,245 @@ mod tests {
         e.upstream_probe_result(true);
         clock.advance_ms(200_000);
         chain.mine();
-        assert_eq!(e.upstream_switch_due(), None);
+        assert!(e.upstream_failback_due().is_none());
         clock.advance_ms(101_000);
-        assert_eq!(e.upstream_switch_due(), None, "the tip the wait ended on");
+        assert!(
+            e.upstream_failback_due().is_none(),
+            "the tip the wait ended on"
+        );
         chain.mine();
-        assert!(e.upstream_switch_due().is_some());
+        assert!(e.upstream_failback_due().is_some());
+    }
+
+    /// A standby failback attempt that fails before JobActive keeps the backup
+    /// session uninterrupted and applies exponential flap backoff to `Probe`.
+    #[test]
+    fn failed_standby_failback_keeps_backup_and_backs_off() {
+        let (mut e, clock, chain) = on_backup();
+        assert_eq!(e.upstream_failback_wait_ms(), 300_000);
+        let outages_before = e.store.outages(0, u64::MAX).unwrap().len();
+        let mut want = 300_000u64;
+        for _ in 0..8 {
+            clock.advance_ms(60_000);
+            assert!(e.upstream_probe_due().is_some());
+            e.upstream_probe_result(true);
+            clock.advance_ms(e.upstream_failback_wait_ms() as i64);
+            assert!(e.upstream_failback_due().is_none());
+            chain.mine();
+            assert!(e.upstream_failback_due().is_some());
+
+            e.upstream_failback_failed("standby job failed: invalid-job");
+            assert_eq!(e.upstream_active_pool().0, 1, "stays on backup");
+            assert!(e.sv2.channel.is_some(), "backup session uninterrupted");
+            assert!(e.sv2.outage.is_none(), "no outage opened");
+            assert_eq!(e.store.outages(0, u64::MAX).unwrap().len(), outages_before);
+            want = (want * 2).min(21_600_000);
+            assert_eq!(e.upstream_failback_wait_ms(), want);
+        }
+        assert_eq!(want, 21_600_000);
+
+        // An older in-flight probe cannot stamp `ok_since` after a failed failback.
+        clock.advance_ms(60_000);
+        assert!(e.upstream_probe_due().is_some());
+        e.upstream_failback_failed("stale failback");
+        e.upstream_probe_result(true);
+        assert!(e.sv2.probe.ok_since.is_none());
+    }
+
+    /// Chain backend whose tip advances on demand, with realistic template bits
+    /// and block capture for testing share staleness and block attribution.
+    struct AcceptingTip {
+        height: std::sync::Mutex<u32>,
+        blocks: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl AcceptingTip {
+        fn new(height: u32) -> Self {
+            Self {
+                height: std::sync::Mutex::new(height),
+                blocks: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn mine(&self) {
+            *self.height.lock().unwrap() += 1;
+        }
+        fn template(&self) -> Template {
+            let (height, prev_hash) = self.tip().unwrap();
+            Template {
+                height: height + 1,
+                prev_hash,
+                version: 0x2000_0000,
+                bits: 0x1f7f_ffff,
+                curtime: 1_761_900_000,
+                mintime: 1_761_890_000,
+                coinbase_value: 312_500_000,
+                txids: vec![],
+                wtxids: vec![],
+                txs: vec![],
+                witness_commitment: Some(crate::chain::witness_commitment_script(&[])),
+            }
+        }
+    }
+
+    impl ChainBackend for AcceptingTip {
+        fn template(&self) -> anyhow::Result<Template> {
+            Ok(AcceptingTip::template(self))
+        }
+        fn tip(&self) -> anyhow::Result<(u32, Hash32)> {
+            let h = *self.height.lock().unwrap();
+            Ok((h, [h as u8; 32]))
+        }
+        fn submit_block(&self, raw: &[u8]) -> anyhow::Result<Option<String>> {
+            self.blocks.lock().unwrap().push(raw.to_vec());
+            Ok(None)
+        }
+        fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<(Hash32, Vec<u8>)> {
+            anyhow::bail!("no wallet")
+        }
+        fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>> {
+            Ok(None)
+        }
+    }
+
+    fn grind_job_share(job: &Job, want_block: bool) -> SubmitParams {
+        let en1 = [0u8; btc::EXTRANONCE1_SIZE];
+        let en2 = vec![0x5a; btc::EXTRANONCE2_SIZE];
+        let target = from_compact(0x207f_ffff);
+        let btc_target = from_compact(job.template.bits);
+        let cb = btc::assemble_coinbase(&job.coinb1, &en1, &en2, &job.coinb2);
+        let root = btc::merkle_root_from_branch(&btc::txid(&cb), &job.branch);
+        for nonce in 0u32.. {
+            let h = Header {
+                version: job.template.version,
+                prev_hash: job.template.prev_hash,
+                merkle_root: root,
+                time: job.template.curtime,
+                bits: job.template.bits,
+                nonce,
+            }
+            .hash();
+            let is_block = meets(&h, btc_target);
+            if meets(&h, target) && is_block == want_block {
+                return SubmitParams {
+                    extranonce1: en1.to_vec(),
+                    extranonce2: en2,
+                    job_id: job.job_id,
+                    ntime: job.template.curtime,
+                    nonce,
+                    version: job.template.version,
+                    target,
+                };
+            }
+        }
+        unreachable!()
+    }
+
+    /// H1 regression: after make-before-break cutover onto the primary (even on
+    /// the same prev_hash), a leftover backup custom job rejects regular shares
+    /// as `Stale` (with 0 receipts), while a valid Bitcoin block on it is still
+    /// submitted to bitcoind and attributed to `"b1"` in `pool_shares`.
+    #[test]
+    fn backup_job_after_make_before_break_is_stale_for_shares_and_attributes_blocks() {
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let chain = Arc::new(AcceptingTip::new(1));
+        let mut e =
+            split_auto::test_engine_on(clock.clone(), Default::default(), Some(chain.clone()));
+        add_backups(&mut e, 1);
+        e.upstream_link_down("connection refused");
+        clock.advance_ms(60_000);
+        assert_eq!(e.upstream_next_pool(), 1);
+        e.upstream_link_up(channel()).unwrap();
+        e.upstream_took_job();
+
+        // Pass probes and wait, then advance to tip 2.
+        clock.advance_ms(60_000);
+        assert!(e.upstream_probe_due().is_some());
+        e.upstream_probe_result(true);
+        clock.advance_ms(e.upstream_failback_wait_ms() as i64);
+        assert!(e.upstream_failback_due().is_none());
+        chain.mine();
+        e.read_tip().unwrap();
+        assert!(e.upstream_failback_due().is_some());
+
+        // Prepare standby failback on tip 2, and meanwhile let backup issue a
+        // job on the same tip 2 (prev_hash == [2; 32]).
+        let info = channel();
+        let standby = e.upstream_standby_prepare(&info, chain.template()).unwrap();
+        let (tpl_id, _) = e.upstream_job_due().unwrap().unwrap();
+        e.upstream_declared(tpl_id, Ok(11));
+        assert!(e.upstream_job_active(11, 101, [0xff; 32]).is_some());
+        let backup_job = e.current_job_on(Path::Upstream).unwrap().clone();
+        assert_eq!(backup_job.sv2.as_ref().unwrap().pool, "b1");
+
+        // Complete cutover onto primary on the same tip 2.
+        e.upstream_failback_cutover(info, standby, 22, 202, [0xff; 32], 0)
+            .unwrap();
+        assert_eq!(e.upstream_active_pool().0, 0);
+        assert_eq!(e.upstream_tip, Some(backup_job.template.prev_hash));
+
+        let miner = SigningKey::from_seed("mbb-h1-miner").pubkey();
+        let stale_params = grind_job_share(&backup_job, false);
+        let err = e.submit(miner, "w1", &stale_params).unwrap_err();
+        assert!(matches!(err, SubmitError::Stale), "got {err:?}");
+        assert!(e.store.pool_shares(0, u64::MAX, 16).unwrap().is_empty());
+
+        let block_params = grind_job_share(&backup_job, true);
+        let accepted = e.submit(miner, "w1", &block_params).unwrap();
+        assert!(accepted.meets_bitcoin);
+        assert_eq!(chain.blocks.lock().unwrap().len(), 1);
+        assert!(
+            !e.sv2
+                .outbox
+                .iter()
+                .any(|m| matches!(m, Outgoing::Solution { .. })),
+            "do not PushSolution a backup block onto primary JDS"
+        );
+        let rows = e.store.pool_shares(0, u64::MAX, 16).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pool.as_deref(), Some("b1"));
+        assert!(rows[0].block);
+    }
+
+    /// M1 + L1 regressions: failback cutover rejects a tip that moved in
+    /// `cached_tip()` and backs off without rolling `upstream_tip` backwards;
+    /// `storage_error` suppresses upstream probes and failback starts.
+    #[test]
+    fn failback_cutover_rejects_stale_cached_tip_and_storage_error_gates_probe_failback() {
+        let (mut e, clock, chain) = on_backup();
+        clock.advance_ms(60_000);
+        e.storage_error = Some("disk full".into());
+        assert!(e.upstream_probe_due().is_none());
+        e.storage_error = None;
+
+        assert!(e.upstream_probe_due().is_some());
+        e.upstream_probe_result(true);
+        clock.advance_ms(e.upstream_failback_wait_ms() as i64);
+        assert!(e.upstream_failback_due().is_none());
+        chain.mine();
+        e.read_tip().unwrap();
+
+        e.storage_error = Some("disk full".into());
+        assert!(e.upstream_failback_due().is_none());
+        e.storage_error = None;
+        assert!(e.upstream_failback_due().is_some());
+
+        let info = channel();
+        let d = e
+            .upstream_standby_prepare(&info, template_on(&chain))
+            .unwrap();
+        let tip_before = e.upstream_tip;
+
+        // Advance cached tip past the standby template while failback is in flight.
+        chain.mine();
+        e.read_tip().unwrap();
+        let err = e
+            .upstream_failback_cutover(info, d, 1, 1, [0xff; 32], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("tip moved"), "{err:#}");
+        assert_eq!(e.upstream_active_pool().0, 1);
+        assert_eq!(e.upstream_tip, tip_before);
+        assert_eq!(e.upstream_failback_wait_ms(), 600_000);
+        assert!(e.sv2.probe.ok_since.is_none());
     }
 
     /// A primary that takes connections but not jobs: each failback that
@@ -7692,6 +8260,7 @@ mod tests {
             e.upstream_link_down("refused");
             clock.advance_ms(60_000);
             assert_eq!(e.upstream_next_pool(), 1);
+            e.upstream_link_up(channel()).unwrap();
             e.upstream_took_job();
             want = (want * 2).min(21_600_000);
             assert_eq!(e.upstream_failback_wait_ms(), want);

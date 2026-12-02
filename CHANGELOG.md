@@ -68,6 +68,14 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Changed
 
+- **Job-declaring primary probes, make-before-break failback, and `split=auto` midnight carry**
+  (amendment 48). Primary probes while on a backup now run a full non-committing `DeclareMiningJob`
+  + `SetCustomMiningJob` round trip off the engine lock. Primary failback connects and activates its
+  first committed custom job in standby before cutting over atomically with zero `upstream_outages`
+  gap (backing off failed standby attempts while keeping the backup uninterrupted, and rejecting
+  post-cutover non-block shares on old backup jobs as stale). `split=auto` now carries the prior
+  day's `1 - f_{t-1}` across 00:00 UTC while day `t` awaits sharechain finality, falling back to the
+  floor only before any day has been computed.
 - In an upstream outage past `outage_solo_secs`, upstream-only ports move to the federation too, as
   split ports did: the hub no longer owes FPPS on solo work for as long as an outage lasts.
 - Rule 10 leaves out at most 6 h of a day's listed outage time (was all of it): a hub can no longer

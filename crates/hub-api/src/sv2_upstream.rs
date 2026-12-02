@@ -44,16 +44,18 @@
 //!   session is with the active pool ([`crate::Engine::upstream_next_pool`]);
 //!   when the active pool has had no custom job for `failover_secs` since its
 //!   trouble began, the hub moves to the next, and back to the primary from a
-//!   backup once [`probe_loop`]'s probes of it have passed for
-//!   `failback_secs`, at the next tip. One outage runs from the first trouble
-//!   to the first custom job any pool takes; `upstream_pool_periods` record
-//!   which pool the hub mined for, and each pool share names its pool.
+//!   backup once [`probe_loop`]'s full job-declaring probes of it have passed
+//!   for `failback_secs`, at the next tip (make-before-break: the primary's
+//!   first committed custom job activates before the backup session closes).
+//!   One outage runs from the first trouble to the first custom job any pool
+//!   takes; `upstream_pool_periods` record which pool the hub mined for, and
+//!   each pool share names its pool.
 //!
 //! The pool sends a custom-work client no jobs and no tip updates, so a
 //! silent pool looks healthy: outages show only through the per-job-set
 //! round trip and its timeouts (TDR 06a §0 item 7).
 
-use crate::chain::Template;
+use crate::chain::{ChainBackend, Template};
 use crate::config::{PoolCfg, UpstreamCfg};
 use crate::engine::{Engine, JobNotify};
 use crate::SharedEngine;
@@ -327,6 +329,8 @@ pub struct LinkState {
     pub backup_alerted: bool,
     /// Probing the primary from a backup, and the failback's wait.
     pub probe: Probe,
+    /// A make-before-break standby failback to the primary is in flight.
+    pub standby_in_flight: bool,
     /// The outages of the current UTC day, for the routing balance's cap
     /// (`Engine::outage_left_out`).
     pub day_outages: Vec<hubledger::outage::OutageSpan>,
@@ -360,10 +364,12 @@ pub const FAILBACK_MAX_WAIT_MS: u64 = 21_600_000;
 pub const FAILBACK_RESET_MS: u64 = 86_400_000;
 
 /// The hub's probes of the primary while it mines for a backup, and when it
-/// goes back (TDR 06b §4.5). A probe is a whole connection, both handshakes,
-/// the channel and a first token, then closed: it proves the pool and its
-/// JDS take the hub, not that they take its job sets, which only a failback
-/// finds out; so a failback that fails soon makes the next one wait longer.
+/// goes back (TDR 06b §4.5). A probe opens a full connection, fetches a
+/// template, and waits for `DeclareMiningJob` + `SetCustomMiningJob` to
+/// activate before closing: it proves the pool and its JDS both take the hub
+/// and accept job declarations. A failback whose standby declaration fails
+/// before activation, or that fails over soon after cutover, doubles the
+/// next wait.
 #[derive(Debug, Default)]
 pub struct Probe {
     /// When the next probe is due.
@@ -380,6 +386,11 @@ pub struct Probe {
     pub primary_since: Option<u64>,
     /// The probe interval; 0 is [`PROBE_INTERVAL_MS`] (tests shorten it).
     pub interval_ms: u64,
+    /// Generation bumped on failback attempt/cutover so an older in-flight
+    /// probe cannot stamp `ok_since` after a failed failback.
+    pub failback_gen: u64,
+    /// The `failback_gen` when the current probe started.
+    pub probe_gen: u64,
 }
 
 impl Probe {
@@ -477,37 +488,71 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
     }
     let mut backoff = 1u64;
     let mut last = None;
+    let mut handover: Option<(
+        sv2_link::Sv2Handle,
+        tokio::sync::mpsc::UnboundedReceiver<Event>,
+        u64,
+        String,
+    )> = None;
     loop {
-        let (i, cfg) = match on_engine(&engine, |e| {
-            let i = e.upstream_next_pool();
-            let (_, pool) = e.upstream_active_pool();
-            let cfg = e
-                .cfg
-                .upstream
-                .as_ref()
-                .map(|u| client_config(u, &pool, e.upstream_max_target()));
-            (i, cfg)
-        })
-        .await
-        {
-            Ok((i, Some(Ok(c)))) => (i, c),
-            Ok((_, Some(Err(e)))) => {
-                tracing::error!("upstream SV2 link not started: {e:#}");
-                return;
+        let (started, pool_addr, res) = match handover.take() {
+            Some((h, events, session_id, pool_addr)) => {
+                let started = Instant::now();
+                let res = session(&engine, &jobs, h, events, session_id, poll_ms).await;
+                (started, pool_addr, res)
             }
-            Ok((_, None)) | Err(_) => return,
+            None => {
+                let (i, cfg) = match on_engine(&engine, |e| {
+                    let i = e.upstream_next_pool();
+                    let (_, pool) = e.upstream_active_pool();
+                    let cfg = e
+                        .cfg
+                        .upstream
+                        .as_ref()
+                        .map(|u| client_config(u, &pool, e.upstream_max_target()));
+                    (i, cfg)
+                })
+                .await
+                {
+                    Ok((i, Some(Ok(c)))) => (i, c),
+                    Ok((_, Some(Err(e)))) => {
+                        tracing::error!("upstream SV2 link not started: {e:#}");
+                        return;
+                    }
+                    Ok((_, None)) | Err(_) => return,
+                };
+                if last != Some(i) {
+                    backoff = 1;
+                    tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
+                }
+                last = Some(i);
+                let pool_addr = cfg.pool_addr.clone();
+                let started = Instant::now();
+                let res = match connect_session(&engine, &cfg).await {
+                    Ok((h, events, session_id)) => {
+                        session(&engine, &jobs, h, events, session_id, poll_ms).await
+                    }
+                    Err(e) => Err(e),
+                };
+                (started, pool_addr, res)
+            }
         };
-        if last != Some(i) {
-            backoff = 1;
-            tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
-        }
-        last = Some(i);
-        let started = Instant::now();
-        let why = match session(&engine, &jobs, &cfg, poll_ms).await {
-            Ok(why) => why,
+        let why = match res {
+            Ok(SessionEnd::Handover {
+                h,
+                events,
+                session: new_session,
+                pool_addr: primary_addr,
+            }) => {
+                backoff = 1;
+                last = Some(0);
+                handover = Some((h, events, new_session, primary_addr));
+                continue;
+            }
+            Ok(SessionEnd::Down(why)) => why,
             Err(e) => format!("{e:#}"),
         };
-        tracing::warn!(pool = %cfg.pool_addr, "upstream SV2 link ended: {why}");
+        tracing::warn!(pool = %pool_addr, "upstream SV2 link ended: {why}");
         let _ = on_engine(&engine, move |e| e.upstream_link_down(&why)).await;
         if started.elapsed() > Duration::from_secs(60) {
             backoff = 1;
@@ -518,9 +563,156 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
     }
 }
 
+async fn connect_session(
+    engine: &SharedEngine,
+    cfg: &ClientConfig,
+) -> Result<(
+    sv2_link::Sv2Handle,
+    tokio::sync::mpsc::UnboundedReceiver<Event>,
+    u64,
+)> {
+    let (h, events) = sv2_link::connect(cfg.clone())
+        .await
+        .map_err(|e| anyhow!("connect: {e}"))?;
+    let info = h.channel_info();
+    let session = on_engine(engine, move |e| e.upstream_link_up(info)).await??;
+    Ok((h, events, session))
+}
+
+async fn fetch_template(chain: Arc<dyn ChainBackend>) -> Result<Template> {
+    tokio::task::spawn_blocking(move || chain.template())
+        .await
+        .map_err(|e| anyhow!("template task: {e}"))?
+}
+
+enum DeclareOutcome {
+    Active {
+        pool_job_id: u32,
+        target: Hash32,
+        missing_tx_rounds: u32,
+    },
+    Redeclare,
+    RetryNewTip,
+    Failed(String),
+}
+
+/// Wait for `job_id` to activate on `events`, bounded by `timeout`.
+async fn wait_job_active(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    job_id: u64,
+    timeout: Duration,
+    chain: &Arc<dyn ChainBackend>,
+    prev_hash: Hash32,
+    stale_retries: u32,
+) -> DeclareOutcome {
+    let mut missing_tx_rounds = 0u32;
+    let mut channel_changed = false;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(ev)) => ev,
+            Ok(None) => return DeclareOutcome::Failed("session events ended".into()),
+            Err(_) => return DeclareOutcome::Failed("timed out waiting for custom job".into()),
+        };
+        match ev {
+            Event::JobDeclared {
+                job,
+                missing_tx_rounds: r,
+            } if job == job_id => {
+                missing_tx_rounds = r;
+            }
+            Event::JobActive {
+                job,
+                pool_job_id,
+                target,
+            } if job == job_id => {
+                return DeclareOutcome::Active {
+                    pool_job_id,
+                    target,
+                    missing_tx_rounds,
+                };
+            }
+            Event::ExtranoncePrefixChanged { .. } | Event::PoolOutputsChanged { .. } => {
+                channel_changed = true;
+            }
+            Event::JobFailed { job, code, .. } if job == job_id => {
+                let tip_moved = if code == "stale-chain-tip" {
+                    let c = chain.clone();
+                    tokio::task::spawn_blocking(move || c.tip().is_ok_and(|t| t.1 != prev_hash))
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                return match on_failure(&code, tip_moved, stale_retries) {
+                    OnFailure::Redeclare => DeclareOutcome::Redeclare,
+                    OnFailure::RetryNewTip => DeclareOutcome::RetryNewTip,
+                    OnFailure::Outage if channel_changed => DeclareOutcome::Redeclare,
+                    OnFailure::Outage => DeclareOutcome::Failed(code),
+                };
+            }
+            Event::Disconnected { reason } => return DeclareOutcome::Failed(reason),
+            _ => {}
+        }
+    }
+}
+
+/// Probe the primary with a full connection and non-committing job
+/// declaration (`DeclareMiningJob` + `SetCustomMiningJob`), closing cleanly
+/// afterwards.
+async fn probe_primary(cfg: ClientConfig, chain: Arc<dyn ChainBackend>) -> Result<()> {
+    let limit = 2 * cfg.connect_timeout + 4 * cfg.reply_timeout;
+    let (h, mut events) = tokio::time::timeout(limit, sv2_link::connect(cfg.clone()))
+        .await
+        .map_err(|_| anyhow!("connect timed out"))??;
+    let timeout = cfg.declare_timeout + cfg.custom_job_timeout;
+    let mut redeclared = false;
+    let mut stale_retries = 0u32;
+    let res = loop {
+        let template = match fetch_template(chain.clone()).await {
+            Ok(t) => t,
+            Err(e) => break Err(e),
+        };
+        let info = h.channel_info();
+        let set = match build_job_set(&template, &info, None, template.curtime) {
+            Ok(s) => s,
+            Err(e) => break Err(e),
+        };
+        let job_id = match h.declare_job(set.request) {
+            Ok(id) => id,
+            Err(e) => break Err(anyhow!("declare_job: {e}")),
+        };
+        match wait_job_active(
+            &mut events,
+            job_id,
+            timeout,
+            &chain,
+            template.prev_hash,
+            stale_retries,
+        )
+        .await
+        {
+            DeclareOutcome::Active { .. } => break Ok(()),
+            DeclareOutcome::Redeclare if !redeclared => {
+                redeclared = true;
+            }
+            DeclareOutcome::RetryNewTip => {
+                stale_retries += 1;
+            }
+            DeclareOutcome::Redeclare => {
+                break Err(anyhow!("channel kept changing during probe"));
+            }
+            DeclareOutcome::Failed(why) => break Err(anyhow!(why)),
+        }
+    };
+    h.close();
+    res
+}
+
 /// Probe the primary while the hub mines for a backup (TDR 06b §4.5): when
-/// the engine says one is due, a whole connection (both handshakes, the
-/// channel and a first token), closed at once, outside the engine's lock.
+/// the engine says one is due, open a full connection, fetch a template off
+/// the lock, and verify `DeclareMiningJob` + `SetCustomMiningJob` activate
+/// before closing.
 async fn probe_loop(engine: SharedEngine) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -532,29 +724,23 @@ async fn probe_loop(engine: SharedEngine) {
             Some((
                 pool.name.clone(),
                 client_config(u, &pool, e.upstream_max_target()),
+                e.chain_backend(),
             ))
         })
         .await;
-        let (name, cfg) = match due {
+        let (name, cfg, chain) = match due {
             Ok(Some(d)) => d,
             Ok(None) => continue,
             Err(_) => return,
         };
         let ok = match cfg {
-            Ok(cfg) => {
-                let limit = 2 * cfg.connect_timeout + 4 * cfg.reply_timeout;
-                match tokio::time::timeout(limit, sv2_link::connect(cfg)).await {
-                    Ok(Ok((h, _events))) => {
-                        h.close();
-                        true
-                    }
-                    Ok(Err(e)) => {
-                        tracing::debug!(pool = %name, "upstream probe of the primary failed: {e}");
-                        false
-                    }
-                    Err(_) => false,
+            Ok(cfg) => match probe_primary(cfg, chain).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::debug!(pool = %name, "upstream probe of the primary failed: {e:#}");
+                    false
                 }
-            }
+            },
             Err(_) => false,
         };
         tracing::debug!(pool = %name, ok, "upstream probe of the primary");
@@ -567,20 +753,170 @@ async fn probe_loop(engine: SharedEngine) {
     }
 }
 
-/// One session: connect, then declare due job sets, forward the engine's
-/// shares and solutions, and feed the session's events to the engine until
-/// either connection drops. Returns why it ended.
+enum SessionEnd {
+    Down(String),
+    Handover {
+        h: sv2_link::Sv2Handle,
+        events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+        session: u64,
+        pool_addr: String,
+    },
+}
+
+struct StandbyReady {
+    h: sv2_link::Sv2Handle,
+    events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    pool_addr: String,
+    info: ChannelInfo,
+    declaring: Declaring,
+    sv2_job: u64,
+    pool_job_id: u32,
+    target: Hash32,
+    missing_tx_rounds: u32,
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Connect to the primary in the background while the backup keeps mining,
+/// freeze an upstream snapshot and activate the primary's first committed
+/// custom job before handing over.
+async fn run_standby(
+    engine: SharedEngine,
+    cfg: ClientConfig,
+    chain: Arc<dyn ChainBackend>,
+) -> std::result::Result<StandbyReady, String> {
+    let limit = 2 * cfg.connect_timeout + 4 * cfg.reply_timeout;
+    let (h, mut events) = tokio::time::timeout(limit, sv2_link::connect(cfg.clone()))
+        .await
+        .map_err(|_| "standby connect timed out".to_string())?
+        .map_err(|e| format!("standby connect: {e}"))?;
+    let timeout = cfg.declare_timeout + cfg.custom_job_timeout;
+    let mut redeclares = 0u32;
+    let mut stale_retries = 0u32;
+    loop {
+        let template = match fetch_template(chain.clone()).await {
+            Ok(t) => t,
+            Err(e) => {
+                h.close();
+                return Err(format!("standby template: {e:#}"));
+            }
+        };
+        let info = h.channel_info();
+        let info_clone = info.clone();
+        let declaring = match on_engine(&engine, move |e| {
+            e.upstream_standby_prepare(&info_clone, template)
+        })
+        .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                h.close();
+                return Err(format!("standby prepare: {e:#}"));
+            }
+            Err(e) => {
+                h.close();
+                return Err(format!("standby engine: {e:#}"));
+            }
+        };
+        let prev_hash = declaring.template.prev_hash;
+        let job_id = match h.declare_job(declaring.set.request.clone()) {
+            Ok(id) => id,
+            Err(e) => {
+                h.close();
+                return Err(format!("standby declare_job: {e}"));
+            }
+        };
+        match wait_job_active(
+            &mut events,
+            job_id,
+            timeout,
+            &chain,
+            prev_hash,
+            stale_retries,
+        )
+        .await
+        {
+            DeclareOutcome::Active {
+                pool_job_id,
+                target,
+                missing_tx_rounds,
+            } => {
+                let live_info = h.channel_info();
+                if live_info.extranonce_prefix != info.extranonce_prefix
+                    || live_info.extranonce_size != info.extranonce_size
+                    || live_info.pool_outputs != info.pool_outputs
+                {
+                    if redeclares < 2 {
+                        redeclares += 1;
+                        continue;
+                    }
+                    h.close();
+                    return Err("standby channel kept changing".into());
+                }
+                let tip_moved = {
+                    let c = chain.clone();
+                    tokio::task::spawn_blocking(move || c.tip().is_ok_and(|t| t.1 != prev_hash))
+                        .await
+                        .unwrap_or(false)
+                };
+                if tip_moved {
+                    if stale_retries < STALE_TIP_RETRIES {
+                        stale_retries += 1;
+                        continue;
+                    }
+                    h.close();
+                    return Err("standby tip kept moving".into());
+                }
+                return Ok(StandbyReady {
+                    h,
+                    events,
+                    pool_addr: cfg.pool_addr,
+                    info: live_info,
+                    declaring,
+                    sv2_job: job_id,
+                    pool_job_id,
+                    target,
+                    missing_tx_rounds,
+                });
+            }
+            DeclareOutcome::Redeclare if redeclares < 2 => {
+                redeclares += 1;
+            }
+            DeclareOutcome::RetryNewTip => {
+                stale_retries += 1;
+            }
+            DeclareOutcome::Redeclare => {
+                h.close();
+                return Err("standby channel kept changing".into());
+            }
+            DeclareOutcome::Failed(why) => {
+                h.close();
+                return Err(format!("standby job failed: {why}"));
+            }
+        }
+    }
+}
+
+/// Drive one live session: declare due job sets, forward the engine's shares
+/// and solutions, orchestrate make-before-break standby failback when due on a
+/// backup, and feed the session's events to the engine until it ends or cuts
+/// over.
 async fn session(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
-    cfg: &ClientConfig,
+    h: sv2_link::Sv2Handle,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    session: u64,
     poll_ms: u64,
-) -> Result<String> {
-    let (h, mut events) = sv2_link::connect(cfg.clone())
-        .await
-        .map_err(|e| anyhow!("connect: {e}"))?;
-    let info = h.channel_info();
-    let session = on_engine(engine, move |e| e.upstream_link_up(info)).await??;
+) -> Result<SessionEnd> {
     let mut out_tick = tokio::time::interval(Duration::from_millis(50));
     out_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut declare_tick = tokio::time::interval(Duration::from_millis(poll_ms.clamp(50, 1000)));
@@ -588,16 +924,90 @@ async fn session(
     // A new tip seen by another pipeline wakes the declaration at once; the
     // tick stays as the fallback (and finds tips no job has carried yet).
     let tip_wake = on_engine(engine, |e| e.tip_wake.clone()).await?;
+    let mut standby: AbortOnDrop<std::result::Result<StandbyReady, String>> = AbortOnDrop(None);
     loop {
         tokio::select! {
             ev = events.recv() => {
-                let Some(ev) = ev else { return Ok("the session's events ended".into()) };
+                let Some(ev) = ev else { return Ok(SessionEnd::Down("the session's events ended".into())) };
                 if let Event::Disconnected { reason } = ev {
-                    return Ok(reason);
+                    return Ok(SessionEnd::Down(reason));
                 }
                 let info = h.channel_info();
                 if let Some(n) = on_engine(engine, move |e| e.upstream_event(session, ev, info)).await? {
                     crate::stratum::publish_newer(jobs, n);
+                }
+            }
+            res = async {
+                match standby.0.as_mut() {
+                    Some(jh) => jh.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                standby.0 = None;
+                match res {
+                    Ok(Ok(ready)) => {
+                        let StandbyReady {
+                            h: primary_h,
+                            events: primary_events,
+                            pool_addr,
+                            info: primary_info,
+                            declaring,
+                            sv2_job,
+                            pool_job_id,
+                            target,
+                            missing_tx_rounds,
+                        } = ready;
+                        let cut = on_engine(engine, move |e| {
+                            e.upstream_failback_cutover(
+                                primary_info,
+                                declaring,
+                                sv2_job,
+                                pool_job_id,
+                                target,
+                                missing_tx_rounds,
+                            )
+                        })
+                        .await?;
+                        match cut {
+                            Ok((new_session, notify, backup_out, out_tags)) => {
+                                crate::stratum::publish_newer(jobs, notify);
+                                let sent = if backup_out.is_empty() {
+                                    true
+                                } else {
+                                    send_out(&h, backup_out)
+                                };
+                                if !sent && !out_tags.is_empty() {
+                                    let _ = on_engine(engine, move |e| {
+                                        e.upstream_finish_backup_out(&out_tags, false);
+                                    })
+                                    .await;
+                                } else if !out_tags.is_empty() {
+                                    let _ = on_engine(engine, move |e| {
+                                        e.upstream_finish_backup_out(&out_tags, true);
+                                    })
+                                    .await;
+                                }
+                                h.close();
+                                return Ok(SessionEnd::Handover {
+                                    h: primary_h,
+                                    events: primary_events,
+                                    session: new_session,
+                                    pool_addr,
+                                });
+                            }
+                            Err(e) => {
+                                tracing::warn!("upstream failback cutover skipped: {e:#}");
+                                primary_h.close();
+                            }
+                        }
+                    }
+                    Ok(Err(why)) => {
+                        let _ = on_engine(engine, move |e| e.upstream_failback_failed(&why)).await;
+                    }
+                    Err(join_err) => {
+                        let why = format!("standby task panicked: {join_err}");
+                        let _ = on_engine(engine, move |e| e.upstream_failback_failed(&why)).await;
+                    }
                 }
             }
             _ = async { tokio::select! { _ = declare_tick.tick() => {}, _ = tip_wake.notified() => {} } } => {
@@ -606,26 +1016,45 @@ async fn session(
                 // new tip's, and `PushSolution` applies to the latest
                 // declaration. Shares queued after this see the new tip and
                 // are not sent (TDR 06a section 5.4).
-                let (out, due, retarget, switch) = on_engine(engine, |e| {
+                let standby_busy = standby.0.is_some();
+                let (out, due, retarget, switch, failback) = on_engine(engine, move |e| {
                     // No job set for a pool the hub is leaving.
                     let switch = e.upstream_switch_due();
                     let due = match switch {
                         Some(_) => Ok(None),
                         None => e.upstream_job_due(),
                     };
-                    (e.take_upstream_out(), due, e.upstream_retarget_due(), switch)
+                    let failback = if switch.is_none() && !standby_busy {
+                        e.upstream_failback_due()
+                    } else {
+                        None
+                    };
+                    (
+                        e.take_upstream_out(),
+                        due,
+                        e.upstream_retarget_due(),
+                        switch,
+                        failback,
+                    )
                 })
                 .await?;
                 if !send_out(&h, out) {
-                    return Ok("the session ended".into());
+                    return Ok(SessionEnd::Down("the session ended".into()));
                 }
-                // The hub moves to another pool (TDR 06b §4.4, §4.5).
+                // The hub moves to another pool on failover (TDR 06b §4.4).
                 if let Some(why) = switch {
-                    return Ok(why);
+                    return Ok(SessionEnd::Down(why));
+                }
+                if let Some((_name, primary_cfg, chain)) = failback {
+                    standby.0 = Some(tokio::spawn(run_standby(
+                        engine.clone(),
+                        primary_cfg,
+                        chain,
+                    )));
                 }
                 if let Some((hashrate, max_target)) = retarget {
                     if h.update_channel(hashrate, max_target).is_err() {
-                        return Ok("the session ended".into());
+                        return Ok(SessionEnd::Down("the session ended".into()));
                     }
                 }
                 match due {
@@ -639,7 +1068,7 @@ async fn session(
             }
             _ = out_tick.tick() => {
                 if !send_out(&h, on_engine(engine, |e| e.take_upstream_out()).await?) {
-                    return Ok("the session ended".into());
+                    return Ok(SessionEnd::Down("the session ended".into()));
                 }
             }
         }
@@ -1021,5 +1450,77 @@ mod tests {
         };
         e.upstream_event(1, ev, info(8192.0));
         assert!(!e.sv2.redeclare);
+    }
+
+    #[tokio::test]
+    async fn probe_primary_rejects_failed_declarations_and_handles_redeclare() {
+        use crate::chain::ChainBackend;
+        use sv2_link::sim::{PrefixChange, Refuse, Sim, SimConfig, SimTip};
+
+        struct ProbeChain(Template);
+        impl ChainBackend for ProbeChain {
+            fn template(&self) -> Result<Template> {
+                Ok(self.0.clone())
+            }
+            fn tip(&self) -> Result<(u32, Hash32)> {
+                Ok((self.0.height - 1, self.0.prev_hash))
+            }
+            fn submit_block(&self, _: &[u8]) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn sign_payments(&self, _: &[u8], _: &[btc::TxOut]) -> Result<(Hash32, Vec<u8>)> {
+                anyhow::bail!("unused")
+            }
+            fn coinbase_at(&self, _: u32) -> Result<Option<(Hash32, Vec<btc::TxOut>)>> {
+                Ok(None)
+            }
+        }
+
+        let t = template(0, 0x207f_ffff);
+        let sim_cfg = SimConfig {
+            tip: SimTip {
+                prev_hash: t.prev_hash,
+                nbits: t.bits,
+                height: t.height - 1,
+            },
+            ..Default::default()
+        };
+        let sim = Sim::start(sim_cfg).await.unwrap();
+        let chain: Arc<dyn ChainBackend> = Arc::new(ProbeChain(t));
+        let mut cfg = ClientConfig::new(
+            sim.pool_addr.to_string(),
+            sim.jds_addr.to_string(),
+            sim.authority_pubkey,
+            "hub1",
+        );
+        cfg.declare_timeout = Duration::from_secs(2);
+        cfg.custom_job_timeout = Duration::from_secs(2);
+
+        // 1. Handshake/channel succeeds, JDS refuses DeclareMiningJob -> probe fails.
+        sim.update_faults(|f| f.refuse_declare = Some(Refuse::every("stale-chain-tip")));
+        assert!(probe_primary(cfg.clone(), chain.clone()).await.is_err());
+
+        // 2. DeclareMiningJob succeeds, pool refuses SetCustomMiningJob -> probe fails.
+        sim.update_faults(|f| {
+            f.refuse_declare = None;
+            f.refuse_custom_job = Some(Refuse::every("invalid-mining-job-token"));
+        });
+        assert!(probe_primary(cfg.clone(), chain.clone()).await.is_err());
+
+        // 3. Channel changes once before custom job -> probe redeclares once and succeeds.
+        let n = sim.log().custom_jobs.len() as u32 + 1;
+        sim.update_faults(|f| {
+            f.refuse_custom_job = None;
+            f.prefix_change_before_custom_job = Some((n, PrefixChange::SameLength));
+        });
+        probe_primary(cfg.clone(), chain.clone()).await.unwrap();
+        sim.update_faults(|f| f.prefix_change_before_custom_job = None);
+
+        // 4. Healthy primary -> probe succeeds cleanly.
+        let before = sim.log().custom_jobs.len();
+        probe_primary(cfg, chain).await.unwrap();
+        let log = sim.log();
+        assert!(log.custom_jobs.len() > before);
+        assert!(log.custom_jobs.last().unwrap().result.is_ok());
     }
 }
