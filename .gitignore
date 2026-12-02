@@ -13,3 +13,5 @@ lab/sv2/
 /config/
 lab/two-hubs/.env
 lab/two-hubs/run/
+__pycache__/
+*.pyc

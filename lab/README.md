@@ -17,7 +17,7 @@ and coinbases pay miners directly. `two-hubs/` runs a federation of two hubs.
 ## Bring it up
 
 ```bash
-lab/up.sh 192.168.10.22
+lab/up.sh 192.168.1.50
 ```
 
 The first run generates the RPC credentials (`lab/.env`), the hub key
@@ -56,7 +56,7 @@ The username is the miner's payout address, and that is the whole setup
    works too, but with a worker name it is as long as a full `npub1...`
    username, which some firmware truncates.
 2. **Configure the miner** (AxeOS → Settings, or the ASIC's pool page):
-   - URL `192.168.10.22`, port `3333` (AxeOS takes host and port separately; elsewhere use `stratum+tcp://192.168.10.22:3333`)
+   - URL `<lab-host>`, port `3333` (e.g. `192.168.1.50`; AxeOS takes host and port separately; elsewhere use `stratum+tcp://<lab-host>:3333`)
    - User `<tb1 address>.rig`. The address is both the miner's identity and where
      it is paid; `.rig` names the worker. The hub binds the address the first time
      the miner authorizes, at the hub's donation rate.
@@ -70,9 +70,9 @@ The username is the miner's payout address, and that is the whole setup
      split, and its upstream jobs pay the hub (solo) until the SV2 link. Every
      worker on one connection needs the same split.
 3. **Watch it work:**
-   - `curl -s 192.168.10.22:8080/metrics`: shares accepted, receipts issued (should
+   - `curl -s <lab-host>:8080/metrics`: shares accepted, receipts issued (should
      match), blocks found.
-   - `curl -s 192.168.10.22:8080/miner/<tb1 address>`: workers, receipts, balance
+   - `curl -s <lab-host>:8080/miner/<tb1 address>`: workers, receipts, balance
      and payouts. An address miner's page is public, since its address is on the
      chain anyway.
    - `docker compose logs -f hub`
@@ -90,7 +90,7 @@ mkdir -p bitaxe && chmod 777 bitaxe && docker run --rm --network host -v "$PWD/b
 Keep `bitaxe/miner.nsec`: it is the miner's identity and signs its audits. Then
 use User `bitaxe-1.rig` (the alias form: a full `npub1...` username is 63+
 characters, which some firmware truncates). The web UI at
-`http://192.168.10.22:8080/ui/` logs in with the nsec (kept in the browser's
+`http://<lab-host>:8080/ui/` logs in with the nsec (kept in the browser's
 memory only) to show workers, receipts, balance and audit checks; an npub
 miner's page needs that login. An npub miner without a binding is still
 credited and receipted, but nothing is paid until it binds.
