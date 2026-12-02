@@ -55,10 +55,12 @@ jobs:
           fi
 
           echo "Verified tag=${TAG} matches workspace version=${CARGO_VERSION} (prerelease=${IS_PRERELEASE}, tag_push=${IS_TAG_PUSH})"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "is_tag_push=${IS_TAG_PUSH}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=${TAG}"
+            echo "version=${CARGO_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_tag_push=${IS_TAG_PUSH}"
+          } >> "$GITHUB_OUTPUT"
 
   build-tarballs:
     name: Build Linux tarball (${{ matrix.target }})
@@ -71,9 +73,9 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ${{ vars.AMD64_RUNNER || 'ubuntu-latest' }}
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ${{ vars.ARM64_RUNNER || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -145,6 +147,7 @@ jobs:
       attestations: write
     env:
       REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
+      HAS_COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -179,11 +182,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Install cosign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Sign container image digest (key-based or GitHub OIDC keyless)
         id: sign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         env:
           IMAGE_NAME: ${{ fromJson(steps.meta.outputs.json).tags[0] }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
@@ -215,6 +218,8 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    env:
+      HAS_COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -227,10 +232,10 @@ jobs:
           LC_ALL=C sha256sum hashbridge-pool-*.tar.gz hashbridge-pool-*.json > SHA256SUMS
           cat SHA256SUMS
       - name: Install cosign
-        if: secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com'
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Sign SHA256SUMS with cosign (key-based or GitHub OIDC keyless)
-        if: secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com'
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}

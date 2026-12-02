@@ -43,10 +43,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Ensure installer test dependencies
         run: |
-          command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || {
+          if ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends openssl python3
-          }
+          fi
       - run: cargo build -p hub-api --bin hb-hub
       - run: HB_HUB="$PWD/target/debug/hb-hub" bash scripts/test-hub-up.sh
 
@@ -73,7 +73,10 @@ jobs:
           STATUS_FILE="${RUNNER_TEMP:-/tmp}/gpg.status"
           gpg --batch --import "${GITHUB_WORKSPACE}/docker/bitcoin-core-keys/"*.gpg
           gpg --batch --status-file "$STATUS_FILE" --verify SHA256SUMS.asc SHA256SUMS || true
-          ! grep -E '^\[GNUPG:\] (BADSIG|REVKEYSIG) ' "$STATUS_FILE" >/dev/null
+          if grep -E '^\[GNUPG:\] (BADSIG|REVKEYSIG) ' "$STATUS_FILE" >/dev/null; then
+            echo "Bad or revoked PGP signature detected on SHA256SUMS" >&2
+            exit 1
+          fi
           GOOD_SIGS="$(awk '/^\[GNUPG:\] VALIDSIG / {print $NF}' "$STATUS_FILE" | sort -u | wc -l)"
           rm -f "$STATUS_FILE"
           [ "$GOOD_SIGS" -ge 3 ]

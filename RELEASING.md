@@ -24,9 +24,11 @@ public CI and releases. `.github/workflows/release.yml` works on both forges wit
 - **Self-hosted Forgejo/Gitea Actions (or key-based signing on GitHub):** Set secret
   `COSIGN_PRIVATE_KEY` (and optional `COSIGN_PASSWORD`) to sign `SHA256SUMS` (`SHA256SUMS.sig`) and
   container digests using a project cosign key, and optionally set `vars.CONTAINER_REGISTRY`
-  (default `ghcr.io`), `vars.REGISTRY_USERNAME`, and `secrets.REGISTRY_PASSWORD` to push to a
-  self-hosted OCI registry. GitHub-only OIDC and attestation steps are automatically skipped on
-  non-GitHub forges.
+  (default `ghcr.io`), `vars.REGISTRY_USERNAME`, `secrets.REGISTRY_PASSWORD`, `vars.AMD64_RUNNER`
+  (default `ubuntu-latest`), and `vars.ARM64_RUNNER` (default `ubuntu-24.04-arm`) so self-hosted
+  registries and runner labels work without editing YAML. GitHub-only OIDC and attestation steps
+  are automatically skipped on non-GitHub forges, and `cosign` signing runs only on real `v*` tag
+  pushes (never on `workflow_dispatch` dry runs).
 
 ## Versions
 
@@ -107,8 +109,10 @@ Ubuntu libc:
 audited sharechain node commit via `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh`:
 
 1. **Finalize and tag `hashbridge-node` first (on `origin` only — never push to `upstream`):**
-   - Ensure `[workspace.package] version` in `hashbridge-node/Cargo.toml` matches the release tag
-     (`release.yml` enforces that tag pushes match `v<version>` or `v<version>-rc*`).
+   - `hashbridge-node` intentionally keeps upstream P2Poolv2's `[workspace.package] version`
+     (`0.16.2`) in `Cargo.toml` to minimize fork diff and cherry-pick conflicts, while accepting
+     lockstep HashBridge semver tags (`^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$`, e.g. `v0.2.0-rc1`,
+     `v0.2.0`) pinned by exact commit SHA via `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh`.
    ```bash
    cd ../hashbridge-node
    git checkout main && git pull origin main
@@ -118,8 +122,9 @@ audited sharechain node commit via `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh`:
    ```
 2. **Pin `DEFAULT_NODE_COMMIT`, bump version, and tag `hashbridge-pool`:**
    - Set `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh` to `$NODE_SHA`.
-   - Set `[workspace.package] version` in `Cargo.toml` (e.g. `0.2.0` for `v0.2.0-rc1` and `v0.2.0`;
-     `release.yml` enforces that tag `v*` matches `v<version>` or `v<version>-rc*`).
+   - Set `[workspace.package] version` in `hashbridge-pool/Cargo.toml` (e.g. `0.2.0` for
+     `v0.2.0-rc1` and `v0.2.0`; `hashbridge-pool`'s `release.yml` enforces that tag `v*` matches
+     `Cargo.toml` as `v<version>` or `v<version>-rc*`).
    - Date `CHANGELOG.md` and commit the release prep on `main`.
    - Push `main` and the matching tag:
      ```bash
