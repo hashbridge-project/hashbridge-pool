@@ -4,7 +4,8 @@
 # <kind>-<txid>.signed.psbt beside it (hb-hub sign-psbt writes it whole, aside then renamed),
 # which hub-c checks against what it recorded and sends. While /data/psbt/PAUSE exists it
 # signs nothing, so a test can hold PSBTs queued. An answer hub-c refused (renamed
-# .signed.rejected) is not signed again: the refusal is for a person to look at.
+# .signed.rejected, or a .raw one .rejected) is not signed again: the refusal is for a person
+# to look at.
 set -u
 DIR="${PSBT_DIR:-/data/psbt}"
 WALLET="${SIGNER_WALLET:-/etc/signer/private.desc}"
@@ -25,7 +26,7 @@ while :; do
       case "$f" in *.signed.psbt) continue ;; esac
       base="${f%.psbt}"
       if [ -e "$base.signed.psbt" ] || [ -e "$base.raw" ]; then continue; fi
-      if [ -e "$base.signed.rejected" ]; then
+      if [ -e "$base.signed.rejected" ] || [ -e "$base.rejected" ]; then
         [ -e "$base.noted" ] || { say "not signing $(basename "$f") again: hub-c refused its answer"; : > "$base.noted"; }
         continue
       fi

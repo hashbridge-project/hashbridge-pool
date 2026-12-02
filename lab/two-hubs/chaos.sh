@@ -4,12 +4,14 @@
 # together. Then lab/two-hubs/audit.sh judges what happened to the money.
 #   lab/two-hubs/chaos.sh              (SETTLE=<secs> after each fault, default 180;
 #                                       PARTITION=<secs> each partition, default 300;
-#                                       SIGNER_PAUSE=<secs> hub-c's signer held, default 30)
+#                                       SIGNER_PAUSE=<secs> hub-c's signer held, default 60)
+# Interrupted (Ctrl-C, a dropped SSH session, a soak's timeout), it lifts what it set: the
+# signer's PAUSE, the packet drops, the netem, and starts what it killed.
 set -uo pipefail
 cd "$(dirname "$0")"
 SETTLE="${SETTLE:-180}"
 PARTITION="${PARTITION:-300}"
-SIGNER_PAUSE="${SIGNER_PAUSE:-30}"
+SIGNER_PAUSE="${SIGNER_PAUSE:-60}"
 HUBS="a b c"
 RPCPASS="$(grep '^RPCPASS=' .env | cut -d"'" -f2)"
 NET=hashbridge-two_default
@@ -61,15 +63,15 @@ converged() {
   return 1
 }
 
-# hub-c's PSBTs not yet answered: <kind>-<txid>.psbt with no .signed.psbt or .raw beside it.
+# hub-c's PSBTs not yet answered, one stem (<kind>-<txid>) a line: <stem>.psbt with no
+# .signed.psbt or .raw beside it.
 unsigned_psbts() {
-  local f n=0
+  local f
   for f in run/psbt-c/*.psbt; do
     [ -f "$f" ] || continue
     case "$f" in *.signed.psbt) continue ;; esac
-    [ -e "${f%.psbt}.signed.psbt" ] || [ -e "${f%.psbt}.raw" ] || n=$((n + 1))
+    [ -e "${f%.psbt}.signed.psbt" ] || [ -e "${f%.psbt}.raw" ] || basename "${f%.psbt}"
   done
-  echo "$n"
 }
 rejected_psbts() { find run/psbt-c -maxdepth 1 -name '*.rejected' | wc -l | tr -d ' '; }
 
@@ -92,6 +94,25 @@ block_from() {
   fi
 }
 
+# Best effort, on any exit: nothing this script set may outlive it. The drops are flushed
+# whole (nothing else puts rules in these containers' own network namespaces).
+cleanup() {
+  local rc=$? c
+  trap - EXIT INT TERM
+  rm -f run/psbt-c/PAUSE
+  for c in node-b hub-b node-c; do
+    [ "$(docker inspect -f '{{.State.Running}}' "hashbridge-two-$c-1" 2>/dev/null)" = true ] || continue
+    tools "hashbridge-two-$c-1" 'if iptables -S | grep -q -- "-j DROP"; then iptables -F INPUT; iptables -F OUTPUT; echo "  cleanup: lifted the drops"; fi' 2>/dev/null || true
+  done
+  if [ "$(docker inspect -f '{{.State.Running}}' hashbridge-two-node-a-1 2>/dev/null)" = true ]; then
+    tools hashbridge-two-node-a-1 'if tc qdisc show dev eth0 | grep -q netem; then tc qdisc del dev eth0 root; echo "  cleanup: netem off"; fi' 2>/dev/null || true
+  fi
+  docker compose up -d >/dev/null 2>&1 || echo "  cleanup: docker compose up -d failed: start the lab by hand"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'echo; echo "== $(now) interrupted: cleaning up"; exit 130' INT TERM
+
 fault() { echo; echo "== $(now) $*"; }
 settle() { sleep "$SETTLE"; state; converged; }
 
@@ -109,11 +130,15 @@ fault "btc-b killed, restarted"
 docker compose kill btc-b >/dev/null 2>&1; sleep 30; docker compose up -d btc-b >/dev/null 2>&1
 settle
 
-fault "node-b partitioned from node-a for ${PARTITION}s (both keep mining)"
-block_from hashbridge-two-node-b-1 "$(ip_of hashbridge-two-node-a-1)" -A
+# node-b and node-c peer directly (PEX): cut node-b from both, or node-c bridges it.
+fault "node-b partitioned from node-a and node-c for ${PARTITION}s (both sides keep mining)"
+ip_a="$(ip_of hashbridge-two-node-a-1)"; ip_c="$(ip_of hashbridge-two-node-c-1)"
+block_from hashbridge-two-node-b-1 "$ip_a" -A
+block_from hashbridge-two-node-b-1 "$ip_c" -A
 sleep "$PARTITION"
 state
-block_from hashbridge-two-node-b-1 "$(ip_of hashbridge-two-node-a-1)" -D
+block_from hashbridge-two-node-b-1 "$ip_a" -D
+block_from hashbridge-two-node-b-1 "$ip_c" -D
 settle
 
 # The link says nothing to either end: packets vanish and no connection closes.
@@ -132,8 +157,10 @@ fault "node-a, the bootstrap seed, killed for ${PARTITION}s (node-b and node-c k
 docker compose kill node-a >/dev/null 2>&1
 start_b="$(tip b)"; start_c="$(tip c)"; start_b="${start_b%% *}"; start_c="${start_c%% *}"
 apart=0 samples=0
-for _ in $(seq 1 $((PARTITION / 30))); do
-  sleep 30
+step=30; [ "$PARTITION" -ge 30 ] || step="$PARTITION"
+rounds=$((PARTITION / 30)); [ "$rounds" -ge 1 ] || rounds=1
+for _ in $(seq 1 "$rounds"); do
+  sleep "$step"
   b="$(tip b)"; c="$(tip c)"; b="${b%% *}"; c="${c%% *}"
   s=""; [ -z "$b" ] || [ -z "$c" ] || s="$(spread "$b" "$c")"
   samples=$((samples + 1))
@@ -159,21 +186,37 @@ fault "hub-c's external signer held for ${SIGNER_PAUSE}s (run/psbt-c/PAUSE)"
 rejected_before="$(rejected_psbts)"
 touch run/psbt-c/PAUSE
 sleep "$SIGNER_PAUSE"
+# hub-c writes a PSBT when it next looks (every 30 seconds) and has something to pay: give
+# it another minute, still held, before calling the drill unexercised.
 queued="$(unsigned_psbts)"
-echo "  $(now) $queued PSBT(s) wait for the signer; hub-c rbf $(metric 8083 hb_rbf_bumps_total)"
+for _ in $(seq 1 12); do
+  [ -z "$queued" ] || break
+  sleep 5
+  queued="$(unsigned_psbts)"
+done
+nq="$(printf '%s' "$queued" | grep -c . || true)"
+echo "  $(now) $nq PSBT(s) wait for the signer; hub-c rbf $(metric 8083 hb_rbf_bumps_total)"
+[ "$nq" -gt 0 ] || echo "  WARNING: hub-c wrote no PSBT while the signer was held (nothing of its own has matured to pay yet?): the drill checked nothing"
 rm -f run/psbt-c/PAUSE
+# Done when hub-c has taken each answer: it deletes <stem>.psbt once it has checked, recorded
+# and sent the signed one (its wallet looks every 30 seconds), or sets a refused one aside.
 left="$queued"
-for _ in $(seq 1 24); do
-  left="$(unsigned_psbts)"
-  [ "$left" = 0 ] && break
+for _ in $(seq 1 36); do
+  left=""
+  for stem in $queued; do
+    if [ -e "run/psbt-c/$stem.psbt" ] && [ ! -e "run/psbt-c/$stem.signed.rejected" ] && [ ! -e "run/psbt-c/$stem.rejected" ]; then
+      left="$left $stem"
+    fi
+  done
+  [ -n "$left" ] || break
   sleep 5
 done
-if [ "$left" != 0 ]; then
-  echo "  SIGNER DID NOT CATCH UP: $left PSBT(s) still unsigned 2 minutes after the pause"; bad=1
+if [ -n "$left" ]; then
+  echo "  HUB-C DID NOT TAKE THE SIGNED PSBT(S) 3 minutes after the pause:$left"; bad=1
 elif [ "$(rejected_psbts)" != "$rejected_before" ]; then
   echo "  HUB-C REFUSED A SIGNED PSBT: see run/psbt-c/*.rejected and hub-c's alerts"; bad=1
-else
-  echo "  the signer answered all $queued queued PSBT(s) after the pause; hub-c refused none"
+elif [ "$nq" -gt 0 ]; then
+  echo "  hub-c sent all $nq PSBT(s) signed after the pause, and refused none"
 fi
 docker compose logs --since "$((SIGNER_PAUSE + 150))s" psbt-signer-c 2>/dev/null | grep -E 'paused|resumed|signed|could not' | tail -8 | sed 's/^/  /'
 settle

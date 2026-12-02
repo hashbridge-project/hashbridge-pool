@@ -36,7 +36,7 @@ services:
 
   # The chain over Esplora's API, for auditors with no node (ESPLORA=1 audit.sh).
   esplora:
-    image: python:3.12-alpine
+    image: python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
     command: ["python3", "-I", "/esplora-shim.py", "3002"]
     depends_on: [btc-a]
     environment:
@@ -49,7 +49,7 @@ services:
 
   # A real NIP-01 relay: every hub publishes here and takes bindings from it.
   relay:
-    image: scsibug/nostr-rs-relay:0.9.0
+    image: scsibug/nostr-rs-relay:0.9.0@sha256:03f54bfbffff80a50db62c9287913bd25a2dec08033b56d2122bc2550363d5c5
     volumes:
       - relay:/usr/src/app/db
     restart: unless-stopped
