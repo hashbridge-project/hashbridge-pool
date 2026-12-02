@@ -434,26 +434,28 @@ too), so a split worker's day is balanced over the hours the pool was up.
 ```toml
 [storage]
 db_path = "/data/hub/hub.sqlite"
-synchronous = "normal"                     # or "full"
+synchronous = "full"                       # or "normal"
+group_commit_ms = 2                        # coalesce Stratum submits (0..=50 ms)
 retention_shares = "max(2 windows, 24h)"
 receipts_days_after_maturity = 30
 ```
 
 - `db_path` unset gives an in-memory database (tests and devnets only).
-- `synchronous = "normal"` (the default) makes every share's commit survive a
-  hub crash or kill; the WAL is fsynced at checkpoints, so a power loss can
-  lose the last commits. `"full"` also fsyncs every commit. Commits are
-  serialised behind the engine lock, so `full` caps the hub at about
-  `1 / fsync latency` shares/s: fine on a datacenter NVMe (fsync well under
-  1 ms), not on a slow or virtualised disk. On the test machine below, `full`
-  sustained the average rate but with fsync stalls of up to 15 s that broke
-  the snapshot-lag gate. Measure fsync on your disk (for example with
-  `fio --fsync=1`) before choosing `full`. After a power loss with `normal`,
-  receipts a miner fetched in the last seconds may be missing on restart and
-  their auditors will flag them; the ledger itself reloads consistently. A
-  payment is the exception: a distribution or a cold sweep is fsynced when it
-  is written, before it is sent, whatever this says, so a power loss cannot
-  bring back balances it paid.
+- `synchronous = "full"` (the default, amendment 46) fsyncs every SQLite
+  commit so issued receipts survive a power loss without tripping audit
+  rule 2. Stratum share submissions coalesce for up to `group_commit_ms`
+  (default `2`, at most `50`; `0` disables coalescing) into one transaction so
+  share throughput is not capped at `1 / fsync latency`, while candidate blocks
+  and hub/pool shares bypass the wait with 0 ms delay. Note that `"full"`
+  fsyncs every store write under the engine lock (ticks, bindings, and API
+  writes as well as share batches); on a slow or virtualised disk where fsync
+  stalls matter more than power-loss durability, `"normal"` fsyncs only at WAL
+  checkpoints and before payments. After a power loss with `normal`, receipts
+  a miner fetched in the last seconds may be missing on restart and their
+  auditors will flag them; the ledger itself reloads consistently. A payment
+  is the exception: a distribution or a cold sweep is fsynced when it is
+  written, before it is sent, whatever this says, so a power loss cannot bring
+  back balances it paid.
 - The reference `hub.toml` puts the two retention keys in a `[retention]`
   table; this build reads them from `[storage]` (`retention.shares` is
   `retention_shares`). `retention.snapshots = "referenced"` is the only

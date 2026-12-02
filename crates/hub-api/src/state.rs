@@ -381,6 +381,13 @@ impl PathLedger {
     }
 }
 
+/// Maximum number of recent [`LedgerEntry`] rows kept in RAM on [`HubState`].
+/// Current balances always live in [`HubState::balances`] (backed durably by
+/// SQLite `account_balances`), and per-account/per-block history queries read
+/// SQLite via indexes, so bounding this queue prevents unbounded RAM growth on
+/// long-running hubs.
+pub const MAX_IN_MEMORY_LEDGER_ENTRIES: usize = 4_096;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubState {
     pub federation: PathLedger,
@@ -391,9 +398,10 @@ pub struct HubState {
     pub aliases: BTreeMap<String, Key32>,
     pub workers: BTreeMap<WorkerId, WorkerStats>,
     pub window_payouts: Vec<WindowPayoutRow>,
-    /// Append-only; add through [`HubState::push_entries`] so `balances` follows.
-    pub ledger_entries: Vec<LedgerEntry>,
-    /// Sum of `ledger_entries` per account and path, kept in step with it.
+    /// Recent ledger entries kept in RAM (bounded by [`MAX_IN_MEMORY_LEDGER_ENTRIES`]);
+    /// add through [`HubState::push_entries`] so `balances` follows.
+    pub ledger_entries: VecDeque<LedgerEntry>,
+    /// Running balance per account and path (durable in SQLite `account_balances`).
     #[serde(skip)]
     pub balances: std::collections::HashMap<(Key32, Path), i64>,
     pub distributions: Vec<Distribution>,
@@ -416,7 +424,7 @@ impl HubState {
             aliases: BTreeMap::new(),
             workers: BTreeMap::new(),
             window_payouts: Vec::new(),
-            ledger_entries: Vec::new(),
+            ledger_entries: VecDeque::new(),
             balances: Default::default(),
             distributions: Vec::new(),
             standalone_blocks: Vec::new(),
@@ -457,7 +465,16 @@ impl HubState {
     pub fn push_entries(&mut self, entries: impl IntoIterator<Item = LedgerEntry>) {
         for e in entries {
             *self.balances.entry((e.npub, e.path)).or_default() += e.sats;
-            self.ledger_entries.push(e);
+            self.push_recent_entry(e);
+        }
+    }
+
+    /// Append a ledger entry to the bounded in-memory ring without mutating `balances`
+    /// (used by startup reload when `balances` was already loaded from `account_balances`).
+    pub fn push_recent_entry(&mut self, e: LedgerEntry) {
+        self.ledger_entries.push_back(e);
+        if self.ledger_entries.len() > MAX_IN_MEMORY_LEDGER_ENTRIES {
+            self.ledger_entries.pop_front();
         }
     }
 }
@@ -528,5 +545,26 @@ mod tests {
         assert_eq!(st.balance(&m), 0);
         assert_eq!(st.path_balance(&m, Path::Upstream), 0);
         assert_eq!(st.balance(&Key32([2; 32])), 7);
+    }
+
+    /// In-memory `ledger_entries` stays bounded while `balances` remains exact across all
+    /// pushed entries.
+    #[test]
+    fn in_memory_ledger_entries_are_bounded_while_balances_stay_exact() {
+        let mut st = HubState::new(ScoreLedger::new(DEFAULT_ALPHA_FP, 32));
+        let m = Key32([9; 32]);
+        let total = MAX_IN_MEMORY_LEDGER_ENTRIES + 250;
+        st.push_entries((0..total).map(|i| {
+            let mut e = entry(m, Path::Federation, EntryKind::Credit, 3);
+            e.created_ms = i as u64;
+            e
+        }));
+        assert_eq!(st.ledger_entries.len(), MAX_IN_MEMORY_LEDGER_ENTRIES);
+        assert_eq!(st.ledger_entries.front().unwrap().created_ms, 250);
+        assert_eq!(
+            st.ledger_entries.back().unwrap().created_ms,
+            (total - 1) as u64
+        );
+        assert_eq!(st.balance(&m), (total as i64) * 3);
     }
 }

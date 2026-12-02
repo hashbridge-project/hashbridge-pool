@@ -525,3 +525,230 @@ async fn hostile_connections_are_closed_and_capped() {
         assert!(!closed(c, 0).await);
     }
 }
+
+/// Group-commit batching under `synchronous = "full"` (`group_commit_ms = 5`):
+/// concurrent Stratum `mining.submit` requests coalesce into fewer SQLite
+/// transactions, return valid signed receipts, detect intra-batch duplicates,
+/// and never acknowledge a share if the SQLite batch commit fails (fail-stopping
+/// the hub so `/health` reports `ok: false`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_commit_coalesces_detects_intra_batch_dupes_and_fail_stops_on_commit_error() {
+    let db_path = std::env::temp_dir()
+        .join(format!(
+            "hb-stratum-gc-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ))
+        .to_string_lossy()
+        .into_owned();
+    let cleanup = |p: &str| {
+        for s in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{p}{s}"));
+        }
+    };
+
+    let chain = Arc::new(SimChain::new(bits_for(1_000.0), 10));
+    let mut cfg = hub_config(Some(db_path.clone()), "full", 600);
+    cfg.storage.group_commit_ms = 5;
+    let fl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = fl.local_addr().unwrap().to_string();
+    cfg.stratum = vec![StratumCfg {
+        listen: addr.clone(),
+        path: "federation".into(),
+        start_difficulty: FLOOR,
+        min_difficulty: FLOOR,
+        vardiff_target_secs: 60,
+        idle_timeout_secs: 0,
+        ..Default::default()
+    }];
+    cfg.validate().unwrap();
+    let engine = Arc::new(Mutex::new(
+        Engine::new(cfg.clone(), hub_key(), chain.clone(), None, None).unwrap(),
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (_up_tx, up_rx) = tokio::sync::watch::channel(None);
+    tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
+    let feeds = stratum::Feeds::for_listener(&cfg.stratum[0], &rx, &up_rx);
+    tokio::spawn(stratum::serve(
+        engine.clone(),
+        fl,
+        cfg.stratum[0].clone(),
+        feeds,
+    ));
+
+    // Wait for the first job to be issued so all clients get it immediately.
+    loop {
+        if engine.lock().unwrap().current_job().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Open 12 concurrent Stratum clients, each mining as a distinct address miner.
+    const CLIENTS: usize = 12;
+    let mut clients = Vec::with_capacity(CLIENTS);
+    let mut users = Vec::with_capacity(CLIENTS);
+    let mut miner_ids = Vec::with_capacity(CLIENTS);
+    for i in 0..CLIENTS {
+        let script = p2wpkh_for(format!("gc-miner-{i}").as_bytes());
+        let id = address_miner_id(&script);
+        let user = format!(
+            "{}.rig",
+            btc::script_to_address(&script, "regtest").unwrap()
+        );
+        let mut c = Client::connect(&addr).await;
+        c.subscribe().await;
+        let r = c.call("mining.authorize", json!([user, "x"])).await;
+        assert_eq!(r["result"], json!(true), "{r}");
+        c.until(10, |c| !c.jobs.is_empty()).await;
+        clients.push(c);
+        users.push(user);
+        miner_ids.push(id);
+    }
+
+    // Pre-grind one valid share per client so all 12 submits hit the server together.
+    let target = target_from_difficulty(FLOOR);
+    let mut payloads = Vec::with_capacity(CLIENTS);
+    for (i, c) in clients.iter_mut().enumerate() {
+        let job = c.jobs[0].clone();
+        let s = c.grind(&job, |v| v <= target);
+        payloads.push(json!([users[i], job.id, s[0], s[1], s[2]]));
+    }
+
+    // Fire all 12 submits concurrently across sessions.
+    let mut set = tokio::task::JoinSet::new();
+    for (mut c, params) in clients.into_iter().zip(payloads.iter().cloned()) {
+        set.spawn(async move {
+            let reply = c.call("mining.submit", params).await;
+            (c, reply)
+        });
+    }
+    let mut clients = Vec::with_capacity(CLIENTS);
+    while let Some(res) = set.join_next().await {
+        let (c, reply) = res.unwrap();
+        assert_eq!(
+            reply["result"],
+            json!(true),
+            "valid share rejected: {reply}"
+        );
+        clients.push(c);
+    }
+
+    // Verify coalescing, valid signed receipts, synchronous = FULL, and persisted bindings.
+    {
+        let e = engine.lock().unwrap();
+        assert_eq!(e.store().synchronous().unwrap(), 2, "synchronous = FULL");
+        assert_eq!(e.metrics.shares_accepted, CLIENTS as u64);
+        assert!(
+            e.metrics.share_commit_batches < CLIENTS as u64,
+            "expected concurrent submits to coalesce: {} batches for {} shares",
+            e.metrics.share_commit_batches,
+            e.metrics.shares_accepted
+        );
+        assert_eq!(e.store().count("shares").unwrap(), CLIENTS as u64);
+        assert_eq!(e.store().count("receipts").unwrap(), CLIENTS as u64);
+        assert_eq!(e.store().count("bindings").unwrap(), CLIENTS as u64);
+        for id in &miner_ids {
+            let rs = e
+                .store()
+                .receipts_after(Path::Federation, id, 0, 10)
+                .unwrap();
+            assert_eq!(rs.len(), 1);
+            assert!(rs[0].receipt.verify(), "signed receipt must verify");
+        }
+    }
+
+    // Intra-batch duplicate detection: submit the exact same fresh share twice in one
+    // batch via Engine::submit_batch (guaranteed same batch).
+    let c0 = &mut clients[0];
+    let job = c0.jobs[0].clone();
+    let s = c0.grind(&job, |v| v <= target);
+    let p_dup = hub_api::engine::SubmitParams {
+        extranonce1: c0.en1.clone(),
+        extranonce2: hex::decode(s[0].as_str().unwrap()).unwrap(),
+        job_id: u64::from_str_radix(&job.id, 16).unwrap(),
+        ntime: u32::from_str_radix(s[1].as_str().unwrap(), 16).unwrap(),
+        nonce: u32::from_str_radix(s[2].as_str().unwrap(), 16).unwrap(),
+        version: job.version,
+        target,
+    };
+    {
+        let mut e = engine.lock().unwrap();
+        let res = e.submit_batch(&[
+            hub_api::engine::BatchSubmission {
+                npub: miner_ids[0],
+                worker: "rig",
+                address: None,
+                params: &p_dup,
+            },
+            hub_api::engine::BatchSubmission {
+                npub: miner_ids[0],
+                worker: "rig",
+                address: None,
+                params: &p_dup,
+            },
+        ]);
+        assert_eq!(res.len(), 2);
+        assert!(res[0].is_ok(), "first copy accepted: {:?}", res[0]);
+        assert!(
+            matches!(res[1], Err(hub_api::engine::SubmitError::Duplicate(_))),
+            "second copy in same batch must be duplicate: {:?}",
+            res[1]
+        );
+    }
+
+    // Now simulate a SQLite write/commit failure and verify Stratum NEVER acks any share
+    // in the batch and the hub fail-stops (`/health` ok == false).
+    let accepted_before = {
+        let e = engine.lock().unwrap();
+        e.store()
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_shares BEFORE INSERT ON shares
+                 BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END;",
+            )
+            .unwrap();
+        e.metrics.shares_accepted
+    };
+    let mut fail_set = tokio::task::JoinSet::new();
+    for mut c in clients.into_iter().take(4) {
+        let job = c.jobs[0].clone();
+        let s = c.grind(&job, |v| v <= target);
+        // Look up this client's authorized user (any authorized user on that session works;
+        // find matching user by submitting a fresh share via c).
+        // Re-authorize with a known address so we don't need to track order after JoinSet.
+        let script = p2wpkh_for(format!("gc-fail-{}", c.en1[3]).as_bytes());
+        let user = format!(
+            "{}.rig",
+            btc::script_to_address(&script, "regtest").unwrap()
+        );
+        let auth = c.call("mining.authorize", json!([user, "x"])).await;
+        assert_eq!(auth["result"], json!(true), "{auth}");
+        let params = json!([user, job.id, s[0], s[1], s[2]]);
+        fail_set.spawn(async move { c.call("mining.submit", params).await });
+    }
+    while let Some(res) = fail_set.join_next().await {
+        let reply = res.unwrap();
+        assert_eq!(
+            reply["result"],
+            Value::Null,
+            "unpersisted share MUST NOT be acknowledged: {reply}"
+        );
+        assert_eq!(reply["error"][0], json!(20), "{reply}");
+    }
+    {
+        let e = engine.lock().unwrap();
+        assert!(e.storage_error.is_some(), "hub must fail-stop");
+        assert_eq!(
+            e.health_body()["ok"],
+            json!(false),
+            "/health must report ok: false"
+        );
+        assert_eq!(e.metrics.shares_accepted, accepted_before);
+        assert_eq!(e.store().count("shares").unwrap(), accepted_before);
+        assert_eq!(e.store().count("receipts").unwrap(), accepted_before);
+    }
+
+    drop(engine);
+    cleanup(&db_path);
+}

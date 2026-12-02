@@ -43,7 +43,10 @@ use crate::config::HubConfig;
 use crate::sidecar::SidecarLink;
 use crate::split::{DayWork, Split};
 use crate::state::*;
-use crate::store::{DistributionTx, HeaderRow, Meta, ShareWrite, Store, UnconfirmedDistribution};
+use crate::store::{
+    BatchPathCommit, BatchShareWrite, DistributionTx, HeaderRow, Meta, ShareWrite, Store,
+    UnconfirmedDistribution, WorkerSnapshot,
+};
 use crate::sv2_upstream::{self, Declaring, LinkState, OnFailure, Outgoing, MINER_EXTRANONCE};
 use fed_sidecar::ipc::{Msg, PaidShare};
 use fed_sidecar::network::{node_network_is, NetworkParams};
@@ -79,6 +82,10 @@ const RECEIPTS_IN_MINER_VIEW: usize = 100;
 /// Rows a retention job deletes at a time. A row costs about 0.2 ms on a table of millions, in
 /// its index pages, so 10,000 at a time would hold the engine's lock for 2 s, over and over.
 const PRUNE_BATCH: usize = 50;
+/// Bounded batch size for ancient upstream retention deletes (`pool_shares`,
+/// `upstream_outages`, `upstream_pool_periods`), matching [`PRUNE_BATCH`] so each
+/// engine-lock step stays around 10 ms.
+const PRUNE_ANCIENT_BATCH: usize = PRUNE_BATCH;
 /// Snapshots a retention job deletes at a time. One holds every miner's leaf, so a hub of 5,000
 /// miners has a quarter of a megabyte in each row and a few hundred due at once.
 const PRUNE_SNAPSHOTS: usize = 5;
@@ -387,6 +394,42 @@ pub struct Accepted {
     pub block_result: Option<Option<String>>,
 }
 
+/// One share submission passed to [`Engine::submit_batch`].
+pub struct BatchSubmission<'a> {
+    pub npub: Key32,
+    pub worker: &'a str,
+    pub address: Option<&'a [u8]>,
+    pub params: &'a SubmitParams,
+}
+
+struct StagedShare {
+    idx: usize,
+    npub: Key32,
+    worker: String,
+    wid: WorkerId,
+    path: Path,
+    job_id: u64,
+    template_id: u64,
+    version: u32,
+    ntime: u32,
+    nonce: u32,
+    extranonce: Vec<u8>,
+    share_hash: Key32,
+    local_target: u32,
+    weight: u64,
+    snapshot_seq: u32,
+    meets_federation: bool,
+    meets_bitcoin: bool,
+    accepted_ms: u64,
+    rescale: Option<Rescale>,
+    receipt: Option<StoredReceipt>,
+    address_binding: Option<(Binding, BindingState, MinerRow)>,
+    new_miner: Option<MinerRow>,
+    dedupe: String,
+    best_diff: f64,
+    accepted: Accepted,
+}
+
 /// Dedupe sets for one live job. A share for an evicted job is `JobNotFound`, so
 /// these go when the job does; a share hash an evicted job saw is found in
 /// the store ([`Store::known_share`]). Each keeps when it was accepted.
@@ -411,6 +454,15 @@ struct Retention {
     hub_shares_before: Option<u64>,
     /// A snapshot prune in progress, by [`Path::byte`]: `(min_live_template, keep_seq)`.
     snapshots_below: [Option<(u64, u32)>; 2],
+    /// Expired referenced / day-closing snapshot prune, by [`Path::byte`]:
+    /// `(min_live_template, keep_seq, before_ms, scan_after_seq)`.
+    old_snapshots_before: [Option<(u64, u32, u64, u32)>; 2],
+    /// Finalized `pool_shares` prune in progress (rolled into `pool_share_day_counts`).
+    pool_shares_before: Option<u64>,
+    /// Closed `upstream_outages` prune in progress.
+    upstream_outages_before: Option<u64>,
+    /// Closed `upstream_pool_periods` prune in progress.
+    upstream_pool_periods_before: Option<u64>,
     /// When the last step ended, which is what the next may spend from.
     last_step: Option<std::time::Instant>,
 }
@@ -457,6 +509,11 @@ pub struct Metrics {
     pub shares_pruned: u64,
     pub receipts_pruned: u64,
     pub snapshots_pruned: u64,
+    pub pool_shares_pruned: u64,
+    pub upstream_outages_pruned: u64,
+    pub upstream_pool_periods_pruned: u64,
+    /// SQLite share-commit transactions executed (coalesced by Stratum group commit).
+    pub share_commit_batches: u64,
     /// The SV2 upstream link (TDR 06 §5.2): sessions opened, job sets
     /// declared, taken by the pool and failed, re-declarations (a changed
     /// channel, a retry on a newer tip), `ProvideMissingTransactions` rounds.
@@ -604,6 +661,8 @@ pub struct Engine {
     bind: bindings::BindingGuard,
     /// The chain tip as `tick` last read it.
     tip_seen: TipSeen,
+    /// Shared Stratum group-commit batcher handle (lazily spawned on first `stratum::serve`).
+    share_batcher: Option<crate::stratum::ShareBatcher>,
 }
 
 /// The chain tip as the engine last read it: its height (the last one read, if the
@@ -867,6 +926,7 @@ impl Engine {
             auto: split_auto::AutoState::default(),
             bind: Default::default(),
             tip_seen,
+            share_batcher: None,
             cfg,
         };
         engine.load_upstream_accounting()?;
@@ -1999,6 +2059,14 @@ impl Engine {
         *count <= SHARE_DETAILS_PER_MINUTE
     }
 
+    pub(crate) fn share_batcher(&self) -> Option<crate::stratum::ShareBatcher> {
+        self.share_batcher.clone()
+    }
+
+    pub(crate) fn set_share_batcher(&mut self, batcher: crate::stratum::ShareBatcher) {
+        self.share_batcher = Some(batcher);
+    }
+
     pub fn submit(
         &mut self,
         npub: Key32,
@@ -2022,12 +2090,352 @@ impl Engine {
         address: Option<&[u8]>,
         p: &SubmitParams,
     ) -> Result<Accepted, SubmitError> {
-        let r = self.submit_inner(npub, worker, address, p);
-        if let Err(e) = &r {
-            let path = self.job(p.job_id).map_or(Path::Federation, |j| j.path);
-            self.note_rejected(&npub, worker, path, e);
+        self.submit_batch(&[BatchSubmission {
+            npub,
+            worker,
+            address,
+            params: p,
+        }])
+        .pop()
+        .expect("one submission yields one result")
+    }
+
+    /// Validate, forward (blocks -> bitcoind first, then sidecar / JDS / pool), account,
+    /// and group-commit a batch of share submissions in a single SQLite
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction.
+    ///
+    /// Every ordering invariant is preserved per share in submission order, including
+    /// intra-batch duplicate detection and first-share address-miner bindings. If the
+    /// SQLite commit fails, `Engine::storage_failed` fail-stops the hub and every
+    /// pending-accept submission in the batch receives an error so no unpersisted
+    /// share or receipt is ever acknowledged.
+    pub fn submit_batch(
+        &mut self,
+        items: &[BatchSubmission<'_>],
+    ) -> Vec<Result<Accepted, SubmitError>> {
+        if items.is_empty() {
+            return Vec::new();
         }
-        r
+        let mut results: Vec<Option<Result<Accepted, SubmitError>>> = vec![None; items.len()];
+        let mut staged: Vec<StagedShare> = Vec::with_capacity(items.len());
+        let mut batch_seen_keys: HashMap<(u64, String), u64> = HashMap::new();
+        let mut batch_seen_hashes: HashMap<Key32, (u64, u64)> = HashMap::new();
+        let mut batch_bound: HashSet<Key32> = HashSet::new();
+        let mut batch_miners: HashSet<Key32> = HashSet::new();
+        let mut touched_paths = [false; 2];
+        let mut full_scores = [false; 2];
+        let mut touched_miners: [BTreeSet<Key32>; 2] = [BTreeSet::new(), BTreeSet::new()];
+
+        for (idx, item) in items.iter().enumerate() {
+            match self.stage_one_share(
+                idx,
+                item,
+                &mut batch_seen_keys,
+                &mut batch_seen_hashes,
+                &mut batch_bound,
+                &mut batch_miners,
+                &mut touched_paths,
+                &mut full_scores,
+                &mut touched_miners,
+            ) {
+                Ok(s) => staged.push(s),
+                Err(e) => {
+                    let path = self
+                        .job(item.params.job_id)
+                        .map_or(Path::Federation, |j| j.path);
+                    self.note_rejected(&item.npub, item.worker, path, &e);
+                    results[idx] = Some(Err(e));
+                }
+            }
+        }
+
+        if staged.is_empty() {
+            return results.into_iter().map(Option::unwrap).collect();
+        }
+
+        if self.storage_error.is_some() {
+            for s in staged {
+                let err = SubmitError::Invalid("hub storage unavailable".into());
+                self.note_rejected(&s.npub, &s.worker, s.path, &err);
+                results[s.idx] = Some(Err(err));
+            }
+            return results.into_iter().map(Option::unwrap).collect();
+        }
+
+        self.commit_staged(
+            staged,
+            touched_paths,
+            full_scores,
+            touched_miners,
+            &mut results,
+        );
+        results.into_iter().map(Option::unwrap).collect()
+    }
+
+    fn commit_staged(
+        &mut self,
+        staged: Vec<StagedShare>,
+        touched_paths: [bool; 2],
+        full_scores: [bool; 2],
+        touched_miners: [BTreeSet<Key32>; 2],
+        results: &mut [Option<Result<Accepted, SubmitError>>],
+    ) {
+        // Compute the post-batch worker stats for every touched worker so `workers`
+        // updates ride along in the same SQLite transaction.
+        let mut worker_snaps: BTreeMap<WorkerId, (u64, u64, u64, u64, f64)> = BTreeMap::new();
+        for s in &staged {
+            let entry = worker_snaps.entry(s.wid.clone()).or_insert_with(|| {
+                self.state
+                    .workers
+                    .get(&s.wid)
+                    .map_or((0, 0, 0, 0, 0.0), |w| {
+                        (
+                            w.last_share_ms,
+                            w.accepted,
+                            w.stale,
+                            w.rejected,
+                            w.best_share_diff,
+                        )
+                    })
+            });
+            entry.0 = s.accepted_ms;
+            entry.1 += 1;
+            if s.best_diff > entry.4 {
+                entry.4 = s.best_diff;
+            }
+        }
+
+        let touched_vecs: [Vec<Key32>; 2] = [
+            touched_miners[0].iter().copied().collect(),
+            touched_miners[1].iter().copied().collect(),
+        ];
+        let commit_res = {
+            let batch_writes: Vec<BatchShareWrite<'_>> = staged
+                .iter()
+                .map(|s| BatchShareWrite {
+                    share: ShareWrite {
+                        worker: &s.wid,
+                        job_id: s.job_id,
+                        template_id: s.template_id,
+                        version: s.version,
+                        ntime: s.ntime,
+                        nonce: s.nonce,
+                        extranonce: &s.extranonce,
+                        share_hash: s.share_hash,
+                        local_target: s.local_target,
+                        weight: s.weight,
+                        snapshot_seq: s.snapshot_seq,
+                        meets_federation: s.meets_federation,
+                        meets_bitcoin: s.meets_bitcoin,
+                        accepted_ms: s.accepted_ms,
+                    },
+                    rescale: s.rescale.as_ref(),
+                    receipt: s.receipt.as_ref(),
+                    address_binding: s.address_binding.as_ref().map(|(b, st, m)| (b, st, m)),
+                    new_miner: s.new_miner.as_ref(),
+                })
+                .collect();
+            let mut path_commits: Vec<BatchPathCommit<'_>> = Vec::with_capacity(2);
+            for path in [Path::Federation, Path::Upstream] {
+                let slot = path.byte() as usize;
+                if touched_paths[slot] {
+                    let pl = self.state.path(path);
+                    path_commits.push(BatchPathCommit {
+                        path,
+                        ledger: &pl.ledger,
+                        next_snapshot_seq: pl.next_snapshot_seq,
+                        full_scores: full_scores[slot],
+                        touched_miners: &touched_vecs[slot],
+                    });
+                }
+            }
+            let worker_writes: Vec<WorkerSnapshot<'_>> = worker_snaps
+                .iter()
+                .map(
+                    |(wid, &(last_share_ms, accepted, stale, rejected, best_share_diff))| {
+                        WorkerSnapshot {
+                            worker: wid,
+                            last_share_ms,
+                            accepted,
+                            stale,
+                            rejected,
+                            best_share_diff,
+                        }
+                    },
+                )
+                .collect();
+            self.store
+                .record_shares_batch(&batch_writes, &path_commits, &worker_writes)
+        };
+
+        if let Err(e) = commit_res {
+            self.storage_failed("share", e);
+            for s in staged {
+                let err = SubmitError::Invalid("hub storage unavailable".into());
+                self.note_rejected(&s.npub, &s.worker, s.path, &err);
+                results[s.idx] = Some(Err(err));
+            }
+            return;
+        }
+
+        // SQLite transaction committed durably: apply in-memory side effects and release acks.
+        self.metrics.share_commit_batches += 1;
+        for s in staged {
+            if let Some((_, st, miner)) = s.address_binding {
+                self.state.miners.insert(s.npub, miner);
+                self.state.bindings.insert(s.npub, st);
+            }
+            if let Some(ev) = s.rescale {
+                self.state.path_mut(s.path).rescales.push(ev);
+            }
+            if s.receipt.is_some() {
+                self.metrics.receipts_issued += 1;
+                self.metrics.path_receipts[s.path.byte() as usize] += 1;
+            }
+            self.metrics.shares_accepted += 1;
+            let seen = self.seen.entry(s.job_id).or_default();
+            seen.keys.insert(s.dedupe, s.accepted_ms);
+            seen.hashes.insert(s.share_hash, s.accepted_ms);
+            let m = self.state.miners.entry(s.npub).or_insert(MinerRow {
+                alias: None,
+                first_seen_ms: s.accepted_ms,
+                last_seen_ms: s.accepted_ms,
+            });
+            m.last_seen_ms = s.accepted_ms;
+            let left_out = self.outage_left_out(s.accepted_ms);
+            let w = self.state.workers.entry(s.wid).or_default();
+            w.accepted += 1;
+            w.last_share_ms = s.accepted_ms;
+            if s.best_diff > w.best_share_diff {
+                w.best_share_diff = s.best_diff;
+            }
+            let raw_weight = share_weight(s.local_target);
+            w.recent.push_back((s.accepted_ms, raw_weight));
+            // A clock stepped back leaves entries newer than now: kept, not a panic.
+            while w
+                .recent
+                .front()
+                .is_some_and(|(t, _)| s.accepted_ms.saturating_sub(*t) > 86_400_000)
+            {
+                w.recent.pop_front();
+            }
+            let work = raw_weight as u128;
+            if !left_out {
+                w.today.add(s.accepted_ms, work);
+            }
+            self.metrics.path_today[s.path.byte() as usize].add(s.accepted_ms, work);
+            results[s.idx] = Some(Ok(s.accepted));
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn account(
+        &mut self,
+        npub: Key32,
+        worker: &str,
+        job: &Job,
+        p: &SubmitParams,
+        share_hash: Key32,
+        compact: u32,
+        meets_federation: bool,
+        meets_bitcoin: bool,
+        dedupe: String,
+    ) -> Result<(), SubmitError> {
+        let now = self.now();
+        self.share_counter += 1;
+        let path = job.path;
+        let slot = path.byte() as usize;
+        let weight = share_weight(compact);
+        let pl = self.state.path_mut(path);
+        let outcome = pl.ledger.credit(npub, weight);
+        let next_snapshot_seq = pl.next_snapshot_seq;
+        let rescale = outcome.rescale.map(|r| {
+            let mut ev = Rescale {
+                hub_npub: self.hub,
+                path,
+                scale_gen_old: r.scale_gen_old,
+                scale_gen_new: r.scale_gen_new,
+                factor_fp: r.factor_fp,
+                at_snapshot_seq: next_snapshot_seq,
+                sig: [0; 64],
+            };
+            ev.sign(&self.key);
+            ev
+        });
+        let mut receipt = Receipt {
+            hub_npub: self.hub,
+            path,
+            miner_npub: npub,
+            share_hash,
+            local_target: compact,
+            snapshot_seq: next_snapshot_seq.saturating_sub(1),
+            scale_gen: outcome.scale_gen,
+            d_fp_after: outcome.d_fp_after,
+            stored_score_after: outcome.stored_after,
+            total_stored_after: outcome.total_after,
+            unix_ms: now,
+            sig: [0; 64],
+        };
+        receipt.sign(&self.key);
+        let seq = self.state.next_receipt_seq;
+        self.state.next_receipt_seq += 1;
+        let new_miner = (!self.state.miners.contains_key(&npub)).then_some(MinerRow {
+            alias: None,
+            first_seen_ms: now,
+            last_seen_ms: now,
+        });
+        let wid = Self::worker_id(&npub, worker, path);
+        let mut extranonce = p.extranonce1.clone();
+        extranonce.extend_from_slice(&p.extranonce2);
+        let mut touched_paths = [false; 2];
+        touched_paths[slot] = true;
+        let mut full_scores = [false; 2];
+        full_scores[slot] = rescale.is_some();
+        let mut touched_miners: [BTreeSet<Key32>; 2] = [BTreeSet::new(), BTreeSet::new()];
+        touched_miners[slot].insert(npub);
+        let s = StagedShare {
+            idx: 0,
+            npub,
+            worker: worker.to_string(),
+            wid,
+            path,
+            job_id: job.job_id,
+            template_id: job.template_id,
+            version: p.version,
+            ntime: p.ntime,
+            nonce: p.nonce,
+            extranonce,
+            share_hash,
+            local_target: compact,
+            weight,
+            snapshot_seq: next_snapshot_seq.saturating_sub(1),
+            meets_federation,
+            meets_bitcoin,
+            accepted_ms: now,
+            rescale,
+            receipt: Some(StoredReceipt { seq, receipt }),
+            address_binding: None,
+            new_miner,
+            dedupe,
+            best_diff: 0.0,
+            accepted: Accepted {
+                share_hash,
+                credited_compact: compact,
+                meets_federation,
+                meets_bitcoin,
+                block_result: None,
+            },
+        };
+        let mut results = vec![None];
+        self.commit_staged(
+            vec![s],
+            touched_paths,
+            full_scores,
+            touched_miners,
+            &mut results,
+        );
+        results.pop().unwrap().unwrap().map(|_| ())
     }
 
     /// The ntime range a share on `job` may carry: that of whoever takes it.
@@ -2061,13 +2469,23 @@ impl Engine {
             .any(|n| n.session == s.session && n.min_ntime != s.min_ntime)
     }
 
-    fn submit_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn stage_one_share(
         &mut self,
-        npub: Key32,
-        worker: &str,
-        address: Option<&[u8]>,
-        p: &SubmitParams,
-    ) -> Result<Accepted, SubmitError> {
+        idx: usize,
+        item: &BatchSubmission<'_>,
+        batch_seen_keys: &mut HashMap<(u64, String), u64>,
+        batch_seen_hashes: &mut HashMap<Key32, (u64, u64)>,
+        batch_bound: &mut HashSet<Key32>,
+        batch_miners: &mut HashSet<Key32>,
+        touched_paths: &mut [bool; 2],
+        full_scores: &mut [bool; 2],
+        touched_miners: &mut [BTreeSet<Key32>; 2],
+    ) -> Result<StagedShare, SubmitError> {
+        let npub = item.npub;
+        let worker = item.worker;
+        let address = item.address;
+        let p = item.params;
         if self.storage_error.is_some() {
             return Err(SubmitError::Invalid("hub storage unavailable".into()));
         }
@@ -2094,7 +2512,12 @@ impl Engine {
             hex::encode(&p.extranonce1),
             hex::encode(&p.extranonce2)
         );
-        if let Some(&at) = self.seen.get(&p.job_id).and_then(|s| s.keys.get(&dedupe)) {
+        if let Some(&at) = self
+            .seen
+            .get(&p.job_id)
+            .and_then(|s| s.keys.get(&dedupe))
+            .or_else(|| batch_seen_keys.get(&(p.job_id, dedupe.clone())))
+        {
             return Err(SubmitError::Duplicate(DuplicateOf {
                 by: DuplicateBy::Submission,
                 job: Some(p.job_id),
@@ -2120,15 +2543,16 @@ impl Engine {
         if !meets(&hash, credited) {
             return Err(SubmitError::LowDifficulty);
         }
-        // A share seen before, on its job or on another with the same header,
-        // is a duplicate. A job's dedupe set goes with the job, and an
+        // A share seen before, on its job, earlier in this batch, or on another with
+        // the same header, is a duplicate. A job's dedupe set goes with the job, and an
         // upstream custom job without the root output repeats its coinbase
         // while the template stays, so the store is asked too: its UNIQUE
         // keys would otherwise refuse the write and stop the hub.
         let live = self
             .seen
             .iter()
-            .find_map(|(job, s)| Some((*job, *s.hashes.get(&share_hash)?)));
+            .find_map(|(job, s)| Some((*job, *s.hashes.get(&share_hash)?)))
+            .or_else(|| batch_seen_hashes.get(&share_hash).copied());
         if let Some((job, at)) = live {
             return Err(SubmitError::Duplicate(DuplicateOf {
                 by: DuplicateBy::LiveJob,
@@ -2355,91 +2779,58 @@ impl Engine {
                 self.record_hub_share(row);
             }
         }
-
-        // 3. Local accounting and the receipt. An address miner's first
-        // accepted share binds it, before the credit any snapshot can see.
-        if let Some(script) = address {
-            self.bind_address(npub, script)
-                .map_err(SubmitError::Invalid)?;
+        if self.storage_error.is_some() {
+            return Err(SubmitError::Invalid("hub storage unavailable".into()));
         }
-        self.account(
-            npub,
-            worker,
-            &job,
-            p,
-            share_hash,
-            credited_compact,
-            meets_federation,
-            meets_bitcoin,
-            dedupe,
-        )?;
-        let w = self
-            .state
-            .workers
-            .entry(Self::worker_id(&npub, worker, job.path))
-            .or_default();
-        let diff = difficulty_from_target(hubledger::target::hash_value(&hash));
-        if diff > w.best_share_diff {
-            w.best_share_diff = diff;
-        }
-        Ok(Accepted {
-            share_hash,
-            credited_compact,
-            meets_federation,
-            meets_bitcoin,
-            block_result,
-        })
-    }
 
-    /// A block found on an upstream job, accepted by bitcoind; its snapshot
-    /// is kept for the root it commits. On a solo job it paid the hub's
-    /// script, and nothing is split from it: what the hub owes for upstream
-    /// work follows from the work (U2, TDR 06 step 5). It is kept so the
-    /// hub's chain reads can tell it from a federation block (`/window` names
-    /// its path). On a custom job it paid the pool, which keeps it.
-    fn upstream_block(&mut self, job: &Job, block_hash: Key32) {
-        self.metrics.path_blocks[Path::Upstream.byte() as usize] += 1;
-        self.mark_referenced(Path::Upstream, job.snapshot_seq, &block_hash);
-        if let Some(s) = &job.sv2 {
-            // The pool's block: its coinbase pays the pool. Its snapshot is
-            // kept for the root it commits; its `pool_shares` row says it
-            // was a block.
-            tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, pool_job = s.pool_job_id, "block found on an upstream custom job");
-            return;
-        }
-        tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, "block found on a solo upstream job");
-        let b = StandaloneBlock {
-            block_hash,
-            height: job.template.height,
-            value: job.template.coinbase_value,
-            snapshot_seq: job.snapshot_seq,
-            paid: false,
-            path: Path::Upstream,
-        };
-        let r = self.store.put_standalone_block(&b);
-        self.check_store("upstream block", r);
-        self.state.standalone_blocks.push(b);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn account(
-        &mut self,
-        npub: Key32,
-        worker: &str,
-        job: &Job,
-        p: &SubmitParams,
-        share_hash: Key32,
-        compact: u32,
-        meets_federation: bool,
-        meets_bitcoin: bool,
-        dedupe: String,
-    ) -> Result<(), SubmitError> {
-        self.share_counter += 1;
+        // 3. Local accounting and the receipt, staged for the batch SQLite commit.
+        // An address miner's first accepted share binds it in the same transaction.
         let now = self.now();
-        // The share is credited on its job's path: that path's ledger, rescale
-        // and snapshot sequence.
+        let address_binding = if let Some(script) = address {
+            let already_bound = self
+                .state
+                .bindings
+                .get(&npub)
+                .and_then(|b| b.active.as_ref())
+                .is_some()
+                || batch_bound.contains(&npub);
+            if already_bound {
+                None
+            } else {
+                let b = Binding {
+                    event_id: npub.hex(),
+                    payout_script: script.to_vec(),
+                    donation_bps: None,
+                    alias: None,
+                    public: true,
+                    created_at: now / 1000,
+                    effective_block: self
+                        .tip
+                        .or_else(|| self.chain.tip().ok())
+                        .map_or(0, |t| t.0),
+                    raw_event: None,
+                };
+                let row = self.state.miners.get(&npub).cloned().unwrap_or(MinerRow {
+                    alias: None,
+                    first_seen_ms: now,
+                    last_seen_ms: now,
+                });
+                let st = BindingState {
+                    active: Some(b.clone()),
+                    pending: None,
+                };
+                batch_bound.insert(npub);
+                batch_miners.insert(npub);
+                Some((b, st, row))
+            }
+        } else {
+            None
+        };
+
+        self.share_counter += 1;
         let path = job.path;
-        let mut weight = share_weight(compact);
+        let slot = path.byte() as usize;
+        let mut weight = share_weight(credited_compact);
         if self.cfg.cheats.undercount {
             weight = (weight / 2).max(1);
         }
@@ -2478,7 +2869,6 @@ impl Engine {
                 scale_gen = r.scale_gen_new,
                 "ledger rescaled"
             );
-            self.state.path_mut(path).rescales.push(ev.clone());
             rescale = Some(ev);
         }
         let mut receipt = Receipt {
@@ -2486,7 +2876,7 @@ impl Engine {
             path,
             miner_npub: npub,
             share_hash,
-            local_target: compact,
+            local_target: credited_compact,
             snapshot_seq: next_snapshot_seq.saturating_sub(1),
             scale_gen: outcome.scale_gen,
             d_fp_after: outcome.d_fp_after,
@@ -2502,85 +2892,95 @@ impl Engine {
             self.state.next_receipt_seq += 1;
             StoredReceipt { seq, receipt }
         });
-        let new_miner = if self.state.miners.contains_key(&npub) {
-            None
-        } else {
+        let new_miner = if address_binding.is_none()
+            && !self.state.miners.contains_key(&npub)
+            && batch_miners.insert(npub)
+        {
             Some(MinerRow {
                 alias: None,
                 first_seen_ms: now,
                 last_seen_ms: now,
             })
+        } else {
+            None
         };
         let wid = Self::worker_id(&npub, worker, path);
         let mut extranonce = p.extranonce1.clone();
         extranonce.extend_from_slice(&p.extranonce2);
-        let write = ShareWrite {
-            worker: &wid,
+        batch_seen_keys.insert((job.job_id, dedupe.clone()), now);
+        batch_seen_hashes.insert(share_hash, (job.job_id, now));
+        touched_paths[slot] = true;
+        touched_miners[slot].insert(npub);
+        if phantom {
+            touched_miners[slot].insert(PHANTOM_MINER);
+        }
+        if rescale.is_some() {
+            full_scores[slot] = true;
+        }
+        let best_diff = difficulty_from_target(hubledger::target::hash_value(&hash));
+        Ok(StagedShare {
+            idx,
+            npub,
+            worker: worker.to_string(),
+            wid,
+            path,
             job_id: job.job_id,
             template_id: job.template_id,
             version: p.version,
             ntime: p.ntime,
             nonce: p.nonce,
-            extranonce: &extranonce,
+            extranonce,
             share_hash,
-            local_target: compact,
+            local_target: credited_compact,
             weight,
             snapshot_seq: next_snapshot_seq.saturating_sub(1),
             meets_federation,
             meets_bitcoin,
             accepted_ms: now,
+            rescale,
+            receipt: stored_receipt,
+            address_binding,
+            new_miner,
+            dedupe,
+            best_diff,
+            accepted: Accepted {
+                share_hash,
+                credited_compact,
+                meets_federation,
+                meets_bitcoin,
+                block_result,
+            },
+        })
+    }
+
+    /// A block found on an upstream job, accepted by bitcoind; its snapshot
+    /// is kept for the root it commits. On a solo job it paid the hub's
+    /// script, and nothing is split from it: what the hub owes for upstream
+    /// work follows from the work (U2, TDR 06 step 5). It is kept so the
+    /// hub's chain reads can tell it from a federation block (`/window` names
+    /// its path). On a custom job it paid the pool, which keeps it.
+    fn upstream_block(&mut self, job: &Job, block_hash: Key32) {
+        self.metrics.path_blocks[Path::Upstream.byte() as usize] += 1;
+        self.mark_referenced(Path::Upstream, job.snapshot_seq, &block_hash);
+        if let Some(s) = &job.sv2 {
+            // The pool's block: its coinbase pays the pool. Its snapshot is
+            // kept for the root it commits; its `pool_shares` row says it
+            // was a block.
+            tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, pool_job = s.pool_job_id, "block found on an upstream custom job");
+            return;
+        }
+        tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, "block found on a solo upstream job");
+        let b = StandaloneBlock {
+            block_hash,
+            height: job.template.height,
+            value: job.template.coinbase_value,
+            snapshot_seq: job.snapshot_seq,
+            paid: false,
+            path: Path::Upstream,
         };
-        if let Err(e) = self.store.record_share(
-            &write,
-            &self.state.path(path).ledger,
-            next_snapshot_seq,
-            rescale.as_ref(),
-            stored_receipt.as_ref(),
-            new_miner.as_ref(),
-        ) {
-            self.storage_failed("share", e);
-            return Err(SubmitError::Invalid("hub storage unavailable".into()));
-        }
-        if stored_receipt.is_some() {
-            self.metrics.receipts_issued += 1;
-            self.metrics.path_receipts[path.byte() as usize] += 1;
-        }
-        self.metrics.shares_accepted += 1;
-        let seen = self.seen.entry(job.job_id).or_default();
-        seen.keys.insert(dedupe, now);
-        seen.hashes.insert(share_hash, now);
-        let m = self.state.miners.entry(npub).or_insert(MinerRow {
-            alias: None,
-            first_seen_ms: now,
-            last_seen_ms: now,
-        });
-        m.last_seen_ms = now;
-        let left_out = self.outage_left_out(now);
-        let w = self.state.workers.entry(wid).or_default();
-        w.accepted += 1;
-        w.last_share_ms = now;
-        w.recent.push_back((now, share_weight(compact)));
-        // A clock stepped back leaves entries newer than now: kept, not a panic.
-        while w
-            .recent
-            .front()
-            .is_some_and(|(t, _)| now.saturating_sub(*t) > 86_400_000)
-        {
-            w.recent.pop_front();
-        }
-        // The day's work by path, which a split port routes by: the credited
-        // difficulty, whatever the ledger did with it. Work credited during
-        // an upstream outage is left out, as audit rule 10 leaves out the
-        // outages the hub's statements list (TDR 06 §5.8), up to the same 6 h
-        // of each day (TDR 06b §4.9): the routing does not make up afterwards
-        // for what the outage sent to the federation, but a longer outage's
-        // work counts, and the day rebalances.
-        let work = share_weight(compact) as u128;
-        if !left_out {
-            w.today.add(now, work);
-        }
-        self.metrics.path_today[path.byte() as usize].add(now, work);
-        Ok(())
+        let r = self.store.put_standalone_block(&b);
+        self.check_store("upstream block", r);
+        self.state.standalone_blocks.push(b);
     }
 
     /// Process sidecar events, standalone maturity, binding activation and distribution.
@@ -2692,17 +3092,20 @@ impl Engine {
         self.run_retention(self.now());
     }
 
-    /// One step of the retention jobs (Reference schemas, "Retention jobs"). Hourly:
-    /// shares past `retention_shares` that no hub-share references, and unreferenced
-    /// snapshots of stale job sets, per path (an upstream snapshot that closed a
-    /// UTC day stays, TDR 06 §5.1). Daily: federation receipts
-    /// `receipts_days_after_maturity` past the maturity of the block that paid
-    /// them, and upstream receipts of settled days that much older than now
-    /// (TDR 06 §5.7: the auditor recomputes a day from them). Daily too, with
-    /// `hub_share_days`: hub-shares and their proofs. Deletes are small batches, for
-    /// no more than [`PRUNE_DUTY`]'s share of the time, so the engine lock is never
-    /// held for long. `ledger_entries`, `distributions`, `window_payouts`, `rescales`
-    /// and referenced snapshots are never deleted.
+    /// One step of the retention jobs (Reference schemas, "Retention jobs"; amendment 46).
+    /// Hourly: shares past `retention_shares` that no hub-share references, and unreferenced
+    /// snapshots of stale job sets, per path (an upstream snapshot that closed a UTC day stays
+    /// while within retention, TDR 06 §5.1). Daily: federation receipts
+    /// `receipts_days_after_maturity` past the maturity of the block that paid them; upstream
+    /// receipts of settled days that much older than now (TDR 06 §5.7: the auditor recomputes a
+    /// day from them); non-block hub-shares and proofs past `hub_share_days`; and once past
+    /// `max(hub_share_days, receipts_days_after_maturity + 35)` days (and past unsettled FPPS
+    /// days), finalized `pool_shares` (atomically rolled into `pool_share_day_counts`), closed
+    /// `upstream_outages` and `upstream_pool_periods`, and expired non-block referenced /
+    /// upstream day-closing `snapshots`. Deletes are small batches, for no more than
+    /// [`PRUNE_DUTY`]'s share of the time, so the engine lock is never held for long.
+    /// `ledger_entries`, `account_balances`, `pool_share_day_counts`, `distributions`,
+    /// `window_payouts`, `rescales`, and block snapshots are never deleted.
     pub fn run_retention(&mut self, now: u64) {
         if self.storage_error.is_some() {
             return;
@@ -2767,6 +3170,42 @@ impl Engine {
             if days > 0 {
                 self.retention.hub_shares_before = Some(now.saturating_sub(days * DAY_MS));
             }
+            let retention_days =
+                days.max(u64::from(self.cfg.storage.receipts_days_after_maturity) + 35);
+            let base_cutoff_ms = now.saturating_sub(retention_days * DAY_MS);
+            if base_cutoff_ms > 0 {
+                let upstream_cutoff_ms = if self.terms.is_empty() {
+                    base_cutoff_ms
+                } else {
+                    self.fpps
+                        .last_settled
+                        .map_or(0, |d| (d + 1).saturating_mul(DAY_MS))
+                        .min(base_cutoff_ms)
+                };
+                if upstream_cutoff_ms > 0 {
+                    self.retention.pool_shares_before = Some(upstream_cutoff_ms);
+                    self.retention.upstream_outages_before = Some(upstream_cutoff_ms);
+                    self.retention.upstream_pool_periods_before = Some(upstream_cutoff_ms);
+                }
+                for path in [Path::Federation, Path::Upstream] {
+                    let cutoff = match path {
+                        Path::Federation => base_cutoff_ms,
+                        Path::Upstream => upstream_cutoff_ms,
+                    };
+                    if cutoff > 0 {
+                        let min_live = self
+                            .jobs
+                            .values()
+                            .filter(|j| j.path == path)
+                            .map(|j| j.template_id)
+                            .min()
+                            .unwrap_or(u64::MAX);
+                        let newest = self.state.path(path).newest_seq();
+                        self.retention.old_snapshots_before[path.byte() as usize] =
+                            Some((min_live, newest, cutoff, 0));
+                    }
+                }
+            }
         }
         let start = std::time::Instant::now();
         let hold = self
@@ -2793,6 +3232,9 @@ impl Engine {
         let snapshots = [Path::Federation, Path::Upstream]
             .into_iter()
             .find_map(|p| r.snapshots_below[p.byte() as usize].map(|s| (p, s)));
+        let old_snapshots = [Path::Federation, Path::Upstream]
+            .into_iter()
+            .find_map(|p| r.old_snapshots_before[p.byte() as usize].map(|s| (p, s)));
         if let Some((path, (min_live, keep))) = snapshots {
             let slot = path.byte() as usize;
             match self
@@ -2862,12 +3304,84 @@ impl Engine {
                     r.receipts_below = None;
                 }
             }
+        } else if let Some((path, (min_live, keep, before, scan_after))) = old_snapshots {
+            let slot = path.byte() as usize;
+            match self.store.prune_old_referenced_snapshots(
+                path,
+                min_live,
+                keep,
+                before,
+                scan_after,
+                PRUNE_SNAPSHOTS,
+                PRUNE_BATCH,
+                self.cfg.storage.hub_share_days == 0,
+            ) {
+                Ok(step) => {
+                    self.metrics.snapshots_pruned += step.deleted as u64;
+                    r.old_snapshots_before[slot] = step
+                        .next_scan_seq
+                        .map(|next| (min_live, keep, before, next));
+                }
+                Err(e) => {
+                    tracing::warn!("retention ({} old snapshots): {e:#}", path.as_str());
+                    r.old_snapshots_before[slot] = None;
+                }
+            }
+        } else if let Some(before) = r.pool_shares_before {
+            match self.store.prune_pool_shares(before, PRUNE_ANCIENT_BATCH) {
+                Ok(n) => {
+                    self.metrics.pool_shares_pruned += n as u64;
+                    if n < PRUNE_ANCIENT_BATCH {
+                        r.pool_shares_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (pool-shares): {e:#}");
+                    r.pool_shares_before = None;
+                }
+            }
+        } else if let Some(before) = r.upstream_outages_before {
+            match self
+                .store
+                .prune_upstream_outages(before, PRUNE_ANCIENT_BATCH)
+            {
+                Ok(n) => {
+                    self.metrics.upstream_outages_pruned += n as u64;
+                    if n < PRUNE_ANCIENT_BATCH {
+                        r.upstream_outages_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (upstream outages): {e:#}");
+                    r.upstream_outages_before = None;
+                }
+            }
+        } else if let Some(before) = r.upstream_pool_periods_before {
+            match self
+                .store
+                .prune_upstream_pool_periods(before, PRUNE_ANCIENT_BATCH)
+            {
+                Ok(n) => {
+                    self.metrics.upstream_pool_periods_pruned += n as u64;
+                    if n < PRUNE_ANCIENT_BATCH {
+                        r.upstream_pool_periods_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (upstream pool periods): {e:#}");
+                    r.upstream_pool_periods_before = None;
+                }
+            }
         }
         r.snapshots_below.iter().any(Option::is_some)
             || r.hub_shares_before.is_some()
             || r.upstream_receipts_before.is_some()
             || r.shares_before.is_some()
             || r.receipts_below.is_some()
+            || r.old_snapshots_before.iter().any(Option::is_some)
+            || r.pool_shares_before.is_some()
+            || r.upstream_outages_before.is_some()
+            || r.upstream_pool_periods_before.is_some()
     }
 
     fn apply_window_payout(
@@ -4695,8 +5209,9 @@ impl Engine {
         ));
         by_path.push_str(&self.auto_metrics());
         by_path.push_str(&format!(
-            "# TYPE hb_hub_shares_pruned_total counter\nhb_hub_shares_pruned_total {}\n",
-            m.hub_shares_pruned
+            "# TYPE hb_hub_shares_pruned_total counter\nhb_hub_shares_pruned_total {}\n\
+             # TYPE hb_share_commit_batches_total counter\nhb_share_commit_batches_total {}\n",
+            m.hub_shares_pruned, m.share_commit_batches
         ));
         if self.cfg.wallet.descriptor_file.is_some() {
             by_path.push_str(&format!(

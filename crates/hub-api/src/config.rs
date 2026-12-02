@@ -670,10 +670,14 @@ impl Default for ApiCfg {
 pub struct StorageCfg {
     /// SQLite database (WAL mode). None = an in-memory database, for tests and devnets.
     pub db_path: Option<String>,
-    /// SQLite `synchronous`: "normal" (default) makes every share's commit survive a
-    /// hub crash and fsyncs at WAL checkpoints; "full" also fsyncs every commit, so it
-    /// survives power loss but caps the share rate at about 1 / fsync latency.
+    /// SQLite `synchronous`: "full" (default) fsyncs every commit so issued receipts survive
+    /// power loss (audit rule 2), amortized by `group_commit_ms`; "normal" fsyncs at WAL
+    /// checkpoints only and survives hub crashes but can lose the last seconds on power loss.
     pub synchronous: String,
+    /// Group-commit coalescing window in milliseconds for accepted Stratum shares when
+    /// `db_path` is set (default 2, max 50). `0` disables timer coalescing while still
+    /// draining queued shares; in-memory databases never sleep.
+    pub group_commit_ms: u64,
     /// How long `shares` rows are kept: a duration ("24h", "2d") or
     /// "max(N windows, <duration>)", where a window is the ledger's decay window of
     /// 1/(1-alpha) shares. Shares referenced by a hub-share are never pruned.
@@ -691,7 +695,8 @@ impl Default for StorageCfg {
     fn default() -> Self {
         Self {
             db_path: None,
-            synchronous: "normal".into(),
+            synchronous: "full".into(),
+            group_commit_ms: 2,
             retention_shares: "max(2 windows, 24h)".into(),
             receipts_days_after_maturity: 30,
             hub_share_days: 90,
@@ -929,6 +934,9 @@ impl HubConfig {
         self.payout_script()?;
         if !["full", "normal"].contains(&self.storage.synchronous.as_str()) {
             bail!("storage.synchronous must be full or normal");
+        }
+        if self.storage.group_commit_ms > 50 {
+            bail!("storage.group_commit_ms must be at most 50");
         }
         self.storage.share_retention()?;
         if crate::nip98::origin(&self.api.public_base_url).is_none() {
@@ -1516,6 +1524,39 @@ mod tests {
         st.retention_shares = "2 days".into();
         assert!(st.share_retention().is_err());
     }
+
+    #[test]
+    fn storage_defaults_and_group_commit_bounds() {
+        let st = StorageCfg::default();
+        assert_eq!(st.synchronous, "full");
+        assert_eq!(st.group_commit_ms, 2);
+        let parse = |extra: &str| {
+            HubConfig::from_toml(&format!(
+                "[identity]\n\
+                 hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
+                 payout_script = \"00\"\n[storage]\n{extra}\n"
+            ))
+        };
+        let c = parse("group_commit_ms = 0").unwrap();
+        assert_eq!(c.storage.synchronous, "full");
+        assert_eq!(c.storage.group_commit_ms, 0);
+        assert_eq!(
+            parse("group_commit_ms = 50")
+                .unwrap()
+                .storage
+                .group_commit_ms,
+            50
+        );
+        assert_eq!(
+            parse("synchronous = \"normal\"")
+                .unwrap()
+                .storage
+                .synchronous,
+            "normal"
+        );
+        let e = parse("group_commit_ms = 51").unwrap_err().to_string();
+        assert!(e.contains("group_commit_ms"), "{e}");
+    }
 }
 
 #[cfg(test)]
@@ -1526,6 +1567,8 @@ mod example_tests {
         assert_eq!(c.network.chain, "signet");
         assert_eq!(c.payout_script().unwrap().len(), 34);
         assert_eq!(c.storage.db_path.as_deref(), Some("/data/hub/hub.sqlite"));
+        assert_eq!(c.storage.synchronous, "full");
+        assert_eq!(c.storage.group_commit_ms, 2);
         assert_eq!(c.storage.receipts_days_after_maturity, 30);
         assert!(c.upstream.is_none());
     }

@@ -651,6 +651,7 @@ impl Engine {
             .iter()
             .map(|(day, rows)| {
                 let es = entries.get(day).cloned().unwrap_or_default();
+                let credited_sats: i64 = es.iter().map(|e| e.sats).sum();
                 json!({
                     "day": day,
                     "label": sv2_upstream::day_label(*day),
@@ -674,7 +675,7 @@ impl Engine {
                         "snapshot_seq": e.snapshot_seq,
                         "created_ms": e.created_ms,
                     })).collect::<Vec<_>>(),
-                    "credited_sats": es.iter().map(|e| e.sats).sum::<i64>(),
+                    "credited_sats": credited_sats,
                 })
             })
             .collect();

@@ -165,7 +165,8 @@ trusted_proxies = ["caddy"]          # O  IPs, CIDRs, or hostnames (re-resolved 
 
 [storage]
 db_path = "/data/hub/hub.db"         # O  optional (unset = in-memory SQLite for tests)
-synchronous = "normal"               # O  "normal" | "full" (distributions/sweeps/consolidations always use FULL)
+synchronous = "full"                 # O  "full" (default, power-loss-safe) | "normal" (payments always use FULL)
+group_commit_ms = 2                  # O  Stratum share group-commit window (0..=50 ms; 0 = immediate)
 retention_shares = "max(2 windows, 24h)"  # O  "<N>m|<N>h|<N>d" or "max(N windows, <dur>)"
 receipts_days_after_maturity = 30    # P  days kept after paying block maturity / FPPS settlement
 hub_share_days = 90                  # P  days kept for hub_shares & hub_share_proofs (0 = keep, else >= 30)
@@ -286,9 +287,9 @@ publish = false                      # publish kind 1381 evidence to [sources] r
 
 ## Database schema
 
-### Hub SQLite schema v11 (`crates/hub-api/src/store.rs`)
+### Hub SQLite schema v12 (`crates/hub-api/src/store.rs`)
 
-SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'11'`). Opening an older database (versions 1–10) upgrades it in place; opening a database with a higher version than the binary knows is refused. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, and UTXO consolidations (`put_wallet_tx`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
+SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'12'`). Opening an older database (versions 1–11) upgrades it in place; opening a database with a higher version than the binary knows is refused. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, and UTXO consolidations (`put_wallet_tx`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
 
 ```sql
 -- hub identity, key rotations, metadata
@@ -416,6 +417,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
   PRIMARY KEY (snapshot_seq, path)
 );
 CREATE INDEX IF NOT EXISTS snapshots_prunable ON snapshots (template_id) WHERE referenced_by IS NULL;
+CREATE INDEX IF NOT EXISTS snapshots_path_seq ON snapshots (path, snapshot_seq);
 CREATE TABLE IF NOT EXISTS rescales (
   path            TEXT NOT NULL,
   scale_gen_new   INTEGER NOT NULL,
@@ -480,7 +482,8 @@ CREATE TABLE IF NOT EXISTS payout_shares (
   sats            INTEGER NOT NULL,
   PRIMARY KEY (block_hash, share_hash)
 );
-CREATE TABLE IF NOT EXISTS ledger_entries (
+CREATE INDEX IF NOT EXISTS payout_shares_seq ON payout_shares (snapshot_seq);
+CREATE TABLE IF NOT EXISTS ledger_entries (  -- append-only, permanent on disk; HubState holds a bounded recent window in RAM
   id              INTEGER PRIMARY KEY,
   npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
@@ -493,6 +496,12 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   period_day      INTEGER                  -- UTC day number for upstream FPPS entries
 );
 CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
+CREATE TABLE IF NOT EXISTS account_balances ( -- schema v12: durable running SUM(sats) per account and path for O(miners) startup load
+  npub            BLOB NOT NULL,
+  path            TEXT NOT NULL,
+  balance_sats    INTEGER NOT NULL,
+  PRIMARY KEY (npub, path)
+);
 CREATE INDEX IF NOT EXISTS entries_block ON ledger_entries (block_hash)
   WHERE block_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS distributions (
@@ -544,6 +553,15 @@ CREATE TABLE IF NOT EXISTS pool_shares (
   pool            TEXT                     -- pool name (NULL for pre-schema-11 rows)
 );
 CREATE INDEX IF NOT EXISTS pool_shares_created ON pool_shares (created_ms);
+CREATE TABLE IF NOT EXISTS pool_share_day_counts ( -- schema v12: finalized UTC day rollups preserved before pruning pool_shares
+  day             INTEGER NOT NULL,
+  verdict         TEXT NOT NULL,
+  code            TEXT NOT NULL DEFAULT '',
+  target          INTEGER NOT NULL,
+  pool            TEXT NOT NULL DEFAULT '',
+  count           INTEGER NOT NULL,
+  PRIMARY KEY (day, verdict, code, target, pool)
+);
 CREATE TABLE IF NOT EXISTS upstream_outages (
   id              INTEGER PRIMARY KEY,
   start_ms        INTEGER NOT NULL,
@@ -551,6 +569,7 @@ CREATE TABLE IF NOT EXISTS upstream_outages (
   routed_ms       INTEGER,                 -- when routing moved to federation
   reason          TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS upstream_outages_end ON upstream_outages (end_ms) WHERE end_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS upstream_pool_periods (
   id              INTEGER PRIMARY KEY,
   pool            TEXT NOT NULL,
@@ -558,6 +577,7 @@ CREATE TABLE IF NOT EXISTS upstream_pool_periods (
   end_ms          INTEGER,
   end_reason      TEXT
 );
+CREATE INDEX IF NOT EXISTS upstream_pool_periods_end ON upstream_pool_periods (end_ms) WHERE end_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS upstream_terms (
   seq             INTEGER PRIMARY KEY,
   event_id        TEXT NOT NULL UNIQUE,
@@ -595,6 +615,8 @@ CREATE TABLE IF NOT EXISTS upstream_days (
   PRIMARY KEY (day, npub, terms_seq)
 );
 CREATE INDEX IF NOT EXISTS upstream_days_npub ON upstream_days (npub, day);
+CREATE INDEX IF NOT EXISTS upstream_days_seq ON upstream_days (snapshot_seq)
+  WHERE snapshot_seq IS NOT NULL;
 CREATE TABLE IF NOT EXISTS upstream_payments (
   txid            BLOB NOT NULL,
   vout            INTEGER NOT NULL,
@@ -635,12 +657,12 @@ CREATE TABLE IF NOT EXISTS split_auto (
 );
 ```
 
-**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
 **Retention jobs:**
-- **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot).
-- **Periodic:** deletes `receipts` `receipts_days_after_maturity` days after their paying block matured (federation) or UTC day settled (upstream); deletes `hub_shares` and `hub_share_proofs` older than `[storage] hub_share_days` (default 90, except blocks); deletes `block_rewards` once no unsettled FPPS day can count them; evicts unworked bindings older than 30 days (or oldest above 5,000) and releases expired aliases after 30 days.
-- **Never deleted:** `ledger_entries`, `distributions`, `distribution_outputs`, `window_payouts`, `payout_shares`, `rescales`, `key_rotations`, `upstream_terms`, `upstream_rates`, `upstream_days`, `split_auto`, `federation_fallbacks`, or referenced snapshots.
+- **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot while within retention).
+- **Periodic (daily, bounded batches of 50 rows / 5 snapshots):** deletes `receipts` `receipts_days_after_maturity` days after their paying block matured (federation) or UTC day settled (upstream); deletes non-block `hub_shares` and `hub_share_proofs` older than `[storage] hub_share_days` (default 90, 0 keeps them); deletes `block_rewards` once no unsettled FPPS day can count them; evicts unworked bindings older than 30 days (or oldest above 5,000) and releases expired aliases after 30 days; and once past `max(hub_share_days, receipts_days_after_maturity + 35)` days (and past unsettled FPPS days), prunes finalized `pool_shares` (atomically rolling day counts into `pool_share_day_counts`), closed `upstream_outages` and `upstream_pool_periods`, and expired non-block referenced / upstream day-closing `snapshots` using a per-path persistent `snapshots_ancient_cursor:<path>` in `hub_meta`.
+- **Never deleted:** `ledger_entries` (kept permanent on disk while `HubState` bounds its in-memory `VecDeque` to 4,096 entries and loads `account_balances` in `O(miners)`), `account_balances`, `pool_share_day_counts`, `distributions`, `distribution_outputs`, `window_payouts`, `payout_shares`, `rescales`, `key_rotations`, `upstream_terms`, `upstream_rates`, `upstream_days`, `split_auto`, `federation_fallbacks`, block `hub_shares`, or block snapshots.
 
 ### `hashbridge-node` storage
 
