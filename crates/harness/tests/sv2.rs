@@ -1342,9 +1342,12 @@ async fn a_dead_primary_fails_over_to_each_backup() {
     assert_eq!(hubv.body["upstream"]["active_pool"], "b2");
 }
 
-/// TDR 06b §4.5: on a backup, the hub probes its primary; once the primary
-/// is back and has passed the probes for `failback_secs`, the hub goes back
-/// to it at the next tip, with a short outage for the switch.
+/// TDR 06b §4.5: on a backup, the hub runs full job-declaring probes against
+/// its primary (rejecting a primary whose handshake succeeds but whose JDS or
+/// pool refuses declarations/custom jobs); once probes pass for
+/// `failback_secs` it fails back at the next tip via make-before-break with
+/// zero outage gap, and a standby failure before activation keeps the backup
+/// uninterrupted while doubling the wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hub_fails_back_to_its_primary() {
     let hub = start_with(vec![pool_scfg(), pool_scfg()], bits_for(1.0), false, |c| {
@@ -1372,32 +1375,331 @@ async fn the_hub_fails_back_to_its_primary() {
     hub.chain.advance(1);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(active_pool(&hub), 1);
-    // Back: passing probes for 3 s, then the next tip.
-    hub.sims[0].update_faults(|f| f.refuse_setup = None);
-    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    // TCP/Noise succeeds, JDS refuses DeclareMiningJob -> probe rejects primary.
+    hub.sims[0].update_faults(|f| {
+        f.refuse_setup = None;
+        f.refuse_declare = Some(Refuse::every("stale-chain-tip"));
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    hub.chain.advance(1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.upstream_active_pool().0, 1);
+        assert!(
+            e.sv2.probe.ok_since.is_none(),
+            "probe must fail on DeclareMiningJob"
+        );
+        assert!(e.sv2.outage.is_none());
+    }
+
+    // DeclareMiningJob succeeds, pool refuses SetCustomMiningJob -> probe rejects primary.
+    hub.sims[0].update_faults(|f| {
+        f.refuse_declare = None;
+        f.refuse_custom_job = Some(Refuse::every("invalid-mining-job-token"));
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    hub.chain.advance(1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.upstream_active_pool().0, 1);
+        assert!(
+            e.sv2.probe.ok_since.is_none(),
+            "probe must fail on SetCustomMiningJob"
+        );
+        assert!(e.sv2.outage.is_none());
+    }
+
+    // Primary healthy: probes pass for 3 s, then standby attempt fails on
+    // SetCustomMiningJob -> backup stays uninterrupted and wait doubles to 6 s.
+    hub.sims[0].update_faults(|f| f.refuse_custom_job = None);
+    hub.wait(10, "primary probes passing", |h| {
+        h.engine.lock().unwrap().sv2.probe.ok_since.is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(active_pool(&hub), 1, "waits for a tip");
+    // Wait until a probe sets ready_tip (on the next tip) or refuse the 2nd
+    // custom job after current log count so standby fails after probe passed.
+    let cj_target = hub.sims[0].log().custom_jobs.len() as u32 + 1;
+    hub.sims[0].update_faults(|f| {
+        f.refuse_custom_job = Some(Refuse::nth(cj_target, "invalid-mining-job-token"))
+    });
+    hub.chain.advance(1);
+    hub.wait(10, "standby failback fails and doubles wait", |h| {
+        h.engine.lock().unwrap().upstream_failback_wait_ms() == 6_000
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.upstream_active_pool().0, 1, "stayed on backup 1");
+        assert!(e.sv2.outage.is_none(), "no outage opened on failed standby");
+        assert!(e.sv2.channel.is_some());
+    }
+
+    // Clear fault: probes pass for the doubled 6 s wait, then next tip cuts
+    // over via make-before-break with zero outage row.
+    hub.sims[0].update_faults(|f| f.refuse_custom_job = None);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(active_pool(&hub), 1, "waits for a tip after doubled wait");
     hub.chain.advance(1);
     hub.wait(20, "the hub back on the primary", |h| {
         active_pool(h) == 0 && custom(h)
     })
     .await;
-    let outages = hub
-        .engine
-        .lock()
-        .unwrap()
-        .store()
-        .outages(0, u64::MAX)
-        .unwrap();
-    let back = outages.last().unwrap();
-    assert_eq!(back.reason, format!("failing back to {primary}"));
-    let lasted = back.end_ms.unwrap() - back.start_ms;
-    assert!(lasted < 10_000, "the switch took {lasted} ms");
+    let primary_shares_before = hub.sims[0].log().accepted_shares();
+    hub.wait(30, "pool shares accepted by primary after failback", |h| {
+        h.sims[0].log().accepted_shares() > primary_shares_before
+    })
+    .await;
+    let (outages, periods) = {
+        let e = hub.engine.lock().unwrap();
+        (
+            e.store().outages(0, u64::MAX).unwrap(),
+            e.store().pool_periods(0, u64::MAX).unwrap(),
+        )
+    };
+    assert_eq!(
+        outages.len(),
+        1,
+        "only the initial failover outage; zero outage on failback: {outages:?}"
+    );
+    assert!(outages
+        .iter()
+        .all(|o| !o.reason.starts_with("failing back to ")));
+    assert_eq!(
+        periods.iter().map(|p| p.pool.as_str()).collect::<Vec<_>>(),
+        [primary.as_str(), "b1", primary.as_str()]
+    );
+    assert_eq!(
+        periods[1].end_reason.as_deref(),
+        Some(format!("failing back to {primary}").as_str())
+    );
+    assert_eq!(periods[1].end_ms, Some(periods[2].start_ms));
     let metrics = hub.get_text("/metrics").await;
     assert!(
         metrics.contains("hb_upstream_failbacks_total 1"),
         "{metrics}"
     );
     assert!(metrics.contains("hb_upstream_failovers_total 1"));
+}
+
+/// Failover to a backup and make-before-break failback to the primary pass
+/// FPPS settlement and Audit Rules 1-10 (including Rules 8, 9, and 10).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn make_before_break_failback_passes_fpps_and_audit_rules() {
+    use hub_api::split::Split;
+    let d0 = now_ms() / 86_400_000 + 1;
+    let clock = hubledger::util::Clock::starting_at(d0 * 86_400_000 + 3_600_000);
+    let chain = Arc::new(SimChain::with_clock(
+        bits_for(1.0 / 256.0),
+        2,
+        clock.clone(),
+    ));
+    chain.advance(12);
+    let mut sims = Vec::new();
+    for _ in 0..2 {
+        sims.push(sv2_sim::start(&chain, pool_scfg()).await.unwrap());
+    }
+    let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"mbb-fpps-node"), 3);
+    let node_stats = Arc::new(Mutex::new(PoolStats::default()));
+    let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pl.local_addr().unwrap().to_string();
+    tokio::spawn(pool_sim::serve_ipc(
+        pl,
+        chain.clone(),
+        sharechain.clone(),
+        1.0 / 2048.0,
+        node_stats,
+        TOKEN.into(),
+    ));
+    let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_api = nl.local_addr().unwrap().to_string();
+    tokio::spawn(pool_sim::serve_api(nl, sharechain));
+
+    let mut cfg = hub_config(None, "normal", 1);
+    let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let split_port = sl.local_addr().unwrap().to_string();
+    cfg.stratum = vec![port(split_port.clone(), "split")];
+    cfg.split.default = SplitSetting::Percent(0);
+    cfg.wallet.coinbase_maturity = 2;
+    cfg.sidecar.node_url = Some(pool_addr);
+    cfg.sidecar.node_token = Some(TOKEN.into());
+    let mut up = sv2_sim::upstream_cfg(&sims[0], USER);
+    up.pool_fee_bps = 200;
+    up.settle_days = 0;
+    up.failover_secs = 2;
+    up.failback_secs = 2;
+    up.outage_solo_secs = 30;
+    up.backup.push(sv2_sim::backup_cfg(&sims[1], "b1", USER));
+    cfg.upstream = Some(up);
+    cfg.validate().unwrap();
+    let key = cfg.hub_key().unwrap();
+    let hub_npub = key.pubkey();
+    let hub_script = cfg.payout_script().unwrap();
+    let engine = Arc::new(Mutex::new(
+        Engine::with_clock(cfg.clone(), key, chain.clone(), None, None, clock.clone()).unwrap(),
+    ));
+    engine.lock().unwrap().sv2.probe.interval_ms = 500;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (up_tx, up_rx) = tokio::sync::watch::channel(None);
+    tokio::spawn(node_link::run(
+        engine.clone(),
+        tx.clone(),
+        node_link::NodeLinkCfg {
+            url: cfg.sidecar.node_url.clone().unwrap(),
+            token: TOKEN.into(),
+            payout_address: pool_sim::address_for(&hub_script),
+        },
+    ));
+    tokio::spawn(fedwatch::run(
+        engine.clone(),
+        fedwatch::FedWatchCfg {
+            api_url: node_api.clone(),
+            api_user: None,
+            api_password: None,
+            params: pool_sim::SIM_PARAMS,
+            poll_ms: 200,
+        },
+    ));
+    tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
+    tokio::spawn(stratum::run_upstream_driver(
+        engine.clone(),
+        up_tx.clone(),
+        100,
+    ));
+    tokio::spawn(sv2_upstream::run(engine.clone(), up_tx));
+    tokio::spawn(hub_api::engine::fpps::run(engine.clone(), 100));
+    let feeds = stratum::Feeds::for_listener(&cfg.stratum[0], &rx, &up_rx);
+    tokio::spawn(stratum::serve(
+        engine.clone(),
+        sl,
+        cfg.stratum[0].clone(),
+        feeds,
+    ));
+    let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", al.local_addr().unwrap());
+    tokio::spawn(api::serve(engine.clone(), al));
+
+    let hub = Hub {
+        engine,
+        chain: chain.clone(),
+        sim: sims[0].clone(),
+        sims,
+        api_url,
+        split_port: split_port.clone(),
+        up_port: split_port.clone(),
+        hub_npub,
+        node: Some((node_api, Arc::new(Mutex::new(PoolStats::default())))),
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    let m = hub.miner(&split_port, b"mbb-split-50-miner", "split=50", 2);
+    let custom = |h: &Hub| h.newest_upstream().is_some_and(|(_, sv2)| sv2);
+
+    // 1. Mine on primary.
+    hub.wait(60, "shares accepted on primary", |h| {
+        active_pool(h) == 0 && custom(h) && h.sims[0].log().accepted_shares() >= 5
+    })
+    .await;
+
+    // 2. Failover to backup 1 and mine there.
+    stop_pool(&hub.sims[0]);
+    hub.wait(60, "failover to backup 1", |h| {
+        active_pool(h) == 1 && custom(h) && h.sims[1].log().accepted_shares() >= 5
+    })
+    .await;
+
+    // 3. Restore primary -> make-before-break failback -> mine on primary.
+    hub.sims[0].update_faults(|f| f.refuse_setup = None);
+    hub.wait(30, "probes pass for failback_secs", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2
+            .probe
+            .ok_since
+            .is_some_and(|ok| e.now() >= ok + e.upstream_failback_wait_ms())
+    })
+    .await;
+    chain.advance_with_fees(1, 25_000);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    chain.advance_with_fees(1, 25_000);
+    hub.wait(60, "make-before-break back on primary", |h| {
+        active_pool(h) == 0 && custom(h)
+    })
+    .await;
+    let before_back = hub.sims[0].log().accepted_shares();
+    hub.wait(60, "more shares on primary and >= 600 receipts", |h| {
+        h.sims[0].log().accepted_shares() > before_back
+            && h.receipts_after(&m.id, 0).0 + h.receipts_after(&m.id, 0).1 >= 600
+    })
+    .await;
+
+    // Verify zero failback outage row.
+    {
+        let e = hub.engine.lock().unwrap();
+        let outages = e.store().outages(0, u64::MAX).unwrap();
+        assert_eq!(outages.len(), 1);
+        assert!(!outages[0].reason.starts_with("failing back to "));
+        assert_eq!(e.metrics.upstream_failbacks, 1);
+    }
+
+    // 4. Advance UTC day, settle FPPS, pay hub, and audit Rules 1-10.
+    hub.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    clock.advance_ms(86_400_000);
+    chain.advance_with_fees(12, 25_000);
+    hub.wait(60, "day settled", |h| {
+        h.engine.lock().unwrap().store().last_settled_day().unwrap() == Some(d0)
+    })
+    .await;
+    let st = hub.get("/upstream/statements").await;
+    let owed: u64 = st.body["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["settled"] == true)
+        .map(|d| d["obligation"]["value_sats"].as_u64().unwrap())
+        .sum();
+    assert!(owed > 0);
+    chain.pay_external(&hub_script, owed);
+    chain.advance(1);
+    hub.wait(60, "hub receives pool payment and pays miner", |h| {
+        let e = h.engine.lock().unwrap();
+        let paid: u64 = e
+            .store()
+            .upstream_payments(0, u64::MAX / 2)
+            .unwrap()
+            .iter()
+            .map(|p| p.sats)
+            .sum();
+        paid == owed && e.state.balance(&m.id) == 0
+    })
+    .await;
+
+    let audit_clock = clock.clone();
+    let r_fed = hub
+        .audit_with(Path::Federation, &m, move |c| {
+            c.split = Some(Split::Fixed(5_000));
+            c.clock = audit_clock;
+        })
+        .await;
+    assert!(r_fed.ok(), "federation audit failed: {:?}", r_fed.failures);
+    for rule in [1u8, 2, 3, 4, 5, 6, 10] {
+        assert_eq!(r_fed.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+    assert_ne!(r_fed.rules[&7], auditor::Status::Fail);
+
+    let audit_clock = clock.clone();
+    let r_up = hub
+        .audit_with(Path::Upstream, &m, move |c| {
+            c.clock = audit_clock;
+        })
+        .await;
+    assert!(r_up.ok(), "upstream audit failed: {:?}", r_up.failures);
+    for rule in [1u8, 2, 3, 4, 5, 8, 9] {
+        assert_eq!(r_up.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
 }
 
 /// TDR 06b §4.6: every pool down past `outage_solo_secs`. The hub cycles

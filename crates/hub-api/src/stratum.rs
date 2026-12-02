@@ -1500,8 +1500,9 @@ mod tests {
     }
 
     /// TDR 06 §5.4: a split session's `split=auto` routes at the day's
-    /// value, read anew on each route: the floor until the hub has it, then
-    /// `1 − f_t`, and the floor again on the next UTC day until its value.
+    /// value, read anew on each route: the floor before any day is computed,
+    /// then `1 − f_t`, and carrying `1 − f_{t−1}` across midnight while the
+    /// new day is pending.
     #[test]
     fn a_split_session_routes_auto_by_the_days_value() {
         use crate::engine::split_auto::test_engine;
@@ -1547,7 +1548,11 @@ mod tests {
         fixed.split = Some(Split::Fixed(5_000));
         assert_eq!(fixed.route(&engine).0, 5_000);
         clock.advance_ms(86_400_000);
-        assert_eq!(s.route(&engine).0, 9_000, "a new day starts at the floor");
+        assert_eq!(
+            s.route(&engine).0,
+            7_500,
+            "a new day carries the prior day's fraction while pending"
+        );
     }
 
     #[test]

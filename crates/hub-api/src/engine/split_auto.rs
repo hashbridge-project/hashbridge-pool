@@ -13,9 +13,11 @@
 //!   top), under the split parameters of the terms in force at day `t`'s
 //!   start. The hub computes it once, stores it (`split_auto`, schema 7) and
 //!   serves it at `GET /split/auto`. Until it has today's value (just after
-//!   00:00 UTC, or while the share chain stalls) auto routes at the floor,
-//!   `s = 1 − floor`; the routing balances the day's work, so the day still
-//!   ends near `1 − f_t` once the value arrives.
+//!   00:00 UTC, or while the share chain stalls) auto carries the prior day's
+//!   fraction `f_{t-1}` clamped to the floor (or routes at the floor,
+//!   `s = 1 − floor`, before any day has been computed); the routing balances
+//!   the day's work, so the day still ends near `1 − f_t` once the value
+//!   arrives.
 //! - **Off the engine lock.** The share chain reads run in a loop ([`run`])
 //!   that plans under the lock, reads the node's API without it and applies
 //!   the result under it, dropping it if the day moved meanwhile, as the FPPS
@@ -53,7 +55,8 @@ pub enum AutoToday {
     /// The day's value is computed: `f_bps`, the upstream fraction `1 − f`.
     Computed { f_bps: u16, upstream_bps: u16 },
     /// Not yet (the day before is not final, or the read failed): auto
-    /// routes at the floor meanwhile.
+    /// carries the prior day's fraction (or routes at the floor when none
+    /// exists) meanwhile.
     Pending { upstream_bps: u16 },
     /// No terms in force publish split parameters (a version from before
     /// step 6): auto routes at the configured floor.
@@ -102,10 +105,17 @@ impl Engine {
                 f_bps: r.auto.f_bps,
                 upstream_bps: r.auto.upstream_bps,
             },
-            _ => match self.auto_params_for(day) {
-                Some((_, p)) => AutoToday::Pending {
-                    upstream_bps: ALL_BPS - p.floor_bps.min(ALL_BPS),
-                },
+            prior => match self.auto_params_for(day) {
+                Some((_, p)) => {
+                    let floor = p.floor_bps.min(ALL_BPS);
+                    let f_carried = match prior {
+                        Some(r) if r.auto.day < day => r.auto.f_bps.max(floor).min(ALL_BPS),
+                        _ => floor,
+                    };
+                    AutoToday::Pending {
+                        upstream_bps: ALL_BPS - f_carried,
+                    }
+                }
                 None => AutoToday::NoTerms {
                     upstream_bps: ALL_BPS - self.cfg.split.auto_floor_bps.min(ALL_BPS),
                 },
@@ -175,8 +185,18 @@ impl Engine {
                 return;
             }
             Err(e) => {
+                let fallback = if self
+                    .auto
+                    .latest
+                    .as_ref()
+                    .is_some_and(|r| r.auto.day < plan.day)
+                {
+                    "carrying the prior day's fraction"
+                } else {
+                    "routing at the floor"
+                };
                 let msg = format!(
-                    "split=auto for {}: reading the share chain: {e}; auto routes at the floor meanwhile",
+                    "split=auto for {}: reading the share chain: {e}; auto is {fallback} meanwhile",
                     sv2_upstream::day_label(plan.day)
                 );
                 if self.auto.last_error.as_ref() != Some(&msg) {
@@ -522,10 +542,20 @@ mod tests {
         assert_eq!(day["shares"], value.shares);
         assert_eq!(day["mean_q64"], json!((1u128 << 61).to_string()));
         assert!(e.metrics_text().contains("hb_split_auto_upstream_bps 6000"));
-        // The next day: the floor until its value comes; a read that
-        // finishes after the day ended is dropped.
+        // The next day: carries yesterday's 1 - f_{t-1} (60%) while Pending;
+        // a read that finishes after the day ended is dropped.
         clock.advance_ms(DAY_MS as i64);
-        assert_eq!(e.split_bps(Split::Auto), 9_000);
+        assert_eq!(
+            e.auto_today(),
+            AutoToday::Pending {
+                upstream_bps: 6_000
+            }
+        );
+        assert_eq!(e.split_bps(Split::Auto), 6_000);
+        let hub = e.hub_body();
+        assert_eq!(hub["split"]["auto"]["today"]["status"], "pending");
+        assert_eq!(hub["split"]["auto"]["today"]["f_bps"], Value::Null);
+        assert_eq!(hub["split"]["auto"]["today"]["upstream_bps"], 6_000);
         let plan = e.auto_plan().unwrap();
         assert_eq!(plan.day, D + 1);
         clock.advance_ms(DAY_MS as i64);
@@ -537,7 +567,8 @@ mod tests {
             })),
         );
         assert_eq!(e.store.split_auto_days(0, D + 5).unwrap().len(), 1);
-        // A read that fails alerts once and is retried later.
+        // A read that fails alerts once (noting it carries the prior day's
+        // fraction) and is retried later.
         let plan = e.auto_plan().unwrap();
         let alerts = e.alerts.len();
         e.apply_auto(&plan, Err("the node is down".into()));
@@ -545,6 +576,106 @@ mod tests {
         e.auto.next_try_ms = 0;
         e.apply_auto(&plan, Err("the node is down".into()));
         assert_eq!(e.alerts.len(), alerts + 1);
+        assert!(e
+            .alerts
+            .last()
+            .unwrap()
+            .contains("carrying the prior day's fraction"));
+    }
+
+    /// Startup loads `auto.latest` from `split_auto`, carries `f_{t-1}`
+    /// across midnight while Pending, clamps to `floor_bps` if the prior
+    /// day's `f` was lower than the floor, and switches to `1 - f_t` once
+    /// finalized.
+    #[test]
+    fn midnight_carry_persists_across_restart_and_clamps_to_floor() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-split-auto-carry-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let clock = Clock::starting_at(D * DAY_MS + 3_600_000);
+        let mut cfg = test_engine(clock.clone(), CheatFlags::default()).cfg;
+        cfg.storage.db_path = Some(path.clone());
+        let dummy_chain = test_engine(clock.clone(), CheatFlags::default()).chain;
+        let open = |c: &Clock| {
+            Engine::with_clock(
+                cfg.clone(),
+                SigningKey::from_seed("split-auto-carry"),
+                dummy_chain.clone(),
+                None,
+                None,
+                c.clone(),
+            )
+            .unwrap()
+        };
+
+        {
+            let mut e = open(&clock);
+            // Day 1 before any day exists: falls back to floor (10% -> 90% upstream).
+            assert_eq!(
+                e.auto_today(),
+                AutoToday::Pending {
+                    upstream_bps: 9_000
+                }
+            );
+            let plan = e.auto_plan().unwrap();
+            let value = sa::compute(&mut shares(), D, &plan.params)
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.f_bps, 4_000);
+            e.apply_auto(&plan, Ok(Some(value)));
+        }
+
+        // Advance past midnight and restart from SQLite: carries f_{t-1} = 4,000.
+        clock.advance_ms(DAY_MS as i64);
+        {
+            let mut e = open(&clock);
+            assert_eq!(
+                e.auto_today(),
+                AutoToday::Pending {
+                    upstream_bps: 6_000
+                }
+            );
+            // If a prior day somehow stored f_bps below the floor, carrying clamps to floor.
+            e.auto.latest.as_mut().unwrap().auto.f_bps = 500;
+            assert_eq!(
+                e.auto_today(),
+                AutoToday::Pending {
+                    upstream_bps: 9_000
+                }
+            );
+            // Finalizing day D + 1 replaces the carried fraction with the new day's 1 - f_t.
+            let plan = e.auto_plan().unwrap();
+            let day2 = AutoDay {
+                day: D + 1,
+                from_day: D,
+                params: plan.params,
+                lo: 0,
+                hi: 0,
+                shares: 1,
+                left_out: 0,
+                first: None,
+                last: None,
+                mean_q64: None,
+                expected_milli: None,
+                f_bps: 2_500,
+                upstream_bps: 7_500,
+            };
+            e.apply_auto(&plan, Ok(Some(day2)));
+            assert_eq!(
+                e.auto_today(),
+                AutoToday::Computed {
+                    f_bps: 2_500,
+                    upstream_bps: 7_500
+                }
+            );
+        }
+
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
     }
 
     /// The `skew_split` cheat routes 300 bps more of every split strictly
