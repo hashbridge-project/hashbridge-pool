@@ -18,8 +18,8 @@ use anyhow::{bail, Result};
 use auditor::Payment;
 use fed_sidecar::federation::ChainView;
 use hub_api::chain::{
-    witness_commitment_script, ChainBackend, Consolidation, PaymentState, Template, TooManyInputs,
-    CONSOLIDATION_MAX_INPUTS,
+    witness_commitment_script, Bump, ChainBackend, Consolidation, PaidFee, PaymentState, Template,
+    TooManyInputs, CONSOLIDATION_MAX_INPUTS,
 };
 use hubledger::btc::{self, TxOut};
 use hubledger::fpps::{median_time_past, BlockFacts};
@@ -27,8 +27,11 @@ use hubledger::target::{from_compact, meets};
 use hubledger::util::Clock;
 use hubledger::{Hash32, Key32};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+
+/// The virtual size the chain's wallets give each of their payments, for its fee.
+const SIM_VSIZE: u64 = 200;
 
 pub const SUBSIDY: u64 = 312_500_000;
 
@@ -97,11 +100,23 @@ struct Inner {
     sign_calls: u64,
     /// The wallets' coins one by one, with [`SimChain::limit_inputs`].
     coins: Option<Coins>,
+    /// The fee rate the wallets sign at, and the least a block takes ([`SimChain::set_fee_rates`]):
+    /// a payment sent under it waits in the mempool until a fee bump or a miner takes it.
+    sign_feerate: f64,
+    min_feerate: f64,
+    /// Payments sent and waiting under `min_feerate`, oldest first.
+    stalled: Vec<(Key32, SignedPayment)>,
+    /// Payments a block will never have: one of their group (a fee bump, or what it
+    /// replaced) confirmed.
+    conflicted: HashSet<Key32>,
+    /// Each signed payment's fee rate, by txid.
+    feerates: HashMap<Key32, f64>,
 }
 
 /// A payment [`ChainBackend::sign_payments`] signed: who pays how much, and its outputs. A
 /// merge of coins ([`ChainBackend::sign_consolidation`]) pays nothing out of the wallet, and is
 /// in the block after the one it is sent at.
+#[derive(Clone)]
 struct SignedPayment {
     from_script: Vec<u8>,
     total: u64,
@@ -109,6 +124,10 @@ struct SignedPayment {
     /// The coins it spends, with [`SimChain::limit_inputs`].
     inputs: Vec<CoinId>,
     merge: bool,
+    feerate: f64,
+    /// The first payment of those a fee bump replaces, and their bumps: at most one of a
+    /// group confirms.
+    group: Key32,
 }
 
 /// A coin of a wallet: the transaction that pays it (for a coinbase, the block) and the output.
@@ -139,6 +158,15 @@ impl Coins {
         for o in self.own.iter_mut().filter(|o| o.id.0 == txid) {
             o.height = Some(height);
         }
+    }
+
+    /// The coin a merge pays its wallet, under whichever txid of its group confirmed.
+    fn sent_as(&mut self, group: Key32, txid: Key32, height: u32) {
+        for o in self.own.iter_mut().filter(|o| o.id.0 == group) {
+            o.id.0 = txid;
+            o.height = Some(height);
+        }
+        self.sent(txid, height);
     }
 
     /// The coins the payment `txid` spends are free again.
@@ -208,6 +236,11 @@ impl SimChain {
                 signed_count: 0,
                 sign_calls: 0,
                 coins: None,
+                sign_feerate: 2.0,
+                min_feerate: 0.0,
+                stalled: vec![],
+                conflicted: HashSet::new(),
+                feerates: HashMap::new(),
             }),
         }
     }
@@ -312,7 +345,77 @@ impl SimChain {
                 external: true,
                 totalfee,
             });
+            Self::mine_stalled_locked(&mut g, height);
             g.new_tip();
+        }
+    }
+
+    /// From now on the wallets sign at `sign` sat/vB, and a block takes only payments of at
+    /// least `min`: those under it wait in the mempool for a fee bump.
+    pub fn set_fee_rates(&self, sign: f64, min: f64) {
+        let mut g = self.inner.lock().unwrap();
+        g.sign_feerate = sign;
+        g.min_feerate = min;
+    }
+
+    /// Payments sent and waiting under the chain's minimum fee rate: their txids.
+    pub fn stalled(&self) -> Vec<Key32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .stalled
+            .iter()
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// A miner takes the waiting payment `txid` anyway, in the next block, as one that had
+    /// not seen its fee bump would: the bump, if sent, never confirms.
+    pub fn mine_stalled(&self, txid: &Key32) {
+        let mut g = self.inner.lock().unwrap();
+        let i = g
+            .stalled
+            .iter()
+            .position(|(t, _)| t == txid)
+            .expect("a waiting payment");
+        let (txid, p) = g.stalled.remove(i);
+        let height = g.blocks.len() as u32;
+        Self::confirm_locked(&mut g, txid, p, height);
+    }
+
+    /// `txid` of its group confirms at `height`: the others never will.
+    fn confirm_locked(g: &mut Inner, txid: Key32, p: SignedPayment, height: u32) {
+        let group = p.group;
+        let siblings: Vec<Key32> = g
+            .stalled
+            .iter()
+            .filter(|(_, s)| s.group == group)
+            .map(|(t, _)| *t)
+            .chain(
+                g.signed
+                    .iter()
+                    .filter(|(_, s)| s.group == group)
+                    .map(|(t, _)| *t),
+            )
+            .chain(std::iter::once(group))
+            .filter(|t| *t != txid)
+            .collect();
+        g.stalled.retain(|(_, s)| s.group != group);
+        g.signed.retain(|_, s| s.group != group);
+        g.conflicted.extend(siblings);
+        if let Some(c) = g.coins.as_mut() {
+            c.sent_as(group, txid, height);
+        }
+        g.payments
+            .extend(p.recs.into_iter().map(|r| PaymentRec { txid, height, ..r }));
+    }
+
+    /// Into the block at `height`: the waiting payments that now pay the minimum.
+    fn mine_stalled_locked(g: &mut Inner, height: u32) {
+        let min = g.min_feerate;
+        while let Some(i) = g.stalled.iter().position(|(_, p)| p.feerate >= min) {
+            let (txid, p) = g.stalled.remove(i);
+            Self::confirm_locked(g, txid, p, height);
         }
     }
 
@@ -727,6 +830,8 @@ impl ChainBackend for SimChain {
                 });
             }
         }
+        let feerate = g.sign_feerate;
+        g.feerates.insert(txid, feerate);
         g.signed.insert(
             txid,
             SignedPayment {
@@ -735,6 +840,8 @@ impl ChainBackend for SimChain {
                 recs,
                 inputs,
                 merge: false,
+                feerate,
+                group: txid,
             },
         );
         Ok((txid.0, raw))
@@ -785,6 +892,8 @@ impl ChainBackend for SimChain {
                 sats: sum,
                 height: 0,
             }];
+            let feerate = g.sign_feerate;
+            g.feerates.insert(txid, feerate);
             g.signed.insert(
                 txid,
                 SignedPayment {
@@ -793,6 +902,8 @@ impl ChainBackend for SimChain {
                     recs,
                     inputs: batch.to_vec(),
                     merge: true,
+                    feerate,
+                    group: txid,
                 },
             );
             merges.push(Consolidation {
@@ -819,6 +930,14 @@ impl ChainBackend for SimChain {
         let height = g.blocks.len() as u32 - 1 + u32::from(p.merge);
         if std::mem::take(&mut g.lose_next) {
             g.lost.push((txid, p));
+        } else if p.feerate < g.min_feerate {
+            // It waits; what of its group waits too stays in some miners' mempools, and
+            // whichever of them a block takes first is the one that confirms.
+            g.stalled.push((txid, p));
+        } else if p.group != txid || g.stalled.iter().any(|(_, s)| s.group == p.group) {
+            // A fee bump that pays enough: in the next block, in place of what it replaces.
+            let next = g.blocks.len() as u32;
+            Self::confirm_locked(&mut g, txid, p, next);
         } else {
             if let Some(c) = g.coins.as_mut() {
                 c.sent(txid, height);
@@ -846,10 +965,98 @@ impl ChainBackend for SimChain {
         Ok(())
     }
 
+    fn payment_status(&self, txid: &Hash32) -> Result<PaymentState> {
+        let g = self.inner.lock().unwrap();
+        let tip = g.blocks.len() as u32 - 1;
+        if let Some(p) = g.payments.iter().find(|p| p.txid.0 == *txid) {
+            return Ok(if p.height <= tip {
+                PaymentState::Confirmed(p.height)
+            } else {
+                PaymentState::Pending
+            });
+        }
+        if g.conflicted.contains(&Key32(*txid)) {
+            return Ok(PaymentState::Conflicted);
+        }
+        Ok(PaymentState::Pending)
+    }
+
+    fn payment_fee(&self, raw: &[u8]) -> Result<Option<PaidFee>> {
+        let g = self.inner.lock().unwrap();
+        let txid = Key32(hubledger::sha256d(raw));
+        Ok(g.feerates.get(&txid).map(|r| PaidFee {
+            fee_sats: (r * SIM_VSIZE as f64).ceil() as u64,
+            feerate_sat_vb: *r,
+        }))
+    }
+
+    /// The same payments (or merged coins) at `bump.feerate_sat_vb`, of the same group: at
+    /// most one of the group confirms. A distribution's must name the same payouts.
+    fn bump_payment(&self, bump: &Bump<'_>) -> Result<(Hash32, Vec<u8>)> {
+        let mut g = self.inner.lock().unwrap();
+        let replaced = Key32(hubledger::sha256d(bump.raw));
+        let Some(p) = g
+            .stalled
+            .iter()
+            .find(|(t, _)| *t == replaced)
+            .map(|(_, p)| p.clone())
+            .or_else(|| {
+                g.lost
+                    .iter()
+                    .find(|(t, _)| *t == replaced)
+                    .map(|(_, p)| p.clone())
+            })
+        else {
+            bail!("no waiting payment {}", replaced.short());
+        };
+        if !p.merge {
+            let mut want: Vec<(Vec<u8>, u64)> = bump
+                .payouts
+                .iter()
+                .map(|o| (o.script.clone(), o.value))
+                .collect();
+            let mut have: Vec<(Vec<u8>, u64)> =
+                p.recs.iter().map(|r| (r.script.clone(), r.sats)).collect();
+            want.sort();
+            have.sort();
+            if want != have {
+                bail!("a fee bump must pay what the payment it replaces paid");
+            }
+        }
+        let mut raw = b"bump".to_vec();
+        raw.extend_from_slice(&p.group.0);
+        raw.extend_from_slice(&g.signed_count.to_le_bytes());
+        raw.extend_from_slice(&bump.feerate_sat_vb.to_le_bytes());
+        g.signed_count += 1;
+        let txid = Key32(hubledger::sha256d(&raw));
+        g.feerates.insert(txid, bump.feerate_sat_vb);
+        let recs = p
+            .recs
+            .iter()
+            .map(|r| PaymentRec { txid, ..r.clone() })
+            .collect();
+        g.signed.insert(
+            txid,
+            SignedPayment {
+                total: 0,
+                recs,
+                feerate: bump.feerate_sat_vb,
+                ..p
+            },
+        );
+        Ok((txid.0, raw))
+    }
+
     /// A lost payment sent again, or one signed and never sent, is in the next block.
     fn resend_payment(&self, txid: &Hash32, raw: Option<&[u8]>) -> Result<PaymentState> {
         let mut g = self.inner.lock().unwrap();
         let tip = g.blocks.len() as u32 - 1;
+        if g.conflicted.contains(&Key32(*txid)) {
+            return Ok(PaymentState::Conflicted);
+        }
+        if g.stalled.iter().any(|(t, _)| t.0 == *txid) {
+            return Ok(PaymentState::Pending);
+        }
         if let Some(p) = g.payments.iter().find(|p| p.txid.0 == *txid) {
             return Ok(if p.height <= tip {
                 PaymentState::Confirmed(p.height)

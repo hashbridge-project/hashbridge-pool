@@ -42,6 +42,16 @@ pub fn witness_commitment_script(wtxids: &[Hash32]) -> Vec<u8> {
     sv2_link::coinbase::witness_commitment_script(&sv2_link::coinbase::witness_commitment(wtxids))
 }
 
+/// A transaction's txid and outputs from its network serialization, if it is one.
+pub fn tx_of(raw: &[u8]) -> Option<BlockTx> {
+    // The block parser reads the transaction, witness and all, as a block's only one.
+    let mut block = vec![0u8; 80];
+    block.push(1);
+    block.extend_from_slice(raw);
+    let (_, txs) = hubledger::btc::parse_block(&block).ok()?;
+    txs.into_iter().next()
+}
+
 /// A main-chain block's hash and what the FPPS rate reads from its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderInfo {
@@ -85,6 +95,56 @@ pub struct Consolidation {
     pub txid: Hash32,
     pub raw: Vec<u8>,
     pub inputs: usize,
+}
+
+/// A fee bump ([`ChainBackend::bump_payment`]): a replacement (BIP-125) for `raw`, the newest
+/// transaction the hub recorded for a payment, spending at least one of its inputs.
+#[derive(Debug, Clone, Copy)]
+pub struct Bump<'a> {
+    /// The transaction it replaces.
+    pub raw: &'a [u8],
+    /// A distribution's payouts, each paid again exactly, the fee from the hub's coins. Empty
+    /// for a coin merge, whose one output, to the wallet's own change, pays the fee.
+    pub payouts: &'a [TxOut],
+    /// The fee rate to pay, sat/vB.
+    pub feerate_sat_vb: f64,
+    /// What `raw` paid in fees, when known.
+    pub prev_fee_sats: Option<u64>,
+    /// The hub's payout script, which no change may go to.
+    pub avoid_script: &'a [u8],
+}
+
+/// What a signed transaction pays in fees ([`ChainBackend::payment_fee`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaidFee {
+    pub fee_sats: u64,
+    pub feerate_sat_vb: f64,
+}
+
+/// The fee rate of the next bump of a transaction signed at `prev` sat/vB at `created_height`
+/// (or last bumped then), if one is due at `tip`: `rbf_after_blocks` blocks on, `rbf_step_bps`
+/// more and at least 1 sat/vB more than `prev` rounded up (the incremental relay fee a
+/// replacement must add), no more than `max_feerate_sat_vb`. In milli-sat/vB integers, so that every hub bumps alike.
+pub fn rbf_next_feerate(
+    cfg: &crate::config::WalletCfg,
+    prev: f64,
+    created_height: u32,
+    tip: u32,
+) -> Option<f64> {
+    if cfg.rbf_after_blocks == 0 || tip < created_height.saturating_add(cfg.rbf_after_blocks) {
+        return None;
+    }
+    if !prev.is_finite() || prev <= 0.0 {
+        return None;
+    }
+    let prev_m = (prev * 1000.0).round() as u64;
+    let max_m = cfg.max_feerate_sat_vb.saturating_mul(1000);
+    let stepped = prev_m.saturating_mul(10_000 + u64::from(cfg.rbf_step_bps)) / 10_000;
+    // At least 1 sat/vB over the old rate rounded up, as wallets reckon the increment.
+    let least = prev_m.div_ceil(1000) * 1000 + 1000;
+    let next = stepped.max(least).min(max_m);
+    // Capped short of what a replacement must add: it would not relay.
+    (next >= least).then_some(next as f64 / 1000.0)
 }
 
 /// The most coins one transaction of [`ChainBackend::sign_consolidation`] merges: well under
@@ -133,6 +193,21 @@ pub trait ChainBackend: Send + Sync {
     /// signed transaction, if the wallet has never seen it sent.
     fn resend_payment(&self, _txid: &Hash32, _raw: Option<&[u8]>) -> anyhow::Result<PaymentState> {
         anyhow::bail!("this chain backend does not follow its payments")
+    }
+    /// Where the payment `txid` stands, without sending anything: `Pending` for one the node
+    /// has in no block, or does not know. The hub asks it of each transaction it recorded for
+    /// a payment (the first, and each fee bump) to learn which one a block has.
+    fn payment_status(&self, _txid: &Hash32) -> anyhow::Result<PaymentState> {
+        anyhow::bail!("this chain backend does not follow its payments")
+    }
+    /// What the signed payment `raw` pays in fees, if the backend knows.
+    fn payment_fee(&self, _raw: &[u8]) -> anyhow::Result<Option<PaidFee>> {
+        Ok(None)
+    }
+    /// Sign a replacement for a payment no block has ([`Bump`]): the same outputs at a higher
+    /// fee, held back as [`Self::sign_payments`]'s are and sent with [`Self::broadcast_payment`].
+    fn bump_payment(&self, _bump: &Bump<'_>) -> anyhow::Result<(Hash32, Vec<u8>)> {
+        anyhow::bail!("this chain backend bumps no fees")
     }
     /// Hash and coinbase outputs of the main-chain block at `height`, `None` above the tip.
     fn coinbase_at(&self, height: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>>;
@@ -265,6 +340,46 @@ impl BlockSource for RateChain<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bump waits `rbf_after_blocks`, steps by `rbf_step_bps` but at least 1 sat/vB over the
+    /// old rate rounded up, and stops at the cap; 0 blocks never bumps.
+    #[test]
+    fn fee_bumps_step_up_and_stop_at_the_cap() {
+        let cfg = crate::config::WalletCfg {
+            rbf_after_blocks: 6,
+            rbf_step_bps: 2_500,
+            max_feerate_sat_vb: 20,
+            ..Default::default()
+        };
+        assert_eq!(rbf_next_feerate(&cfg, 2.0, 100, 105), None, "not yet");
+        assert_eq!(rbf_next_feerate(&cfg, 2.0, 100, 106), Some(3.0), "1 more");
+        assert_eq!(
+            rbf_next_feerate(&cfg, 1.993, 100, 106),
+            Some(3.0),
+            "rounded up"
+        );
+        assert_eq!(
+            rbf_next_feerate(&cfg, 10.0, 100, 106),
+            Some(12.5),
+            "25% more"
+        );
+        assert_eq!(
+            rbf_next_feerate(&cfg, 18.0, 100, 106),
+            Some(20.0),
+            "the cap"
+        );
+        assert_eq!(
+            rbf_next_feerate(&cfg, 19.5, 100, 106),
+            None,
+            "short of 1 more"
+        );
+        assert_eq!(rbf_next_feerate(&cfg, 20.0, 100, 106), None);
+        let off = crate::config::WalletCfg {
+            rbf_after_blocks: 0,
+            ..cfg
+        };
+        assert_eq!(rbf_next_feerate(&off, 2.0, 100, 1_000), None);
+    }
 
     /// An empty block's commitment is the hash of the coinbase's zero wtxid
     /// and the reserved value, as Bitcoin Core computes it.

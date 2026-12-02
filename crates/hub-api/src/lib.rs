@@ -21,6 +21,7 @@ pub mod store;
 pub mod stratum;
 pub mod sv2_upstream;
 pub mod wallet;
+pub mod walletcrypt;
 
 pub use config::HubConfig;
 pub use engine::Engine;

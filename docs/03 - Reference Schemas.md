@@ -155,6 +155,13 @@ max_fee_sat_vb = 200.0               # O  defer distributions above this fee rat
 cold_sweep_address = ""              # O  optional BDK sweep destination (replaces cold_sweep_script)
 cold_sweep_min_sats = 1000000        # O  minimum surplus before sweeping
 cold_keep_sats = 1000000             # O  reserve kept in hot wallet for tx fees
+rbf_after_blocks = 6                 # O  BIP-125 fee bump of a distribution/merge/sweep no block has after N blocks (0 = never)
+rbf_step_bps = 2500                  # O  each bump raises the fee rate this much (and always >= 1 sat/vB over the old rate rounded up)
+max_feerate_sat_vb = 500             # O  no automatic bump past this fee rate
+max_outputs_per_tx = 2000            # O  1..=2500 payouts per distribution transaction; more are paid in several, each its own distribution
+descriptor_key_file = ""             # O  optional key file (32 bytes raw or 64 hex, mode 0600) of an HBENC1-encrypted descriptor_file
+descriptor_passphrase_env = ""       # O  optional env var holding its passphrase instead (PBKDF2-HMAC-SHA256, >= 200,000 rounds)
+psbt_dir = ""                        # O  optional external signer: watch-only wallet (public descriptors allowed), PSBTs out, signed PSBTs/raw txs in
 
 [api]
 listen = "0.0.0.0:8080"              # O  serves API, /ui/, /health, and /metrics
@@ -289,7 +296,7 @@ publish = false                      # publish kind 1381 evidence to [sources] r
 
 ### Hub SQLite schema v12 (`crates/hub-api/src/store.rs`)
 
-SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'12'`). Opening an older database (versions 1–11) upgrades it in place; opening a database with a higher version than the binary knows is refused. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, and UTXO consolidations (`put_wallet_tx`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
+SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'13'`). Opening an older database (versions 1–12) upgrades it in place; opening a database with a higher version than the binary knows is refused. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, UTXO consolidations (`put_wallet_tx`), fee bumps (`put_bump`), PSBTs for the external signer (`put_psbt`) and their signed answers (`finish_psbt`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
 
 ```sql
 -- hub identity, key rotations, metadata
@@ -510,8 +517,38 @@ CREATE TABLE IF NOT EXISTS distributions (
   broadcast_ms    INTEGER,
   confirmed_height INTEGER,
   fee_sats        INTEGER NOT NULL,
-  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced')),
-  raw             BLOB                     -- signed raw tx from bitcoind wallet (BDK uses wallet_txs)
+  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced','psbt')),
+  raw             BLOB                     -- signed raw tx from bitcoind wallet, its newest fee bump (BDK uses wallet_txs)
+);
+-- Schema 13: every transaction signed for one payment (seq 0 the first, then each BIP-125 fee
+-- bump), written with synchronous = FULL before it is sent. `origin` is the first one's txid,
+-- which `distributions` and `wallet_txs` key the payment by until a block has one of them; then
+-- the payment (its row, its `distribution_outputs`, its payout `ledger_entries`) is re-keyed to
+-- the txid the block has.
+CREATE TABLE IF NOT EXISTS tx_candidates (
+  txid            BLOB PRIMARY KEY,
+  origin          BLOB NOT NULL,
+  kind            TEXT NOT NULL,           -- 'distribution' | 'consolidation' | 'sweep'
+  seq             INTEGER NOT NULL,
+  raw             BLOB NOT NULL,
+  feerate_sat_vb  REAL,
+  fee_sats        INTEGER,
+  created_height  INTEGER,                 -- the tip when signed: the next bump waits rbf_after_blocks from it
+  created_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tx_candidates_origin ON tx_candidates (origin, seq);
+-- Schema 13: what the external signer ([wallet] psbt_dir) has yet to sign, recorded before
+-- `<kind>-<txid>.psbt` is written. A distribution is in `distributions` as 'psbt', its ledger
+-- entries written, until the answer is checked against `psbt` and recorded as signed.
+CREATE TABLE IF NOT EXISTS wallet_psbts (
+  txid            BLOB PRIMARY KEY,
+  kind            TEXT NOT NULL,           -- 'distribution' | 'consolidation' | 'sweep' | 'bump'
+  origin          BLOB NOT NULL,           -- for a bump, the payment it replaces a transaction of
+  psbt            BLOB NOT NULL,
+  feerate_sat_vb  REAL,
+  fee_sats        INTEGER,
+  created_height  INTEGER,
+  created_ms      INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS distribution_outputs (
   txid            BLOB NOT NULL,
@@ -657,7 +694,7 @@ CREATE TABLE IF NOT EXISTS split_auto (
 );
 ```
 
-**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
 **Retention jobs:**
 - **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot while within retention).

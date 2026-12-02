@@ -39,6 +39,9 @@ pub struct DevnetConfig {
     pub cheats: Vec<(usize, CheatFlags)>,
     /// Hubs that run without a sidecar link (standalone).
     pub standalone_hubs: Vec<usize>,
+    /// `[wallet] rbf_after_blocks` and `max_outputs_per_tx` of every hub (amendment 47).
+    pub rbf_after_blocks: u32,
+    pub max_outputs_per_tx: usize,
 }
 
 impl Default for DevnetConfig {
@@ -60,6 +63,8 @@ impl Default for DevnetConfig {
             distribution_min_sats: 1000,
             cheats: vec![],
             standalone_hubs: vec![],
+            rbf_after_blocks: 6,
+            max_outputs_per_tx: 2_000,
         }
     }
 }
@@ -201,6 +206,8 @@ impl Devnet {
                     distribution_min_sats: cfg.distribution_min_sats,
                     dust_sats: 1000,
                     coinbase_maturity: cfg.coinbase_maturity,
+                    rbf_after_blocks: cfg.rbf_after_blocks,
+                    max_outputs_per_tx: cfg.max_outputs_per_tx,
                     ..WalletCfg::default()
                 },
                 api: ApiCfg {
