@@ -141,14 +141,6 @@ node_cfg c '"/dns4/node-a/tcp/6884"' true
 
 [ -s run/project-address ] || cli a -rpcwallet=project getnewaddress donation bech32 | tr -d '\r' > run/project-address
 PROJECT="$(cat run/project-address)"
-# At height 0 bitcoind reports initialblockdownload=true and p2poolv2's preflight sleeps 300s;
-# one fresh-timestamp block on btc-a clears IBD across a, b, and c before the nodes start.
-if [ "$(cli a getblockcount | tr -d '\r')" = 0 ]; then
-  cli a generatetoaddress 1 "$PROJECT" >/dev/null
-  for n in b c; do
-    for _ in $(seq 1 30); do [ "$(cli "$n" getblockcount | tr -d '\r')" -ge 1 ] && break; sleep 1; done
-  done
-fi
 
 hub_cfg() { # name api_port
   local d="run/hub-$1"
@@ -287,6 +279,19 @@ for h in $HUBS; do
       "$HUB_IMAGE" hb-miner mine --url "hub-$h:3334" --user "$addr.$h$i" --threads 1 >/dev/null
   done
 done
+
+# On a fresh signet chain bitcoind stays in initialblockdownload until the miners find the first
+# few blocks (nMinimumChainWork), which puts p2poolv2's preflight to sleep for 300s; wake the
+# nodes as soon as all three bitcoind instances leave IBD.
+if cli a getblockchaininfo | grep -q '"initialblockdownload": true'; then
+  for n in $HUBS; do
+    for _ in $(seq 1 60); do
+      cli "$n" getblockchaininfo | grep -q '"initialblockdownload": false' && break
+      sleep 1
+    done
+  done
+  docker compose restart node-a node-b node-c >/dev/null
+fi
 
 cat <<MSG
 
