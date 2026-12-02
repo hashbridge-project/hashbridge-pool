@@ -177,4 +177,38 @@ test('upstreamPool: the active pool, its label, and which backup', () => {
   assert.strictEqual(HB.upstreamPool(undefined), null);
 });
 
+test('parsePeerOrigins: validates http/https origins, dedupes, rejects unsafe schemes', () => {
+  const r = HB.parsePeerOrigins('https://hub2.example/ui/#/federation, http://127.0.0.1:8081/  https://hub2.example javascript:alert(1) ftp://bad.example https://u:p@cred.example not-a-url');
+  assert.deepStrictEqual(r.origins, ['https://hub2.example', 'http://127.0.0.1:8081']);
+  assert.deepStrictEqual(r.invalid, ['javascript:alert(1)', 'ftp://bad.example', 'https://u:p@cred.example', 'not-a-url']);
+});
+
+test('extractPeersQuery: reads peers from hash query or search', () => {
+  assert.strictEqual(HB.extractPeersQuery('#/federation?peers=https://a.example,https://b.example', ''), 'https://a.example,https://b.example');
+  assert.strictEqual(HB.extractPeersQuery('#/federation', '?peers=http://localhost:8081'), 'http://localhost:8081');
+  assert.strictEqual(HB.extractPeersQuery('#/workers', ''), '');
+});
+
+test('compareFederationPeers: detects chain, federation_id, and height agreement', () => {
+  const local = { origin: 'https://hub1.example', chain: 'testnet4', federation_id: 'fed1', height: 100 };
+  const same = HB.compareFederationPeers(local, [
+    { origin: 'https://hub2.example', chain: 'testnet4', federation_id: 'fed1', height: 100 },
+  ]);
+  assert.strictEqual(same.chainAgree, true);
+  assert.strictEqual(same.federationAgree, true);
+  assert.strictEqual(same.heightAgree, true);
+  assert.strictEqual(same.heightSpread, 0);
+
+  const diff = HB.compareFederationPeers(local, [
+    { origin: 'https://hub2.example', chain: 'testnet4', federation_id: 'fed2', height: 99 },
+    { origin: 'https://hub3.example', error: 'timeout' },
+  ]);
+  assert.strictEqual(diff.comparedCount, 1);
+  assert.strictEqual(diff.totalPeers, 2);
+  assert.strictEqual(diff.chainAgree, true);
+  assert.strictEqual(diff.federationAgree, false);
+  assert.strictEqual(diff.heightAgree, false);
+  assert.strictEqual(diff.heightSpread, 1);
+});
+
 console.log(`${n} passed`);

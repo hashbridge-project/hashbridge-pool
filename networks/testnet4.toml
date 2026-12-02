@@ -1,4 +1,4 @@
-# See README.md. Hashed into federation_id, all but seeds.
+# See README.md. Hashed into federation_id, all but seeds and dns_seeds.
 schema = 1
 chain = "testnet4"
 share_interval_secs = 10
@@ -10,6 +10,7 @@ max_payees = 256
 max_outputs = 500
 dust_sats = 546
 floor_bits = "1b384bd7"
-genesis_time = 1792472400
-genesis_share_hash = "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184"
+genesis_time = 1796198400
+genesis_share_hash = "90e2b7d6bc805f33247c18b2ae5ad3d0e33ca3f0eab647c2c3d895f2c3dd2e26"
 seeds = []
+# dns_seeds = []

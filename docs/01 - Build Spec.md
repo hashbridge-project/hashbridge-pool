@@ -1,6 +1,6 @@
 # Federated Self-Hosted Bitcoin Mining Pool — Build Spec
 
-Consolidated normative specification (originally drafted Oct 28, 2026 by the HashBridge contributors; updated to fold in Phase 0 code-reading findings, ADRs 0001–0006, TDRs 00–06b, and Implementation Amendments 1–48).
+Consolidated normative specification (originally drafted Oct 28, 2026 by the HashBridge contributors; updated to fold in Phase 0 code-reading findings, ADRs 0001–0006, TDRs 00–06b, and Implementation Amendments 1–49).
 
 ## 1. Decision: integrate and extend, don't build from scratch
 
@@ -218,7 +218,7 @@ Tier B is `hashbridge-node`, a trimmed `MIT OR Apache-2.0` fork of P2Poolv2 v0.1
 | `genesis_share_hash` | 64 lowercase hex | computed by `p2poolv2_cli genesis` / `scripts/new-network.sh` | Commits `genesis_time` and `floor_bits`; isolates networks in P2P protocol string |
 | Peer target | `50` in + `50` out | `50` in + `50` out | Default libp2p limits (`max_established_incoming/outgoing`), not 1,000 |
 
-`federation_id` is `TaggedHash("hubledger/federation", canonical_json(params_without_seeds))` (pinned in `fixtures/v1/network-params.json` and `pyledger`). A hub configured with `[network] params_file` verifies its compiled payout constants (`check_build`) and refuses any `hashbridge-node` whose `Welcome` reports a different `network` or `genesis`, falling back to standalone mining. Changing consensus parameters on a running network currently requires launching a new chain (version-bit activation is not implemented).
+`federation_id` is `TaggedHash("hubledger/federation", canonical_json(params_without_seeds_or_dns_seeds))` (pinned in `fixtures/v1/network-params.json` and `pyledger`). A hub configured with `[network] params_file` verifies its compiled payout constants (`check_build`) and refuses any `hashbridge-node` whose `Welcome` reports a different `network` or `genesis`, falling back to standalone mining. Both `seeds` (multiaddrs) and `dns_seeds` (`host:port`, validated as strict ASCII LDH hostnames or `[ipv6]:port`) are excluded from `federation_id` and forwarded into `node.toml` by `scripts/hub-up.sh` / `scripts/join.sh`. Changing consensus parameters on a running network currently requires launching a new chain (version-bit activation is not implemented).
 
 **Share block contents and commitments (Phase 0, ADR-006, TDR 05, Amendment 37):**
 
@@ -448,7 +448,7 @@ Under arrangement 1 (the built mode), the hub mines into its own account at its 
 | Self-hosted hub | The miner (`bitcoind` + `hb-hub` + `hashbridge-node`) | Miner's own | None (hub pays itself) | Farms, operators, ≥ ~100 TH/s |
 | Community hub | An operator; miners run `auditor` (with own `bitcoind` or Esplora) | Hub's node (published policy) | Zero above dust on federation; bounded for folded dust & upstream arrangement 1 | Bitaxe-scale miners; anyone not running a node |
 
-**Dashboard & Web UI (`/ui/`):** Embedded directly into `hb-hub` (compiled assets in `web/`) and served with strict CSP (`default-src 'self'; frame-ancestors 'none'`). Every JSON response is verified in the browser (`web/hb.js`) against the hub's BIP-340 signature before rendering. Private miner pages (`/miner/:miner`, `/upstream/days/:miner`) require NIP-98 authentication (`Authorization: Nostr <base64 kind-27235>`), bound to the hub via `?hub=<key>` (or matching `public_base_url`/loopback origin), unless the miner is an address miner or opted into `["public", "true"]`.
+**Dashboard & Web UI (`/ui/`):** Embedded directly into `hb-hub` (compiled assets in `web/`) and served with strict CSP (`default-src 'self'; connect-src 'self'; frame-ancestors 'none'` on `index.html` to protect in-memory `nsec` sessions). Every signed JSON response is verified in the browser (`web/hb.js`) against the hub's BIP-340 signature before rendering, while unsigned `/health` is labeled as unauthenticated runtime health. An isolated, login-free `/ui/federation.html` page (served with `connect-src 'self' https: http:` and no `nsec` input) allows comparing public federation status across peer hubs via public read CORS on `/hub`, `/network`, `/split/auto`, and `/health`. Private miner pages (`/miner/:miner`, `/upstream/days/:miner`) require NIP-98 authentication (`Authorization: Nostr <base64 kind-27235>`), bound to the hub via `?hub=<key>` (or matching `public_base_url`/loopback origin), unless the miner is an address miner or opted into `["public", "true"]`.
 
 | Panel / View | Shows | Source |
 | --- | --- | --- |

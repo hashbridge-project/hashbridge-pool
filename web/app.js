@@ -100,6 +100,24 @@
     return { body: v.body, signedAt: v.envelope.signed_at_ms };
   }
 
+  /** GET /health as unauthenticated runtime health JSON (never increments BIP-340 counts). */
+  async function fetchPlainHealth() {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+    try {
+      const res = await fetch('/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+      const text = await res.text();
+      if (!res.ok) throw new ApiError(res.status, 'http_' + res.status, text || `HTTP ${res.status}`);
+      const data = JSON.parse(text);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('/health returned invalid JSON object');
+      }
+      return data;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   function badge() {
     const b = $('verify-badge');
     if (verified.bad) {
@@ -242,6 +260,9 @@
     $('nav').hidden = true;
     $('logout').hidden = true;
     $('refresh').hidden = true;
+    $('fed-link').hidden = false;
+    $('fed-link').classList.remove('active');
+    $('signin-link').hidden = true;
     $('who').textContent = '';
     $('page').hidden = true;
     $('login').hidden = false;
@@ -266,11 +287,13 @@
     }
     $('login').hidden = true;
     $('nav').hidden = false;
+    $('fed-link').hidden = true;
+    $('signin-link').hidden = true;
     $('logout').hidden = false;
     $('refresh').hidden = false;
     $('who').textContent = short(session.npub, 12) + (session.signer === 'public' ? ' (public view)' : '');
     $('who').title = session.npub;
-    if (!/^#\/(workers|earnings|audit|payouts)/.test(location.hash)) location.hash = '#/workers';
+    if (!/^#\/(workers|earnings|audit|payouts|federation)/.test(location.hash)) location.hash = '#/workers';
     else route();
   }
 
@@ -730,6 +753,120 @@ auditor -c auditor.toml evidence</pre>
       </div>`;
   }
 
+  // ---- public federation status (this hub only; cross-origin comparison lives in /ui/federation.html) ----
+
+  const isFederationHash = (h) => /^#\/federation(?:\?.*)?$/.test(h || '');
+
+  async function pageFederation() {
+    await loadHub();
+    const [healthRes, autoRes] = await Promise.all([
+      fetchPlainHealth()
+        .then((data) => ({ data, error: null }))
+        .catch((e) => ({ data: null, error: e.message })),
+      api('/split/auto')
+        .then((r) => ({ data: r.body, error: null }))
+        .catch((e) => ({ data: null, error: e.status === 404 ? null : e.message, status: e.status })),
+    ]);
+    const health = healthRes.data && typeof healthRes.data === 'object' ? healthRes.data : null;
+    const auto = autoRes.data && typeof autoRes.data === 'object' ? autoRes.data : null;
+
+    const sc = (health && health.sidecar && typeof health.sidecar === 'object') ? health.sidecar : {};
+    const bc = (health && health.bitcoind && typeof health.bitcoind === 'object') ? health.bitcoind : {};
+    const upHealth = health && health.upstream && typeof health.upstream === 'object' ? health.upstream : null;
+    const upPools =
+      hub.upstream && Array.isArray(hub.upstream.pools)
+        ? hub.upstream.pools.map((p) => `${p.name} (${p.label}${p.name === hub.upstream.active_pool ? ', active' : ''})`).join(', ')
+        : 'none';
+    const relaysList = Array.isArray(hub.relays) && hub.relays.length
+      ? hub.relays.map((r) => `<code>${esc(r)}</code>`).join(' ')
+      : '<span class="muted">none</span>';
+
+    const autoToday = (auto && auto.today) || (hub.split && hub.split.auto && hub.split.auto.today) || null;
+    const autoSummary = autoToday
+      ? `${autoToday.f_bps != null ? bps(autoToday.f_bps) : 'floor'} fed / ${bps(autoToday.upstream_bps)} up`
+      : 'n/a';
+    const autoRows =
+      auto && Array.isArray(auto.days)
+        ? auto.days
+            .slice()
+            .sort((a, b) => Number(b.day) - Number(a.day))
+            .slice(0, 14)
+            .map(
+              (d) => `<tr>
+                <td class="mono">${esc(d.label || d.day)}</td>
+                <td class="num">${bps(d.f_bps)}</td>
+                <td class="num">${bps(d.upstream_bps)}</td>
+                <td class="num">${num(d.shares)}</td>
+                <td class="num">${num(d.left_out)}</td>
+                <td class="num">${(Number(d.expected_milli) / 1000).toFixed(2)}</td>
+              </tr>`,
+            )
+        : [];
+
+    const alerts = (health && Array.isArray(health.alerts) ? health.alerts : []).map(
+      (a) => `<li>${esc(typeof a === 'string' ? a : JSON.stringify(a))}</li>`,
+    );
+
+    return `
+      <div class="stats">
+        ${stat('Runtime health', health ? (health.ok ? '<span class="ok">ok</span>' : '<span class="bad">degraded</span>') : '<span class="bad">unreachable</span>', healthRes.error ? esc(healthRes.error) : `unauthenticated · uptime ${duration(Number(health.uptime_ms || 0) / 1000)}`)}
+        ${stat('Mode', esc(hub.mode), sc.configured ? (sc.standalone_fallback ? '<span class="warn">standalone fallback</span>' : 'sidecar connected') : 'standalone')}
+        ${stat('Bitcoind height', bc.height != null ? esc(num(bc.height)) : '—', bc.reachable ? `read ${duration(Number(bc.read_ms_ago || 0) / 1000)} ago` : '<span class="bad">unreachable</span>')}
+        ${stat('split=auto today', esc(autoSummary), autoToday ? esc(autoToday.status) : 'not enabled')}
+        ${stat('Last hub-share', health && health.last_hub_share_ms ? esc(ago(health.last_hub_share_ms)) : 'never', health && health.last_snapshot_ms ? `snapshot ${esc(ago(health.last_snapshot_ms))}` : 'no snapshot yet')}
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2>Hub &amp; federation identity (BIP-340 signed <code>/hub</code>)</h2>
+          <table>
+            <tr><td>Chain</td><td><b>${esc(hub.chain)}</b></td></tr>
+            <tr><td>Hub npub</td><td class="mono wrap">${esc(hub.npub)}</td></tr>
+            <tr><td>Federation ID</td><td class="mono wrap">${hub.federation_id ? esc(hub.federation_id) : '<span class="muted">none (standalone)</span>'}</td></tr>
+            <tr><td>Genesis share hash</td><td class="mono wrap">${hub.genesis_share_hash ? esc(hub.genesis_share_hash) : '<span class="muted">—</span>'}</td></tr>
+            <tr><td>Fee / donation</td><td>${bps(hub.fee_bps)} fee · ${bps(hub.donation_bps)} default donation</td></tr>
+            <tr><td>Payout script</td><td class="mono wrap">${esc(hub.payout_script || '—')}</td></tr>
+            <tr><td>Relays</td><td>${relaysList}</td></tr>
+            <tr><td>Upstream pools</td><td>${esc(upPools)}</td></tr>
+          </table>
+        </div>
+
+        <div class="card">
+          <h2>Runtime health &amp; sidecar (unauthenticated <code>/health</code>)</h2>
+          ${
+            health
+              ? `<table>
+                  <tr><td>Status</td><td>${health.ok ? '<span class="ok">ok</span>' : '<span class="bad">not ok</span>'} <span class="muted">(unauthenticated runtime health)</span></td></tr>
+                  <tr><td>Bitcoind</td><td>${bc.reachable ? '<span class="ok">reachable</span>' : '<span class="bad">unreachable</span>'} · height ${bc.height != null ? esc(num(bc.height)) : '—'} · read ${esc(duration(Number(bc.read_ms_ago || 0) / 1000))} ago</td></tr>
+                  <tr><td>Sidecar node</td><td>${sc.configured ? (sc.standalone_fallback ? '<span class="warn">standalone fallback</span>' : '<span class="ok">connected</span>') : 'not configured'}${sc.missed_refreshes ? ` · ${esc(sc.missed_refreshes)} missed refreshes` : ''}</td></tr>
+                  <tr><td>Last snapshot</td><td>${health.last_snapshot_ms ? `${esc(ago(health.last_snapshot_ms))} (${esc(time(health.last_snapshot_ms))})` : 'never'}</td></tr>
+                  <tr><td>Last hub-share</td><td>${health.last_hub_share_ms ? `${esc(ago(health.last_hub_share_ms))} (${esc(time(health.last_hub_share_ms))})` : 'never'}</td></tr>
+                  <tr><td>Upstream link</td><td>${upHealth ? `${esc(upHealth.link)}${upHealth.outage ? ` · <span class="warn">outage since ${esc(time(upHealth.outage.since_ms))} (${esc(upHealth.outage.reason)})</span>` : ''}` : '<span class="muted">not configured</span>'}</td></tr>
+                  ${health.distribution ? `<tr><td class="warn">Distribution failing</td><td class="bad">since ${esc(time(health.distribution.failing_since_ms))}: ${esc(health.distribution.reason)}</td></tr>` : ''}
+                </table>
+                ${alerts.length ? `<h3>Recent alerts</h3><ul>${alerts.join('')}</ul>` : '<p class="muted">No active alerts.</p>'}`
+              : `<p class="error">${esc(healthRes.error || 'Could not load /health')}</p>`
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <h2><code>split=auto</code> status (BIP-340 signed <code>/split/auto</code>)</h2>
+        ${
+          auto && auto.today && auto.params
+            ? `<p>Today (${esc(auto.today.day)}): <b>${autoToday && autoToday.f_bps != null ? bps(autoToday.f_bps) : 'floor'}</b> federation / <b>${bps(autoToday.upstream_bps)}</b> upstream (${esc(autoToday.status)}). Target <b>${esc(auto.params.target_blocks_per_month)}</b> blocks / 30 d, floor <b>${bps(auto.params.floor_bps)}</b>.</p>
+               ${table(['UTC day', '#Federation', '#Upstream', '#Shares', '#Left out', '#Expected blocks/mo'], autoRows, 'No completed UTC days computed yet.')}`
+            : `<p class="muted">${autoRes.error ? esc(autoRes.error) : 'split=auto is not enabled on this hub (requires [upstream], [sidecar] api_url, and a split Stratum port).'}</p>`
+        }
+      </div>
+
+      <div class="card">
+        <h2>Compare peer hubs</h2>
+        <p class="muted">Cross-origin peer hub comparison runs on the isolated login-free federation page (kept separate from the miner dashboard's strict <code>connect-src 'self'</code> policy).</p>
+        <p><a href="federation.html">Compare peer hubs →</a></p>
+      </div>`;
+  }
+
   // ---- router ----
 
   const PAGES = {
@@ -737,23 +874,23 @@ auditor -c auditor.toml evidence</pre>
     earnings: [pageEarnings, wireEarnings],
     audit: [pageAudit, wireAudit],
     payouts: [pagePayouts],
+    federation: [pageFederation, null, true],
   };
 
   let renderSeq = 0;
 
-  async function render(page, wire) {
+  async function render(page, wire, publicView) {
     const mySeq = ++renderSeq;
     const el = $('page');
     el.hidden = false;
     try {
-      const m = await loadMiner(false);
-      const html = await page(m);
+      const html = publicView ? await page() : await page(await loadMiner(false));
       if (mySeq !== renderSeq) return;
       el.innerHTML = html;
       if (wire) wire();
     } catch (e) {
       if (mySeq !== renderSeq) return;
-      if (e.status === 401) {
+      if (e.status === 401 && !publicView) {
         showLogin(`Session rejected by the hub: ${e.message}`);
         return;
       }
@@ -762,12 +899,39 @@ auditor -c auditor.toml evidence</pre>
   }
 
   function route() {
-    if (!session) return;
+    if (isFederationHash(location.hash)) {
+      $('login').hidden = true;
+      $('refresh').hidden = false;
+      if (session) {
+        $('nav').hidden = false;
+        $('logout').hidden = false;
+        $('fed-link').hidden = true;
+        $('signin-link').hidden = true;
+        for (const a of document.querySelectorAll('#nav a')) a.classList.toggle('active', a.getAttribute('href') === '#/federation');
+      } else {
+        $('nav').hidden = true;
+        $('logout').hidden = true;
+        $('fed-link').hidden = false;
+        $('fed-link').classList.add('active');
+        $('signin-link').hidden = false;
+      }
+      $('page').hidden = false;
+      $('page').innerHTML = '<div class="card muted">Loading and verifying…</div>';
+      render(pageFederation, null, true);
+      return;
+    }
+    if (!session) {
+      showLogin();
+      return;
+    }
+    $('fed-link').hidden = true;
+    $('fed-link').classList.remove('active');
+    $('signin-link').hidden = true;
     const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || 'workers';
-    const [page, wire] = PAGES[name] || PAGES.workers;
+    const [page, wire, publicView] = PAGES[name] || PAGES.workers;
     for (const a of document.querySelectorAll('#nav a')) a.classList.toggle('active', a.getAttribute('href') === '#/' + name);
     $('page').innerHTML = '<div class="card muted">Loading and verifying…</div>';
-    render(page, wire);
+    render(page, wire, Boolean(publicView));
   }
 
   window.addEventListener('hashchange', route);
@@ -783,6 +947,10 @@ auditor -c auditor.toml evidence</pre>
     } catch (e) {
       banner(`Cannot load a verified /hub: ${e.message}`);
       $('login').hidden = true;
+      return;
+    }
+    if (isFederationHash(location.hash)) {
+      route();
       return;
     }
     // A link to one miner's page: #/miner/<address or npub>.

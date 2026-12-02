@@ -15,8 +15,11 @@
       <a href="#/earnings">Earnings</a>
       <a href="#/audit">Audit</a>
       <a href="#/payouts">Payouts</a>
+      <a href="#/federation">Federation</a>
     </nav>
     <div class="right">
+      <a id="fed-link" class="top-link" href="#/federation">Federation</a>
+      <a id="signin-link" class="top-link" href="#/login" hidden>Sign in</a>
       <span id="verify-badge" class="badge" title="Envelope signatures checked in this browser">no responses yet</span>
       <span id="who" class="mono muted"></span>
       <button id="refresh" class="ghost" hidden>Refresh</button>
@@ -54,6 +57,7 @@
         </form>
       </div>
       <p id="login-error" class="error" hidden></p>
+      <p class="muted fed-hint">Public hub &amp; sharechain status: <a href="#/federation">Federation view</a> · <a href="federation.html">Compare peer hubs</a> (no sign-in needed).</p>
     </section>
 
     <section id="page" hidden></section>

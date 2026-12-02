@@ -16,7 +16,7 @@ use crate::nip98;
 use crate::store::Store;
 use crate::{Engine, SharedEngine};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxPath, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -338,9 +338,19 @@ struct ReceiptsQ {
     limit: Option<usize>,
 }
 
-async fn hub(State(s): State<ApiState>) -> ApiResult {
+/// Public read-only endpoints allow cross-origin browser reads from `/ui/federation.html`.
+fn public_cors(r: impl IntoResponse) -> Response {
+    let mut resp = r.into_response();
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    resp
+}
+
+async fn hub(State(s): State<ApiState>) -> Response {
     let body = s.engine.lock().unwrap().hub_body();
-    signed(&s.engine, body)
+    public_cors(signed(&s.engine, body))
 }
 
 async fn ledger(
@@ -497,9 +507,12 @@ async fn upstream_statements(State(s): State<ApiState>, Query(q): Query<WindowQ>
 }
 
 /// The hub's upstream terms chain (TDR 06 §5.6, U1).
-async fn network(State(s): State<ApiState>) -> ApiResult {
-    let body = s.engine.lock().unwrap().network_body()?;
-    signed(&s.engine, body)
+async fn network(State(s): State<ApiState>) -> Response {
+    let r = (|| -> ApiResult {
+        let body = s.engine.lock().unwrap().network_body()?;
+        signed(&s.engine, body)
+    })();
+    public_cors(r)
 }
 
 async fn upstream_terms(State(s): State<ApiState>) -> ApiResult {
@@ -528,13 +541,16 @@ async fn upstream_days(
 
 /// `split=auto`'s daily federation fraction with its inputs (TDR 06 §5.4,
 /// §5.11).
-async fn split_auto(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> ApiResult {
-    let body = {
-        let e = s.engine.lock().unwrap();
-        let (from, to) = q.range(e.now())?;
-        e.split_auto_body(from, to)?
-    };
-    signed(&s.engine, body)
+async fn split_auto(State(s): State<ApiState>, Query(q): Query<WindowQ>) -> Response {
+    let r = (|| -> ApiResult {
+        let body = {
+            let e = s.engine.lock().unwrap();
+            let (from, to) = q.range(e.now())?;
+            e.split_auto_body(from, to)?
+        };
+        signed(&s.engine, body)
+    })();
+    public_cors(r)
 }
 
 async fn hubshare(State(s): State<ApiState>, AxPath(share): AxPath<String>) -> ApiResult {
@@ -636,7 +652,7 @@ async fn ehash() -> ApiResult {
 }
 
 async fn health(State(s): State<ApiState>) -> Response {
-    Json(s.engine.lock().unwrap().health_body()).into_response()
+    public_cors(Json(s.engine.lock().unwrap().health_body()))
 }
 
 async fn metrics(State(s): State<ApiState>) -> Response {
@@ -691,6 +707,16 @@ const UI_FILES: &[(&str, &str, &str)] = &[
         "text/css; charset=utf-8",
         include_str!("../../../web/style.css"),
     ),
+    (
+        "federation.html",
+        "text/html; charset=utf-8",
+        include_str!("../../../web/federation.html"),
+    ),
+    (
+        "federation.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../web/federation.js"),
+    ),
 ];
 
 /// The UI loads its own scripts and styles and talks to this origin only. The login
@@ -699,13 +725,24 @@ const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
     img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \
     form-action 'self'; frame-ancestors 'none'";
 
+/// Isolated, login-free federation comparator (`federation.html`, Amendment 49):
+/// has no nsec input and may fetch read-only public endpoints across peer hubs.
+const FEDERATION_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+    img-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'none'; \
+    form-action 'none'; frame-ancestors 'none'";
+
 async fn ui_file(file: Option<AxPath<String>>) -> Response {
     let name = file.map(|f| f.0).unwrap_or_else(|| "index.html".into());
+    let csp = if name == "federation.html" {
+        FEDERATION_CSP
+    } else {
+        UI_CSP
+    };
     match UI_FILES.iter().find(|(n, _, _)| *n == name) {
         Some((_, ctype, body)) => (
             [
                 (header::CONTENT_TYPE, *ctype),
-                (header::CONTENT_SECURITY_POLICY, UI_CSP),
+                (header::CONTENT_SECURITY_POLICY, csp),
                 (header::X_FRAME_OPTIONS, "DENY"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (header::REFERRER_POLICY, "no-referrer"),
@@ -911,5 +948,74 @@ mod tests {
         assert!(net_contains(ip("172.16.0.0"), 12, ip("172.31.255.1")));
         assert!(!net_contains(ip("172.16.0.0"), 12, ip("172.32.0.1")));
         assert!(!net_contains(ip("172.16.0.0"), 12, ip("::1")));
+    }
+
+    #[tokio::test]
+    async fn public_cors_and_federation_csp_are_scoped() {
+        let engine = Arc::new(Mutex::new(crate::engine::split_auto::test_engine(
+            hubledger::util::Clock::starting_at(1_700_000_000_000),
+            Default::default(),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = serve(engine, listener).await;
+        });
+
+        let miner_npub = hubledger::keys::npub_encode(&Key32([7u8; 32]));
+        let base = format!("http://{addr}");
+        let results = tokio::task::spawn_blocking(move || {
+            let get = |path: &str| {
+                let url = format!("{base}{path}");
+                match ureq::get(&url).call() {
+                    Ok(resp) => (
+                        resp.status(),
+                        resp.header("content-security-policy").map(str::to_owned),
+                        resp.header("access-control-allow-origin")
+                            .map(str::to_owned),
+                    ),
+                    Err(ureq::Error::Status(code, resp)) => (
+                        code,
+                        resp.header("content-security-policy").map(str::to_owned),
+                        resp.header("access-control-allow-origin")
+                            .map(str::to_owned),
+                    ),
+                    Err(e) => panic!("{path}: {e}"),
+                }
+            };
+            (
+                get("/ui/"),
+                get("/ui/federation.html"),
+                get("/hub"),
+                get("/health"),
+                get("/network"),
+                get("/split/auto"),
+                get(&format!("/miner/{miner_npub}")),
+            )
+        })
+        .await
+        .unwrap();
+
+        server.abort();
+        let (ui_root, fed_html, hub_r, health_r, net_r, split_r, miner_r) = results;
+
+        let ui_csp = ui_root.1.expect("/ui/ must set CSP");
+        assert!(ui_csp.contains("connect-src 'self';"), "{ui_csp}");
+        assert!(!ui_csp.contains("https: http:"), "{ui_csp}");
+
+        let fed_csp = fed_html.1.expect("/ui/federation.html must set CSP");
+        assert!(
+            fed_csp.contains("connect-src 'self' https: http:;"),
+            "{fed_csp}"
+        );
+
+        assert_eq!(hub_r.2.as_deref(), Some("*"));
+        assert_eq!(health_r.2.as_deref(), Some("*"));
+        assert_eq!(net_r.2.as_deref(), Some("*"));
+        assert_eq!(split_r.2.as_deref(), Some("*"));
+        assert_eq!(
+            miner_r.2, None,
+            "private /miner must not emit wildcard CORS"
+        );
     }
 }

@@ -897,11 +897,16 @@ def key_at(spans, path, seq):
 
 
 def check_network_params(f):
-    """fixtures/v1/network-params.json: a federation's id, its seeds left out."""
-    params = {k: v for k, v in f["params"].items() if k != "seeds"}
+    """fixtures/v1/network-params.json: a federation's id, its seeds and dns_seeds left out."""
+    params = {k: v for k, v in f["params"].items() if k not in ("seeds", "dns_seeds")}
     body = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     check(tagged_hash("hubledger/federation", body.encode()).hex() == f["federation_id"],
           "federation id")
+    with_dns = dict(f["params"], dns_seeds=["seed.example:6884"])
+    params_dns = {k: v for k, v in with_dns.items() if k not in ("seeds", "dns_seeds")}
+    body_dns = json.dumps(params_dns, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    check(tagged_hash("hubledger/federation", body_dns.encode()).hex() == f["federation_id"],
+          "federation id ignores dns_seeds")
 
 
 def check_key_rotation(f):
