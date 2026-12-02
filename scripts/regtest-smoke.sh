@@ -14,6 +14,10 @@
 # With FRAGMENTED=1 the hub's coinbases pay a wallet of their own, and Core's hub wallet
 # holds 2,000 small coins instead, about 1,990 of which the distribution needs: more than
 # one transaction spends (amendment 45). The run checks the hub merges them and then pays.
+# With RBF=1 (alone or with BDK=1) the hub bumps a payment one block has left out
+# (rbf_after_blocks = 1, amendment 47): the run holds its distribution out of the next block
+# (prioritisetransaction, as a fee spike would), checks the hub replaces it (BIP-125,
+# hb_rbf_bumps_total) and a block takes the replacement, and the audit still passes.
 set -euo pipefail
 VER="${BITCOIN_VERSION:-28.1}"
 BIN="${BIN:-/target/debug}"
@@ -95,6 +99,7 @@ if [ -n "${BDK:-}" ]; then
   # Into its [wallet] table. The sweep keeps little, so a small coinbase reaches it.
   sed -i "/^\[wallet\]/a descriptor_file = \"$WORK/wallet.desc\"\nstate_file = \"$WORK/wallet.db\"\nbirth_height = $START\nfallback_fee_sat_vb = 2.0\ncold_sweep_address = \"$COLD_ADDR\"\ncold_sweep_min_sats = 100000\ncold_keep_sats = 100000" "$WORK/hub.toml"
 fi
+[ -z "${RBF:-}" ] || sed -i "/^\[wallet\]/a rbf_after_blocks = 1" "$WORK/hub.toml"
 "$BIN/hb-hub" --config "$WORK/hub.toml" config-check | tail -2
 "$BIN/hb-hub" --config "$WORK/hub.toml" run > "$WORK/hub.log" 2>&1 &
 for _ in $(seq 1 50); do curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && break; sleep 0.2; done
@@ -164,6 +169,56 @@ if [ -n "${BDK:-}" ]; then
   [ "$W" = "0.00000000" ] || { echo "Core's hub wallet moved: $W"; exit 1; }
 fi
 [ "$R" != "0.00000000" ] || [ -n "${CHEAT:-}" ] || { grep -iE "distribution|alert|warn" "$WORK/hub.log" | tail -20; exit 1; }
+if [ -n "${RBF:-}" ]; then
+  # Coinbases matured block by block above, and the hub pays each as it reads it: let it
+  # catch up (the mempool still for 5 seconds) before choosing what to hold back.
+  last=-1 still=0
+  for _ in $(seq 1 90); do
+    n=$($CLI getmempoolinfo | python3 -c 'import json, sys; print(json.load(sys.stdin)["size"])')
+    if [ "$n" = "$last" ]; then still=$((still + 1)); else still=0; last=$n; fi
+    [ "$still" -ge 5 ] && break
+    sleep 1
+  done
+  # The distributions to the miner still in the mempool. Core's block template leaves out a
+  # transaction it is told to treat as paying 1 BTC less: one block passes them by.
+  unconfirmed() { # the txids paying the miner that are in the mempool
+    local t
+    for t in $($CLI -rpcwallet=miner listreceivedbyaddress 0 false false "$MINER_ADDR" \
+      | python3 -c 'import json, sys; print(*sorted({t for a in json.load(sys.stdin) for t in a["txids"]}))'); do
+      if $CLI getmempoolentry "$t" >/dev/null 2>&1; then echo "$t"; fi
+    done
+  }
+  rbf_bumps() { curl -s http://127.0.0.1:8080/metrics | awk '/^hb_rbf_bumps_total/ {print $2}'; }
+  STALLED=$(unconfirmed)
+  [ -n "$STALLED" ] || { echo "no distribution in the mempool to hold back"; exit 1; }
+  for T in $STALLED; do $CLI prioritisetransaction "$T" 0 -100000000 >/dev/null; done
+  BUMPS0=$(rbf_bumps)
+  $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null
+  for T in $STALLED; do
+    $CLI getmempoolentry "$T" >/dev/null 2>&1 || { echo "distribution $T was not held back"; exit 1; }
+  done
+  echo "held $(echo $STALLED | wc -w) distribution(s) out of block $($CLI getblockcount)"
+  # Core's wallet path bumps at the next tip it reads, the BDK wallet when it next looks
+  # (every 30 seconds). Each held one leaves the mempool, replaced.
+  for _ in $(seq 1 120); do
+    B=$(rbf_bumps); LEFT=""
+    for T in $STALLED; do if $CLI getmempoolentry "$T" >/dev/null 2>&1; then LEFT="$LEFT $T"; fi; done
+    [ "${B:-0}" -gt "${BUMPS0:-0}" ] && [ -z "$LEFT" ] && break
+    sleep 1
+  done
+  echo "fee bumps: ${BUMPS0:-0} -> ${B:-0}"
+  [ "${B:-0}" -gt "${BUMPS0:-0}" ] && [ -z "$LEFT" ] \
+    || { grep -iE "bump|replac|distribution|alert|warn" "$WORK/hub.log" | tail -20; echo "not replaced:$LEFT"; exit 1; }
+  $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # takes the bumps
+  for T in $STALLED; do
+    C=$($CLI -rpcwallet=miner gettransaction "$T" | python3 -c 'import json, sys; print(json.load(sys.stdin)["confirmations"])')
+    [ "$C" = "-1" ] || { echo "the held distribution $T has $C confirmations, not replaced"; exit 1; }
+    echo "distribution $T: replaced by its fee bump, which a block took"
+  done
+  R=$($CLI -rpcwallet=miner getreceivedbyaddress "$MINER_ADDR" 1)
+  [ "$R" != "0.00000000" ] || { echo "the miner holds no confirmed payment after the bump"; exit 1; }
+  echo "replaced by a fee bump and confirmed: the miner received $R BTC"
+fi
 curl -s http://127.0.0.1:8080/health
 echo
 
@@ -176,6 +231,10 @@ if [ -z "${BDK:-}" ]; then
     | python3 -c 'import json, sys; print(*[t for a in json.load(sys.stdin) for t in a["txids"]])')
   [ -n "$TXIDS" ] || { echo "the miner received no distribution"; exit 1; }
   for T in $TXIDS; do
+    if [ -n "${RBF:-}" ] && [ "$($CLI -rpcwallet=hub gettransaction "$T" | python3 -c 'import json, sys; print(json.load(sys.stdin)["confirmations"])')" = "-1" ]; then
+      echo "distribution $T: replaced by its fee bump"
+      continue
+    fi
     $CLI -rpcwallet=hub gettransaction "$T" \
       | python3 -c 'import json, sys; t = json.load(sys.stdin); sys.exit(t["amount"] >= 0 or t["confirmations"] < 1)' \
       || { echo "distribution $T is not a confirmed send of Core's hub wallet"; exit 1; }
@@ -219,4 +278,5 @@ fi
 [ "$RC" -eq 0 ] || exit 1
 grep -q "rule 3: pass" "$WORK/audit.txt" && grep -q "rule 5: pass" "$WORK/audit.txt" \
   || { echo "audit did not check rules 3 and 5"; exit 1; }
+[ -z "${RBF:-}" ] || echo "REGTEST RBF OK: a held distribution was bumped, confirmed and audited"
 echo "REGTEST SMOKE OK"

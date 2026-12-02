@@ -1,37 +1,45 @@
 #!/usr/bin/env bash
-# Is it one federation, and does every miner on each hub pass its audit?
+# Is it one federation of three hubs, and does every miner on each hub pass its audit?
 #   lab/two-hubs/audit.sh              (FROM_HEIGHT=<h> skips older blocks)
 #   ESPLORA=1 lab/two-hubs/audit.sh    (read the chain through Esplora's API, no node)
 #   KNOWN_A=<npub> lab/two-hubs/audit.sh   (hub A's miners anchor on this key, to audit
 #                                           across a key rotation; default what it serves)
 # Each miner is audited against its own hub, its hub's Bitcoin node and its hub's
-# HashBridge node, PARALLEL (4) at a time. Exit code 2 when a rule fails for any miner
+# HashBridge node, PARALLEL (6) at a time: hub-a's 5 miners, hub-b's and hub-c's. Exit code 2 when a rule fails for any miner
 # or the sides disagree.
 set -uo pipefail
 cd "$(dirname "$0")"
 RPCPASS="$(grep '^RPCPASS=' .env | cut -d"'" -f2)"
 HUB_IMAGE="$(grep '^HUB_IMAGE=' .env | cut -d"'" -f2)"
 FROM="${FROM_HEIGHT:-0}"
-PARALLEL="${PARALLEL:-4}"
+PARALLEL="${PARALLEL:-6}"
+HUBS="a b c"
 bad=0
 cli() { local n="$1"; shift; docker compose exec -T "btc-$n" bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcuser=hb -rpcpassword="$RPCPASS" "$@" | tr -d '\r'; }
-port() { [ "$1" = a ] && echo 8081 || echo 8082; }
+port() { case "$1" in a) echo 8081 ;; b) echo 8082 ;; c) echo 8083 ;; *) echo "no hub $1" >&2; return 1 ;; esac; }
 
 echo "== Bitcoin"
-ha="$(cli a getblockcount)"; hb="$(cli b getblockcount)"
-ta="$(cli a getbestblockhash)"; tb="$(cli b getbestblockhash)"
-echo "btc-a $ha $ta"; echo "btc-b $hb $tb"
-# Tips move while we look: the two must agree a few blocks back.
-common=$(( (ha < hb ? ha : hb) - 6 ))
-if [ "$common" -gt 0 ] && [ "$(cli a getblockhash "$common")" != "$(cli b getblockhash "$common")" ]; then
-  echo "the Bitcoin nodes are on different chains"; bad=1
+low=""
+for n in $HUBS; do
+  h="$(cli "$n" getblockcount)"; t="$(cli "$n" getbestblockhash)"
+  echo "btc-$n $h $t"
+  [ -n "$h" ] || { echo "btc-$n did not answer"; bad=1; continue; }
+  if [ -z "$low" ] || [ "$h" -lt "$low" ]; then low="$h"; fi
+done
+# Tips move while we look: the three must agree a few blocks back.
+common=$(( ${low:-0} - 6 ))
+if [ "$common" -gt 0 ]; then
+  ref="$(cli a getblockhash "$common")"
+  for n in b c; do
+    [ "$(cli "$n" getblockhash "$common")" = "$ref" ] || { echo "btc-$n is on a different chain from btc-a at $common"; bad=1; }
+  done
 fi
 
 echo "== Hubs"
-for h in a b; do
+for h in $HUBS; do
   m="$(curl -s "localhost:$(port "$h")/metrics")"
   val() { echo "$m" | awk -v k="$1" '$1==k {print $2}'; }
-  echo "hub-$h shares $(val hb_shares_accepted_total) receipts $(val hb_receipts_issued_total) blocks $(val hb_blocks_found_total) window_payouts $(val hb_node_window_payouts_total) unattributed $(val hb_node_unattributed_sats_total)"
+  echo "hub-$h shares $(val hb_shares_accepted_total) receipts $(val hb_receipts_issued_total) blocks $(val hb_blocks_found_total) window_payouts $(val hb_node_window_payouts_total) unattributed $(val hb_node_unattributed_sats_total) rbf $(val hb_rbf_bumps_total) standalone $(val hb_standalone_fallback)"
 done
 
 audit_one() { # name hub addr
