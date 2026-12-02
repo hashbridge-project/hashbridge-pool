@@ -3531,6 +3531,7 @@ impl Store {
         scan_after_seq: u32,
         delete_limit: usize,
         scan_limit: usize,
+        hub_shares_kept_forever: bool,
     ) -> Result<SnapshotPruneStep> {
         if before_ms == 0 || delete_limit == 0 || scan_limit == 0 {
             return Ok(SnapshotPruneStep {
@@ -3594,7 +3595,7 @@ impl Store {
                         [seq],
                         |r| r.get(0),
                     )?;
-                    if hs == Some(2) {
+                    if hs == Some(2) || (hs == Some(1) && hub_shares_kept_forever) {
                         Disposition::PermanentlyKept
                     } else if hs == Some(1) {
                         Disposition::TemporarilyProtected
@@ -6373,7 +6374,7 @@ mod tests {
         let mut total_deleted = 0usize;
         loop {
             let step = s
-                .prune_old_referenced_snapshots(Path::Federation, 100, 8, cut_ms, scan, 1, 50)
+                .prune_old_referenced_snapshots(Path::Federation, 100, 8, cut_ms, scan, 1, 50, false)
                 .unwrap();
             total_deleted += step.deleted;
             match step.next_scan_seq {
@@ -6404,7 +6405,16 @@ mod tests {
         let mut deleted_later = 0usize;
         loop {
             let step = s
-                .prune_old_referenced_snapshots(Path::Federation, 100, 8, later_cut, scan, 5, 50)
+                .prune_old_referenced_snapshots(
+                    Path::Federation,
+                    100,
+                    8,
+                    later_cut,
+                    scan,
+                    5,
+                    50,
+                    false,
+                )
                 .unwrap();
             deleted_later += step.deleted;
             match step.next_scan_seq {
@@ -6454,7 +6464,7 @@ mod tests {
             .unwrap();
 
         let step = s
-            .prune_old_referenced_snapshots(Path::Upstream, 100, 5, cut_ms, 0, 10, 50)
+            .prune_old_referenced_snapshots(Path::Upstream, 100, 5, cut_ms, 0, 10, 50, false)
             .unwrap();
         assert_eq!(step.deleted, 2);
         assert_eq!(step.next_scan_seq, None);

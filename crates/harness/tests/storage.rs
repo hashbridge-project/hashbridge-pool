@@ -669,6 +669,13 @@ async fn pruning_ancient_history_preserves_balances_and_passes_auditor() {
     assert!(recent_blocks > 0, "expected recent blocks");
     chain.advance(MATURITY + 1);
     e.tick();
+    let by_block_before = e.miner_body(Path::Federation, &miners.address_id())["balance"]
+        ["by_block"]
+        .clone();
+    assert!(
+        !by_block_before.as_array().unwrap().is_empty(),
+        "expected matured blocks credited to address miner before retention"
+    );
     e.run_retention_to_end(t100);
 
     // Verify ancient upstream & expired referenced snapshots were pruned while SQLite
@@ -700,13 +707,13 @@ async fn pruning_ancient_history_preserves_balances_and_passes_auditor() {
         2,
         "both rolled-up day-0 and live day-100 pool counts visible"
     );
-    // All matured blocks (ancient + recent) remain visible in /miner/:npub by_block.
-    let miner_view = e.miner_body(Path::Federation, &miners.address_id());
-    let by_block_len = miner_view["balance"]["by_block"].as_array().unwrap().len();
-    assert!(
-        by_block_len >= blocks + recent_blocks,
-        "expected ancient and recent matured blocks in by_block: {by_block_len} < {}",
-        blocks + recent_blocks
+    // All matured blocks credited to the miner remain identical in /miner/:npub by_block.
+    let by_block_after = e.miner_body(Path::Federation, &miners.address_id())["balance"]
+        ["by_block"]
+        .clone();
+    assert_eq!(
+        by_block_after, by_block_before,
+        "retention must not drop any matured block from /miner/:npub by_block"
     );
 
     // Record exact balances for every miner and the project account before simulated crash.

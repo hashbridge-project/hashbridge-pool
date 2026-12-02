@@ -3314,6 +3314,7 @@ impl Engine {
                 scan_after,
                 PRUNE_SNAPSHOTS,
                 PRUNE_BATCH,
+                self.cfg.storage.hub_share_days == 0,
             ) {
                 Ok(step) => {
                     self.metrics.snapshots_pruned += step.deleted as u64;
