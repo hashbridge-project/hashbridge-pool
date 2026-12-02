@@ -19,7 +19,7 @@ window_shares = 120960               # C  PPLNS window (~14 days)
 maturity_skip = 6048                 # C  maturity skip (~16.8 hours)
 uncle_depth = 3                      # C  max uncle reference depth
 max_payees = 256                     # C  max entries in a share's payee list
-max_outputs = 500                    # C  max payee-only coinbase outputs before fold
+max_outputs = 500                    # C  max total payout-script coinbase outputs; smallest payee-only outputs fold when total exceeds this (fallbacks never fold)
 dust_sats = 10000                    # C  10000 on mainnet; 546 on test networks
 floor_bits = "1b384bd7"              # C  easiest share target (8 lowercase hex digits)
 genesis_time = 1776855600            # C  ASERT anchor timestamp (Unix seconds)
@@ -51,7 +51,7 @@ notes = ""                           # optional
 
 ```toml
 [network]
-chain = "mainnet"                    # C  mainnet | testnet4 | signet | regtest (default "regtest")
+chain = "mainnet"                    # C  mainnet | testnet4 | testnet | signet | regtest (default "regtest")
 params_file = "/etc/hashbridge/networks/mainnet.toml"  # C  optional; pins federation_id & genesis
 
 [bitcoind]

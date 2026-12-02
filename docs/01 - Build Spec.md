@@ -70,7 +70,7 @@ Anything below ~100–200 TH/s needs a hub that issues local shares at seconds-p
 
 Below ~1–2 EH/s the federation alone cannot pay on a budgetable schedule. Section 11 handles this with per-worker dynamic splitting (`split=auto` / `split=<0..100>`) between the federation and an SV2 Job Declaration upstream pool.
 
-**Constraint 3 — custody and the coinbase output cap.** Without covenants, trustless payouts require coinbase outputs. With per-share payee lists (`max_payees = 256` per share, `max_outputs = 500` payee outputs per coinbase, `dust_sats = 10,000` on mainnet), the federation's largest ~500 payees above dust are paid directly by the coinbase with zero hub custody. Sub-dust payees and payees beyond the cap fold into their hub's fallback script and are credited to the hub's Mode A ledger. Upstream arrangement-1 FPPS earnings are also held by the hub from pool payment until distribution. Custody is therefore minimised and strictly bounded, not eliminated for small miners or upstream arrangement 1.
+**Constraint 3 — custody and the coinbase output cap.** Without covenants, trustless payouts require coinbase outputs. With per-share payee lists (`max_payees = 256` per share, `max_outputs = 500` total payout-script outputs per coinbase before folding the smallest payee-only scripts, `dust_sats = 10,000` on mainnet), up to `500` total payout outputs (hub fallback scripts, which count toward the cap and never fold, plus the largest payee-only scripts above dust) are paid directly by the coinbase with zero hub custody. Sub-dust payees and payee-only scripts folded when total outputs exceed `500` fold into their hub's fallback script and are credited to the hub's Mode A ledger. Upstream arrangement-1 FPPS earnings are also held by the hub from pool payment until distribution. Custody is therefore minimised and strictly bounded, not eliminated for small miners or upstream arrangement 1.
 
 **Constraint 4 — the remote-node problem is the hub problem.** Whenever a third party runs the sharechain node, that operator could cheat by dropping shares, inventing phantom miners, skewing the upstream/federation split, or underpaying folded balances. Signed share receipts, committed snapshots, payee-list verification, work conservation, and deterministic FPPS/split checks (Audit Rules 1–10, Section 6) convert every hub cheat into a signed, publishable contradiction.
 
@@ -207,7 +207,7 @@ Tier B is `hashbridge-node`, a trimmed `MIT OR Apache-2.0` fork of P2Poolv2 v0.1
 | `maturity_skip` | `6048` (~16.8 hours) | `6048` | Shares skipped before the paying window begins |
 | `uncle_depth` | `3` | `3` | Uncle gets `9 * d_u`, nephew gets `+1 * d_u`, own share gets `10 * d` |
 | `max_payees` | `256` | `256` | Max entries in a share's payee list (TDR 05) |
-| `max_outputs` | `500` | `500` | Max payee-only outputs in a block coinbase before folding smallest to fallback |
+| `max_outputs` | `500` | `500` | Max total payout-script outputs in a block coinbase (fallbacks count toward 500 and never fold; smallest payee-only outputs fold when total exceeds 500) |
 | `dust_sats` | `10000` | `546` | Payee-only outputs below this fold to their share's fallback script |
 | `floor_bits` | `"1b384bd7"` | `"1b384bd7"` (overridable via `HASHBRIDGE_SHARE_FLOOR_BITS`) | Easiest share target, compact 8 lowercase hex digits |
 | `genesis_time` | per-network launch | per-network (`HASHBRIDGE_GENESIS_TIME`) | ASERT anchor timestamp |
