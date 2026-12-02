@@ -206,8 +206,42 @@ write is not sent.
 What the upstream pool paid for days not settled yet is kept too: the ledger credits those days'
 obligations only when they settle. A sweep the hub cannot write to its database is not sent.
 
-The wallet does not yet produce unsigned PSBTs for a signer elsewhere: its key is hot, which is why
-the sweep exists.
+**Fee bumps** (either wallet). Every payment signals BIP-125. One no block has `rbf_after_blocks`
+(6) after it was signed is replaced by one paying the same miners the same amounts at a fee rate
+`rbf_step_bps` (25%) higher, and at least 1 sat/vB higher, from the hub's own coins and never from what
+miners are owed, up to `max_feerate_sat_vb` (500). Each bump is written to the database before it is
+sent. Whichever of a payment's transactions a block takes, the first or a bump, is the payment: the
+miner's page shows that txid, and the hub never reads its own bump as a replacement from outside.
+Coin merges are bumped the same way. A payment stays watched until it is 6 blocks deep: if a
+reorganisation takes its block, the hub follows whichever of its transactions the new chain has, or
+sends it again and bumps it, and alerts. At most 24 distribution transactions are signed a block. A transaction a later payment spends the change of is not
+replaced, which would evict that payment: the later one is bumped instead, which pulls both in.
+`hb_rbf_bumps_total` counts them. `rbf_after_blocks = 0` turns this off.
+
+**Many miners.** More payouts due than `max_outputs_per_tx` (2,000; at most 2,500, under one
+standard transaction's weight) are paid in several transactions in the same round, each a
+distribution of its own, recorded before it is sent. If one cannot be paid (not enough coins, or too
+many: they are merged first), those before it are paid and its miners, and those after them, stay
+owed until the next block.
+
+**An encrypted descriptor file.** `hb-hub encrypt-wallet --in wallet.desc --out wallet.desc.enc
+--key-file wallet.key` (the key file is made if missing: 32 random bytes, hex, mode 0600) or
+`--passphrase-env HB_WALLET_PASSPHRASE` seals the file (`HBENC1`, ChaCha20-Poly1305; a passphrase is
+stretched by 600,000 rounds of PBKDF2-HMAC-SHA256). Set `descriptor_file` to the new file and
+`descriptor_key_file`, or `descriptor_passphrase_env` to the variable's name; the hub refuses to start
+with the wrong secret or none. Keep the key file apart from the backups of the wallet file. `hb-hub
+new-wallet --key-file wallet.key` writes an encrypted one from the start. A plain file still loads as
+before.
+
+**An external signer.** With `psbt_dir` the wallet is watch-only and `descriptor_file` may hold public
+descriptors only (`hb-hub new-wallet --out signer.desc --watch-only-out wallet.desc` writes both; keep
+`signer.desc` on the signing machine). A distribution, merge, sweep or fee bump is recorded (a
+distribution with its ledger entries, as `psbt`) and then written out as `<kind>-<txid>.psbt`; nothing
+else is built until it comes back. Sign it with `hb-hub sign-psbt --wallet signer.desc --in
+<kind>-<txid>.psbt --out <kind>-<txid>.signed.psbt` (or any signer, or drop the finished transaction as
+`<kind>-<txid>.raw`) in the same directory. The hub checks that the answer is the transaction it
+recorded, every input and every output to the satoshi, before it records and sends it; one that is
+not is refused, alerted, and renamed `.rejected`. Public descriptors without `psbt_dir` are refused.
 
 ## Keys
 
@@ -434,26 +468,28 @@ too), so a split worker's day is balanced over the hours the pool was up.
 ```toml
 [storage]
 db_path = "/data/hub/hub.sqlite"
-synchronous = "normal"                     # or "full"
+synchronous = "full"                       # or "normal"
+group_commit_ms = 2                        # coalesce Stratum submits (0..=50 ms)
 retention_shares = "max(2 windows, 24h)"
 receipts_days_after_maturity = 30
 ```
 
 - `db_path` unset gives an in-memory database (tests and devnets only).
-- `synchronous = "normal"` (the default) makes every share's commit survive a
-  hub crash or kill; the WAL is fsynced at checkpoints, so a power loss can
-  lose the last commits. `"full"` also fsyncs every commit. Commits are
-  serialised behind the engine lock, so `full` caps the hub at about
-  `1 / fsync latency` shares/s: fine on a datacenter NVMe (fsync well under
-  1 ms), not on a slow or virtualised disk. On the test machine below, `full`
-  sustained the average rate but with fsync stalls of up to 15 s that broke
-  the snapshot-lag gate. Measure fsync on your disk (for example with
-  `fio --fsync=1`) before choosing `full`. After a power loss with `normal`,
-  receipts a miner fetched in the last seconds may be missing on restart and
-  their auditors will flag them; the ledger itself reloads consistently. A
-  payment is the exception: a distribution or a cold sweep is fsynced when it
-  is written, before it is sent, whatever this says, so a power loss cannot
-  bring back balances it paid.
+- `synchronous = "full"` (the default, amendment 46) fsyncs every SQLite
+  commit so issued receipts survive a power loss without tripping audit
+  rule 2. Stratum share submissions coalesce for up to `group_commit_ms`
+  (default `2`, at most `50`; `0` disables coalescing) into one transaction so
+  share throughput is not capped at `1 / fsync latency`, while candidate blocks
+  and hub/pool shares bypass the wait with 0 ms delay. Note that `"full"`
+  fsyncs every store write under the engine lock (ticks, bindings, and API
+  writes as well as share batches); on a slow or virtualised disk where fsync
+  stalls matter more than power-loss durability, `"normal"` fsyncs only at WAL
+  checkpoints and before payments. After a power loss with `normal`, receipts
+  a miner fetched in the last seconds may be missing on restart and their
+  auditors will flag them; the ledger itself reloads consistently. A payment
+  is the exception: a distribution or a cold sweep is fsynced when it is
+  written, before it is sent, whatever this says, so a power loss cannot bring
+  back balances it paid.
 - The reference `hub.toml` puts the two retention keys in a `[retention]`
   table; this build reads them from `[storage]` (`retention.shares` is
   `retention_shares`). `retention.snapshots = "referenced"` is the only

@@ -7,6 +7,15 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ### Added
 
+- **Fee bumps, many miners, and wallet custody** (amendment 47). Every payment signals BIP-125, and
+  one no block has after `[wallet] rbf_after_blocks` is replaced by one paying the same outputs at a
+  higher fee (`rbf_step_bps`, `max_feerate_sat_vb`), from the hub's coins, recorded before it is
+  sent; whichever a block has is the payment. More payouts than `max_outputs_per_tx` go in several
+  transactions. `descriptor_file` may be encrypted (`hb-hub encrypt-wallet`, `descriptor_key_file`,
+  `descriptor_passphrase_env`), and with `psbt_dir` the BDK wallet is watch-only and an external signer
+  signs (`hb-hub sign-psbt`), each answer checked against what the hub recorded. Metric
+  `hb_rbf_bumps_total`. Database schema 13.
+
 - **Backup upstream pools** (TDR 06b). `[[upstream.backup]]`, `[upstream] name`, `failover_secs` and
   `failback_secs`: the hub moves to the next pool when one stops taking jobs, and back to its primary
   once probes pass. `GET /upstream/pools`, per-pool statements, `hb_upstream_active_pool`,

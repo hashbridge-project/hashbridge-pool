@@ -72,6 +72,23 @@
 //! sweep is committed with `synchronous = FULL` whatever `[storage] synchronous` says
 //! ([`Store::put_distribution`], [`Store::put_wallet_tx`]).
 
+//! Schema version 12 adds durable `account_balances` (updated atomically with every
+//! `ledger_entries` write and populated from existing `ledger_entries` during migration
+//! so ancient settled `ledger_entries` can be pruned and startup reloads balances in
+//! O(accounts) without loading unbounded history into RAM), `pool_share_day_counts`
+//! (preserving finalized UTC day totals before ancient `pool_shares` rows are pruned so
+//! `/upstream/statements` stays intact), and pruning indexes for bounded retention. The
+//! version is raised so an older build, which reconstructs balances by scanning all of
+//! `ledger_entries`, refuses a database whose ancient entries may have been pruned.
+
+//! Schema version 13 (amendment 47) adds `tx_candidates`: every transaction the hub signed for
+//! one payment (a distribution, a coin merge or a sweep), the first and each fee bump (BIP-125),
+//! with its fee rate and the height it was signed at, written before it is sent; whichever a
+//! block has is the payment, and the distribution is re-keyed to it. `wallet_psbts` holds what
+//! an external signer has yet to sign (`[wallet] psbt_dir`), and `distributions.status` gains
+//! `psbt` for a distribution recorded and waiting for its signature, which an older build
+//! would never send: the version is raised, and the table rebuilt for its new CHECK.
+
 use crate::state::*;
 use anyhow::{anyhow, bail, Context, Result};
 use hubledger::fpps::{DayRate, RateSource};
@@ -83,10 +100,10 @@ use hubledger::types::{
 };
 use hubledger::util::Key32;
 use hubledger::{Hash32, SigningKey};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 13;
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
@@ -211,6 +228,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
   PRIMARY KEY (snapshot_seq, path)
 );
 CREATE INDEX IF NOT EXISTS snapshots_prunable ON snapshots (template_id) WHERE referenced_by IS NULL;
+CREATE INDEX IF NOT EXISTS snapshots_path_seq ON snapshots (path, snapshot_seq);
 CREATE TABLE IF NOT EXISTS rescales (
   path            TEXT NOT NULL,
   scale_gen_new   INTEGER NOT NULL,
@@ -270,6 +288,7 @@ CREATE TABLE IF NOT EXISTS payout_shares (
   sats            INTEGER NOT NULL,
   PRIMARY KEY (block_hash, share_hash)
 );
+CREATE INDEX IF NOT EXISTS payout_shares_seq ON payout_shares (snapshot_seq);
 CREATE TABLE IF NOT EXISTS ledger_entries (
   id              INTEGER PRIMARY KEY,
   npub            BLOB NOT NULL,
@@ -283,6 +302,15 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   period_day      INTEGER
 );
 CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
+-- Durable running balance per account and path (schema 12), kept in lockstep with
+-- `ledger_entries` so startup loads O(miners) balances without loading the whole
+-- `ledger_entries` table into RAM (`ledger_entries` stays permanent on disk).
+CREATE TABLE IF NOT EXISTS account_balances (
+  npub            BLOB NOT NULL,
+  path            TEXT NOT NULL,
+  balance_sats    INTEGER NOT NULL,
+  PRIMARY KEY (npub, path)
+);
 -- What a block credited, read again when it is decided again. Added without a schema bump,
 -- as are the indexes and the table below: an older build ignores them.
 CREATE INDEX IF NOT EXISTS entries_block ON ledger_entries (block_hash)
@@ -295,8 +323,45 @@ CREATE TABLE IF NOT EXISTS distributions (
   broadcast_ms    INTEGER,
   confirmed_height INTEGER,
   fee_sats        INTEGER NOT NULL,
-  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced')),
+  status          TEXT NOT NULL CHECK (status IN ('built','broadcast','confirmed','replaced','psbt')),
   raw             BLOB
+);
+-- Schema 13: each transaction signed for one payment, the first (seq 0) and its fee bumps,
+-- written before it is sent. `origin` is the first one's txid, which `distributions` and
+-- `wallet_txs` key the payment by until a block has one of them.
+CREATE TABLE IF NOT EXISTS tx_candidates (
+  txid            BLOB PRIMARY KEY,
+  origin          BLOB NOT NULL,
+  kind            TEXT NOT NULL,
+  seq             INTEGER NOT NULL,
+  raw             BLOB NOT NULL,
+  feerate_sat_vb  REAL,
+  fee_sats        INTEGER,
+  created_height  INTEGER,
+  created_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tx_candidates_origin ON tx_candidates (origin, seq);
+-- Schema 13: a payment with candidates a block has confirmed, watched until it is
+-- PAYMENT_FINALITY blocks deep: `txid` is the transaction its rows are keyed by now. A
+-- reorganisation re-keys it to the candidate the new chain has, or back to `origin`, unconfirmed.
+CREATE TABLE IF NOT EXISTS payment_watch (
+  origin          BLOB PRIMARY KEY,
+  txid            BLOB NOT NULL,
+  kind            TEXT NOT NULL,
+  confirmed_height INTEGER
+);
+-- Schema 13: transactions built for an external signer (`[wallet] psbt_dir`) and not yet
+-- signed. `kind` is distribution, consolidation, sweep or bump; a bump's `origin` is the
+-- payment it replaces a transaction of.
+CREATE TABLE IF NOT EXISTS wallet_psbts (
+  txid            BLOB PRIMARY KEY,
+  kind            TEXT NOT NULL,
+  origin          BLOB NOT NULL,
+  psbt            BLOB NOT NULL,
+  feerate_sat_vb  REAL,
+  fee_sats        INTEGER,
+  created_height  INTEGER,
+  created_ms      INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS distribution_outputs (
   txid            BLOB NOT NULL,
@@ -337,6 +402,17 @@ CREATE TABLE IF NOT EXISTS pool_shares (
   pool            TEXT
 );
 CREATE INDEX IF NOT EXISTS pool_shares_created ON pool_shares (created_ms);
+-- Finalized UTC day rollups preserved when ancient `pool_shares` rows are pruned
+-- (schema 12), so `/upstream/statements` stays exact across restarts.
+CREATE TABLE IF NOT EXISTS pool_share_day_counts (
+  day             INTEGER NOT NULL,
+  verdict         TEXT NOT NULL,
+  code            TEXT NOT NULL DEFAULT '',
+  target          INTEGER NOT NULL,
+  pool            TEXT NOT NULL DEFAULT '',
+  count           INTEGER NOT NULL,
+  PRIMARY KEY (day, verdict, code, target, pool)
+);
 CREATE TABLE IF NOT EXISTS upstream_outages (
   id              INTEGER PRIMARY KEY,
   start_ms        INTEGER NOT NULL,
@@ -344,6 +420,7 @@ CREATE TABLE IF NOT EXISTS upstream_outages (
   routed_ms       INTEGER,
   reason          TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS upstream_outages_end ON upstream_outages (end_ms) WHERE end_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS upstream_pool_periods (
   id              INTEGER PRIMARY KEY,
   pool            TEXT NOT NULL,
@@ -351,6 +428,7 @@ CREATE TABLE IF NOT EXISTS upstream_pool_periods (
   end_ms          INTEGER,
   end_reason      TEXT
 );
+CREATE INDEX IF NOT EXISTS upstream_pool_periods_end ON upstream_pool_periods (end_ms) WHERE end_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS federation_fallbacks (
   id              INTEGER PRIMARY KEY,
   start_ms        INTEGER NOT NULL,
@@ -398,6 +476,8 @@ CREATE TABLE IF NOT EXISTS upstream_days (
   PRIMARY KEY (day, npub, terms_seq)
 );
 CREATE INDEX IF NOT EXISTS upstream_days_npub ON upstream_days (npub, day);
+CREATE INDEX IF NOT EXISTS upstream_days_seq ON upstream_days (snapshot_seq)
+  WHERE snapshot_seq IS NOT NULL;
 CREATE TABLE IF NOT EXISTS upstream_payments (
   txid            BLOB NOT NULL,
   vout            INTEGER NOT NULL,
@@ -469,6 +549,37 @@ pub struct ShareWrite<'a> {
     pub accepted_ms: u64,
 }
 
+/// Worker counters persisted alongside a share batch ([`Store::record_shares_batch`]).
+pub struct WorkerSnapshot<'a> {
+    pub worker: &'a WorkerId,
+    pub last_share_ms: u64,
+    pub accepted: u64,
+    pub stale: u64,
+    pub rejected: u64,
+    pub best_share_diff: f64,
+}
+
+/// One accepted share inside [`Store::record_shares_batch`].
+pub struct BatchShareWrite<'a> {
+    pub share: ShareWrite<'a>,
+    pub rescale: Option<&'a Rescale>,
+    pub receipt: Option<&'a StoredReceipt>,
+    /// Implicit first-share address binding `(binding, binding_state, miner_row)`.
+    pub address_binding: Option<(&'a Binding, &'a BindingState, &'a MinerRow)>,
+    pub new_miner: Option<&'a MinerRow>,
+}
+
+/// Per-path final ledger state committed at the end of [`Store::record_shares_batch`].
+pub struct BatchPathCommit<'a> {
+    pub path: Path,
+    pub ledger: &'a ScoreLedger,
+    pub next_snapshot_seq: u32,
+    /// True if any share on this path triggered a rescale (rewrite all scores).
+    pub full_scores: bool,
+    /// Distinct miners whose score changed on this path when `!full_scores`.
+    pub touched_miners: &'a [Key32],
+}
+
 /// One group of `pool_shares` rows ([`Store::pool_share_counts`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolShareCount {
@@ -492,6 +603,44 @@ pub enum DistributionTx<'a> {
     Bitcoind(&'a [u8]),
     /// Signed by the BDK wallet: kept in `wallet_txs`, which that wallet sends from.
     Wallet(&'a [u8]),
+    /// Built by the BDK wallet for an external signer: the PSBT, kept in `wallet_psbts`, the
+    /// distribution `psbt` until it comes back signed ([`Store::finish_psbt`]).
+    Psbt(&'a [u8]),
+}
+
+/// What the hub knows of a transaction it signed for a payment, kept in `tx_candidates`
+/// from which its fee bumps step up.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CandidateMeta {
+    pub feerate_sat_vb: Option<f64>,
+    pub fee_sats: Option<u64>,
+    /// The chain's height when it was signed.
+    pub created_height: Option<u32>,
+}
+
+/// A transaction signed for a payment ([`Store::candidates`]): the first (`seq` 0), or a
+/// fee bump.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub txid: Key32,
+    /// distribution, consolidation or sweep.
+    pub kind: String,
+    pub seq: u32,
+    pub raw: Vec<u8>,
+    pub meta: CandidateMeta,
+}
+
+/// A transaction waiting for the external signer ([`Store::pending_psbts`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingPsbt {
+    pub txid: Key32,
+    /// distribution, consolidation, sweep or bump.
+    pub kind: String,
+    /// For a bump, the payment whose transaction it replaces; else its own txid.
+    pub origin: Key32,
+    pub psbt: Vec<u8>,
+    pub meta: CandidateMeta,
+    pub created_ms: u64,
 }
 
 /// A distribution of `bitcoind`'s wallet no block is known to have
@@ -505,6 +654,10 @@ pub struct UnconfirmedDistribution {
     /// The signed transaction; `None` for one sent before the hub kept it (`sendmany`).
     pub raw: Option<Vec<u8>>,
 }
+
+/// A payment confirmed and not yet final ([`Store::watched_payments`]): `(origin, the txid its
+/// rows are keyed by now, kind, confirmed height)`.
+pub type WatchedPayment = (Key32, Key32, String, Option<u32>);
 
 /// A payout to a miner ([`Store::miner_payouts`]): `(txid, vout, sats, confirmed height)`.
 pub type MinerPayout = (Key32, u32, u64, Option<u32>);
@@ -564,6 +717,15 @@ pub struct SizeReport {
     pub total_bytes: u64,
     /// `(object, table it belongs to, bytes)`.
     pub by_object: Vec<(String, String, u64)>,
+}
+
+/// Result of one bounded step of [`Store::prune_old_referenced_snapshots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPruneStep {
+    /// Snapshots deleted in this step.
+    pub deleted: usize,
+    /// Next `snapshot_seq` cursor for continuing the current sweep (`None` when complete).
+    pub next_scan_seq: Option<u32>,
 }
 
 pub struct Store {
@@ -742,8 +904,12 @@ impl Store {
             // the version stops an older build from misreading it. One transaction,
             // so a crash cannot add a column and keep the version.
             Some(v)
-                if ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].contains(&v.as_str()) =>
+                if [
+                    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+                ]
+                .contains(&v.as_str()) =>
             {
+                let old: i64 = v.parse().unwrap_or(0);
                 let tx = conn.unchecked_transaction()?;
                 let has = |table: &str, column: &str| -> rusqlite::Result<bool> {
                     tx.query_row(
@@ -772,6 +938,42 @@ impl Store {
                     tx.execute_batch("ALTER TABLE pool_shares ADD COLUMN pool TEXT;")?;
                 }
                 tx.execute_batch("DROP INDEX IF EXISTS receipts_npub_seq;")?;
+                // Schema 12: populate durable `account_balances` from all existing
+                // `ledger_entries` (older builds never pruned them).
+                if old < 12 {
+                    tx.execute_batch(
+                        "DELETE FROM account_balances;
+                         INSERT INTO account_balances (npub, path, balance_sats)
+                         SELECT npub, path, SUM(sats) FROM ledger_entries GROUP BY npub, path;",
+                    )?;
+                }
+                // Schema 13: `distributions.status` may be `psbt`. SQLite cannot alter a
+                // CHECK, so the table is rebuilt, its rows in their order.
+                let sql: String = tx.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'distributions'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !sql.contains("'psbt'") {
+                    tx.execute_batch(
+                        "ALTER TABLE distributions RENAME TO distributions_v12;
+                         CREATE TABLE distributions (
+                           txid            BLOB PRIMARY KEY,
+                           created_ms      INTEGER NOT NULL,
+                           broadcast_ms    INTEGER,
+                           confirmed_height INTEGER,
+                           fee_sats        INTEGER NOT NULL,
+                           status          TEXT NOT NULL CHECK (status IN
+                             ('built','broadcast','confirmed','replaced','psbt')),
+                           raw             BLOB
+                         );
+                         INSERT INTO distributions
+                           (txid, created_ms, broadcast_ms, confirmed_height, fee_sats, status, raw)
+                         SELECT txid, created_ms, broadcast_ms, confirmed_height, fee_sats, status, raw
+                           FROM distributions_v12 ORDER BY rowid;
+                         DROP TABLE distributions_v12;",
+                    )?;
+                }
                 tx.execute(
                     "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
                     [SCHEMA_VERSION.to_string()],
@@ -1183,7 +1385,186 @@ impl Store {
             .optional()?)
     }
 
-    /// The hot path: one transaction per accepted share. `receipt` is `None` only
+    /// Group-commit a batch of accepted shares (plus receipts, rescales, implicit
+    /// first-share address bindings, scores, `ledger_state`, and worker counters) in a
+    /// single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction.
+    pub fn record_shares_batch(
+        &mut self,
+        shares: &[BatchShareWrite<'_>],
+        paths: &[BatchPathCommit<'_>],
+        workers: &[WorkerSnapshot<'_>],
+    ) -> Result<()> {
+        if shares.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut new_worker_ids: HashMap<WorkerId, i64> = HashMap::new();
+        for item in shares {
+            let s = &item.share;
+            let path = s.worker.path;
+            let npub = s.worker.npub;
+            let worker_id = if let Some(&id) = self
+                .worker_ids
+                .get(s.worker)
+                .or_else(|| new_worker_ids.get(s.worker))
+            {
+                id
+            } else {
+                let (id, _) = Self::worker_id_in(&tx, &self.worker_ids, s.worker)?;
+                new_worker_ids.insert(s.worker.clone(), id);
+                id
+            };
+            tx.prepare_cached(
+                "INSERT INTO shares (worker_id, path, job_id, template_id, version, ntime, nonce,
+                   extranonce2, share_hash, local_target, weight, snapshot_seq, meets_federation,
+                   meets_bitcoin, accepted_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            )?
+            .execute(params![
+                worker_id,
+                path.as_str(),
+                s.job_id as i64,
+                s.template_id as i64,
+                s.version,
+                s.ntime,
+                s.nonce,
+                s.extranonce,
+                blob(&s.share_hash),
+                s.local_target,
+                s.weight as i64,
+                s.snapshot_seq,
+                s.meets_federation,
+                s.meets_bitcoin,
+                s.accepted_ms as i64,
+            ])?;
+            if let Some(sr) = item.receipt {
+                let r = &sr.receipt;
+                tx.prepare_cached(
+                    "INSERT INTO receipts (seq, share_hash, npub, path, snapshot_seq, scale_gen,
+                       local_target, d_fp_after, stored_score_after, total_stored_after, unix_ms, sig)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?
+                .execute(params![
+                    sr.seq as i64,
+                    blob(&r.share_hash),
+                    blob(&r.miner_npub),
+                    r.path.as_str(),
+                    r.snapshot_seq,
+                    r.scale_gen,
+                    r.local_target,
+                    r.d_fp_after.to_string(),
+                    r.stored_score_after.to_string(),
+                    r.total_stored_after.to_string(),
+                    r.unix_ms as i64,
+                    &r.sig[..],
+                ])?;
+            }
+            if let Some(ev) = item.rescale {
+                tx.execute(
+                    "INSERT INTO rescales (path, scale_gen_new, scale_gen_old, factor_fp, at_snapshot_seq, sig)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        ev.path.as_str(),
+                        ev.scale_gen_new,
+                        ev.scale_gen_old,
+                        ev.factor_fp.to_string(),
+                        ev.at_snapshot_seq,
+                        &ev.sig[..]
+                    ],
+                )?;
+            }
+            if let Some((b, st, miner)) = item.address_binding {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO bindings (event_id, npub, payout_script, donation_bps,
+                       alias, created_ms, effective_block, raw_event)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?
+                .execute(params![
+                    hex::decode(&b.event_id)?,
+                    blob(&npub),
+                    b.payout_script,
+                    b.donation_bps,
+                    b.alias,
+                    (b.created_at * 1000) as i64,
+                    b.effective_block,
+                    serde_json::to_string(&b.raw_event)?,
+                ])?;
+                Self::write_binding_state(&tx, &npub, st)?;
+                Self::write_miner(&tx, &npub, miner)?;
+            } else if let Some(m) = item.new_miner {
+                Self::write_miner(&tx, &npub, m)?;
+            }
+        }
+        for pc in paths {
+            if pc.full_scores {
+                for (npub, sc) in &pc.ledger.scores {
+                    Self::write_score(&tx, pc.path, npub, sc.0)?;
+                }
+            } else {
+                for npub in pc.touched_miners {
+                    Self::write_score(&tx, pc.path, npub, pc.ledger.stored(npub))?;
+                }
+            }
+            let n = tx
+                .prepare_cached(
+                    "UPDATE ledger_state SET d_fp = ?2, scale_gen = ?3, total_stored = ?4,
+                       next_snapshot_seq = ?5 WHERE path = ?1",
+                )?
+                .execute(params![
+                    pc.path.as_str(),
+                    pc.ledger.d_fp.to_string(),
+                    pc.ledger.scale_gen,
+                    pc.ledger.total_stored.to_string(),
+                    pc.next_snapshot_seq
+                ])?;
+            if n != 1 {
+                bail!("no ledger_state row for path {}", pc.path.as_str());
+            }
+        }
+        for ws in workers {
+            let worker_id = if let Some(&id) = self
+                .worker_ids
+                .get(ws.worker)
+                .or_else(|| new_worker_ids.get(ws.worker))
+            {
+                id
+            } else {
+                let (id, _) = Self::worker_id_in(&tx, &self.worker_ids, ws.worker)?;
+                new_worker_ids.insert(ws.worker.clone(), id);
+                id
+            };
+            tx.prepare_cached(
+                "UPDATE workers SET last_share_ms = ?2, accepted = ?3, stale = ?4,
+                   rejected = ?5, best_share_diff = ?6 WHERE id = ?1",
+            )?
+            .execute(params![
+                worker_id,
+                ws.last_share_ms as i64,
+                ws.accepted as i64,
+                ws.stale as i64,
+                ws.rejected as i64,
+                ws.best_share_diff,
+            ])?;
+        }
+        tx.commit()?;
+        for (wk, id) in new_worker_ids {
+            self.worker_ids.insert(wk, id);
+        }
+        for item in shares {
+            self.dirty_miners.insert(item.share.worker.npub);
+            if workers.is_empty() {
+                self.dirty_workers.insert(item.share.worker.clone());
+            }
+        }
+        for ws in workers {
+            self.dirty_workers.remove(ws.worker);
+        }
+        Ok(())
+    }
+
+    /// Single-share wrapper over [`Self::record_shares_batch`]. `receipt` is `None` only
     /// when the withhold-receipt cheat is on; `rescale` carries a rescale this
     /// share triggered (all scores are rewritten with it). `ledger` and
     /// `next_snapshot_seq` are the share's path's.
@@ -1196,99 +1577,38 @@ impl Store {
         receipt: Option<&StoredReceipt>,
         new_miner: Option<&MinerRow>,
     ) -> Result<()> {
-        let path = s.worker.path;
         let npub = s.worker.npub;
-        self.dirty_workers.insert(s.worker.clone());
-        self.dirty_miners.insert(npub);
-        let tx = self.conn.transaction()?;
-        let (worker_id, new_worker) = Self::worker_id_in(&tx, &self.worker_ids, s.worker)?;
-        tx.prepare_cached(
-            "INSERT INTO shares (worker_id, path, job_id, template_id, version, ntime, nonce,
-               extranonce2, share_hash, local_target, weight, snapshot_seq, meets_federation,
-               meets_bitcoin, accepted_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        )?
-        .execute(params![
-            worker_id,
-            path.as_str(),
-            s.job_id as i64,
-            s.template_id as i64,
-            s.version,
-            s.ntime,
-            s.nonce,
-            s.extranonce,
-            blob(&s.share_hash),
-            s.local_target,
-            s.weight as i64,
-            s.snapshot_seq,
-            s.meets_federation,
-            s.meets_bitcoin,
-            s.accepted_ms as i64,
-        ])?;
-        if let Some(sr) = receipt {
-            let r = &sr.receipt;
-            tx.prepare_cached(
-                "INSERT INTO receipts (seq, share_hash, npub, path, snapshot_seq, scale_gen,
-                   local_target, d_fp_after, stored_score_after, total_stored_after, unix_ms, sig)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?
-            .execute(params![
-                sr.seq as i64,
-                blob(&r.share_hash),
-                blob(&r.miner_npub),
-                r.path.as_str(),
-                r.snapshot_seq,
-                r.scale_gen,
-                r.local_target,
-                r.d_fp_after.to_string(),
-                r.stored_score_after.to_string(),
-                r.total_stored_after.to_string(),
-                r.unix_ms as i64,
-                &r.sig[..],
-            ])?;
-        }
-        if let Some(ev) = rescale {
-            tx.execute(
-                "INSERT INTO rescales (path, scale_gen_new, scale_gen_old, factor_fp, at_snapshot_seq, sig)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    ev.path.as_str(),
-                    ev.scale_gen_new,
-                    ev.scale_gen_old,
-                    ev.factor_fp.to_string(),
-                    ev.at_snapshot_seq,
-                    &ev.sig[..]
-                ],
-            )?;
-            for (npub, sc) in &ledger.scores {
-                Self::write_score(&tx, path, npub, sc.0)?;
-            }
-        } else {
-            Self::write_score(&tx, path, &npub, ledger.stored(&npub))?;
-        }
-        let n = tx
-            .prepare_cached(
-                "UPDATE ledger_state SET d_fp = ?2, scale_gen = ?3, total_stored = ?4,
-                   next_snapshot_seq = ?5 WHERE path = ?1",
-            )?
-            .execute(params![
-                path.as_str(),
-                ledger.d_fp.to_string(),
-                ledger.scale_gen,
-                ledger.total_stored.to_string(),
-                next_snapshot_seq
-            ])?;
-        if n != 1 {
-            bail!("no ledger_state row for path {}", path.as_str());
-        }
-        if let Some(m) = new_miner {
-            Self::write_miner(&tx, &npub, m)?;
-        }
-        tx.commit()?;
-        if new_worker {
-            self.worker_ids.insert(s.worker.clone(), worker_id);
-        }
-        Ok(())
+        let touched = [npub];
+        let item = BatchShareWrite {
+            share: ShareWrite {
+                worker: s.worker,
+                job_id: s.job_id,
+                template_id: s.template_id,
+                version: s.version,
+                ntime: s.ntime,
+                nonce: s.nonce,
+                extranonce: s.extranonce,
+                share_hash: s.share_hash,
+                local_target: s.local_target,
+                weight: s.weight,
+                snapshot_seq: s.snapshot_seq,
+                meets_federation: s.meets_federation,
+                meets_bitcoin: s.meets_bitcoin,
+                accepted_ms: s.accepted_ms,
+            },
+            rescale,
+            receipt,
+            address_binding: None,
+            new_miner,
+        };
+        let path_commit = BatchPathCommit {
+            path: s.worker.path,
+            ledger,
+            next_snapshot_seq,
+            full_scores: rescale.is_some(),
+            touched_miners: &touched,
+        };
+        self.record_shares_batch(&[item], &[path_commit], &[])
     }
 
     fn write_miner(tx: &Transaction<'_>, npub: &Key32, m: &MinerRow) -> rusqlite::Result<()> {
@@ -1551,25 +1871,83 @@ impl Store {
 
     /// `(day, verdict, code, target, count)`: how many `pool_shares` rows
     /// created in `[from_ms, to_ms)` have that verdict, code and target, per
-    /// UTC day (days since the epoch).
+    /// UTC day (days since the epoch), merging both live `pool_shares` rows and
+    /// finalized day rollups in `pool_share_day_counts`.
     pub fn pool_share_counts(&self, from_ms: u64, to_ms: u64) -> Result<Vec<PoolShareCount>> {
-        let mut st = self.conn.prepare(
-            "SELECT created_ms / ?3 AS day, verdict, code, target, COUNT(*), pool
-             FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
-             GROUP BY day, verdict, code, target, pool ORDER BY day",
-        )?;
-        let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms), DAY_MS], |r| {
-            let verdict: String = r.get(1)?;
-            Ok(PoolShareCount {
-                day: r.get::<_, i64>(0)? as u64,
-                verdict: PoolVerdict::parse(&verdict).unwrap_or(PoolVerdict::Pending),
-                code: r.get(2)?,
-                target: r.get(3)?,
-                count: r.get::<_, i64>(4)? as u64,
-                pool: r.get(5)?,
+        if from_ms >= to_ms {
+            return Ok(Vec::new());
+        }
+        type PoolCountKey = (u64, u8, Option<String>, u32, Option<String>);
+        let mut merged: BTreeMap<PoolCountKey, u64> = BTreeMap::new();
+        let verdict_ord = |v: PoolVerdict| -> u8 {
+            PoolVerdict::ALL.iter().position(|x| *x == v).unwrap_or(0) as u8
+        };
+        {
+            let mut st = self.conn.prepare(
+                "SELECT created_ms / ?3 AS day, verdict, code, target, COUNT(*), pool
+                 FROM pool_shares WHERE created_ms >= ?1 AND created_ms < ?2
+                 GROUP BY day, verdict, code, target, pool ORDER BY day",
+            )?;
+            let rows = st.query_map(params![ms_i64(from_ms), ms_i64(to_ms), DAY_MS], |r| {
+                let verdict: String = r.get(1)?;
+                Ok(PoolShareCount {
+                    day: r.get::<_, i64>(0)? as u64,
+                    verdict: PoolVerdict::parse(&verdict).unwrap_or(PoolVerdict::Pending),
+                    code: r.get(2)?,
+                    target: r.get(3)?,
+                    count: r.get::<_, i64>(4)? as u64,
+                    pool: r.get(5)?,
+                })
+            })?;
+            for row in rows {
+                let c = row?;
+                *merged
+                    .entry((c.day, verdict_ord(c.verdict), c.code, c.target, c.pool))
+                    .or_default() += c.count;
+            }
+        }
+        let day_ms = DAY_MS as u64;
+        let first_full_day = from_ms.div_ceil(day_ms);
+        let end_full_day = to_ms / day_ms;
+        if first_full_day < end_full_day {
+            let mut st = self.conn.prepare(
+                "SELECT day, verdict, code, target, count, pool
+                 FROM pool_share_day_counts WHERE day >= ?1 AND day < ?2 ORDER BY day",
+            )?;
+            let rows = st.query_map(
+                params![day_i64(first_full_day), day_i64(end_full_day)],
+                |r| {
+                    let verdict: String = r.get(1)?;
+                    let code: String = r.get(2)?;
+                    let pool: String = r.get(5)?;
+                    Ok(PoolShareCount {
+                        day: r.get::<_, i64>(0)? as u64,
+                        verdict: PoolVerdict::parse(&verdict).unwrap_or(PoolVerdict::Pending),
+                        code: (!code.is_empty()).then_some(code),
+                        target: r.get(3)?,
+                        count: r.get::<_, i64>(4)? as u64,
+                        pool: (!pool.is_empty()).then_some(pool),
+                    })
+                },
+            )?;
+            for row in rows {
+                let c = row?;
+                *merged
+                    .entry((c.day, verdict_ord(c.verdict), c.code, c.target, c.pool))
+                    .or_default() += c.count;
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|((day, vo, code, target, pool), count)| PoolShareCount {
+                day,
+                verdict: PoolVerdict::ALL[vo as usize],
+                code,
+                target,
+                count,
+                pool,
             })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            .collect())
     }
 
     /// Open an outage; returns its id.
@@ -2203,12 +2581,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The oldest `pool_shares` row's time.
+    /// The oldest `pool_shares` row's time, or the start of the oldest rolled-up day.
     pub fn first_pool_share_ms(&self) -> Result<Option<u64>> {
-        let ms: Option<i64> =
+        let raw: Option<i64> =
             self.conn
                 .query_row("SELECT MIN(created_ms) FROM pool_shares", [], |r| r.get(0))?;
-        Ok(ms.map(|m| m as u64))
+        let rolled: Option<i64> =
+            self.conn
+                .query_row("SELECT MIN(day) FROM pool_share_day_counts", [], |r| {
+                    r.get(0)
+                })?;
+        let rolled_ms = rolled.map(|d| (d as u64).saturating_mul(DAY_MS as u64));
+        Ok(match (raw.map(|m| m as u64), rolled_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     /// Delete up to `batch` upstream receipts signed before `before_ms`.
@@ -2251,18 +2638,423 @@ impl Store {
         raw: &[u8],
         kind: &str,
         at_ms: u64,
+        meta: Option<CandidateMeta>,
     ) -> Result<()> {
-        self.durably(|tx| Ok(Self::write_wallet_tx(tx, txid, raw, kind, at_ms)?))
+        self.durably(|tx| {
+            Self::write_wallet_tx(tx, txid, raw, kind, at_ms)?;
+            if let Some(m) = meta {
+                Self::write_candidate(tx, txid, txid, kind, 0, raw, m, at_ms)?;
+            }
+            Ok(())
+        })
     }
 
     /// Record transactions that merge the wallet's coins before a distribution
     /// (`ChainBackend::sign_consolidation`), before they leave: all of them or none.
-    pub fn put_consolidations(&mut self, txs: &[(Key32, &[u8])], at_ms: u64) -> Result<()> {
+    pub fn put_consolidations(
+        &mut self,
+        txs: &[(Key32, &[u8], Option<CandidateMeta>)],
+        at_ms: u64,
+    ) -> Result<()> {
         self.durably(|tx| {
-            for (txid, raw) in txs {
+            for (txid, raw, meta) in txs {
                 Self::write_wallet_tx(tx, txid, raw, "consolidation", at_ms)?;
+                if let Some(m) = meta {
+                    Self::write_candidate(tx, txid, txid, "consolidation", 0, raw, *m, at_ms)?;
+                }
             }
             Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_candidate(
+        c: &Connection,
+        txid: &Key32,
+        origin: &Key32,
+        kind: &str,
+        seq: u32,
+        raw: &[u8],
+        m: CandidateMeta,
+        at_ms: u64,
+    ) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT OR IGNORE INTO tx_candidates
+               (txid, origin, kind, seq, raw, feerate_sat_vb, fee_sats, created_height, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                blob(txid),
+                blob(origin),
+                kind,
+                seq,
+                raw,
+                m.feerate_sat_vb,
+                m.fee_sats.map(|f| f as i64),
+                m.created_height,
+                at_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A fee bump of the payment `origin` (a distribution's, or a `wallet_txs` row's first
+    /// txid), durably and before it is sent: the next candidate, and the transaction the
+    /// payment is sent again from.
+    pub fn put_bump(
+        &mut self,
+        origin: &Key32,
+        kind: &str,
+        txid: &Key32,
+        raw: &[u8],
+        meta: CandidateMeta,
+        at_ms: u64,
+    ) -> Result<()> {
+        self.durably(|tx| Self::write_bump(tx, origin, kind, txid, raw, meta, at_ms))
+    }
+
+    fn write_bump(
+        tx: &Transaction<'_>,
+        origin: &Key32,
+        kind: &str,
+        txid: &Key32,
+        raw: &[u8],
+        meta: CandidateMeta,
+        at_ms: u64,
+    ) -> Result<()> {
+        let seq: Option<u32> = tx.query_row(
+            "SELECT MAX(seq) FROM tx_candidates WHERE origin = ?1",
+            params![blob(origin)],
+            |r| r.get(0),
+        )?;
+        let seq = seq.map_or(1, |s| s + 1);
+        Self::write_candidate(tx, txid, origin, kind, seq, raw, meta, at_ms)?;
+        tx.execute(
+            "UPDATE distributions SET raw = ?2 WHERE txid = ?1 AND raw IS NOT NULL",
+            params![blob(origin), raw],
+        )?;
+        tx.execute(
+            "UPDATE wallet_txs SET raw = ?2 WHERE txid = ?1",
+            params![blob(origin), raw],
+        )?;
+        Ok(())
+    }
+
+    /// The transactions signed for the payment `origin`, first to newest.
+    pub fn candidates(&self, origin: &Key32) -> Result<Vec<Candidate>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT txid, seq, raw, feerate_sat_vb, fee_sats, created_height, kind
+             FROM tx_candidates WHERE origin = ?1 ORDER BY seq",
+        )?;
+        let rows = q.query_map(params![blob(origin)], |r| {
+            Ok(Candidate {
+                txid: key(r.get(0)?)?,
+                kind: r.get(6)?,
+                seq: r.get(1)?,
+                raw: r.get(2)?,
+                meta: CandidateMeta {
+                    feerate_sat_vb: r.get(3)?,
+                    fee_sats: r.get::<_, Option<i64>>(4)?.map(|f| f as u64),
+                    created_height: r.get(5)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The payment `origin`, whose rows are keyed by `from` now, is keyed by `to` (one of its
+    /// transactions, `to_raw`) from now on: confirmed at `height`, or, with `None`, no longer
+    /// confirmed (a reorganisation took its block), and so to send again and bump. Its
+    /// `distributions` row (with `to`'s fee, and `raw` kept to `send_raw`, the transaction to
+    /// send again), its `distribution_outputs` (each matched to its output in `to_raw` by script
+    /// and amount, [`crate::chain::match_vouts`]), its payout `ledger_entries` and its `wallet_txs`
+    /// row follow, so that `/miner` shows what explorers show. A confirmed payment with
+    /// candidates is watched ([`Self::watched_payments`]) until it is final. Whatever of it still
+    /// waits for the external signer is dropped: its rows, returned as `(kind, txid)` so that their
+    /// files can go too.
+    pub fn set_payment(
+        &mut self,
+        origin: &Key32,
+        from: &Key32,
+        to: &Key32,
+        to_raw: &[u8],
+        send_raw: &[u8],
+        height: Option<u32>,
+    ) -> Result<Vec<(String, Key32)>> {
+        self.durably(|tx| {
+            if to != from {
+                tx.execute(
+                    "UPDATE distributions SET txid = ?2 WHERE txid = ?1",
+                    params![blob(from), blob(to)],
+                )?;
+                tx.execute(
+                    "UPDATE ledger_entries SET txid = ?2 WHERE txid = ?1",
+                    params![blob(from), blob(to)],
+                )?;
+                tx.execute(
+                    "UPDATE wallet_txs SET txid = ?2 WHERE txid = ?1",
+                    params![blob(from), blob(to)],
+                )?;
+            }
+            // Its outputs, where `to` pays them. Each row is matched on its own, by script and
+            // amount: `bitcoind`'s wallet orders a transaction's outputs its own way, and a fee
+            // bump's differently from the first's.
+            let outs: Vec<(u32, Vec<u8>, Vec<u8>, i64)> = {
+                let mut q = tx.prepare(
+                    "SELECT vout, npub, script, sats FROM distribution_outputs
+                     WHERE txid = ?1 ORDER BY vout",
+                )?;
+                let rows = q.query_map(params![blob(from)], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if !outs.is_empty() {
+                let wanted: Vec<(&[u8], u64)> =
+                    outs.iter().map(|o| (&o.2[..], o.3 as u64)).collect();
+                let vouts = crate::chain::match_vouts(to_raw, &wanted);
+                tx.execute(
+                    "DELETE FROM distribution_outputs WHERE txid = ?1",
+                    params![blob(from)],
+                )?;
+                for (i, (vout, npub, script, sats)) in outs.iter().enumerate() {
+                    let vout = vouts.as_ref().map_or(*vout, |v| v[i]);
+                    tx.execute(
+                        "INSERT INTO distribution_outputs (txid, vout, npub, script, sats)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![blob(to), vout, npub, script, sats],
+                    )?;
+                }
+            }
+            // What it is sent again from, and what it paid in fees: `to`'s, whichever it is.
+            let fee: Option<i64> = tx
+                .query_row(
+                    "SELECT fee_sats FROM tx_candidates WHERE txid = ?1",
+                    params![blob(to)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            tx.execute(
+                "UPDATE distributions SET raw = CASE WHEN raw IS NULL THEN NULL ELSE ?2 END,
+                   fee_sats = COALESCE(?3, fee_sats)
+                 WHERE txid = ?1",
+                params![blob(to), send_raw, fee],
+            )?;
+            tx.execute(
+                "UPDATE wallet_txs SET raw = ?2 WHERE txid = ?1",
+                params![blob(to), send_raw],
+            )?;
+            let watched: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM tx_candidates WHERE origin = ?1)",
+                params![blob(origin)],
+                |r| r.get(0),
+            )?;
+            match height {
+                Some(h) => {
+                    tx.execute(
+                        "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
+                        params![blob(to)],
+                    )?;
+                    tx.execute(
+                        "UPDATE distributions SET status = 'confirmed', confirmed_height = ?2
+                         WHERE txid = ?1",
+                        params![blob(to), h],
+                    )?;
+                    if watched {
+                        let kind: String = tx
+                            .query_row(
+                                "SELECT kind FROM tx_candidates WHERE origin = ?1 ORDER BY seq",
+                                params![blob(origin)],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .unwrap_or_else(|| "distribution".into());
+                        tx.execute(
+                            "INSERT OR REPLACE INTO payment_watch (origin, txid, kind, confirmed_height)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![blob(origin), blob(to), kind, h],
+                        )?;
+                    }
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE wallet_txs SET confirmed = 0 WHERE txid = ?1",
+                        params![blob(to)],
+                    )?;
+                    tx.execute(
+                        "UPDATE distributions SET status = 'broadcast', confirmed_height = NULL
+                         WHERE txid = ?1 AND status = 'confirmed'",
+                        params![blob(to)],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM payment_watch WHERE origin = ?1",
+                        params![blob(origin)],
+                    )?;
+                }
+            }
+            // Nothing of a confirmed payment waits for the signer any longer.
+            let mut dropped = Vec::new();
+            if height.is_some() {
+                let keys = [origin, from, to];
+                let mut q = tx.prepare(
+                    "SELECT kind, txid FROM wallet_psbts
+                     WHERE origin IN (?1, ?2, ?3) OR txid IN (?1, ?2, ?3)",
+                )?;
+                let rows = q.query_map(
+                    params![blob(keys[0]), blob(keys[1]), blob(keys[2])],
+                    |r| Ok((r.get::<_, String>(0)?, key(r.get(1)?)?)),
+                )?;
+                dropped = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                for (_, t) in &dropped {
+                    tx.execute("DELETE FROM wallet_psbts WHERE txid = ?1", params![blob(t)])?;
+                }
+            }
+            Ok(dropped)
+        })
+    }
+
+    /// Payments confirmed and not yet final ([`WatchedPayment`]).
+    pub fn watched_payments(&self) -> Result<Vec<WatchedPayment>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT origin, txid, kind, confirmed_height FROM payment_watch ORDER BY rowid",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((key(r.get(0)?)?, key(r.get(1)?)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The payment `origin` is final: no longer watched.
+    pub fn payment_final(&mut self, origin: &Key32) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM payment_watch WHERE origin = ?1",
+            params![blob(origin)],
+        )?;
+        Ok(())
+    }
+
+    /// The payment `origin`, still confirmed, now at `height`.
+    pub fn payment_height(&mut self, origin: &Key32, txid: &Key32, height: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payment_watch SET confirmed_height = ?2 WHERE origin = ?1",
+            params![blob(origin), height],
+        )?;
+        self.conn.execute(
+            "UPDATE distributions SET confirmed_height = ?2 WHERE txid = ?1",
+            params![blob(txid), height],
+        )?;
+        Ok(())
+    }
+
+    /// Record a transaction (not a distribution) built for the external signer, before its PSBT
+    /// is written out: a coin merge, a sweep, or a fee bump of `origin`.
+    pub fn put_psbt(
+        &mut self,
+        txid: &Key32,
+        kind: &str,
+        origin: &Key32,
+        psbt: &[u8],
+        meta: CandidateMeta,
+        at_ms: u64,
+    ) -> Result<()> {
+        self.durably(|tx| Self::write_psbt(tx, txid, kind, origin, psbt, meta, at_ms))
+    }
+
+    fn write_psbt(
+        c: &Connection,
+        txid: &Key32,
+        kind: &str,
+        origin: &Key32,
+        psbt: &[u8],
+        m: CandidateMeta,
+        at_ms: u64,
+    ) -> Result<()> {
+        c.execute(
+            "INSERT INTO wallet_psbts
+               (txid, kind, origin, psbt, feerate_sat_vb, fee_sats, created_height, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                blob(txid),
+                kind,
+                blob(origin),
+                psbt,
+                m.feerate_sat_vb,
+                m.fee_sats.map(|f| f as i64),
+                m.created_height,
+                at_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What the external signer has yet to sign, oldest first.
+    pub fn pending_psbts(&self) -> Result<Vec<PendingPsbt>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT txid, kind, origin, psbt, feerate_sat_vb, fee_sats, created_height, created_ms
+             FROM wallet_psbts ORDER BY created_ms, rowid",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(PendingPsbt {
+                txid: key(r.get(0)?)?,
+                kind: r.get(1)?,
+                origin: key(r.get(2)?)?,
+                psbt: r.get(3)?,
+                meta: CandidateMeta {
+                    feerate_sat_vb: r.get(4)?,
+                    fee_sats: r.get::<_, Option<i64>>(5)?.map(|f| f as u64),
+                    created_height: r.get(6)?,
+                },
+                created_ms: r.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The external signer signed `p`, which is `raw` once finalized and checked: recorded as
+    /// signed transactions are, durably, before it is sent. A distribution goes from `psbt` to
+    /// `broadcast`, a bump becomes its payment's newest candidate.
+    /// Whether it was recorded: a bump of a payment that is no longer waiting (a block has one
+    /// of its transactions, or it was replaced) is not, and its row is dropped.
+    pub fn finish_psbt(&mut self, p: &PendingPsbt, raw: &[u8], at_ms: u64) -> Result<bool> {
+        self.durably(|tx| {
+            if p.kind == "bump" {
+                let waiting: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM wallet_txs WHERE txid = ?1 AND confirmed = 0)
+                       AND NOT EXISTS (SELECT 1 FROM distributions WHERE txid = ?1
+                                       AND status IN ('confirmed', 'replaced'))",
+                    params![blob(&p.origin)],
+                    |r| r.get(0),
+                )?;
+                if !waiting {
+                    tx.execute(
+                        "DELETE FROM wallet_psbts WHERE txid = ?1",
+                        params![blob(&p.txid)],
+                    )?;
+                    return Ok(false);
+                }
+                let kind: String = tx
+                    .query_row(
+                        "SELECT kind FROM wallet_txs WHERE txid = ?1",
+                        params![blob(&p.origin)],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| "distribution".into());
+                Self::write_bump(tx, &p.origin, &kind, &p.txid, raw, p.meta, at_ms)?;
+            } else {
+                Self::write_wallet_tx(tx, &p.txid, raw, &p.kind, at_ms)?;
+                Self::write_candidate(tx, &p.txid, &p.txid, &p.kind, 0, raw, p.meta, at_ms)?;
+                tx.execute(
+                    "UPDATE distributions SET status = 'broadcast', broadcast_ms = ?2
+                     WHERE txid = ?1 AND status = 'psbt'",
+                    params![blob(&p.txid), at_ms as i64],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM wallet_psbts WHERE txid = ?1",
+                params![blob(&p.txid)],
+            )?;
+            Ok(true)
         })
     }
 
@@ -2590,6 +3382,10 @@ impl Store {
             "INSERT INTO ledger_entries (npub, path, kind, sats, block_hash, snapshot_seq, txid,
                created_ms, period_day) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
+        let mut bal = tx.prepare_cached(
+            "INSERT INTO account_balances (npub, path, balance_sats) VALUES (?1, ?2, ?3)
+             ON CONFLICT (npub, path) DO UPDATE SET balance_sats = balance_sats + excluded.balance_sats",
+        )?;
         for e in entries {
             st.execute(params![
                 blob(&e.npub),
@@ -2602,6 +3398,7 @@ impl Store {
                 e.created_ms as i64,
                 e.period_day.map(|d| d as i64),
             ])?;
+            bal.execute(params![blob(&e.npub), e.path.as_str(), e.sats])?;
         }
         Ok(())
     }
@@ -2617,7 +3414,20 @@ impl Store {
         signed: Option<DistributionTx<'_>>,
         meta: Meta,
     ) -> Result<()> {
-        self.durably(|tx| Self::write_distribution(tx, d, entries, signed, meta))
+        self.put_distribution_with(d, entries, signed, meta, None)
+    }
+
+    /// [`Self::put_distribution`], with what the hub knows of its fee (`tx_candidates`, from
+    /// which fee bumps step up).
+    pub fn put_distribution_with(
+        &mut self,
+        d: &Distribution,
+        entries: &[LedgerEntry],
+        signed: Option<DistributionTx<'_>>,
+        meta: Meta,
+        candidate: Option<CandidateMeta>,
+    ) -> Result<()> {
+        self.durably(|tx| Self::write_distribution(tx, d, entries, signed, meta, candidate))
     }
 
     fn write_distribution(
@@ -2626,29 +3436,61 @@ impl Store {
         entries: &[LedgerEntry],
         signed: Option<DistributionTx<'_>>,
         meta: Meta,
+        candidate: Option<CandidateMeta>,
     ) -> Result<()> {
         let created_ms = d.created_ms as i64;
         let unsent = match signed {
             Some(DistributionTx::Bitcoind(raw)) => Some(raw),
             _ => None,
         };
+        let psbt = matches!(signed, Some(DistributionTx::Psbt(_)));
+        let status = if psbt {
+            "psbt"
+        } else if unsent.is_some() {
+            "built"
+        } else {
+            "broadcast"
+        };
         tx.execute(
             "INSERT INTO distributions (txid, created_ms, broadcast_ms, fee_sats, status, raw)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 blob(&d.txid),
                 created_ms,
-                unsent.is_none().then_some(created_ms),
-                if unsent.is_some() {
-                    "built"
-                } else {
-                    "broadcast"
-                },
+                (unsent.is_none() && !psbt).then_some(created_ms),
+                candidate.and_then(|c| c.fee_sats).unwrap_or(0) as i64,
+                status,
                 unsent
             ],
         )?;
-        if let Some(DistributionTx::Wallet(raw)) = signed {
-            Self::write_wallet_tx(tx, &d.txid, raw, "distribution", d.created_ms)?;
+        match signed {
+            Some(DistributionTx::Wallet(raw)) | Some(DistributionTx::Bitcoind(raw)) => {
+                if let Some(DistributionTx::Wallet(raw)) = signed {
+                    Self::write_wallet_tx(tx, &d.txid, raw, "distribution", d.created_ms)?;
+                }
+                if let Some(m) = candidate {
+                    Self::write_candidate(
+                        tx,
+                        &d.txid,
+                        &d.txid,
+                        "distribution",
+                        0,
+                        raw,
+                        m,
+                        d.created_ms,
+                    )?;
+                }
+            }
+            Some(DistributionTx::Psbt(p)) => Self::write_psbt(
+                tx,
+                &d.txid,
+                "distribution",
+                &d.txid,
+                p,
+                candidate.unwrap_or_default(),
+                d.created_ms,
+            )?,
+            None => {}
         }
         for o in &d.outputs {
             tx.execute(
@@ -2710,6 +3552,13 @@ impl Store {
     /// A distribution confirmed at `height`, or replaced (`None`) by a transaction that
     /// spent its coins.
     pub fn set_distribution_mined(&mut self, txid: &Key32, height: Option<u32>) -> Result<()> {
+        if height.is_none() {
+            // Nothing of a replaced payment is signed any more.
+            self.conn.execute(
+                "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
+                params![blob(txid)],
+            )?;
+        }
         self.conn.execute(
             "UPDATE distributions SET status = ?2, confirmed_height = ?3 WHERE txid = ?1",
             params![
@@ -3153,6 +4002,311 @@ impl Store {
         )?)
     }
 
+    /// Prune up to `batch` finalized `pool_shares` rows from complete UTC days strictly
+    /// before `before_ms`, atomically rolling their counts into `pool_share_day_counts`
+    /// in the same transaction so `/upstream/statements` stays exact across restarts.
+    pub fn prune_pool_shares(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        let cut_ms = (before_ms / DAY_MS as u64).saturating_mul(DAY_MS as u64);
+        if cut_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(i64, i64, String, String, u32, String)> = {
+            let mut q = tx.prepare_cached(
+                "SELECT rowid, created_ms / ?3, verdict, IFNULL(code, ''), target, IFNULL(pool, '')
+                 FROM pool_shares
+                 WHERE created_ms < ?1 AND verdict NOT IN ('pending', 'submitted')
+                 ORDER BY created_ms, rowid LIMIT ?2",
+            )?;
+            let mapped = q.query_map(params![ms_i64(cut_ms), batch as i64, DAY_MS], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut counts: BTreeMap<(i64, String, String, u32, String), i64> = BTreeMap::new();
+        {
+            let mut del = tx.prepare_cached("DELETE FROM pool_shares WHERE rowid = ?1")?;
+            for (rowid, day, verdict, code, target, pool) in &rows {
+                del.execute(params![rowid])?;
+                *counts
+                    .entry((*day, verdict.clone(), code.clone(), *target, pool.clone()))
+                    .or_default() += 1;
+            }
+        }
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO pool_share_day_counts (day, verdict, code, target, pool, count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (day, verdict, code, target, pool)
+                 DO UPDATE SET count = count + excluded.count",
+            )?;
+            for ((day, verdict, code, target, pool), count) in counts {
+                ins.execute(params![day, verdict, code, target, pool, count])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    /// Prune up to `batch` closed `upstream_outages` rows whose `end_ms < before_ms`.
+    pub fn prune_upstream_outages(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        if before_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM upstream_outages WHERE id IN (
+               SELECT id FROM upstream_outages
+               WHERE end_ms IS NOT NULL AND end_ms < ?1
+               ORDER BY end_ms LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
+    }
+
+    /// Prune up to `batch` closed `upstream_pool_periods` rows whose `end_ms < before_ms`.
+    pub fn prune_upstream_pool_periods(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        if before_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM upstream_pool_periods WHERE id IN (
+               SELECT id FROM upstream_pool_periods
+               WHERE end_ms IS NOT NULL AND end_ms < ?1
+               ORDER BY end_ms LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
+    }
+
+    /// Prune up to `delete_limit` snapshots on `path` older than `before_ms` (inspecting at
+    /// most `scan_limit` rows per call from `max(scan_after_seq, persistent_cursor)` in
+    /// `snapshot_seq` order).
+    ///
+    /// Permanently kept snapshots (block `hub_shares` and `fallback_snapshots` on federation;
+    /// block-referenced `referenced_by IS NOT NULL` and `standalone_blocks` on upstream) are
+    /// skipped and the persistent `hub_meta` cursor (`snapshots_ancient_cursor:<path>`) advances
+    /// past them so future runs never rescan them. Temporarily protected snapshots (non-block
+    /// `hub_shares`, unmatured or recent `window_payouts` / `standalone_blocks` / `upstream_days`)
+    /// freeze the persistent cursor so they will be revisited once `before_ms` passes, while the
+    /// in-sweep `next_scan_seq` continues scanning past them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_old_referenced_snapshots(
+        &mut self,
+        path: Path,
+        min_live_template: u64,
+        keep_seq: u32,
+        before_ms: u64,
+        scan_after_seq: u32,
+        delete_limit: usize,
+        scan_limit: usize,
+        hub_shares_kept_forever: bool,
+    ) -> Result<SnapshotPruneStep> {
+        if before_ms == 0 || delete_limit == 0 || scan_limit == 0 {
+            return Ok(SnapshotPruneStep {
+                deleted: 0,
+                next_scan_seq: None,
+            });
+        }
+        let meta_key = match path {
+            Path::Federation => "snapshots_ancient_cursor:federation",
+            Path::Upstream => "snapshots_ancient_cursor:upstream",
+        };
+        let persistent_cursor = self.meta_u64(meta_key)?.unwrap_or(0).min(u32::MAX as u64) as u32;
+        let start_seq = scan_after_seq.max(persistent_cursor);
+        let mut can_advance_persistent = scan_after_seq <= persistent_cursor;
+
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(u32, u64, u64, bool)> = {
+            let mut q = tx.prepare_cached(
+                "SELECT snapshot_seq, template_id, taken_at_ms, referenced_by IS NOT NULL
+                 FROM snapshots
+                 WHERE path = ?1 AND snapshot_seq > ?2
+                 ORDER BY snapshot_seq
+                 LIMIT ?3",
+            )?;
+            let mapped =
+                q.query_map(params![path.as_str(), start_seq, scan_limit as i64], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+
+        enum Disposition {
+            PermanentlyKept,
+            TemporarilyProtected,
+            Prunable,
+        }
+
+        let before_i64 = ms_i64(before_ms);
+        let before_day = day_i64(before_ms / DAY_MS as u64);
+        let mut deleted = 0usize;
+        let mut last_seen_seq = start_seq;
+        let mut new_persistent = persistent_cursor;
+        let mut reached_cutoff = false;
+        let mut hit_delete_limit = false;
+
+        for &(seq, template_id, taken_at_ms, is_referenced) in &rows {
+            if taken_at_ms >= before_ms || template_id >= min_live_template || seq == keep_seq {
+                reached_cutoff = true;
+                break;
+            }
+            let disp = match path {
+                Path::Federation => {
+                    let hs: Option<i64> = tx.query_row(
+                        "SELECT MAX(CASE WHEN block_hash IS NOT NULL THEN 2 ELSE 1 END)
+                         FROM hub_shares WHERE snapshot_seq = ?1",
+                        [seq],
+                        |r| r.get(0),
+                    )?;
+                    if hs == Some(2) || (hs == Some(1) && hub_shares_kept_forever) {
+                        Disposition::PermanentlyKept
+                    } else if hs == Some(1) {
+                        Disposition::TemporarilyProtected
+                    } else {
+                        let is_fallback: bool = tx
+                            .query_row(
+                                "SELECT 1 FROM fallback_snapshots WHERE snapshot_seq = ?1 LIMIT 1",
+                                [seq],
+                                |_| Ok(true),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if is_fallback {
+                            Disposition::PermanentlyKept
+                        } else {
+                            let recent_payout: bool = tx
+                                .query_row(
+                                    "SELECT 1 FROM payout_shares p
+                                     JOIN window_payouts w ON w.block_hash = p.block_hash
+                                     WHERE p.snapshot_seq = ?1
+                                       AND (w.matured_ms IS NULL OR w.matured_ms >= ?2)
+                                     LIMIT 1",
+                                    params![seq, before_i64],
+                                    |_| Ok(true),
+                                )
+                                .optional()?
+                                .unwrap_or(false);
+                            let recent_standalone: bool = !recent_payout
+                                && tx
+                                    .query_row(
+                                        "SELECT 1 FROM standalone_blocks b
+                                         WHERE b.path = 'federation' AND b.snapshot_seq = ?1
+                                           AND (b.paid = 0 OR EXISTS (
+                                             SELECT 1 FROM window_payouts w
+                                             WHERE w.block_hash = b.block_hash
+                                               AND (w.matured_ms IS NULL OR w.matured_ms >= ?2)
+                                           ))
+                                         LIMIT 1",
+                                        params![seq, before_i64],
+                                        |_| Ok(true),
+                                    )
+                                    .optional()?
+                                    .unwrap_or(false);
+                            if recent_payout || recent_standalone {
+                                Disposition::TemporarilyProtected
+                            } else {
+                                Disposition::Prunable
+                            }
+                        }
+                    }
+                }
+                Path::Upstream => {
+                    if is_referenced {
+                        Disposition::PermanentlyKept
+                    } else {
+                        let is_block: bool = tx
+                            .query_row(
+                                "SELECT 1 FROM standalone_blocks
+                                 WHERE path = 'upstream' AND snapshot_seq = ?1 LIMIT 1",
+                                [seq],
+                                |_| Ok(true),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if is_block {
+                            Disposition::PermanentlyKept
+                        } else {
+                            let recent_day: bool = tx
+                                .query_row(
+                                    "SELECT 1 FROM upstream_days
+                                     WHERE snapshot_seq = ?1
+                                       AND (day >= ?2 OR settled_ms >= ?3)
+                                     LIMIT 1",
+                                    params![seq, before_day, before_i64],
+                                    |_| Ok(true),
+                                )
+                                .optional()?
+                                .unwrap_or(false);
+                            if recent_day {
+                                Disposition::TemporarilyProtected
+                            } else {
+                                Disposition::Prunable
+                            }
+                        }
+                    }
+                }
+            };
+
+            match disp {
+                Disposition::PermanentlyKept => {
+                    last_seen_seq = seq;
+                    if can_advance_persistent {
+                        new_persistent = seq;
+                    }
+                }
+                Disposition::TemporarilyProtected => {
+                    last_seen_seq = seq;
+                    can_advance_persistent = false;
+                }
+                Disposition::Prunable => {
+                    tx.execute(
+                        "DELETE FROM snapshots WHERE snapshot_seq = ?1 AND path = ?2",
+                        params![seq, path.as_str()],
+                    )?;
+                    deleted += 1;
+                    last_seen_seq = seq;
+                    if can_advance_persistent {
+                        new_persistent = seq;
+                    }
+                    if deleted >= delete_limit {
+                        hit_delete_limit = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if new_persistent > persistent_cursor {
+            Self::put_meta_tx(&tx, meta_key, new_persistent.to_string())?;
+        }
+        tx.commit()?;
+
+        let next_scan_seq = if reached_cutoff {
+            None
+        } else if hit_delete_limit || rows.len() == scan_limit {
+            Some(last_seen_seq)
+        } else {
+            None
+        };
+        Ok(SnapshotPruneStep {
+            deleted,
+            next_scan_seq,
+        })
+    }
+
     /// Fold the WAL back into the main file (on shutdown, and before measuring size).
     pub fn checkpoint(&self) -> Result<()> {
         self.conn
@@ -3421,12 +4575,29 @@ impl Store {
             }
         }
         {
+            let mut q = c.prepare("SELECT npub, path, balance_sats FROM account_balances")?;
+            for row in q.query_map([], |r| {
+                Ok((
+                    key(r.get(0)?)?,
+                    path_of(&r.get::<_, String>(1)?)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (npub, path, sats) = row?;
+                st.balances.insert((npub, path), sats);
+            }
+        }
+        {
             let mut q = c.prepare(
                 "SELECT npub, kind, sats, block_hash, snapshot_seq, txid, created_ms, path,
                    period_day
-                 FROM ledger_entries ORDER BY id",
+                 FROM (
+                   SELECT id, npub, kind, sats, block_hash, snapshot_seq, txid, created_ms, path,
+                     period_day
+                   FROM ledger_entries ORDER BY id DESC LIMIT ?1
+                 ) ORDER BY id ASC",
             )?;
-            for row in q.query_map([], |r| {
+            for row in q.query_map([MAX_IN_MEMORY_LEDGER_ENTRIES as i64], |r| {
                 Ok(LedgerEntry {
                     npub: key(r.get(0)?)?,
                     path: path_of(&r.get::<_, String>(7)?)?,
@@ -3439,7 +4610,7 @@ impl Store {
                     period_day: r.get::<_, Option<i64>>(8)?.map(|d| d as u64),
                 })
             })? {
-                st.push_entries([row?]);
+                st.push_recent_entry(row?);
             }
         }
         {
@@ -3974,7 +5145,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         assert!(!s.unsent_distribution().unwrap());
         let raw = [0xab; 4];
         s.put_distribution(
@@ -4044,7 +5215,8 @@ mod tests {
             Meta::default(),
         )
         .unwrap();
-        s.put_wallet_tx(&Key32([2; 32]), &[2], "sweep", 2).unwrap();
+        s.put_wallet_tx(&Key32([2; 32]), &[2], "sweep", 2, None)
+            .unwrap();
         assert_eq!(s.synchronous().unwrap(), 1);
         drop(s);
         // Set to full, it stays full.
@@ -4138,7 +5310,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -4371,7 +5543,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -4661,7 +5833,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -4781,7 +5953,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -4935,7 +6107,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -5129,7 +6301,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,
@@ -5441,13 +6613,734 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("11"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
         let id = s.open_pool_period("primary", 5).unwrap();
         assert!(id > 0);
         assert_eq!(s.pool_share_counts(0, u64::MAX).unwrap(), vec![]);
         drop(s);
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// Schema 13 (amendment 47): a version-12 database, whose `distributions` CHECK has no
+    /// `psbt`, is rebuilt in place with its rows in their order. A fee bump recorded for a
+    /// distribution is its newest candidate and what it is sent from; confirmed as the bump,
+    /// the distribution, its outputs and its ledger entries take the bump's txid.
+    #[test]
+    fn version_12_migrates_to_13_and_a_bump_confirms_as_itself() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v12-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let miner = Key32([3; 32]);
+        let distribution = |id: u8| Distribution {
+            txid: Key32([id; 32]),
+            created_ms: id as u64,
+            outputs: vec![DistributionOutput {
+                vout: 0,
+                npub: miner,
+                script: vec![0x51],
+                sats: 5_000,
+            }],
+        };
+        let payout = |id: u8| LedgerEntry {
+            npub: miner,
+            path: Path::Federation,
+            kind: EntryKind::Payout,
+            sats: -5_000,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: Some(Key32([id; 32])),
+            created_ms: id as u64,
+            period_day: None,
+        };
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.put_distribution(
+                &distribution(1),
+                &[payout(1)],
+                Some(DistributionTx::Bitcoind(&[0xaa])),
+                Meta::default(),
+            )
+            .unwrap();
+            s.put_distribution(&distribution(2), &[payout(2)], None, Meta::default())
+                .unwrap();
+            // Back to version 12: the old CHECK, and neither new table.
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '12' WHERE key = 'schema_version';
+                     DROP TABLE tx_candidates;
+                     DROP TABLE wallet_psbts;
+                     ALTER TABLE distributions RENAME TO d13;
+                     CREATE TABLE distributions (
+                       txid            BLOB PRIMARY KEY,
+                       created_ms      INTEGER NOT NULL,
+                       broadcast_ms    INTEGER,
+                       confirmed_height INTEGER,
+                       fee_sats        INTEGER NOT NULL,
+                       status          TEXT NOT NULL CHECK (status IN
+                         ('built','broadcast','confirmed','replaced')),
+                       raw             BLOB
+                     );
+                     INSERT INTO distributions SELECT * FROM d13;
+                     DROP TABLE d13;",
+                )
+                .unwrap();
+            assert!(s
+                .conn
+                .execute(
+                    "INSERT INTO distributions (txid, created_ms, fee_sats, status)
+                     VALUES (x'09', 0, 0, 'psbt')",
+                    [],
+                )
+                .is_err());
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.distributions.len(), 2, "rows kept");
+        assert_eq!(st.balance(&miner), -10_000);
+        let pending = |s: &Store| {
+            s.unconfirmed_distributions(10)
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.txid.0[0], d.sent, d.raw))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pending(&s),
+            vec![(1, false, Some(vec![0xaa])), (2, true, None)]
+        );
+
+        // A distribution waiting for its external signer is now allowed, and is no
+        // `bitcoind` distribution to send.
+        s.put_distribution_with(
+            &distribution(3),
+            &[payout(3)],
+            Some(DistributionTx::Psbt(&[0x70])),
+            Meta::default(),
+            Some(CandidateMeta {
+                feerate_sat_vb: Some(2.0),
+                fee_sats: Some(400),
+                created_height: Some(5),
+            }),
+        )
+        .unwrap();
+        let psbts = s.pending_psbts().unwrap();
+        assert_eq!(psbts.len(), 1);
+        assert_eq!(
+            (psbts[0].kind.as_str(), psbts[0].origin),
+            ("distribution", Key32([3; 32]))
+        );
+        assert_eq!(pending(&s).len(), 2);
+        s.finish_psbt(&psbts[0], &[0x71], 9).unwrap();
+        assert!(s.pending_psbts().unwrap().is_empty());
+        assert_eq!(
+            s.unconfirmed_wallet_txs().unwrap(),
+            vec![(Key32([3; 32]), vec![0x71])]
+        );
+        assert_eq!(s.candidates(&Key32([3; 32])).unwrap().len(), 1);
+
+        // A fee bump of the first, a transaction paying the miner at output 3 (the first paid it
+        // at 0): its newest candidate, and what it is sent from.
+        let bump_raw = {
+            let mut t = vec![2, 0, 0, 0, 1];
+            t.extend([0u8; 36]);
+            t.extend([0, 0xfd, 0xff, 0xff, 0xff, 4]);
+            for (sats, script) in [
+                (1_000u64, 0x52u8),
+                (1_000, 0x53),
+                (1_000, 0x54),
+                (5_000, 0x51),
+            ] {
+                t.extend(sats.to_le_bytes());
+                t.extend([1, script]);
+            }
+            t.extend([0; 4]);
+            t
+        };
+        let bumped = CandidateMeta {
+            feerate_sat_vb: Some(3.0),
+            fee_sats: Some(600),
+            created_height: Some(11),
+        };
+        s.put_bump(
+            &Key32([1; 32]),
+            "distribution",
+            &Key32([5; 32]),
+            &bump_raw,
+            bumped,
+            10,
+        )
+        .unwrap();
+        let c = s.candidates(&Key32([1; 32])).unwrap();
+        assert_eq!(
+            c.len(),
+            1,
+            "the first was recorded before schema 13 kept candidates"
+        );
+        assert_eq!(
+            (c[0].txid, c[0].seq, c[0].meta),
+            (Key32([5; 32]), 1, bumped)
+        );
+        assert_eq!(pending(&s)[0], (1, false, Some(bump_raw.clone())));
+        // A bump of it waiting for the external signer.
+        s.put_psbt(
+            &Key32([6; 32]),
+            "bump",
+            &Key32([1; 32]),
+            &[0x70],
+            bumped,
+            10,
+        )
+        .unwrap();
+
+        // Confirmed as the bump: re-keyed to it, its output where the bump pays it, watched
+        // until final, and the bump waiting for its signer dropped.
+        let dropped = s
+            .set_payment(
+                &Key32([1; 32]),
+                &Key32([1; 32]),
+                &Key32([5; 32]),
+                &bump_raw,
+                &bump_raw,
+                Some(7),
+            )
+            .unwrap();
+        assert_eq!(dropped, vec![("bump".to_string(), Key32([6; 32]))]);
+        assert!(s.pending_psbts().unwrap().iter().all(|p| p.kind != "bump"));
+        assert_eq!(
+            s.watched_payments().unwrap(),
+            vec![(
+                Key32([1; 32]),
+                Key32([5; 32]),
+                "distribution".to_string(),
+                Some(7)
+            )]
+        );
+        assert_eq!(
+            s.miner_payouts(&miner).unwrap()[0],
+            (Key32([5; 32]), 3, 5_000, Some(7))
+        );
+        let entry_txid: Vec<u8> = s
+            .conn
+            .query_row(
+                "SELECT txid FROM ledger_entries WHERE created_ms = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(entry_txid, vec![5; 32]);
+        assert_eq!(pending(&s), vec![(2, true, None)]);
+        let fee: i64 = s
+            .conn
+            .query_row(
+                "SELECT fee_sats FROM distributions WHERE txid = ?1",
+                params![blob(&Key32([5; 32]))],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fee, 600, "the bump's fee");
+
+        // A reorganisation takes its block: back under its first txid, to send again.
+        s.set_payment(
+            &Key32([1; 32]),
+            &Key32([5; 32]),
+            &Key32([1; 32]),
+            &[0xaa],
+            &bump_raw,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pending(&s)[0], (1, true, Some(bump_raw.clone())));
+        assert!(s.watched_payments().unwrap().is_empty());
+        assert_eq!(s.miner_payouts(&miner).unwrap()[0].0, Key32([1; 32]));
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// Schema v11 -> v12 in-place migration populates `account_balances` from existing
+    /// `ledger_entries` (including zero-sum paid-out accounts and both paths), and reloading
+    /// with more than `MAX_IN_MEMORY_LEDGER_ENTRIES` rows keeps all rows on disk while
+    /// bounding RAM and reconstructing exact balances from `account_balances`.
+    #[test]
+    fn version_11_migrates_to_12_and_preserves_balances() {
+        let p = std::env::temp_dir().join(format!(
+            "hb-store-v11-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = p.to_string_lossy().into_owned();
+        let hub = Key32([7; 32]);
+        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let m1 = Key32([1; 32]);
+        let m2 = Key32([2; 32]);
+        let project = Key32([0; 32]);
+        let day = DAY_MS as u64;
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+            s.conn
+                .execute_batch(
+                    "UPDATE hub_meta SET value = '11' WHERE key = 'schema_version';
+                     DROP TABLE account_balances;
+                     DROP TABLE pool_share_day_counts;",
+                )
+                .unwrap();
+            // Simulate a v11 database with entries on both paths, including a paid-out 0-balance miner.
+            for (npub, p_str, kind, sats, created_ms, period_day) in [
+                (&m1, "federation", "credit", 5_000i64, day, None::<i64>),
+                (&m1, "federation", "hub_fee", -50, day, None),
+                (&m1, "upstream", "credit", 2_000, day, Some(1)),
+                (&m2, "federation", "credit", 1_000, day, None),
+                (&m2, "federation", "payout", -1_000, day + 100, None),
+                (&project, "federation", "donation", 250, day, None),
+            ] {
+                s.conn
+                    .execute(
+                        "INSERT INTO ledger_entries (npub, path, kind, sats, created_ms, period_day)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![blob(npub), p_str, kind, sats, created_ms as i64, period_day],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.path_balance(&m1, Path::Federation), 4_950);
+        assert_eq!(st.path_balance(&m1, Path::Upstream), 2_000);
+        assert_eq!(st.balance(&m1), 6_950);
+        assert_eq!(st.path_balance(&m2, Path::Federation), 0);
+        assert!(
+            st.balances.contains_key(&(m2, Path::Federation)),
+            "zero-balance account key preserved for binding work check"
+        );
+        assert_eq!(st.balance(&project), 250);
+
+        // Append more than MAX_IN_MEMORY_LEDGER_ENTRIES rows via write_entries; disk keeps
+        // every row while reload bounds RAM and reads exact balances from account_balances.
+        let extra = crate::state::MAX_IN_MEMORY_LEDGER_ENTRIES + 50;
+        let tx = s.conn.transaction().unwrap();
+        let bulk: Vec<LedgerEntry> = (0..extra)
+            .map(|i| LedgerEntry {
+                npub: m1,
+                path: Path::Federation,
+                kind: EntryKind::Credit,
+                sats: 1,
+                block_hash: None,
+                snapshot_seq: None,
+                txid: None,
+                created_ms: 2 * day + i as u64,
+                period_day: None,
+            })
+            .collect();
+        Store::write_entries(&tx, &bulk).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(s.count("ledger_entries").unwrap(), (6 + extra) as u64);
+        drop(s);
+
+        let mut s = Store::open(Some(&path), "full", hub).unwrap();
+        let (st2, _) = s.load(fresh()).unwrap();
+        assert_eq!(
+            st2.ledger_entries.len(),
+            crate::state::MAX_IN_MEMORY_LEDGER_ENTRIES
+        );
+        assert_eq!(
+            st2.path_balance(&m1, Path::Federation),
+            4_950 + extra as i64
+        );
+        assert_eq!(st2.path_balance(&m1, Path::Upstream), 2_000);
+        assert_eq!(st2.balance(&m1), 6_950 + extra as i64);
+        assert_eq!(st2.balance(&m2), 0);
+        assert!(st2.balances.contains_key(&(m2, Path::Federation)));
+        assert_eq!(st2.balance(&project), 250);
+        drop(s);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// Bounded pruning of ancient `pool_shares` (preserving day counts in
+    /// `pool_share_day_counts` with exact full-day edge semantics), closed
+    /// `upstream_outages` / `upstream_pool_periods`, expired referenced snapshots
+    /// (with persistent cursor and upstream block protection), and index-backed query plans.
+    #[test]
+    fn ancient_upstream_and_referenced_snapshot_pruning() {
+        let mut s = store();
+        let ledger = ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        s.init(&HubState::new(ledger.clone())).unwrap();
+        let day = DAY_MS as u64;
+        let d_old = 20_000u64;
+        let d_new = 20_100u64;
+        let cut_ms = 20_010u64 * day;
+
+        // 1. pool_shares: 3 finalized on d_old, 1 pending on d_old, 1 finalized on d_new.
+        let mk_ps =
+            |id: u8, verdict: PoolVerdict, code: Option<&str>, ms: u64, pool: Option<&str>| {
+                PoolShareRow {
+                    share_hash: Key32([id; 32]),
+                    job_id: 1,
+                    pool_job_id: 1,
+                    channel_id: 1,
+                    target: 0x1e00_ffff,
+                    seq: Some(id as u32),
+                    verdict,
+                    code: code.map(str::to_string),
+                    ack_seq: (verdict == PoolVerdict::Accepted).then_some(id as u32),
+                    block: false,
+                    created_ms: ms,
+                    updated_ms: ms,
+                    pool: pool.map(str::to_string),
+                }
+            };
+        for row in [
+            mk_ps(1, PoolVerdict::Accepted, None, d_old * day + 10, Some("p1")),
+            mk_ps(2, PoolVerdict::Accepted, None, d_old * day + 20, Some("p1")),
+            mk_ps(
+                3,
+                PoolVerdict::Rejected,
+                Some("stale"),
+                d_old * day + 30,
+                Some("p1"),
+            ),
+            mk_ps(4, PoolVerdict::Pending, None, d_old * day + 40, Some("p1")),
+            mk_ps(5, PoolVerdict::Accepted, None, d_new * day + 10, Some("p1")),
+        ] {
+            s.put_pool_share(&row).unwrap();
+        }
+        let counts_before = s.pool_share_counts(0, u64::MAX).unwrap();
+        assert_eq!(s.first_pool_share_ms().unwrap(), Some(d_old * day + 10));
+        // Batch of 2 prunes 2 finalized rows, then batch of 2 prunes the 3rd; pending + d_new stay.
+        assert_eq!(s.prune_pool_shares(cut_ms, 2).unwrap(), 2);
+        assert_eq!(
+            s.pool_share_counts(0, u64::MAX).unwrap(),
+            counts_before,
+            "mid-prune totals match"
+        );
+        assert_eq!(s.prune_pool_shares(cut_ms, 2).unwrap(), 1);
+        assert_eq!(s.prune_pool_shares(cut_ms, 2).unwrap(), 0);
+        assert_eq!(s.count("pool_shares").unwrap(), 2); // pending + d_new
+        assert_eq!(
+            s.pool_share_counts(0, u64::MAX).unwrap(),
+            counts_before,
+            "post-prune totals match via pool_share_day_counts"
+        );
+        assert_eq!(s.first_pool_share_ms().unwrap(), Some(d_old * day));
+        // Mid-day edge windows over rolled-up d_old must NOT include the whole-day rollup
+        // (only live rows within [from_ms, to_ms) apply).
+        assert_eq!(
+            s.pool_share_counts(d_old * day + 1_000, (d_old + 1) * day)
+                .unwrap(),
+            vec![],
+            "mid-day start must not overcount rolled-up day"
+        );
+        let early = s
+            .pool_share_counts(d_old * day, d_old * day + 1_000)
+            .unwrap();
+        assert_eq!(
+            early.len(),
+            1,
+            "mid-day end must only return live pending row, not rolled-up finalized rows"
+        );
+        assert_eq!(early[0].verdict, PoolVerdict::Pending);
+        assert_eq!(
+            s.pool_share_counts(d_old * day, (d_old + 1) * day)
+                .unwrap()
+                .iter()
+                .map(|c| c.count)
+                .sum::<u64>(),
+            4,
+            "exact whole-day range includes rolled-up + live rows"
+        );
+
+        // 2. upstream_outages & upstream_pool_periods: closed old pruned; open & recent kept.
+        let o_old = s.open_outage(d_old * day, "old").unwrap();
+        s.close_outage(Some(o_old), d_old * day + 5_000).unwrap();
+        let o_open = s.open_outage(d_old * day + 10_000, "still open").unwrap();
+        let o_new = s.open_outage(d_new * day, "recent").unwrap();
+        s.close_outage(Some(o_new), d_new * day + 1_000).unwrap();
+        assert_eq!(s.prune_upstream_outages(cut_ms, 10).unwrap(), 1);
+        let rem_o: Vec<i64> = s
+            .outages(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(rem_o, vec![o_open, o_new]);
+
+        let p_old = s.open_pool_period("p1", d_old * day).unwrap();
+        s.close_pool_period(Some(p_old), d_old * day + 5_000, "done")
+            .unwrap();
+        let p_open = s.open_pool_period("p2", d_old * day + 10_000).unwrap();
+        let p_new = s.open_pool_period("p1", d_new * day).unwrap();
+        s.close_pool_period(Some(p_new), d_new * day + 1_000, "done")
+            .unwrap();
+        assert_eq!(s.prune_upstream_pool_periods(cut_ms, 10).unwrap(), 1);
+        let rem_p: Vec<i64> = s
+            .pool_periods(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(rem_p, vec![p_open, p_new]);
+
+        // 3. Expired referenced snapshots with persistent cursor + upstream block protection:
+        // Federation:
+        //   seq 1: old block hub-share -> PERMANENTLY KEPT (cursor advances past 1)
+        //   seq 2: old non-block referenced, matured before cut -> PRUNED (cursor advances past 2)
+        //   seq 3: old fallback snapshot -> PERMANENTLY KEPT (cursor advances past 3)
+        //   seq 4: old non-block hub-share still present -> TEMPORARILY KEPT (cursor freezes at 3)
+        //   seq 5: old payout matured AFTER cut -> TEMPORARILY KEPT
+        //   seq 6: old unpaid standalone_block -> TEMPORARILY KEPT
+        //   seq 7: old non-block referenced, no blockers -> PRUNED (same sweep via next_scan_seq)
+        //   seq 8: newest (keep_seq) -> KEPT
+        for seq in 1..=8u32 {
+            let at = if seq == 8 {
+                d_new * day
+            } else {
+                d_old * day + seq as u64
+            };
+            s.put_snapshot(
+                &bare_snapshot(Path::Federation, seq, at),
+                &ledger,
+                seq + 1,
+                Meta::default(),
+            )
+            .unwrap();
+            s.set_snapshot_referenced(Path::Federation, seq, &Key32([seq as u8; 32]))
+                .unwrap();
+        }
+        // seq 1 block hub-share
+        s.put_hub_share(&HubShareRow {
+            share_hash: Key32([1; 32]),
+            snapshot_seq: 1,
+            height: 10,
+            sent_ms: d_old * day,
+            accepted: Some(true),
+            reason: None,
+            block: true,
+        })
+        .unwrap();
+        // seq 2 matured before cut_ms
+        s.put_window_payout(
+            &WindowPayoutRow {
+                block_hash: Key32([0xa2; 32]),
+                height: 10,
+                total_sats: 100,
+                donation_sats: 0,
+                received_ms: d_old * day + 1_000,
+                shares: vec![PaidShareRow {
+                    share_hash: Key32([2; 32]),
+                    snapshot_seq: 2,
+                    sats: 100,
+                }],
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        // seq 3 referenced by fallback
+        let fb = s.open_fallback(d_old * day, "down").unwrap();
+        s.add_fallback_snapshot(fb, 3).unwrap();
+        // seq 4 non-block hub-share
+        s.put_hub_share(&HubShareRow {
+            share_hash: Key32([4; 32]),
+            snapshot_seq: 4,
+            height: 11,
+            sent_ms: d_old * day,
+            accepted: Some(true),
+            reason: None,
+            block: false,
+        })
+        .unwrap();
+        // seq 5 matured AFTER cut_ms
+        s.put_window_payout(
+            &WindowPayoutRow {
+                block_hash: Key32([0xa5; 32]),
+                height: 12,
+                total_sats: 100,
+                donation_sats: 0,
+                received_ms: cut_ms + 1_000,
+                shares: vec![PaidShareRow {
+                    share_hash: Key32([5; 32]),
+                    snapshot_seq: 5,
+                    sats: 100,
+                }],
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        // seq 6 unpaid standalone block
+        s.put_standalone_block(&StandaloneBlock {
+            block_hash: Key32([0xa6; 32]),
+            height: 13,
+            value: 100,
+            snapshot_seq: 6,
+            paid: false,
+            path: Path::Federation,
+        })
+        .unwrap();
+
+        let mut scan = 0u32;
+        let mut total_deleted = 0usize;
+        loop {
+            let step = s
+                .prune_old_referenced_snapshots(
+                    Path::Federation,
+                    100,
+                    8,
+                    cut_ms,
+                    scan,
+                    1,
+                    50,
+                    false,
+                )
+                .unwrap();
+            total_deleted += step.deleted;
+            match step.next_scan_seq {
+                Some(next) => scan = next,
+                None => break,
+            }
+        }
+        assert_eq!(total_deleted, 2);
+        assert!(s.snapshot(Path::Federation, 2).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 7).unwrap().is_none());
+        for kept_seq in [1, 3, 4, 5, 6, 8] {
+            assert!(
+                s.snapshot(Path::Federation, kept_seq).unwrap().is_some(),
+                "federation snapshot {kept_seq} should be kept"
+            );
+        }
+        assert_eq!(
+            s.meta_u64("snapshots_ancient_cursor:federation").unwrap(),
+            Some(3),
+            "persistent cursor advances past permanently kept seq 1 & 3 and freezes before temp seq 4"
+        );
+
+        // Once seq 4's non-block hub-share is pruned and cut_ms passes seq 5's maturity,
+        // a new sweep (scan_after_seq = 0) picks up at cursor 3, prunes 4 & 5, and advances to 5.
+        assert_eq!(s.prune_hub_shares(cut_ms, 10).unwrap(), 1);
+        let later_cut = cut_ms + 10_000;
+        let mut scan = 0u32;
+        let mut deleted_later = 0usize;
+        loop {
+            let step = s
+                .prune_old_referenced_snapshots(
+                    Path::Federation,
+                    100,
+                    8,
+                    later_cut,
+                    scan,
+                    5,
+                    50,
+                    false,
+                )
+                .unwrap();
+            deleted_later += step.deleted;
+            match step.next_scan_seq {
+                Some(next) => scan = next,
+                None => break,
+            }
+        }
+        assert_eq!(deleted_later, 2);
+        assert!(s.snapshot(Path::Federation, 4).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 5).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 6).unwrap().is_some());
+        assert_eq!(
+            s.meta_u64("snapshots_ancient_cursor:federation").unwrap(),
+            Some(5)
+        );
+
+        // Upstream:
+        //   seq 1: old day-close -> PRUNED
+        //   seq 2: old solo upstream block (standalone_blocks) -> PERMANENTLY KEPT
+        //   seq 3: old SV2 custom-job block (referenced_by set) -> PERMANENTLY KEPT
+        //   seq 4: old day-close -> PRUNED
+        //   seq 5: newest (keep_seq) -> KEPT
+        for seq in 1..=5u32 {
+            let at = if seq == 5 {
+                d_new * day
+            } else {
+                d_old * day + seq as u64
+            };
+            s.put_snapshot(
+                &bare_snapshot(Path::Upstream, seq, at),
+                &ledger,
+                seq + 1,
+                Meta::default(),
+            )
+            .unwrap();
+        }
+        s.put_standalone_block(&StandaloneBlock {
+            block_hash: Key32([0xb2; 32]),
+            height: 20,
+            value: 500,
+            snapshot_seq: 2,
+            paid: false,
+            path: Path::Upstream,
+        })
+        .unwrap();
+        s.set_snapshot_referenced(Path::Upstream, 3, &Key32([0xb3; 32]))
+            .unwrap();
+
+        let step = s
+            .prune_old_referenced_snapshots(Path::Upstream, 100, 5, cut_ms, 0, 10, 50, false)
+            .unwrap();
+        assert_eq!(step.deleted, 2);
+        assert_eq!(step.next_scan_seq, None);
+        assert!(s.snapshot(Path::Upstream, 1).unwrap().is_none());
+        assert!(s.snapshot(Path::Upstream, 2).unwrap().is_some());
+        assert!(s.snapshot(Path::Upstream, 3).unwrap().is_some());
+        assert!(s.snapshot(Path::Upstream, 4).unwrap().is_none());
+        assert!(s.snapshot(Path::Upstream, 5).unwrap().is_some());
+        assert_eq!(
+            s.meta_u64("snapshots_ancient_cursor:upstream").unwrap(),
+            Some(4),
+            "upstream cursor advances past permanently kept block snapshots"
+        );
+
+        // 4. Verify index-backed query plans for the new pruning queries.
+        let plan = |sql: &str| -> String {
+            let mut q = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let n = q.parameter_count();
+            let args: Vec<i64> = vec![0; n];
+            let rows = q
+                .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ")
+        };
+        for (sql, idx) in [
+            (
+                "SELECT rowid FROM pool_shares WHERE created_ms < ?1 AND verdict NOT IN ('pending','submitted') ORDER BY created_ms, rowid LIMIT ?2",
+                "pool_shares_created",
+            ),
+            (
+                "SELECT id FROM upstream_outages WHERE end_ms IS NOT NULL AND end_ms < ?1 ORDER BY end_ms LIMIT ?2",
+                "upstream_outages_end",
+            ),
+            (
+                "SELECT id FROM upstream_pool_periods WHERE end_ms IS NOT NULL AND end_ms < ?1 ORDER BY end_ms LIMIT ?2",
+                "upstream_pool_periods_end",
+            ),
+            (
+                "SELECT snapshot_seq FROM snapshots WHERE path = 'federation' AND snapshot_seq > ?1 ORDER BY snapshot_seq LIMIT ?2",
+                "snapshots_path_seq",
+            ),
+        ] {
+            let p = plan(sql);
+            assert!(p.contains(idx), "{sql}: {p}");
         }
     }
 }

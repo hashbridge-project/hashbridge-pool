@@ -1,7 +1,9 @@
-# Implementation status (v0.1, 2026-10-28; tables updated 2026-11-02)
+# Implementation status (v0.1; tables updated 2026-11-02; Amendments 1–45 and Phase 0 folded into `01` and `03`)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
+
+> **Spec fold status:** Amendments 1–45 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md`. The amendment log below is preserved intact as the historical change record and traceability ledger. Amendment 47's schema 13 tables and `[wallet]` keys are in `03` too; its prose is not yet in `01`.
 
 ## Built and tested
 
@@ -94,7 +96,7 @@ two hubs of five rather than one hub of ten.
 Hydrapool integration (0.5 / 1.3) is dropped: ADR-006 cuts Hydrapool accounting from the
 node.
 
-## Spec amendments this build makes (to fold into `01` and `03`)
+## Spec amendments this build makes (folded into `01` and `03`; retained for traceability)
 
 1. **Receipt** gains `path: u8` after `hub_npub` and `d_fp_after: u128` after
    `scale_gen`; scores widen to u128 (Phase plan 1.2 already allowed this).
@@ -1381,6 +1383,151 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       scripts/regtest-smoke.sh` runs it on Bitcoin Core 28.1: the hub's coinbases pay a wallet of their
       own, its Core wallet holds 2,000 small coins of which the distribution needs about 1,990, and the
       run passes once the hub has merged them, paid, and passed the audit.
+
+46. **SQLite `synchronous = full` group-commit batching, schema 12 balances, and ancient retention pruning** (no audit format change; schema version 12).
+    - **Group-commit batching.** `[storage] synchronous` now defaults to `"full"` (durability on power loss so issued receipts cannot disappear and trip rule 2) and gains `[storage] group_commit_ms` (default `2`, range `0..=50`; `0` disables coalescing). Stratum `mining.submit` requests queue through a bounded channel (`ShareBatcher`) and commit together in one `BEGIN IMMEDIATE ... COMMIT` SQLite transaction (`Store::record_shares_batch`, `Engine::submit_batch`, up to 256 shares per batch) on a `spawn_blocking` thread, off Tokio workers. Per-share ordering invariants (`bitcoind` submit, `HubShareFound`, SV2 pool queue before accounting), intra-batch duplicate detection, first-share address bindings, and fail-stop durability (no Stratum ack until `COMMIT` succeeds) are preserved. Shares whose header PoW meets the job's Bitcoin block target (`nbits`) or sharechain/SV2 ceiling (`max_difficulty`) are flagged urgent off the engine lock and flush immediately with 0 ms coalescing sleep. Metric: `hb_share_commit_batches_total`.
+    - **Schema 12 & bounded RAM.** Schema version 12 adds `account_balances (npub, path, balance_sats)` (populated in place on upgrade from v1..v11 via `SUM(sats)` over `ledger_entries`, preserving zero-balance keys, and updated inside `Store::write_entries`) and `pool_share_day_counts (day, verdict, code, target, pool, count)`. On startup `Store::load` reads `O(miners)` rows from `account_balances` and loads only the newest `MAX_IN_MEMORY_LEDGER_ENTRIES` (`4,096`) entries into `HubState.ledger_entries` (`VecDeque`), bounding RAM without pruning SQLite `ledger_entries` (which stays permanent on disk for block reattribution, rule 9, and `/miner/:npub` `by_block`).
+    - **Ancient retention pruning.** Once past `max(hub_share_days, receipts_days_after_maturity + 35)` days (and past any unsettled FPPS days), daily retention prunes in bounded batches of 50 rows (5 snapshots): finalized `pool_shares` (atomically rolled into `pool_share_day_counts` in the same transaction; `Store::pool_share_counts` includes a whole-day rollup only when `[day*DAY, (day+1)*DAY)` lies wholly within `[from_ms, to_ms)`), closed `upstream_outages` and `upstream_pool_periods`, and expired non-block referenced / upstream day-closing `snapshots` (using index `snapshots_path_seq` and a per-path persistent cursor `snapshots_ancient_cursor:<path>` in `hub_meta` so permanently kept block/fallback snapshots are never rescanned, while keeping block `hub_shares`, `fallback_snapshots`, and upstream block snapshots permanently). `ledger_entries`, `account_balances`, `pool_share_day_counts`, `distributions`, `window_payouts`, `rescales`, and block snapshots are never deleted.
+    - **Tests.** `store::tests::{version_11_migrates_to_12_and_preserves_balances, ancient_upstream_and_referenced_snapshot_pruning}`, `stratum::tests::urgent_shares_bypass_group_commit_coalescing`, `tests/stratum.rs` (`group_commit_coalesces_detects_intra_batch_dupes_and_fail_stops_on_commit_error`), and `tests/storage.rs` (`pruning_ancient_history_preserves_balances_and_passes_auditor`).
+
+47. **Fee bumps, several transactions, an encrypted descriptor file and an external signer** (no audit
+    format change; database schema 13). Before mainnet the hub's money path had three gaps: a payment
+    signed once at a fixed fee rate stalled under a fee spike past `grace_blocks` and failed an honest
+    hub on rule 5 (and a fee bump from outside read as amendment 32's `replaced`); a distribution of
+    more than about 3,200 outputs exceeds one standard transaction's 400,000 weight units, whatever
+    its coins; and `wallet.desc` held the hot `xprv` in plain text, with no way to sign elsewhere.
+    - **BIP-125 fee bumps.** Every distribution, coin merge and sweep signals replaceability
+      (`nSequence = 0xfffffffd`: `replaceable` in `createrawtransaction`/`fundrawtransaction`, and
+      the BDK builder's `ENABLE_RBF_NO_LOCKTIME`). Each transaction signed for a payment is a row of
+      `tx_candidates` (`origin`, the first one's txid; `seq`; `raw`; `feerate_sat_vb`; `fee_sats`;
+      `created_height`), written with `synchronous = FULL` before it is sent. At each block, one whose
+      newest transaction no block has `[wallet] rbf_after_blocks` (6) after it was signed is
+      replaced at `rbf_step_bps` (2,500) more, at least 1 sat/vB over the old rate rounded up, at most
+      `max_feerate_sat_vb` (500), in milli-sat/vB integers (`chain::rbf_next_feerate`). The replacement
+      spends the same inputs and pays every payout again to the satoshi, the higher fee from the
+      hub's change or more of its confirmed coins, never from what miners are owed, and its change
+      never to the payout address: `bitcoind` funds it with `fundrawtransaction` (`fee_rate`,
+      `add_inputs`, the original's inputs preset) and the hub checks what it signed by address; BDK
+      with `build_fee_bump` (a merge drains to its own output), checked against the distribution's
+      outputs. It is recorded (`Store::put_bump`, which also makes it what the payment is sent again
+      from) before it is sent. A transaction whose change a later recorded payment spends is not
+      replaced, which would evict that payment (`getmempoolentry`'s `descendantcount` for Core): the
+      later one is bumped, which pulls both in. `hb_rbf_bumps_total` counts bumps.
+    - **Whichever confirms is the payment.** Following a payment, the hub asks for each of its
+      transactions (`ChainBackend::payment_status`, which sends nothing; the BDK wallet's own view)
+      before sending the newest again, so that the first transaction confirming after a bump was sent
+      (a miner that had not seen it) is the payment, and the hub's own bump is never read as a
+      replacement from outside: `replaced` and its alert are left for a spend the hub did not sign.
+      The payment is confirmed as the transaction the block has (`Store::confirm_payment`): its
+      `distributions` row, `distribution_outputs` (re-indexed in that transaction), payout
+      `ledger_entries` and `wallet_txs` row take that txid, so `/miner` shows what explorers show.
+      Rule 5 reads payments to the miner's script from the chain, whatever their txid: unchanged.
+    - **Several transactions.** `[wallet] max_outputs_per_tx` (2,000; 1 to 2,500): a plan with more
+      payouts is split in its order (`DistributionPlan::chunks`), each part a distribution of its own,
+      signed, recorded and sent before the next is signed, so that `bitcoind`'s coin locks or the BDK
+      wallet's view keep them from spending each other's coins. One that cannot be signed stops the
+      round: those before it are paid, its miners and those after them stay owed, `/health` names it
+      (`transaction 2 of 3`), and one whose coins are too many is merged first (amendment 45) and paid
+      at a later block. A distribution `bitcoind` signed and could not send stays `built` and holds up
+      the rest, as before.
+    - **`HBENC1`.** `descriptor_file` may be sealed (`hub_api::walletcrypt`): `"HBENC1\n"`, a key
+      derivation byte, PBKDF2 rounds, a 16-byte salt and a 12-byte nonce, all associated data of a
+      ChaCha20-Poly1305 seal (`chacha20poly1305` 0.10.1, already in the tree through `noise_sv2`; PBKDF2-
+      HMAC-SHA256 on `bitcoin_hashes`). Its key is a key file (`descriptor_key_file`: 32 bytes raw or
+      64 hex digits, refused if others can read it; one round) or a passphrase from the environment
+      (`descriptor_passphrase_env`; 600,000 rounds written, fewer than 200,000 refused). `hb-hub
+      encrypt-wallet --in --out --key-file|--passphrase-env` seals a file, checking it opens first, and
+      `hb-hub new-wallet --key-file` writes one sealed. A file without the magic loads as before. The
+      decrypted text is held in `Zeroizing` buffers and dropped once the wallet is open.
+    - **An external signer.** With `[wallet] psbt_dir` the BDK wallet is watch-only: `descriptor_file`
+      may hold public descriptors (`hb-hub new-wallet --watch-only-out`, which keeps each key's origin
+      so a signer finds it); without `psbt_dir` public descriptors are refused. A distribution, merge,
+      sweep or fee bump is built unsigned, recorded first (a distribution with its ledger entries, as
+      `distributions.status = 'psbt'`, and each in `wallet_psbts`), its inputs held in the wallet's
+      view, and only then written atomically as `<psbt_dir>/<kind>-<txid>.psbt`. Nothing else is
+      built while one waits. The signer answers with `<kind>-<txid>.signed.psbt` (`hb-hub sign-psbt
+      --wallet --in --out` signs with the private descriptors and does not finalize) or the finished
+      transaction as `<kind>-<txid>.raw`. The hub takes only signatures from an answered PSBT, whose
+      unsigned transaction must equal the recorded one byte for byte, finalizes with its own, and
+      checks the result's txid, inputs and outputs against the record; an answer that differs is
+      refused, alerted and renamed `.rejected`, and the PSBT still waits. Accepted, it is recorded as
+      signed (`Store::finish_psbt`: `wallet_txs`, its first `tx_candidates` row, the distribution
+      `broadcast`) with `synchronous = FULL`, then sent.
+    - **Schema 13.** `tx_candidates` and `wallet_psbts`, and `distributions.status` gains `psbt`:
+      SQLite cannot alter a CHECK, so a version 1 to 12 database has the table rebuilt in place, its
+      rows in their order, in the upgrade's one transaction. The version is raised so that an older
+      build, which would never send a `psbt` distribution nor follow a bump, refuses the file. A
+      payment recorded before schema 13 has no candidates and is followed as before, and not bumped.
+    - **Tests.** `chain::tests::fee_bumps_step_up_and_stop_at_the_cap`, `walletcrypt::tests` (RFC 7914's
+      PBKDF2 vectors, a tampered header or tag, a weak passphrase), and
+      `store::tests::version_12_migrates_to_13_and_a_bump_confirms_as_itself`. `SimChain::set_fee_rates`
+      holds payments signed under what blocks take in a mempool of its own until a bump pays enough,
+      or `SimChain::mine_stalled` lets a miner take one anyway. `tests/wallet.rs`: through `bitcoind`,
+      a stuck distribution bumped and confirmed as the bump, the race where the first confirms after
+      its bump was sent, bumps stopping at the cap, 25 miners paid in three transactions at 10 each,
+      a second transaction short of coins or of inputs (merged, then paid); through BDK, a bump
+      confirmed as either transaction, 25 miners in three transactions from distinct coins, an
+      encrypted file loaded and refused with the wrong key or none, and a watch-only hub paying
+      through `sign-psbt` after refusing an answer that pays a miner's output elsewhere, each with
+      the miner's chain receipts checked as rule 5 reads them; and `bumped_and_batched_distributions_pass_rule_5`,
+      a devnet whose chain takes nothing under 1.5 sat/vB while its hubs sign at 1, paying one miner
+      to a transaction, whose every miner passes the auditor. Not run on Bitcoin Core: the
+      `fundrawtransaction` fee bump (preset inputs already spent in the mempool, `fee_rate`) is
+      written to Core's documented behaviour, and `scripts/regtest-smoke.sh` does not yet stall a
+      payment to exercise it (see the review fixes below: `scripts/core-rbf-check.sh` now runs it on
+      Core 28.1).
+    - **Review fixes** (second-model review of `b7625eb`). (B1) A payment confirmed drops what of it
+      waits for the external signer (`wallet_psbts` rows of its first txid or the one confirmed, and
+      their files), and a replaced one too; a signed bump whose payment no longer waits is dropped,
+      not recorded (`Store::finish_psbt` returns whether it recorded), so a bump PSBT outrun by its
+      first transaction cannot hold up every later payment. (B2) A recorded PSBT whose file, and
+      any answer, is missing from `psbt_dir` is written out again each cycle (written aside, synced,
+      renamed). (B3) Confirmed as another of its transactions, each `distribution_outputs` row is
+      matched on its own to the output paying its script and amount in that transaction
+      (`chain::match_vouts`), in the database and in memory: `bitcoind`'s wallet orders a fee bump's
+      outputs its own way, and the rows had been zipped by position. (B4) The BDK wallet gives each
+      transaction it applies a "seen" time later than the last, so that a fee bump applied in the
+      same second as what it replaces always wins its conflict in the wallet's view. (B5) A bump is
+      not made without the fee of what it replaces (a merge's fee had been taken as 0, which would
+      pay the new fee twice); it must pay that fee plus 1 sat/vB of its own size (BIP-125 rule 4,
+      `chain::pays_for_replacement`), its rate raised to that when a smaller transaction would not
+      (in `BitcoindRpc::bump_payment`, the engine and the BDK wallet alike); and one not sent gives
+      back only the coins it added (`ChainBackend::release_bump`), never those the transaction it
+      was to replace still spends, as `fundrawtransaction`'s own failure path does too. The review
+      asked whether Core refuses `fundrawtransaction` with preset inputs already spent in the
+      mempool: it does not. `scripts/core-rbf-check.sh` runs the hub's exact RPC sequence (a
+      distribution and a coin merge, each bumped from 1 to 3 sat/vB) on Bitcoin Core 28.1 regtest:
+      both replacements are accepted, and once mined Core reports the originals at -1
+      confirmations, which the hub reads as conflicted. (B6) A newest transaction the node calls
+      conflicted marks the payment replaced only if every transaction signed for it is: each is
+      asked again, one confirmed is the payment, one still live is sent. Confirmed as its first
+      transaction after a bump was recorded, the payment takes back the first's `raw` and fee.
+      (B7) A payment confirmed is watched (`payment_watch`, schema 13) until it is
+      `PAYMENT_FINALITY` (6) blocks deep. A reorganisation that confirms another of its
+      transactions re-keys it to that one; one that confirms none puts it back under its first
+      txid, unconfirmed, sent again and bumped, and alerts. The engine follows at each new tip, not
+      each new height, so a reorganisation to a block at the same height is seen. (M2) A signer's
+      answer larger than 32 MiB is refused unread; each input's signature is verified against the
+      coin it spends (P2WPKH, SIGHASH_ALL) before anything is recorded; `hb-hub sign-psbt` and every
+      private file the hub writes (`walletcrypt::write_private`) go to `<path>.tmp`, synced, then
+      renamed. (M3) `rbf_next_feerate` saturates every step; `fallback_fee_sat_vb` and
+      `max_fee_sat_vb` must be finite. (M4) At most `MAX_TXS_PER_ROUND` (24) distribution
+      transactions are signed a block, under Core's 25-transaction unconfirmed chain; the rest wait
+      for the next block. A transaction a later recorded payment spends the change of is still
+      not replaced (that would evict the later one); the later one, a leaf, is bumped, which raises
+      the package's fee rate that miners select by; once that leaf reaches `max_feerate_sat_vb` the
+      pair waits. (M5) The key file's hex, the PBKDF2 rounds' intermediate values and a new wallet's
+      seed and descriptors are held in `Zeroizing` buffers. Tests: `tests/wallet.rs`
+      `a_bump_waiting_for_its_signer_when_the_first_confirms_holds_nothing_up`,
+      `a_psbt_whose_file_is_lost_is_written_again_and_a_bad_signature_is_refused`,
+      `with_bitcoind_a_bump_ordering_its_outputs_differently_keeps_each_miners_vout` (five miners,
+      `SimChain::shuffle_outputs`, across a restart), `with_bitcoind_a_reorganisation_after_one_confirmation_is_followed`
+      (the first confirmed instead, or neither), `with_a_bdk_wallet_a_reorganisation_confirming_the_first_is_followed`,
+      `with_bitcoind_at_most_twenty_four_distribution_transactions_a_block`, the race test checking
+      the first's `raw` and fee, and `store`'s migration test re-keying, watching and reverting a
+      payment. `SimChain` now signs transactions in Bitcoin's serialization (its txid their hash),
+      so the hub reads their outputs as it reads Core's, and `SimChain::reorg_payments` returns a
+      reorganised block's payments, with the rest of their group, to its mempool.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

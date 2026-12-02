@@ -29,6 +29,47 @@ enum Cmd {
         chain: String,
         #[arg(long)]
         out: std::path::PathBuf,
+        /// Encrypt it (HBENC1) under this key file, created if it does not exist: set it as
+        /// `wallet.descriptor_key_file`.
+        #[arg(long)]
+        key_file: Option<std::path::PathBuf>,
+        /// Encrypt it under the passphrase in this environment variable: set its name as
+        /// `wallet.descriptor_passphrase_env`.
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Also write the public descriptors here, for a watch-only hub (`wallet.psbt_dir`)
+        /// whose signer keeps `--out`.
+        #[arg(long)]
+        watch_only_out: Option<std::path::PathBuf>,
+    },
+    /// Encrypt a plain descriptor file (HBENC1, ChaCha20-Poly1305) under a key file or a
+    /// passphrase. The plain file is left as it is: delete it once the encrypted one loads.
+    EncryptWallet {
+        #[arg(long = "in")]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// The key file, 32 bytes raw or 64 hex digits; created if it does not exist.
+        #[arg(long)]
+        key_file: Option<std::path::PathBuf>,
+        /// The environment variable holding the passphrase.
+        #[arg(long)]
+        passphrase_env: Option<String>,
+    },
+    /// Sign a PSBT a watch-only hub wrote to `wallet.psbt_dir` with the private descriptors,
+    /// for the hub to check and send. Name the output `<kind>-<txid>.signed.psbt` beside it.
+    SignPsbt {
+        /// The private descriptor file (plain or encrypted).
+        #[arg(long)]
+        wallet: std::path::PathBuf,
+        #[arg(long = "in")]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
+        #[arg(long)]
+        key_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        passphrase_env: Option<String>,
     },
     /// Run the hub (default).
     Run,
@@ -52,8 +93,45 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     // Its first address goes in the config, so this one runs without one.
-    if let Some(Cmd::NewWallet { chain, out }) = &cli.cmd {
-        return new_wallet(chain, out);
+    match &cli.cmd {
+        Some(Cmd::NewWallet {
+            chain,
+            out,
+            key_file,
+            passphrase_env,
+            watch_only_out,
+        }) => {
+            let secret = wallet_secret(key_file.as_deref(), passphrase_env.as_deref(), true)?;
+            return new_wallet(chain, out, secret.as_ref(), watch_only_out.as_deref());
+        }
+        Some(Cmd::EncryptWallet {
+            input,
+            out,
+            key_file,
+            passphrase_env,
+        }) => {
+            let secret = wallet_secret(key_file.as_deref(), passphrase_env.as_deref(), true)?
+                .context("--key-file or --passphrase-env")?;
+            return encrypt_wallet(input, out, &secret);
+        }
+        Some(Cmd::SignPsbt {
+            wallet,
+            input,
+            out,
+            key_file,
+            passphrase_env,
+        }) => {
+            let secret = wallet_secret(key_file.as_deref(), passphrase_env.as_deref(), false)?;
+            let text = hub_api::walletcrypt::read_descriptor_text(
+                &wallet.to_string_lossy(),
+                secret.as_ref(),
+            )?;
+            let signed = hub_api::wallet::sign_psbt(&text, &std::fs::read(input)?)?;
+            hub_api::walletcrypt::write_private(out, &signed)?;
+            println!("Signed {} into {}", input.display(), out.display());
+            return Ok(());
+        }
+        _ => {}
     }
     let cfg = HubConfig::from_toml(&std::fs::read_to_string(&cli.config)?)?;
     match cli.cmd.unwrap_or(Cmd::Run) {
@@ -78,7 +156,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RotateKey { new_key_file } => rotate_key(&cfg, &new_key_file),
-        Cmd::NewWallet { .. } => unreachable!("handled above"),
+        Cmd::NewWallet { .. } | Cmd::EncryptWallet { .. } | Cmd::SignPsbt { .. } => {
+            unreachable!("handled above")
+        }
         Cmd::Run => run(cfg).await,
     }
 }
@@ -126,18 +206,86 @@ fn rotate_key(cfg: &HubConfig, new_key_file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn new_wallet(chain: &str, out: &std::path::Path) -> Result<()> {
+/// The secret `--key-file` or `--passphrase-env` names; a key file that does not exist is
+/// made, when `create`.
+fn wallet_secret(
+    key_file: Option<&std::path::Path>,
+    passphrase_env: Option<&str>,
+    create: bool,
+) -> Result<Option<hub_api::walletcrypt::WalletSecret>> {
+    if let Some(f) = key_file {
+        if create && !f.exists() {
+            hub_api::walletcrypt::new_key_file(f)?;
+            println!(
+                "Wrote a new key file {}: back it up apart from the wallet.",
+                f.display()
+            );
+        }
+    }
+    let key_file = key_file.map(|f| f.to_string_lossy().into_owned());
+    hub_api::walletcrypt::WalletSecret::from_config(key_file.as_deref(), passphrase_env)
+}
+
+fn new_wallet(
+    chain: &str,
+    out: &std::path::Path,
+    secret: Option<&hub_api::walletcrypt::WalletSecret>,
+    watch_only_out: Option<&std::path::Path>,
+) -> Result<()> {
     if out.exists() {
         anyhow::bail!("{} exists: it may hold funds", out.display());
     }
     let (external, change) = hub_api::wallet::new_descriptors(chain)?;
     let address = hub_api::wallet::first_address(&external, &change, chain)?;
-    write_secret(out, &format!("{external}\n{change}\n"))?;
+    let text = zeroize::Zeroizing::new(format!("{}\n{}\n", *external, *change));
+    match secret {
+        Some(s) => {
+            let sealed = hub_api::walletcrypt::encrypt(text.as_bytes(), s)?;
+            hub_api::walletcrypt::write_private(out, &sealed)?;
+        }
+        None => write_secret(out, &text)?,
+    }
     println!(
-        "Wrote {}. It holds the hub's hot key: back it up.",
-        out.display()
+        "Wrote {}{}. It holds the hub's hot key: back it up.",
+        out.display(),
+        if secret.is_some() { ", encrypted" } else { "" }
     );
+    if let Some(w) = watch_only_out {
+        let (ext, chg) = hub_api::wallet::public_descriptors(&external, &change, chain)?;
+        write_secret(w, &format!("{ext}\n{chg}\n"))?;
+        println!(
+            "Wrote {}: the public descriptors, for a hub with wallet.psbt_dir whose signer keeps {}.",
+            w.display(),
+            out.display()
+        );
+    }
     println!("First address: {address}");
+    Ok(())
+}
+
+fn encrypt_wallet(
+    input: &std::path::Path,
+    out: &std::path::Path,
+    secret: &hub_api::walletcrypt::WalletSecret,
+) -> Result<()> {
+    if out.exists() {
+        anyhow::bail!("{} exists", out.display());
+    }
+    let text = hub_api::walletcrypt::read_descriptor_text(&input.to_string_lossy(), None)?;
+    let sealed = hub_api::walletcrypt::encrypt(text.as_bytes(), secret)?;
+    // It must open before the plain file is let go.
+    let back = hub_api::walletcrypt::decrypt(&sealed, secret)?;
+    anyhow::ensure!(
+        *back == *text,
+        "the encrypted file does not open to the same text"
+    );
+    hub_api::walletcrypt::write_private(out, &sealed)?;
+    println!(
+        "Wrote {}. Point wallet.descriptor_file at it, with wallet.descriptor_key_file or \
+         wallet.descriptor_passphrase_env, and delete {} once the hub loads it.",
+        out.display(),
+        input.display()
+    );
     Ok(())
 }
 

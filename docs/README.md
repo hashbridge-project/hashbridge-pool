@@ -1,42 +1,43 @@
 # HashBridge Pool — design documents
 
-A federated, self-hosted Bitcoin mining pool: self-hosted hubs (a validating `bitcoind` + Hydrapool + new code) on a shared P2Poolv2 sharechain, with hub accounting that miners can audit cryptographically. Everything is Markdown so developers and auditors can read it the same way.
+A federated, self-hosted Bitcoin mining pool across two repositories: `hashbridge-pool` (`AGPL-3.0-only`, the hub `hb-hub`, `hubledger`, `sv2-link`, `auditor`, `hb-miner`, and embedded web UI) and `hashbridge-node` (`MIT OR Apache-2.0`, our trimmed fork of P2Poolv2 v0.16.2 connected over Hub IPC v3; Hydrapool was dropped per ADR-006). Everything is Markdown so developers and auditors can read it the same way.
+
+Originally exported 2026-10-28; `01 - Build Spec.md` and `03 - Reference Schemas.md` have now been updated in-repo to fold in Phase 0 findings (TDRs 00–02), ADRs 0001–0006, TDRs 03–06b, and Implementation Amendments 1–45 (cross-checked against the live Rust implementation).
 
 ## Files
 
 | File | What it is | Read it when |
 | --- | --- | --- |
-| `01 - Build Spec.md` | The specification, 15 numbered sections: build-vs-fork decision, constraints and share-rate math, architecture, hub (Tier A) and federation (Tier B) specs, ledger-commitment extension, payout layer and opt-out project donation, miner experience, protocol and messages, threat model, bootstrapping plan, build plan, open questions, glossary, references. Four diagrams inline as Mermaid. | Before writing any code; it is the normative design. |
-| `02 - Phase Plan.md` | Five phases for a two-developer team: objectives, entry criteria, workstreams with owner and estimate, deliverables, measurable exit gates, risks, definition of done, dependency order, and a 24-ticket **First issues** backlog. | To pick up work; start at "First issues". |
-| `03 - Reference Schemas.md` | Key-level contracts: `params.toml`, `hub.toml`, `sidecar.toml`, `auditor.toml`; SQL DDL for hub, sidecar and auditor; the six Nostr event kinds; the hub API (signed envelope, auth, every endpoint's body). | While implementing any crate; these are the interfaces between crates and between hub and miner. |
-| `operator.md`, `miner-guide.md` | Running a hub, and mining on one and auditing it. | Before you run anything. |
-| `implementation-status.md` | What is built, what still stands in, what is not started, and every amendment to the spec above. | Before trusting the spec on a detail. |
-| `openapi.yaml`, `nip-draft.md` | The hub's API, and its Nostr events. | When writing a client. |
-| `diagrams/*.png`, `diagrams/src/*.mmd` | Rendered PNGs and Mermaid sources of the four diagrams in the spec. The Mermaid is the source of truth; the same blocks are inlined in `01`. | Only if you want the pictures outside the spec. |
+| `01 - Build Spec.md` | The consolidated normative specification (15 numbered sections): two-repo architecture & license boundary, constraints and share-rate math, Hub IPC v3 & two-path Stratum/SV2 architecture, Tier A hub & Tier B sharechain specs, ledger commitments & Audit Rules 1–10, payee lists / Mode A payouts / `hb-fpps-1` / opt-out donation, zero-setup & Nostr miner experience, protocol definitions, threat model, `split=auto` (`hb-auto-1`) bootstrapping plan, build plan, open pre-mainnet questions, glossary, and references. Four inline Mermaid diagrams. | Before writing any code; it is the normative design. |
+| `02 - Phase Plan.md` | Five phases: objectives, entry criteria, workstreams, deliverables, measurable exit gates, risks, definition of done, dependency order, and first-issues backlog. | For roadmap milestones and pre-mainnet exit gates. |
+| `03 - Reference Schemas.md` | Key-level contracts matching `#[serde(deny_unknown_fields)]` structs and live DDL: `networks/<chain>.toml`, `pools/<chain>.toml`, `hub.toml`, `node.toml`, `auditor.toml`; Hub SQLite schema v11 DDL and auditor `state_file` v2; the seven Nostr event kinds (`38380`–`38382`, `1380`–`1383`); the signed Hub HTTP API (`Envelope`, NIP-98 `hub=` auth, every endpoint's body). | While implementing or auditing any crate; these are the exact interfaces. |
+| `operator.md`, `miner-guide.md` | Running a hub (`scripts/hub-up.sh`, wallets, pruning, key rotation, backups), and mining on one and running `auditor`. | Before running a hub or miner. |
+| `implementation-status.md` | What is built, what still stands in, what is not started, and the preserved historical log of Amendments 1–45 and Phase 0 findings (now folded into `01` and `03`). | For build/test status and change traceability. |
+| `adr/` (`0001`–`0006`), `tdr/` (`00`–`06b`) | Architecture Decision Records and Technical Design Reports (code readings, P2Poolv2 payout rule, `hashbridge-node` fork, payee lists, SV2 upstream & backup pools). | When checking design rationale or consensus edge cases. |
+| `openapi.yaml`, `nip-draft.md` | Machine-readable Hub HTTP API contract and draft NIP for the seven mining-pool ledger event kinds. | When writing a client or verifier. |
+| `diagrams/*.png`, `diagrams/src/*.mmd` | Rendered PNGs and legacy Mermaid sources from the initial snapshot; the updated Mermaid diagrams live inline in `01 - Build Spec.md`. | Only for standalone legacy pictures. |
 
 ## Reading order for a new developer
 
-1. `01 - Build Spec.md` §1–§3: why this shape, the share-rate and variance math that forces it, and the component map.
-2. `01` §6 (ledger commitments) and §7 (payouts): the one new mechanism and how money moves.
-3. `01` §9 and `03 - Reference Schemas.md`: the contracts you will code against.
-4. `02 - Phase Plan.md` → "First issues": tickets #1–#8 need no funding and no new code; #9 onward is Phase 1.
+1. `01 - Build Spec.md` §1–§3: two-repo split, share-rate/variance constraints, and the two-path Hub IPC v3 architecture.
+2. `01` §6 (ledger commitments, v2 snapshots, Audit Rules 1–10) and §7 (payee lists, Mode A payouts, `hb-fpps-1`).
+3. `01` §9 and `03 - Reference Schemas.md`: exact wire, config, SQLite v11, Nostr, and HTTP API contracts.
+4. `implementation-status.md` and `operator.md`: what is built, remaining pre-mainnet gates, and operational runbooks.
 
 ## Conventions an implementer must respect
 
-- Three difficulty thresholds: **local target** (per-worker vardiff) < **federation target** (one hub-share every 10 s federation-wide) < **Bitcoin target**. A local share is receipted and scored by the hub; a hub-share is also broadcast; a block is also submitted. See the glossary (`01` §14).
-- `HubShareFound` is sent to the sidecar **before** local accounting runs. The coinbase commitment is fixed **before** any miner hashes it. Payout is computed from the **snapshot the paying hub-share committed**, never from the live ledger. (`01` §3 sequence diagram.)
-- Scores are integers (u128 stored scores, Q64.64 `D`); the second (Python) implementation must reproduce every fixture bit-for-bit. Floating point is never on a consensus or audit path.
-- Config keys are tagged **C** (consensus), **P** (policy, published) or **O** (operational). Changing a **C** key is a federation parameter change, not a config edit.
-- Items marked *provisional* depend on Phase 0's reading of the upstream code (P2Poolv2, Hydrapool). Resolve them in the TDR before building on them; amend the spec and this folder in the same PR.
-- The ~900 EH/s network hashrate used in `01` §2 was the working figure on 2026-10-28; refresh before quoting.
+- **Engine ordering invariants:** freeze the snapshot and commit `hub_ledger_root` (and payee list on federation) **before** issuing any job; submit valid Bitcoin blocks to `bitcoind` **first**; send Hub IPC v3 `Submit` (or queue SV2 pool shares) **before** local accounting; split payouts strictly by the **snapshot the paying hub-share committed**, never by the live ledger; persist distributions, sweeps, and consolidations with `synchronous = FULL` **before** broadcast.
+- **Deterministic integer math only:** scores (`u128`), `D_fp` (Q64.64), `hb-fpps-1`, `hb-auto-1`, and payee splits use widened integers (up to 512-bit) with `[profile.release] overflow-checks = true`. Floating point is never on a consensus or audit path.
+- **Four-way format pinning:** canonical byte formats and test vectors are pinned across Rust (`hubledger`), `fixtures/v1/`, Python (`tools/pyledger/pyledger.py`), and browser JS (`web/hb.js`). Existing on-chain snapshot versions (`v1`) are immutable.
+- **Config tags:** **C** (consensus), **P** (policy, published and audited), or **O** (operational). Every config struct uses `#[serde(deny_unknown_fields)]`.
+- **Two-repo license firewall:** never copy AGPL code from `hashbridge-pool` into `hashbridge-node` (`MIT OR Apache-2.0`).
 
 ## Upstream projects this builds on
 
-- P2Poolv2 — https://github.com/p2poolv2/p2poolv2 (sharechain; Rust, AGPL-3.0)
-- Hydrapool — https://github.com/256foundation/hydrapool (self-hosted pool; Rust, AGPL-3.0)
-- Stratum Reference Implementation (SV2 roles) — https://github.com/stratum-mining
-- Hashpool (Cashu mint pattern, SRI fork) — https://github.com/vnprc/hashpool
-- Cashu Development Kit — https://github.com/cashubtc/cdk
-- Bitcoin Core / Bitcoin Knots for the node; BDK for the mode A wallet
+- **P2Poolv2** — https://github.com/p2poolv2/p2poolv2 (sharechain; Rust, `MIT OR Apache-2.0` since v0.15.3; `hashbridge-node` forks v0.16.2 `de1c1c73`)
+- **Stratum Reference Implementation (SRI)** — https://github.com/stratum-mining (`MIT OR Apache-2.0`; `sv2-link` pins stratum v1.12.0 / sv2-apps v0.8.0)
+- **Bitcoin Core** (28.1+ GBT, pruned mode, raw-tx wallet RPCs) / **Bitcoin Knots**; **BDK (`bdk_wallet`)** for the optional hot descriptor wallet
+- **Hashpool** (https://github.com/vnprc/hashpool) and **Cashu Development Kit** (https://github.com/cashubtc/cdk) — reference for deferred Mode B eHash
+- *(Hydrapool was evaluated in Phase 0 and dropped per ADR-006.)*
 
-Licence for the project's own code: AGPL-3.0 (decided in `01` §1; recorded as ADR-001 in Phase 0).
+Licence for `hashbridge-pool`: `AGPL-3.0-only` (ADR-001). Licence for `hashbridge-node`: `MIT OR Apache-2.0` (ADR-006).

@@ -143,6 +143,13 @@ coinbase_maturity = 100
 # cold_sweep_address = "bc1q..."             # sweep what is not owed to miners here
 # cold_sweep_min_sats = 1000000
 # cold_keep_sats = 1000000                   # left for fees
+# rbf_after_blocks = 6                       # bump (BIP-125) a payment no block has after this many blocks; 0 never
+# rbf_step_bps = 2500                        # each bump +25% fee rate, and at least +1 sat/vB
+# max_feerate_sat_vb = 500                   # no bump past this
+# max_outputs_per_tx = 2000                  # more payouts than this go in several transactions (1 to 2500)
+# descriptor_key_file = "/secrets/wallet.key"     # descriptor_file encrypted (hb-hub encrypt-wallet): its key file
+# descriptor_passphrase_env = "HB_WALLET_PASSPHRASE"  # or the variable holding its passphrase
+# psbt_dir = "/data/hub/psbt"                # external signer: watch-only wallet, PSBTs out, signed ones in (hb-hub sign-psbt)
 
 [api]
 listen = "0.0.0.0:8080"              # put Caddy in front for TLS
@@ -153,7 +160,8 @@ trusted_proxies = []                 # proxies whose X-Forwarded-For names the c
 
 [storage]
 db_path = "/data/hub/hub.sqlite"     # SQLite, WAL mode; back up with `sqlite3 hub.sqlite ".backup ..."`
-synchronous = "normal"               # normal: crash-safe | full: also power-loss-safe, needs fast fsync
+synchronous = "full"                 # full (default): power-loss-safe with group_commit_ms | normal: WAL checkpoint sync only
+group_commit_ms = 2                  # batch accepted shares for up to N ms (0 disables timer, max 50)
 retention_shares = "max(2 windows, 24h)"   # Reference schemas retention.shares
 receipts_days_after_maturity = 30    # published; auditors depend on it (see docs/operator.md)
 # hub_share_days = 90                        # hub-shares and proofs, kept for auditors. 0 keeps them; at least 30
