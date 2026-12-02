@@ -1,9 +1,9 @@
-# Implementation status (v0.1; tables updated 2026-11-02; Amendments 1–45 and Phase 0 folded into `01` and `03`)
+# Implementation status (v0.1; tables updated 2026-12-02; Amendments 1–48 and Phase 0 folded into `01` and `03`)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
 
-> **Spec fold status:** Amendments 1–45 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md`. The amendment log below is preserved intact as the historical change record and traceability ledger. Amendment 47's schema 13 tables and `[wallet]` keys are in `03` too; its prose is not yet in `01`.
+> **Spec fold status:** Amendments 1–48 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md` (including `auditor` Rule 5 per-block `(snapshot_seq, paid_on_chain)` grouping aligned with `Engine::begin_payout` under Amendment 30/48). The amendment log below is preserved intact as the historical change record and traceability ledger.
 
 ## Built and tested
 

@@ -74,7 +74,7 @@ services:
 
   relay:
     profiles: ["relay"]
-    image: scsibug/nostr-rs-relay:0.9.0
+    image: scsibug/nostr-rs-relay:0.9.0@sha256:03f54bfbffff80a50db62c9287913bd25a2dec08033b56d2122bc2550363d5c5
     ports:
       - "${HB_RELAY_BIND:-127.0.0.1}:${HB_RELAY_PORT:-7777}:8080"
     volumes:
@@ -83,7 +83,7 @@ services:
 
   prometheus:
     profiles: ["hub"]
-    image: prom/prometheus:v3.1.0
+    image: prom/prometheus:v3.1.0@sha256:6559acbd5d770b15bb3c954629ce190ac3cbbdb2b7f1c30f0385c4e05104e218
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -98,7 +98,7 @@ services:
 
   grafana:
     profiles: ["hub"]
-    image: grafana/grafana:11.4.0
+    image: grafana/grafana:11.4.0@sha256:d8ea37798ccc41061a62ab080f2676dda6bf7815558499f901bdb0f533a456fb
     depends_on: [prometheus]
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?run scripts/hub-up.sh first}
@@ -116,7 +116,7 @@ services:
   # (hub.toml [api] trusted_proxies = ["caddy"]).
   caddy:
     profiles: ["tls"]
-    image: caddy:2.9.1-alpine
+    image: caddy:2.9.1-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
     command: ["caddy", "reverse-proxy", "--from", "${HB_HOST:-hub.example}", "--to", "hub:8080"]
     depends_on: [hub]
     ports:

@@ -1,7 +1,7 @@
 # Bitcoin Core from the official release, checked against bitcoincore.org's SHA256SUMS.asc
 # using pinned builder PGP keys from https://github.com/bitcoin-core/guix.sigs/tree/main/builder-keys.
 #   docker build -t hashbridge-bitcoind:28.1 -f docker/bitcoind.Dockerfile docker
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG VERSION=28.1
 ARG MIN_PGP_SIGS=3
 COPY bitcoin-core-keys /tmp/bitcoin-core-keys

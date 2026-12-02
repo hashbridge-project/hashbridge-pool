@@ -83,4 +83,9 @@ jobs:
         run: |
           bash scripts/regtest-smoke.sh
           BDK=1 bash scripts/regtest-smoke.sh
+          FRAGMENTED=1 bash scripts/regtest-smoke.sh
           CHEAT=underpay EXPECT_RULE=5 bash scripts/regtest-smoke.sh
+      - name: Build digest-pinned bitcoind image for Core RBF check
+        run: docker build -t hashbridge-bitcoind:28.1 -f docker/bitcoind.Dockerfile docker
+      - name: Run Bitcoin Core 28.1 RBF fee-bump check
+        run: bash scripts/core-rbf-check.sh
