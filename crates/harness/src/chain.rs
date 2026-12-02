@@ -129,6 +129,10 @@ struct Inner {
     signed_count: u64,
     /// Calls to `sign_payments`, funded or not.
     sign_calls: u64,
+    /// Calls to `resend_payment`.
+    resend_calls: u64,
+    /// The fee bumps given back with `release_bump`, and what each was to replace.
+    released_bumps: Vec<(Key32, Key32)>,
     /// The wallets' coins one by one, with [`SimChain::limit_inputs`].
     coins: Option<Coins>,
     /// The fee rate the wallets sign at, and the least a block takes ([`SimChain::set_fee_rates`]):
@@ -272,6 +276,8 @@ impl SimChain {
                 signed: HashMap::new(),
                 signed_count: 0,
                 sign_calls: 0,
+                resend_calls: 0,
+                released_bumps: vec![],
                 coins: None,
                 sign_feerate: 2.0,
                 min_feerate: 0.0,
@@ -679,6 +685,17 @@ impl SimChain {
         self.inner.lock().unwrap().sign_calls
     }
 
+    /// Calls to `resend_payment` so far.
+    pub fn resend_calls(&self) -> u64 {
+        self.inner.lock().unwrap().resend_calls
+    }
+
+    /// The fee bumps given back with `release_bump`: each one's txid, and that of the
+    /// transaction it was to replace.
+    pub fn released_bumps(&self) -> Vec<(Key32, Key32)> {
+        self.inner.lock().unwrap().released_bumps.clone()
+    }
+
     /// The chain's clock.
     pub fn clock(&self) -> Clock {
         self.inner.lock().unwrap().clock.clone()
@@ -1055,7 +1072,16 @@ impl ChainBackend for SimChain {
     }
 
     /// A bump holds no coins of its own here: as [`ChainBackend::release_payment`].
-    fn release_bump(&self, raw: &[u8], _replaced: &[u8]) -> Result<()> {
+    fn release_bump(&self, raw: &[u8], replaced: &[u8]) -> Result<()> {
+        let pair = (
+            Key32(hubledger::sha256d(raw)),
+            Key32(hubledger::sha256d(replaced)),
+        );
+        self.inner.lock().unwrap().released_bumps.push(pair);
+        // One sent holds nothing here; one signed and not sent, its coins.
+        if !self.inner.lock().unwrap().signed.contains_key(&pair.0) {
+            return Ok(());
+        }
         self.release_payment(raw)
     }
 
@@ -1172,6 +1198,7 @@ impl ChainBackend for SimChain {
     /// A lost payment sent again, or one signed and never sent, is in the next block.
     fn resend_payment(&self, txid: &Hash32, raw: Option<&[u8]>) -> Result<PaymentState> {
         let mut g = self.inner.lock().unwrap();
+        g.resend_calls += 1;
         let tip = g.blocks.len() as u32 - 1;
         if g.conflicted.contains(&Key32(*txid)) {
             return Ok(PaymentState::Conflicted);

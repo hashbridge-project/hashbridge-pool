@@ -627,7 +627,8 @@ pub struct Engine {
     distributions_followed_at: Option<(u32, Hash32)>,
     stuck_distributions: HashSet<Key32>,
     /// The height at which `bitcoind`'s wallet last failed to sign a distribution, or it
-    /// waited for merged coins: it is asked again at the next block, not at every tick.
+    /// waited for merged coins or for a round still in flight: it is asked again at the next
+    /// block, not at every tick.
     distribution_failed_at: Option<u32>,
     /// Since when a distribution due has not been signed, and why, as `/health` shows it.
     distribution_failure: Option<(u64, String)>,
@@ -726,6 +727,15 @@ const DISTRIBUTIONS_FOLLOWED_PER_BLOCK: usize = 25;
 
 /// A distribution still in no block this long after it was sent is alerted, once.
 const DISTRIBUTION_STUCK_MS: u64 = 3_600_000;
+
+/// What [`Engine::follow_distributions`] found of the distributions it read.
+#[derive(Debug, Clone, Copy)]
+struct Followed {
+    /// Each was found or sent: `bitcoind` knows its coins are spent.
+    all: bool,
+    /// One is still waiting for a block (sent, or bumped, and in no block yet).
+    in_flight: bool,
+}
 
 /// Refused shares logged a minute with their detail (a duplicate and what it
 /// repeats, a share on a job not found); the rest are counted.
@@ -3882,7 +3892,8 @@ impl Engine {
         // the locks on their coins in memory only: restarted, and having lost one it was
         // sent, it would fund this one from that one's coins, and only one of the two
         // could confirm. Sent again, it holds them as spent.
-        if !self.follow_distributions(usize::MAX, None) {
+        let followed = self.follow_distributions(usize::MAX, None);
+        if !followed.all {
             return;
         }
         // One recorded and still not sent goes first.
@@ -3894,6 +3905,18 @@ impl Engine {
                 return;
             }
         }
+        // One round in flight at a time: the next is signed once a block has every transaction
+        // of this one. `fundrawtransaction` funds a payment from the wallet's unconfirmed change
+        // too, and the change of one a fee bump replaced in this node's mempool can be gone at
+        // the next block: one that took the first transaction (a miner that had not seen the
+        // bump) makes the bump, its change and whatever spent that change conflicted, a
+        // distribution the ledger counts paid and its miners never were.
+        if followed.in_flight {
+            // Nothing changes before the next block: not every tick under the engine's lock,
+            // with a lookup and a resend through `bitcoind` for each one in flight.
+            self.distribution_failed_at = Some(tip);
+            return;
+        }
         // Signed before a block has its merged coins, it could spend them unconfirmed, and
         // chain onto transactions of hundreds of inputs past what a node's mempool takes.
         if !self.follow_consolidations(None) {
@@ -3903,8 +3926,8 @@ impl Engine {
         // More payouts than one transaction carries: several, each a distribution of its own,
         // signed one after another from coins the ones before it hold back. One that cannot be
         // signed leaves its miners and those after it owed; those before it are paid.
-        // At most MAX_TXS_PER_ROUND of them a block: each may spend the change of the one before,
-        // and a node relays no longer chain. The rest are paid at the next block.
+        // At most MAX_TXS_PER_ROUND of them a round: each may spend the change of the one before,
+        // and a node relays no longer chain. The rest are paid once a block has these.
         let chunks = plan.chunks(self.cfg.wallet.max_outputs_per_tx);
         let count = chunks.len();
         let mut left: u64 = chunks.iter().map(DistributionPlan::sats).sum();
@@ -3988,17 +4011,22 @@ impl Engine {
     /// Each transaction the hub signed for it (the first, and each fee bump) is looked for, so
     /// that whichever a block has is the payment, even the first after a bump was sent: never
     /// read as a replacement from outside. Once a block (`tip`), one still in no block
-    /// `rbf_after_blocks` after it was signed is bumped ([`Self::bump_payment`]).
-    fn follow_distributions(&mut self, limit: usize, tip: Option<u32>) -> bool {
+    /// `rbf_after_blocks` after it was signed is bumped ([`Self::bump_payment`]). Whether one
+    /// is still waiting for a block, too: none of a new round is signed until none is.
+    fn follow_distributions(&mut self, limit: usize, tip: Option<u32>) -> Followed {
         let pending = match self.store.unconfirmed_distributions(limit) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!("reading distributions: {e:#}");
-                return false;
+                return Followed {
+                    all: false,
+                    in_flight: true,
+                };
             }
         };
         let now = self.now();
         let mut all = true;
+        let mut in_flight = false;
         for d in pending {
             let txid = d.txid;
             // As Bitcoin Core and block explorers show it.
@@ -4026,11 +4054,13 @@ impl Engine {
                     continue;
                 }
                 Resolved::Pending if !d.sent => {
+                    in_flight = true;
                     let r = self.store.set_distribution_sent(&txid, now);
                     self.check_store("distribution", r);
                     tracing::info!(txid = %shown, "distribution sent");
                 }
                 Resolved::Pending => {
+                    in_flight = true;
                     if let Some(tip) = tip {
                         let payouts = self.distribution_txouts(&txid);
                         self.bump_payment(&txid, "distribution", &candidates, &payouts, tip);
@@ -4054,7 +4084,7 @@ impl Engine {
                 ));
             }
         }
-        all
+        Followed { all, in_flight }
     }
 
     /// `plan` needs more of `bitcoind`'s wallet's coins than one transaction can spend (`why`):
@@ -4618,7 +4648,7 @@ impl Engine {
     ) -> Vec<(String, Key32)> {
         let shown = hubledger::btc::display_hex(&key.0);
         match confirmed {
-            Some((txid, _, h)) if txid == *key => {
+            Some((txid, raw, h)) if txid == *key => {
                 // Re-mined at another height (a reorganisation while the hub was away), the
                 // height is put right first, final or not.
                 let mut r = if height != Some(h) {
@@ -4626,12 +4656,17 @@ impl Engine {
                 } else {
                     Ok(())
                 };
+                let mut is_final = false;
                 if r.is_ok()
                     && tip.saturating_add(1) >= h.saturating_add(crate::chain::PAYMENT_FINALITY)
                 {
                     r = self.store.payment_final(origin);
+                    is_final = r.is_ok();
                 }
                 self.check_store("payment", r);
+                if is_final {
+                    self.release_losing_bump(&txid, &raw, candidates);
+                }
                 Vec::new()
             }
             Some((txid, raw, h)) => {
@@ -4656,6 +4691,30 @@ impl Engine {
                 let (first_raw, newest_raw) = (first.raw.clone(), newest.raw.clone());
                 self.payment_moved(origin, key, origin, &first_raw, &newest_raw, None)
             }
+        }
+    }
+
+    /// Through `bitcoind`'s wallet, a payment final as `winner` (`raw`) when a fee bump of it
+    /// was signed after it: the coins that bump added, locked in the wallet's memory and spent
+    /// by no transaction a block has, are given back. Each bump spends what the one before it
+    /// spent, so the newest holds them all. Only at finality: a reorganisation before it could
+    /// still confirm the bump.
+    fn release_losing_bump(&self, winner: &Key32, raw: &[u8], candidates: &[Candidate]) {
+        if self.cfg.wallet.descriptor_file.is_some() {
+            return;
+        }
+        let Some(newest) = candidates.last() else {
+            return;
+        };
+        if newest.txid == *winner || !candidates.iter().any(|c| c.txid == *winner) {
+            return;
+        }
+        if let Err(e) = self.chain.release_bump(&newest.raw, raw) {
+            // A restarted node holds no locks: there is nothing to give back.
+            tracing::info!(
+                tx = %hubledger::btc::display_hex(&newest.txid.0),
+                "unlocking the coins a fee bump added: {e:#}"
+            );
         }
     }
 

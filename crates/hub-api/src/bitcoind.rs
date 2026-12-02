@@ -284,8 +284,14 @@ impl BitcoindRpc {
             let kept = self.outputs_by_address(bump.payouts)?;
             let o: serde_json::Map<String, Value> =
                 kept.iter().map(|(a, s)| (a.clone(), rpc_btc(*s))).collect();
+            // Coins it adds for the higher fee are confirmed ones (BIP-125 rule 2): the change
+            // of another payment still in no block can vanish with it, as when a block takes a
+            // transaction this one's bump had replaced in this node's mempool, and a bump
+            // spending it could then never be signed again. Its own inputs, preset, are kept
+            // whatever their depth: a payment spending the one before it in its round.
             let options = json!({
                 "add_inputs": true,
+                "minconf": 1,
                 "lockUnspents": true,
                 "replaceable": true,
                 "fee_rate": rate,

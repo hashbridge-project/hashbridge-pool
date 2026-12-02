@@ -746,7 +746,9 @@ impl HubWallet {
     /// A fee bump of `newest`, the newest transaction the hub recorded for a payment of `kind`,
     /// at `rate` sat/vB: the same inputs and the same outputs to others, the change paying the
     /// higher fee, or more of the wallet's coins if it cannot (BIP-125). A coin merge's one
-    /// output pays it. `payouts`: what a distribution must pay again, exactly.
+    /// output pays it. `payouts`: what a distribution must pay again, exactly. The coins it adds
+    /// are confirmed ones only (BDK's coin selection for a fee bump, BIP-125 rule 2): never the
+    /// change of another transaction still in no block. Its own inputs are kept as they are.
     fn build_bump(
         &mut self,
         newest: &Transaction,
@@ -1131,7 +1133,9 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     } else {
         engine.lock().unwrap().plan_distribution()
     };
-    let paying = plan.is_some();
+    // A round still in flight holds the next one back (`pay`): nothing is paid, so nothing more
+    // is worth the walk until a block comes.
+    let paying = plan.is_some() && engine.lock().unwrap().unconfirmed_wallet_txs().is_empty();
     if let Some(plan) = plan {
         pay(engine, wallet, plan)?;
     }
@@ -1146,15 +1150,22 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     }
 
     // Without its node the hub can't credit federated blocks, so its ledger is behind.
-    let (owed, ledger_current, signing) = {
+    let (owed, ledger_current, signing, bumped) = {
         let e = engine.lock().unwrap();
+        // A transaction with a fee bump: a block may take either, and the change of the one it
+        // does not take is never spendable. A sweep spending it would never confirm.
+        let bumped = e
+            .unconfirmed_wallet_txs()
+            .iter()
+            .any(|(origin, _)| e.payment_candidates(origin).len() > 1);
         (
             e.sweep_reserve_sats(),
             e.cfg.sidecar.node_url.is_none() || e.node_live,
             wallet.external() && !e.pending_psbts().is_empty(),
+            bumped,
         )
     };
-    if !ledger_current || signing {
+    if !ledger_current || signing || bumped {
         return Ok(());
     }
     match wallet.build_sweep(owed) {
@@ -1478,6 +1489,13 @@ fn pay(engine: &Mutex<Engine>, wallet: &mut HubWallet, plan: DistributionPlan) -
     let merging = engine.lock().unwrap().unconfirmed_consolidations();
     if !merging.is_empty() {
         engine.lock().unwrap().awaiting_consolidations(&merging);
+        return Ok(());
+    }
+    // One round in flight at a time: the next is built once a block has everything the wallet
+    // sent before it. Built now, it could spend the unconfirmed change of one whose fee bump a
+    // block passes over for the transaction it replaced, and be conflicted with it, its miners
+    // debited and never paid.
+    if !engine.lock().unwrap().unconfirmed_wallet_txs().is_empty() {
         return Ok(());
     }
     let chunks = plan.chunks(wallet.cfg.max_outputs_per_tx);

@@ -236,7 +236,10 @@ sent. Whichever of a payment's transactions a block takes, the first or a bump, 
 miner's page shows that txid, and the hub never reads its own bump as a replacement from outside.
 Coin merges are bumped the same way. A payment stays watched until it is 6 blocks deep: if a
 reorganisation takes its block, the hub follows whichever of its transactions the new chain has, or
-sends it again and bumps it, and alerts. At most 24 distribution transactions are signed a block. A transaction a later payment spends the change of is not
+sends it again and bumps it, and alerts. At most 24 distribution transactions are signed in a round,
+and the next round is signed only once a block has every transaction of the one before: a payment
+funded from a bump's unconfirmed change would be lost with it if a block took the first transaction
+instead. A bump adds only confirmed coins to pay its higher fee. A transaction a later payment spends the change of is not
 replaced, which would evict that payment: the later one is bumped instead, which pulls both in.
 `hb_rbf_bumps_total` counts them. `rbf_after_blocks = 0` turns this off.
 
@@ -244,7 +247,7 @@ replaced, which would evict that payment: the later one is bumped instead, which
 standard transaction's weight) are paid in several transactions in the same round, each a
 distribution of its own, recorded before it is sent. If one cannot be paid (not enough coins, or too
 many: they are merged first), those before it are paid and its miners, and those after them, stay
-owed until the next block.
+owed until a block has the ones paid.
 
 **An encrypted descriptor file.** `hb-hub encrypt-wallet --in wallet.desc --out wallet.desc.enc
 --key-file wallet.key` (the key file is made if missing: 32 random bytes, hex, mode 0600) or
