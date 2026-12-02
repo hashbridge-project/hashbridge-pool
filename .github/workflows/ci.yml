@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
@@ -26,3 +27,58 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 -I tools/pyledger/pyledger.py fixtures/v1
+
+  web-and-installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: node web/hb.test.js
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure installer test dependencies
+        run: |
+          command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssl python3
+          }
+      - run: cargo build -p hub-api --bin hb-hub
+      - run: HB_HUB="$PWD/target/debug/hb-hub" bash scripts/test-hub-up.sh
+
+  regtest-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+      - name: Download and verify Bitcoin Core 28.1
+        run: |
+          set -euo pipefail
+          VER=28.1
+          TARBALL="bitcoin-${VER}-x86_64-linux-gnu.tar.gz"
+          mkdir -p /tmp/btc-dl
+          cd /tmp/btc-dl
+          curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VER}/${TARBALL}"
+          curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VER}/SHA256SUMS"
+          curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VER}/SHA256SUMS.asc"
+          export GNUPGHOME=/tmp/btc-gnupg
+          mkdir -m 0700 "$GNUPGHOME"
+          gpg --batch --import "${GITHUB_WORKSPACE}/docker/bitcoin-core-keys/"*.gpg
+          STATUS="$(gpg --batch --status-fd 1 --verify SHA256SUMS.asc SHA256SUMS || true)"
+          { ! printf '%s\n' "$STATUS" | grep -qE '^\[GNUPG:\] (BADSIG|REVKEYSIG) '; }
+          GOOD_SIGS="$(printf '%s\n' "$STATUS" | awk '/^\[GNUPG:\] GOODSIG / {print $3}' | sort -u | wc -l)"
+          [ "$GOOD_SIGS" -ge 3 ]
+          grep " ${TARBALL}\$" SHA256SUMS | sha256sum -c -
+          tar xzf "${TARBALL}" -C /tmp
+      - name: Run regtest smoke suites
+        env:
+          BIN: ${{ github.workspace }}/target/debug
+          BITCOIN_BIN: /tmp/bitcoin-28.1/bin
+        run: |
+          bash scripts/regtest-smoke.sh
+          BDK=1 bash scripts/regtest-smoke.sh
+          CHEAT=underpay EXPECT_RULE=5 bash scripts/regtest-smoke.sh

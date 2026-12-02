@@ -25,6 +25,7 @@ ADDR=tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx
 mkdir -p "$T/bin"
 cat > "$T/bin/docker" <<EOF
 #!/usr/bin/env bash
+[ -z "\${DOCKER_LOG:-}" ] || printf '%s\n' "\$*" >> "\$DOCKER_LOG"
 case " \$* " in *" exec "*) cat >/dev/null ;; esac
 case " \$* " in
   *" getblockcount "*) echo 1 ;;
@@ -32,7 +33,11 @@ case " \$* " in
 esac
 exit 0
 EOF
-chmod +x "$T/bin/docker"
+cat > "$T/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$T/bin/docker" "$T/bin/curl"
 export PATH="$T/bin:$PATH"
 
 # Two vetted signet pools, and a list with none, written as the shipped files are.
@@ -180,14 +185,16 @@ check
 unchecked '^# upstream pool'
 echo "ok d: the wizard with an empty list, no pool"
 
-# (e) A federated hub: split=auto by default, with the node's read API.
+# (e) A federated hub: split=auto by default, with the node's read API and strict node.toml.
 run e "$T/pools" "${BASE[@]}" --first-node --pool vetA=acct1
 written
 has 'path = "split"' 'default = "auto"' '[sidecar]' 'api_url = "node:46884"' '[upstream]' \
   'params_file = "/etc/hashbridge/network.toml"'
+[ -f "$D/config/node.toml" ] || fail "no config/node.toml written"
+! grep -q 'dns_seed' "$D/config/node.toml" || fail "node.toml contains obsolete dns_seed"
 check
 checked '^# upstream pool 0 vetA: '
-echo "ok e: a federated hub, split=auto"
+echo "ok e: a federated hub, split=auto and no dns_seed in node.toml"
 
 # (f) A name the list does not have.
 run f "$T/pools" "${BASE[@]}" --standalone --pool nosuch=acct
@@ -209,3 +216,60 @@ written
 has 'default = 40' 'name = "vetB"'
 check
 echo "ok h: --split-default 40"
+
+# (i) NODE_COMMIT pinning against a temp NODE_SRC git repository.
+mkdir -p "$T/node-repo" "$T/node-nongit"
+git -C "$T/node-repo" init -q
+touch "$T/node-repo/README"
+git -C "$T/node-repo" add README
+git -C "$T/node-repo" -c user.name=test -c user.email=test@example.com commit -q -m "node init"
+NODE_HEAD="$(git -C "$T/node-repo" rev-parse HEAD)"
+
+# Mismatch fails fast with expected, actual HEAD, and NODE_COMMIT=any hint.
+NODE_SRC="$T/node-repo" run i_mismatch "$T/pools" "${BASE[@]}" --first-node
+[ "$RC" != 0 ] || fail "hub-up.sh accepted mismatched NODE_SRC HEAD"
+said "$NODE_HEAD"
+said "expected 7f8d3cf61bb51e423ee047a20ff8cf5c66b4e3fd"
+said "NODE_COMMIT=any"
+[ ! -f "$D/config/hub.toml" ] || fail "hub.toml written on NODE_COMMIT mismatch"
+
+# Exact match via NODE_COMMIT env succeeds and persists NODE_COMMIT in .env.
+NODE_SRC="$T/node-repo" NODE_COMMIT="$NODE_HEAD" run i_match "$T/pools" "${BASE[@]}" --first-node
+written
+grep -qxF "NODE_COMMIT='$NODE_HEAD'" "$D/.env" || fail ".env missing NODE_COMMIT"
+
+# Unambiguous >=7 char prefix via --node-commit succeeds and persists in .env.
+NODE_SRC="$T/node-repo" run i_prefix "$T/pools" "${BASE[@]}" --first-node --node-commit "${NODE_HEAD:0:7}"
+written
+grep -qxF "NODE_COMMIT='${NODE_HEAD:0:7}'" "$D/.env" || fail ".env missing prefix NODE_COMMIT"
+
+# NODE_COMMIT=any bypasses git HEAD check and persists in .env.
+NODE_SRC="$T/node-repo" NODE_COMMIT=any run i_any "$T/pools" "${BASE[@]}" --first-node
+written
+grep -qxF "NODE_COMMIT='any'" "$D/.env" || fail ".env missing NODE_COMMIT='any'"
+
+# Non-git NODE_SRC skips the git rev-parse check.
+NODE_SRC="$T/node-nongit" run i_nongit "$T/pools" "${BASE[@]}" --first-node
+written
+! grep -q '^NODE_COMMIT=' "$D/.env" || fail ".env should omit default NODE_COMMIT when unset"
+
+# Invalid NODE_COMMIT rejected.
+run i_bad "$T/pools" "${BASE[@]}" --standalone --node-commit not-a-sha
+[ "$RC" != 0 ] || fail "hub-up.sh accepted invalid NODE_COMMIT"
+said "NODE_COMMIT must be"
+echo "ok i: NODE_COMMIT verification and .env persistence"
+
+# (j) Starting federation profile chowns both /data/hub and node /p2poolv2; standalone only /data/hub.
+DOCKER_LOG="$T/docker-fed.log" NODE_SRC="$T/node-nongit" run j_fed "$T/pools" --chain signet --host h.example --first-node
+written
+grep -qE "compose --profile hub run --rm --no-deps --user 0:0 --entrypoint chown hub -R [0-9]+:[0-9]+ /data/hub" "$T/docker-fed.log" ||
+  fail "missing hub /data/hub chown in federation start"
+grep -qE "compose --profile federation run --rm --no-deps --user 0:0 --entrypoint chown node -R [0-9]+:[0-9]+ /p2poolv2" "$T/docker-fed.log" ||
+  fail "missing node /p2poolv2 chown in federation start"
+
+DOCKER_LOG="$T/docker-solo.log" run j_solo "$T/pools" --chain signet --host h.example --standalone
+written
+grep -qE "compose --profile hub run --rm --no-deps --user 0:0 --entrypoint chown hub -R [0-9]+:[0-9]+ /data/hub" "$T/docker-solo.log" ||
+  fail "missing hub /data/hub chown in standalone start"
+! grep -q "/p2poolv2" "$T/docker-solo.log" || fail "standalone start should not chown node /p2poolv2"
+echo "ok j: hub and node volume chown on start"

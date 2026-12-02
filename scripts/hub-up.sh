@@ -39,14 +39,24 @@
 #   --split-default S     with --pool: the split of a worker whose password names none,
 #                         auto or the upstream percent 0 to 100; auto on a federated hub,
 #                         100 on a standalone one, where auto is not offered
+#   --node-commit SHA     expected hashbridge-node git commit (or 'any' for a local branch)
 #   --no-start            write the configs and stop
 #
 # Environment: HB_STRATUM_PORT, HB_API_PORT, HB_API_BIND, HB_NODE_P2P_PORT, HB_GRAFANA_PORT,
 # HB_PROMETHEUS_PORT, HB_RELAY_PORT, NODE_SRC (the node's source, ../hashbridge-node),
+# NODE_COMMIT (pinned hashbridge-node commit SHA, or 'any'),
 # HB_POOLS_DIR (the vetted pool lists, pools/ by default; for scripts/test-hub-up.sh),
 # HB_ROOTLESS=1 (a rootless container engine the script does not detect).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+DEFAULT_NODE_COMMIT="7f8d3cf61bb51e423ee047a20ff8cf5c66b4e3fd"
+NODE_COMMIT_EXPLICIT=false
+if [ -n "${NODE_COMMIT:-}" ]; then
+  NODE_COMMIT_EXPLICIT=true
+else
+  NODE_COMMIT="$DEFAULT_NODE_COMMIT"
+fi
 
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
@@ -81,6 +91,7 @@ while [ $# -gt 0 ]; do
     --tls) TLS=true; shift ;;
     --pool) POOL_ARGS+=("$2"); shift 2 ;;
     --split-default) SPLIT_DEFAULT="$2"; shift 2 ;;
+    --node-commit) NODE_COMMIT="$2"; NODE_COMMIT_EXPLICIT=true; shift 2 ;;
     --no-start) START=false; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown option $1" >&2; usage ;;
@@ -266,6 +277,7 @@ wizard() {
   [ "$OWN_RELAY" = false ] || cmd+=(--own-relay)
   for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do [ -z "$r" ] || cmd+=(--relay "$r"); done
   [ "$TLS" = false ] || cmd+=(--tls)
+  [ "$NODE_COMMIT_EXPLICIT" = false ] && [ "$NODE_COMMIT" = "$DEFAULT_NODE_COMMIT" ] || cmd+=(--node-commit "$NODE_COMMIT")
   SAME="$(printf '%q ' "${cmd[@]}")"
   echo
   echo "The same hub, without questions:"
@@ -306,6 +318,10 @@ for v in HB_STRATUM_PORT HB_API_PORT HB_NODE_P2P_PORT HB_GRAFANA_PORT HB_PROMETH
   [ -z "${!v:-}" ] || [[ "${!v}" =~ ^[0-9]{1,5}$ ]] || die "$v is a port number, not ${!v}"
 done
 [ -z "${HB_API_BIND:-}" ] || [[ "$HB_API_BIND" =~ ^[0-9A-Fa-f.:]+$ ]] || die "HB_API_BIND is an address, not $HB_API_BIND"
+if [ "$NODE_COMMIT" != "any" ]; then
+  plain "$NODE_COMMIT" && [[ "$NODE_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]] ||
+    die "NODE_COMMIT must be a git commit SHA (at least 7 hex chars) or 'any', not $NODE_COMMIT"
+fi
 [ -z "$PRUNE" ] || [ "$PRUNE" = 0 ] || { [[ "$PRUNE" =~ ^[0-9]+$ ]] && [ "$PRUNE" -ge 550 ]; } ||
   die "--prune takes MB, 550 or more (Bitcoin Core's least), or 0 to keep the whole chain"
 [ "$PRUNE" != 0 ] || PRUNE=""
@@ -391,6 +407,21 @@ if [ "$FIRST" = true ] && [ $(( $(date +%s) - 10#$GENESIS_TIME )) -gt 3600 ]; th
   echo "now, run scripts/new-network.sh and pass its file with --params." >&2
 fi
 
+NODE_DIR="${NODE_SRC:-../hashbridge-node}"
+if [ "$STANDALONE" = false ] && [ "$NODE_COMMIT" != "any" ] && [ -e "$NODE_DIR/.git" ] &&
+   git -C "$NODE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  ACTUAL_HEAD="$(git -C "$NODE_DIR" rev-parse HEAD 2>/dev/null)" || die "could not read git HEAD in $NODE_DIR"
+  WANT_COMMIT="$(printf '%s' "$NODE_COMMIT" | tr 'A-F' 'a-f')"
+  GOT_HEAD="$(printf '%s' "$ACTUAL_HEAD" | tr 'A-F' 'a-f')"
+  if [[ "$GOT_HEAD" != "$WANT_COMMIT"* ]]; then
+    die "$NODE_DIR is at $ACTUAL_HEAD, expected $NODE_COMMIT. Update hashbridge-node (git -C \"$NODE_DIR\" fetch && git -C \"$NODE_DIR\" checkout $NODE_COMMIT) or pass NODE_COMMIT=any (or --node-commit any) to test a local node branch."
+  fi
+  if [ ${#WANT_COMMIT} -lt ${#GOT_HEAD} ]; then
+    RESOLVED="$(git -C "$NODE_DIR" rev-parse --verify --quiet "${WANT_COMMIT}^{commit}" 2>/dev/null || true)"
+    [ -n "$RESOLVED" ] || die "NODE_COMMIT prefix $NODE_COMMIT is ambiguous in $NODE_DIR (HEAD is $ACTUAL_HEAD); pass the full commit SHA or NODE_COMMIT=any."
+  fi
+fi
+
 mkdir -p config && chmod 755 config
 [ "$STANDALONE" = true ] || [ -f config/network.toml ] || { cp "$PARAMS" config/network.toml; chmod 644 config/network.toml; }
 
@@ -405,6 +436,9 @@ if [ ! -f .env ]; then
     printf "GRAFANA_PASSWORD='%s'\n" "$GRAFANA"
     printf "HB_HOST='%s'\n" "$HOST"
     if [ -n "${NODE_SRC:-}" ]; then printf "NODE_SRC='%s'\n" "$NODE_SRC"; fi
+    if [ "$NODE_COMMIT_EXPLICIT" = true ] || [ "$NODE_COMMIT" != "$DEFAULT_NODE_COMMIT" ]; then
+      printf "NODE_COMMIT='%s'\n" "$NODE_COMMIT"
+    fi
     # The node's build must match the file. The real floor is its default: setting it
     # would change the genesis target as well, which a test network's floor does.
     printf "HB_GENESIS_TIME='%s'\n" "$GENESIS_TIME"
@@ -612,7 +646,6 @@ if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
 [network]
 listen_address = "/ip4/0.0.0.0/tcp/6884"
 dial_peers = [$DIAL]
-dns_seed = false
 node_key_file = "/p2poolv2/data/node_key"
 max_pending_incoming = 10
 max_pending_outgoing = 10
@@ -657,8 +690,8 @@ token = "$(cat config/hub-ipc-token)"
 wait_for_chain_sync = $SYNC
 CONF
 fi
-# The RPC password and the node's token are in these: yours alone (the node runs as root
-# in its container), on a first run as on an older install's.
+# The RPC password and the node's token are in these: yours alone (both the hub and node
+# run as HB_UID), on a first run as on an older install's.
 for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token; do secret "$f"; done
 
 if [ "$START" = false ]; then
@@ -669,9 +702,12 @@ if [ "$START" = false ]; then
   fi
   exit 0
 fi
-# The hub runs as HB_UID, and its database volume must be that user's: the image made it
-# 10001's. A root one-off does it, so you need no sudo.
+# The hub and node run as HB_UID, and their database volumes must be that user's: the images
+# made them 10001's. A root one-off does it, so you need no sudo.
 docker compose --profile hub run --rm --no-deps --user 0:0 --entrypoint chown hub -R "$HB_UID:$HB_GID" /data/hub
+if [ "$STANDALONE" = false ]; then
+  docker compose --profile federation run --rm --no-deps --user 0:0 --entrypoint chown node -R "$HB_UID:$HB_GID" /p2poolv2
+fi
 compose up -d
 
 API_PORT="${HB_API_PORT:-8080}"
