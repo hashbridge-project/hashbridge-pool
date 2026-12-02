@@ -3,7 +3,7 @@
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
 
-> **Spec fold status:** Amendments 1–48 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md` (including `auditor` Rule 5 per-block `(snapshot_seq, paid_on_chain)` grouping aligned with `Engine::begin_payout` under Amendment 30/48). The amendment log below is preserved intact as the historical change record and traceability ledger.
+> **Spec fold status:** Amendments 1–48 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md` (including `auditor` Rule 5 per-block `(snapshot_seq, paid_on_chain)` share grouping aligned with `Engine::begin_payout` under Amendments 30 & 47). The amendment log below is preserved intact as the historical change record and traceability ledger.
 
 ## Built and tested
 
@@ -1420,7 +1420,9 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       The payment is confirmed as the transaction the block has (`Store::confirm_payment`): its
       `distributions` row, `distribution_outputs` (re-indexed in that transaction), payout
       `ledger_entries` and `wallet_txs` row take that txid, so `/miner` shows what explorers show.
-      Rule 5 reads payments to the miner's script from the chain, whatever their txid: unchanged.
+      Rule 5 reads payments to the miner's script from the chain, whatever their txid: unchanged
+      (and `auditor` Rule 5 aligns per-block `(snapshot_seq, paid_on_chain)` share grouping with
+      `Engine::begin_payout`, matching Amendment 30's per-block aggregation).
     - **Several transactions.** `[wallet] max_outputs_per_tx` (2,000; 1 to 2,500): a plan with more
       payouts is split in its order (`DistributionPlan::chunks`), each part a distribution of its own,
       signed, recorded and sent before the next is signed, so that `bitcoind`'s coin locks or the BDK
