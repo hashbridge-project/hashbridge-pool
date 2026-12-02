@@ -71,7 +71,7 @@ impl Miners {
     }
 
     fn bind(&self, e: &mut Engine) {
-        let now = now_ms() / 1000;
+        let now = e.now() / 1000;
         for (i, k) in self.keys.iter().enumerate() {
             let script = p2wpkh_for(format!("storage-miner-{i}").as_bytes());
             let alias = format!("rig-{i}");
@@ -527,5 +527,269 @@ fn rate_change_after_a_snapshot_keeps_its_list_and_split() {
         &header.tree_root.0
     ));
     drop(e);
+    cleanup(&db);
+}
+
+/// Crash/reload recovery reconstructs exact miner & project balances even after ancient
+/// `ledger_entries`, `pool_shares`, `upstream_outages`, `upstream_pool_periods`, and
+/// expired referenced `snapshots` are pruned, while recent rows within retention stay
+/// intact and pass Auditor verification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pruning_ancient_history_preserves_balances_and_passes_auditor() {
+    use hub_api::engine::PROJECT_ACCOUNT;
+    use hub_api::state::{HubShareRow, PoolShareRow, PoolVerdict, MAX_IN_MEMORY_LEDGER_ENTRIES};
+    use hubledger::util::Clock;
+    use std::sync::Mutex;
+
+    const DAY_MS: u64 = 86_400_000;
+    let db = temp_db("prune-recover");
+    let day0 = 20_000u64;
+    let t0 = day0 * DAY_MS + 3_600_000;
+    let clock = Clock::starting_at(t0);
+    let chain = Arc::new(SimChain::with_clock(
+        bits_for(MIN_DIFFICULTY * 8.0),
+        MATURITY,
+        clock.clone(),
+    ));
+    let mut miners = Miners::new(2);
+    let project = p2wpkh_for(b"prune-project");
+    let mut c = cfg(&db);
+    c.identity.project_address = Some(script_to_address(&project, "regtest").unwrap());
+    c.storage.receipts_days_after_maturity = 30;
+    c.storage.hub_share_days = 90;
+    // High payout minimum so miners keep non-zero unpaid balances across restarts as well as
+    // having a confirmed distribution after the interval passes.
+    c.wallet.distribution_interval_days = 365.0;
+    c.wallet.distribution_min_sats = u64::MAX / 2;
+
+    let mut e = Engine::with_clock(
+        c.clone(),
+        hub_key(),
+        chain.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+    miners.bind(&mut e);
+
+    // Phase 1 (Day 0): mine shares & blocks, mature them so ledger_entries are written.
+    let blocks = miners.mine(&mut e, 160, 10);
+    assert!(blocks > 0, "expected ancient blocks");
+    chain.advance(MATURITY + 1);
+    e.tick();
+    assert!(!e.state.window_payouts.is_empty());
+
+    // Record an ancient non-block hub-share + its referenced snapshot, plus ancient
+    // finalized pool_shares, closed outage, and closed pool period on Day 0.
+    let old_ref_seq = (1..e.state.federation.newest_seq())
+        .find(|&seq| {
+            e.store().snapshot(Path::Federation, seq).unwrap().is_some()
+                && !e
+                    .state
+                    .standalone_blocks
+                    .iter()
+                    .any(|b| b.snapshot_seq == seq)
+        })
+        .expect("an unreferenced federation snapshot to mark as hub-share referenced");
+    let old_hs_hash = Key32([0xee; 32]);
+    let entries_day0 = e.store().count("ledger_entries").unwrap();
+    assert!(entries_day0 > 0);
+    // Use a separate Store handle on the same WAL database (or drop/reopen) to seed
+    // ancient non-block hub-share and upstream rows cleanly via Store APIs.
+    {
+        let mut s = hub_api::store::Store::open(Some(&db), "full", hub_key().pubkey()).unwrap();
+        s.set_snapshot_referenced(Path::Federation, old_ref_seq, &old_hs_hash)
+            .unwrap();
+        s.put_hub_share(&HubShareRow {
+            share_hash: old_hs_hash,
+            snapshot_seq: old_ref_seq,
+            height: 1,
+            sent_ms: t0,
+            accepted: Some(true),
+            reason: None,
+            block: false,
+        })
+        .unwrap();
+        s.put_pool_share(&PoolShareRow {
+            share_hash: Key32([0xd1; 32]),
+            job_id: 1,
+            pool_job_id: 1,
+            channel_id: 1,
+            target: 0x1e00_ffff,
+            seq: Some(1),
+            verdict: PoolVerdict::Accepted,
+            code: None,
+            ack_seq: Some(1),
+            block: false,
+            created_ms: t0,
+            updated_ms: t0,
+            pool: Some("primary".into()),
+        })
+        .unwrap();
+        let o = s.open_outage(t0, "old outage").unwrap();
+        s.close_outage(Some(o), t0 + 60_000).unwrap();
+        let p = s.open_pool_period("primary", t0).unwrap();
+        s.close_pool_period(Some(p), t0 + 60_000, "old period")
+            .unwrap();
+    }
+    let old_pool_counts = e.store().pool_share_counts(0, t0 + DAY_MS).unwrap();
+    assert_eq!(old_pool_counts.len(), 1);
+
+    // Phase 2 (Day 100): advance clock past the 90-day retention window, insert recent
+    // upstream rows, mine fresh shares & blocks, mature them, and run retention to end.
+    clock.advance_ms((100 * DAY_MS) as i64);
+    let t100 = clock.now_ms();
+    {
+        let mut s = hub_api::store::Store::open(Some(&db), "full", hub_key().pubkey()).unwrap();
+        s.put_pool_share(&PoolShareRow {
+            share_hash: Key32([0xd2; 32]),
+            job_id: 2,
+            pool_job_id: 2,
+            channel_id: 1,
+            target: 0x1e00_ffff,
+            seq: Some(2),
+            verdict: PoolVerdict::Accepted,
+            code: None,
+            ack_seq: Some(2),
+            block: false,
+            created_ms: t100,
+            updated_ms: t100,
+            pool: Some("primary".into()),
+        })
+        .unwrap();
+        let o = s.open_outage(t100, "recent outage").unwrap();
+        s.close_outage(Some(o), t100 + 60_000).unwrap();
+        let p = s.open_pool_period("primary", t100).unwrap();
+        s.close_pool_period(Some(p), t100 + 60_000, "recent period")
+            .unwrap();
+    }
+    let recent_blocks = miners.mine(&mut e, 160, 10);
+    assert!(recent_blocks > 0, "expected recent blocks");
+    chain.advance(MATURITY + 1);
+    e.tick();
+    e.run_retention_to_end(t100);
+
+    // Verify ancient data was pruned while recent data and day-0 pool count rollup survive.
+    assert!(e.metrics.ledger_entries_pruned >= entries_day0);
+    assert_eq!(e.metrics.pool_shares_pruned, 1);
+    assert_eq!(e.metrics.upstream_outages_pruned, 1);
+    assert_eq!(e.metrics.upstream_pool_periods_pruned, 1);
+    assert_eq!(e.store().count("pool_shares").unwrap(), 1);
+    assert_eq!(e.store().count("upstream_outages").unwrap(), 1);
+    assert_eq!(e.store().count("upstream_pool_periods").unwrap(), 1);
+    assert!(
+        e.store()
+            .snapshot(Path::Federation, old_ref_seq)
+            .unwrap()
+            .is_none(),
+        "expired referenced snapshot {old_ref_seq} should be pruned once its hub-share expired"
+    );
+    assert_eq!(
+        e.store().pool_share_counts(0, t0 + DAY_MS).unwrap(),
+        old_pool_counts,
+        "day-0 pool share counts preserved after pruning raw pool_shares"
+    );
+    assert_eq!(
+        e.store().pool_share_counts(0, u64::MAX).unwrap().len(),
+        2,
+        "both rolled-up day-0 and live day-100 pool counts visible"
+    );
+
+    // Record exact balances for every miner and the project account before simulated crash.
+    let mut expected_balances = BTreeMap::new();
+    for id in miners.ids().into_iter().chain([PROJECT_ACCOUNT]) {
+        expected_balances.insert(
+            id,
+            (
+                e.state.balance(&id),
+                e.state.path_balance(&id, Path::Federation),
+                e.state.path_balance(&id, Path::Upstream),
+            ),
+        );
+    }
+    assert!(
+        expected_balances[&PROJECT_ACCOUNT].0 > 0,
+        "project account must hold accumulated donations"
+    );
+    assert!(
+        expected_balances[&miners.address_id()].0 > 0,
+        "address miner must hold accumulated credits"
+    );
+    drop(e); // Simulated crash!
+
+    // Phase 3: Reopen from SQLite and verify exact balances + bounded in-memory entries.
+    let e = Engine::with_clock(
+        c.clone(),
+        hub_key(),
+        chain.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+    for (id, want) in &expected_balances {
+        let got = (
+            e.state.balance(id),
+            e.state.path_balance(id, Path::Federation),
+            e.state.path_balance(id, Path::Upstream),
+        );
+        assert_eq!(got, *want, "reloaded balance mismatch for {}", id.short());
+    }
+    assert!(e.state.ledger_entries.len() <= MAX_IN_MEMORY_LEDGER_ENTRIES);
+    assert_eq!(
+        e.store().pool_share_counts(0, t0 + DAY_MS).unwrap(),
+        old_pool_counts
+    );
+
+    // Phase 4: Serve HTTP API and run Auditor against the reloaded post-prune hub.
+    let hub_npub = e.hub_npub();
+    let shared = Arc::new(Mutex::new(e));
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", api_listener.local_addr().unwrap());
+    tokio::spawn(hub_api::api::serve(shared.clone(), api_listener));
+
+    let addr_script = miners.address.clone();
+    let addr_id = miners.address_id();
+    let chain_bg = chain.clone();
+    let clock_bg = clock.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let src = auditor::NodeSources::new(api_url, chain_bg, Some(addr_script.clone()), 0);
+        auditor::audit(
+            &auditor::AuditConfig {
+                miner_npub: addr_id,
+                miner_key: None,
+                hub_npub,
+                expected_script: Some(addr_script),
+                donation_bps: None,
+                accepted_shares: None,
+                grace_blocks: 0,
+                credit_tolerance_ppm: 0,
+                chain: "regtest".into(),
+                path: Path::Federation,
+                known_terms: vec![],
+                federation_id: None,
+                split: None,
+                max_unpaid_sats: Some(u64::MAX),
+                max_interval_days: Some(365),
+                max_settle_days: None,
+                max_outage_secs_per_day: None,
+                genesis_share_hash: None,
+                clock: clock_bg,
+            },
+            &src,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        report.failures.is_empty(),
+        "auditor failed after pruning & reload: {:?}",
+        report.failures
+    );
+    assert!(report.blocks_checked > 0, "expected recent blocks audited");
+
+    drop(shared);
     cleanup(&db);
 }

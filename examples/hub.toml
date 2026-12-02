@@ -153,7 +153,8 @@ trusted_proxies = []                 # proxies whose X-Forwarded-For names the c
 
 [storage]
 db_path = "/data/hub/hub.sqlite"     # SQLite, WAL mode; back up with `sqlite3 hub.sqlite ".backup ..."`
-synchronous = "normal"               # normal: crash-safe | full: also power-loss-safe, needs fast fsync
+synchronous = "full"                 # full (default): power-loss-safe with group_commit_ms | normal: WAL checkpoint sync only
+group_commit_ms = 2                  # batch accepted shares for up to N ms (0 disables timer, max 50)
 retention_shares = "max(2 windows, 24h)"   # Reference schemas retention.shares
 receipts_days_after_maturity = 30    # published; auditors depend on it (see docs/operator.md)
 # hub_share_days = 90                        # hub-shares and proofs, kept for auditors. 0 keeps them; at least 30

@@ -27,7 +27,10 @@
 //! share.
 
 use crate::config::{HubConfig, StratumCfg};
-use crate::engine::{Engine, JobNotify, SubmitError, SubmitParams, Username, VERSION_ROLLING_MASK};
+use crate::engine::{
+    Accepted, BatchSubmission, Engine, JobNotify, SubmitError, SubmitParams, Username,
+    VERSION_ROLLING_MASK,
+};
 use crate::split::{self, Router, Serves, Split, ALL_BPS};
 use crate::SharedEngine;
 use hubledger::btc::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
@@ -38,11 +41,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 pub type JobFeed = watch::Receiver<Option<Arc<JobNotify>>>;
 
@@ -63,6 +66,190 @@ const SENT_KEPT: usize = 64;
 /// connection it takes: a pass-through proxy authorizes thousands on one
 /// connection, but every connection doing so would hold some 0.3 KB a worker.
 const EXTRA_WORKERS_PER_SESSION: usize = 4;
+
+/// Bounded queue depth for Stratum share submissions awaiting group commit.
+const BATCH_CHANNEL_CAP: usize = 4_096;
+
+/// Flush a group-commit batch immediately once this many submissions are queued.
+const BATCH_MAX_SIZE: usize = 256;
+
+/// Cloneable handle to the hub's Stratum share group-commit batcher.
+#[derive(Clone)]
+pub(crate) struct ShareBatcher {
+    tx: mpsc::Sender<PendingSubmit>,
+}
+
+struct PendingSubmit {
+    who: Username,
+    named_job_id: String,
+    /// `Some((engine_job_id, diff))` if the session remembers sending `named_job_id`.
+    credited: Option<(u64, f64)>,
+    /// Diagnostic description of ids sent for this job, or why it was not found.
+    sends_of: String,
+    /// The session's current job id, for unfound-job diagnostics if the engine evicted it.
+    current_job_id: Option<String>,
+    /// The session's current path, for rejection accounting when the job is unknown.
+    current_path: Path,
+    extranonce1: Vec<u8>,
+    extranonce2: Vec<u8>,
+    ntime: u32,
+    nonce: u32,
+    vbits: Option<u32>,
+    version_mask: u32,
+    reply: oneshot::Sender<Result<Accepted, SubmitError>>,
+}
+
+impl ShareBatcher {
+    async fn submit(&self, req: PendingSubmit) -> Result<Accepted, SubmitError> {
+        let (tx, rx) = oneshot::channel();
+        let req = PendingSubmit { reply: tx, ..req };
+        if self.tx.send(req).await.is_err() {
+            return Err(SubmitError::Invalid("hub storage unavailable".into()));
+        }
+        rx.await
+            .unwrap_or_else(|_| Err(SubmitError::Invalid("hub storage unavailable".into())))
+    }
+}
+
+/// Return the shared group-commit batcher for `engine`, spawning its background task once
+/// with a `Weak` engine handle so dropping `engine` closes the batcher cleanly.
+fn get_or_spawn_batcher(engine: &SharedEngine) -> ShareBatcher {
+    let mut g = engine.lock().unwrap();
+    if let Some(b) = g.share_batcher() {
+        return b;
+    }
+    let coalesce_ms = if g.cfg.storage.db_path.is_some() {
+        g.cfg.storage.group_commit_ms
+    } else {
+        0
+    };
+    let (tx, rx) = mpsc::channel(BATCH_CHANNEL_CAP);
+    let batcher = ShareBatcher { tx };
+    g.set_share_batcher(batcher.clone());
+    let weak = Arc::downgrade(engine);
+    tokio::spawn(run_share_batcher(weak, rx, coalesce_ms));
+    batcher
+}
+
+/// Coalesce arriving Stratum share submissions for up to `coalesce_ms` (or until
+/// [`BATCH_MAX_SIZE`] arrive) and commit them on a blocking thread in one SQLite
+/// transaction. Miners only receive acks after `COMMIT` succeeds.
+async fn run_share_batcher(
+    engine: Weak<Mutex<Engine>>,
+    mut rx: mpsc::Receiver<PendingSubmit>,
+    coalesce_ms: u64,
+) {
+    loop {
+        let Some(first) = rx.recv().await else {
+            break;
+        };
+        let mut batch = Vec::with_capacity(64);
+        batch.push(first);
+        while batch.len() < BATCH_MAX_SIZE {
+            match rx.try_recv() {
+                Ok(item) => batch.push(item),
+                Err(_) => break,
+            }
+        }
+        if coalesce_ms > 0 && batch.len() < BATCH_MAX_SIZE {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(coalesce_ms);
+            while batch.len() < BATCH_MAX_SIZE {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(item)) => batch.push(item),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        let Some(eng) = engine.upgrade() else {
+            break;
+        };
+        let res = tokio::task::spawn_blocking(move || {
+            let mut g = eng.lock().unwrap();
+            process_stratum_batch(&mut g, batch);
+        })
+        .await;
+        if let Err(e) = res {
+            tracing::error!("share batcher task panicked: {e}");
+        }
+    }
+}
+
+fn process_stratum_batch(g: &mut Engine, batch: Vec<PendingSubmit>) {
+    let mut valid: Vec<(PendingSubmit, f64, SubmitParams)> = Vec::with_capacity(batch.len());
+    for item in batch {
+        let found = item.credited.and_then(|(job, diff)| {
+            let j = g.job(job)?;
+            Some((job, diff, j.template.version, j.path))
+        });
+        let Some((job, diff, job_version, path)) = found else {
+            let sent = match item.credited {
+                Some((job, _)) => format!(
+                    "{} engine job {job:x} (gone), now mining {:?}",
+                    item.sends_of, item.current_job_id
+                ),
+                None => item.sends_of,
+            };
+            g.note_unfound(&item.who, &item.named_job_id, &sent);
+            g.note_rejected(
+                &item.who.miner,
+                &item.who.worker,
+                item.current_path,
+                &SubmitError::JobNotFound,
+            );
+            let _ = item.reply.send(Err(SubmitError::JobNotFound));
+            continue;
+        };
+        // BIP 310: the sixth parameter carries the rolled bits; some firmware sends the
+        // full version instead. Accept either, as long as nothing outside the mask moved.
+        let version = match item.vbits {
+            None => job_version,
+            Some(v) => {
+                let outside = v & !item.version_mask;
+                if outside != 0 && outside != job_version & !item.version_mask {
+                    let e = SubmitError::Invalid("version bits outside the negotiated mask".into());
+                    g.note_rejected(&item.who.miner, &item.who.worker, path, &e);
+                    let _ = item.reply.send(Err(e));
+                    continue;
+                }
+                (job_version & !item.version_mask) | (v & item.version_mask)
+            }
+        };
+        let p = SubmitParams {
+            extranonce1: item.extranonce1.clone(),
+            extranonce2: item.extranonce2.clone(),
+            job_id: job,
+            ntime: item.ntime,
+            nonce: item.nonce,
+            version,
+            target: target_from_difficulty(diff),
+        };
+        valid.push((item, diff, p));
+    }
+
+    if valid.is_empty() {
+        return;
+    }
+
+    let results = {
+        let submissions: Vec<BatchSubmission<'_>> = valid
+            .iter()
+            .map(|(item, _, p)| BatchSubmission {
+                npub: item.who.miner,
+                worker: &item.who.worker,
+                address: item.who.address_script.as_deref(),
+                params: p,
+            })
+            .collect();
+        g.submit_batch(&submissions)
+    };
+
+    for ((item, diff, p), res) in valid.into_iter().zip(results) {
+        if let Err(SubmitError::Duplicate(of)) = &res {
+            g.note_duplicate(&item.who, &item.named_job_id, diff, &p, of, &item.sends_of);
+        }
+        let _ = item.reply.send(res);
+    }
+}
 
 /// The job feeds a listener follows: its path's, or both on a split port.
 /// An upstream port follows the federation's too, which it mines only while
@@ -281,6 +468,7 @@ pub async fn serve(
     feeds: Feeds,
 ) -> std::io::Result<()> {
     let admission = Admission::new(&cfg);
+    let batcher = get_or_spawn_batcher(&engine);
     let (mut accept_warned, mut full_warned) = (Every::new(10), Every::new(60));
     loop {
         let (sock, addr) = match listener.accept().await {
@@ -314,9 +502,10 @@ pub async fn serve(
         let _ = sock.set_nodelay(true);
         let mut s = Session::new(next_extranonce1(), &cfg);
         s.slot = Some(admitted);
-        let (engine, cfg, feeds) = (engine.clone(), cfg.clone(), feeds.clone());
+        let (engine, cfg, feeds, batcher) =
+            (engine.clone(), cfg.clone(), feeds.clone(), batcher.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(sock, s, engine, cfg, feeds).await {
+            if let Err(e) = handle(sock, s, engine, cfg, feeds, batcher).await {
                 tracing::debug!(%addr, "stratum session ended: {e}");
             }
         });
@@ -975,8 +1164,9 @@ async fn handle(
     engine: SharedEngine,
     cfg: StratumCfg,
     mut feeds: Feeds,
+    batcher: ShareBatcher,
 ) -> std::io::Result<()> {
-    let res = session_loop(sock, &mut s, &engine, &cfg, &mut feeds).await;
+    let res = session_loop(sock, &mut s, &engine, &cfg, &mut feeds, &batcher).await;
     if !s.workers.is_empty() {
         engine.lock().unwrap().end_route(s.id(), &s.worker_ids());
     }
@@ -1014,6 +1204,7 @@ async fn session_loop(
     engine: &SharedEngine,
     cfg: &StratumCfg,
     feeds: &mut Feeds,
+    batcher: &ShareBatcher,
 ) -> std::io::Result<()> {
     let (r, mut w) = sock.into_split();
     let mut r = BufReader::new(r);
@@ -1030,7 +1221,7 @@ async fn session_loop(
             l = read_line(&mut r, &mut buf) => {
                 let Some(l) = l? else { return Ok(()) };
                 let Ok(req) = serde_json::from_slice::<Value>(&l) else { continue };
-                handle_request(&req, s, engine, cfg)
+                handle_request(&req, s, engine, cfg, batcher).await
             }
             _ = evicted(&s.slot) => {
                 tracing::debug!(session = %format!("{:08x}", s.id()), "closing a stratum session: its place went to a new connection");
@@ -1076,11 +1267,12 @@ async fn session_loop(
     }
 }
 
-fn handle_request(
+async fn handle_request(
     req: &Value,
     s: &mut Session,
     engine: &SharedEngine,
     cfg: &StratumCfg,
+    batcher: &ShareBatcher,
 ) -> Vec<String> {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -1127,7 +1319,7 @@ fn handle_request(
         "mining.extranonce.subscribe" | "mining.suggest_difficulty" | "mining.suggest_target" => {
             vec![ok(&id, json!(true))]
         }
-        "mining.submit" => submit(&id, &params, s, engine, cfg),
+        "mining.submit" => submit(&id, &params, s, cfg, batcher).await,
         _ => vec![err(&id, 20, "unknown method")],
     }
 }
@@ -1230,12 +1422,12 @@ fn authorize(
     out
 }
 
-fn submit(
+async fn submit(
     id: &Value,
     params: &[Value],
     s: &mut Session,
-    engine: &SharedEngine,
     cfg: &StratumCfg,
+    batcher: &ShareBatcher,
 ) -> Vec<String> {
     let user = params.first().and_then(|v| v.as_str()).unwrap_or("");
     let Some(who) = s.workers.get(user).cloned() else {
@@ -1252,68 +1444,34 @@ fn submit(
     let Some((job_id, en2, ntime, nonce, vbits)) = parsed else {
         return vec![err(id, 20, "malformed submit")];
     };
-    let mut g = engine.lock().unwrap();
-    let refuse = |g: &mut Engine, path: Path, e: SubmitError| {
-        g.note_rejected(&who.miner, &who.worker, path, &e);
-        let (c, m) = e.stratum();
-        vec![err(id, c, &m)]
-    };
     // A share names a job this session sent, and is credited at the
     // difficulty of its header space: a job it never sent (another path's,
     // on a port that does not serve it) is not found.
-    let found = s.credit(job_id).and_then(|(job, diff)| {
-        let j = g.job(job)?;
-        Some((job, diff, j.template.version, j.path))
-    });
-    let Some((job, diff, job_version, path)) = found else {
-        let sent = match s.sent.iter().rev().find(|j| j.id == job_id) {
-            Some(j) => format!(
-                "{} engine job {:x} ({}), now mining {:?}",
-                s.sends_of(j.job),
-                j.job,
-                if g.job(j.job).is_some() {
-                    "kept"
-                } else {
-                    "gone"
-                },
-                s.router.sent().map(|n| n.job_id.clone())
-            ),
-            None => format!("not among the {} ids it keeps", s.sent.len()),
-        };
-        g.note_unfound(&who, job_id, &sent);
-        // An unknown job's path is the one the session mines now.
-        let path = s.router.current().unwrap_or(Path::Federation);
-        return refuse(&mut g, path, SubmitError::JobNotFound);
+    let credited = s.credit(job_id);
+    let sends_of = match credited {
+        Some((job, _)) => s.sends_of(job),
+        None => format!("not among the {} ids it keeps", s.sent.len()),
     };
-    // BIP 310: the sixth parameter carries the rolled bits; some firmware sends the
-    // full version instead. Accept either, as long as nothing outside the mask moved.
-    let version = match vbits {
-        None => job_version,
-        Some(v) => {
-            let outside = v & !s.version_mask;
-            if outside != 0 && outside != job_version & !s.version_mask {
-                let e = SubmitError::Invalid("version bits outside the negotiated mask".into());
-                return refuse(&mut g, path, e);
-            }
-            (job_version & !s.version_mask) | (v & s.version_mask)
-        }
-    };
-    let p = SubmitParams {
+    let (dummy_tx, _) = oneshot::channel();
+    let req = PendingSubmit {
+        who,
+        named_job_id: job_id.to_string(),
+        credited,
+        sends_of,
+        current_job_id: s.router.sent().map(|n| n.job_id.clone()),
+        current_path: s.router.current().unwrap_or(Path::Federation),
         extranonce1: s.en1.to_vec(),
         extranonce2: en2,
-        job_id: job,
         ntime,
         nonce,
-        version,
-        target: target_from_difficulty(diff),
+        vbits,
+        version_mask: s.version_mask,
+        reply: dummy_tx,
     };
-    let res = g.submit_as(&who, &p);
-    if let Err(SubmitError::Duplicate(of)) = &res {
-        g.note_duplicate(&who, job_id, diff, &p, of, &s.sends_of(job));
-    }
-    drop(g);
+    let res = batcher.submit(req).await;
     match res {
         Ok(_) => {
+            let diff = credited.map_or(s.diff, |(_, d)| d);
             s.window_shares += 1;
             s.window_work += diff;
             s.last_share = Instant::now();

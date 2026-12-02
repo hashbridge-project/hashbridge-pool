@@ -636,6 +636,10 @@ impl Engine {
             .store
             .upstream_entries(npub, from_day, to_day)
             .map_err(internal)?;
+        let pruned_before = self
+            .store
+            .ledger_entries_pruned_before_ms()
+            .map_err(internal)?;
         let mut entries: BTreeMap<u64, Vec<&LedgerEntry>> = BTreeMap::new();
         for e in &stored {
             entries
@@ -651,6 +655,14 @@ impl Engine {
             .iter()
             .map(|(day, rows)| {
                 let es = entries.get(day).cloned().unwrap_or_default();
+                let credited_sats: i64 = if es.is_empty()
+                    && pruned_before > 0
+                    && rows.iter().all(|r| r.settled_ms < pruned_before)
+                {
+                    rows.iter().map(|r| r.net_sats as i64).sum()
+                } else {
+                    es.iter().map(|e| e.sats).sum()
+                };
                 json!({
                     "day": day,
                     "label": sv2_upstream::day_label(*day),
@@ -674,7 +686,7 @@ impl Engine {
                         "snapshot_seq": e.snapshot_seq,
                         "created_ms": e.created_ms,
                     })).collect::<Vec<_>>(),
-                    "credited_sats": es.iter().map(|e| e.sats).sum::<i64>(),
+                    "credited_sats": credited_sats,
                 })
             })
             .collect();
