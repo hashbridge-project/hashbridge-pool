@@ -32,6 +32,9 @@ bech32.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 bdk_wallet = { version = "3.2", features = ["file_store"] }
 rand.workspace = true
+# `descriptor_file` encrypted at rest (`walletcrypt`): both already in the tree (noise_sv2).
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+zeroize = "1.9"
 
 # setrlimit, to raise the open-file limit a listener's connections need
 # (`stratum::fit_to_open_files`); std has no call for it. Already built for tokio.

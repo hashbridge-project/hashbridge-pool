@@ -613,6 +613,28 @@ pub struct WalletCfg {
     pub cold_sweep_min_sats: u64,
     /// Left in the hot wallet for fees.
     pub cold_keep_sats: u64,
+    /// A distribution, coin merge or sweep no block has this many blocks after it (or its
+    /// last fee bump) was signed is replaced (BIP-125) by one paying the same outputs at a
+    /// higher fee, the fee from the hub's coins. 0: never bumped.
+    pub rbf_after_blocks: u32,
+    /// Each bump raises the fee rate this much, in basis points (2500: by a quarter), and
+    /// always by at least 1 sat/vB, the incremental relay fee a replacement must add.
+    pub rbf_step_bps: u32,
+    /// No bump goes past this fee rate: a spike in the estimate cannot drain the hub.
+    pub max_feerate_sat_vb: u64,
+    /// The most payouts one distribution transaction carries (1 to 2,500). More due than
+    /// that are paid in several transactions, each a distribution of its own.
+    pub max_outputs_per_tx: usize,
+    /// `descriptor_file` encrypted (`hb-hub encrypt-wallet`): the file holding its key,
+    /// 32 bytes raw or as 64 hex digits, readable by the hub alone (mode 0600).
+    pub descriptor_key_file: Option<String>,
+    /// Or the environment variable holding the passphrase it was encrypted under.
+    pub descriptor_passphrase_env: Option<String>,
+    /// An external signer: the wallet is watch-only (its descriptors may be public) and
+    /// each transaction is written here as `<kind>-<txid>.psbt`, recorded first, for the
+    /// signer to answer with `<kind>-<txid>.signed.psbt` (or `.raw`), which the hub checks
+    /// against what it recorded before it sends it.
+    pub psbt_dir: Option<String>,
 }
 
 impl Default for WalletCfg {
@@ -631,6 +653,13 @@ impl Default for WalletCfg {
             cold_sweep_address: None,
             cold_sweep_min_sats: 1_000_000,
             cold_keep_sats: 1_000_000,
+            rbf_after_blocks: 6,
+            rbf_step_bps: 2_500,
+            max_feerate_sat_vb: 500,
+            max_outputs_per_tx: 2_000,
+            descriptor_key_file: None,
+            descriptor_passphrase_env: None,
+            psbt_dir: None,
         }
     }
 }
@@ -885,10 +914,46 @@ impl HubConfig {
                 bail!("wallet.cold_keep_sats is under 10,000: a sweep's fee comes out of it");
             }
         }
-        if !(self.wallet.fallback_fee_sat_vb > 0.0
+        if !(self.wallet.fallback_fee_sat_vb.is_finite()
+            && self.wallet.max_fee_sat_vb.is_finite()
+            && self.wallet.fallback_fee_sat_vb > 0.0
             && self.wallet.max_fee_sat_vb >= self.wallet.fallback_fee_sat_vb)
         {
             bail!("wallet: fallback_fee_sat_vb above 0, and max_fee_sat_vb at least that");
+        }
+        if !(1..=2_500).contains(&self.wallet.max_outputs_per_tx) {
+            bail!(
+                "wallet.max_outputs_per_tx is {}: 1 to 2,500, under the standard weight of one \
+                 transaction",
+                self.wallet.max_outputs_per_tx
+            );
+        }
+        if self.wallet.rbf_step_bps == 0 && self.wallet.rbf_after_blocks > 0 {
+            bail!("wallet.rbf_step_bps is 0: a bump must raise the fee rate");
+        }
+        if (self.wallet.max_feerate_sat_vb as f64) < self.wallet.fallback_fee_sat_vb {
+            bail!("wallet.max_feerate_sat_vb is under fallback_fee_sat_vb");
+        }
+        let custody = [
+            (
+                "descriptor_key_file",
+                self.wallet.descriptor_key_file.is_some(),
+            ),
+            (
+                "descriptor_passphrase_env",
+                self.wallet.descriptor_passphrase_env.is_some(),
+            ),
+            ("psbt_dir", self.wallet.psbt_dir.is_some()),
+        ];
+        for (key, set) in custody {
+            if set && self.wallet.descriptor_file.is_none() {
+                bail!("wallet.{key} needs wallet.descriptor_file");
+            }
+        }
+        if self.wallet.descriptor_key_file.is_some()
+            && self.wallet.descriptor_passphrase_env.is_some()
+        {
+            bail!("wallet: descriptor_key_file or descriptor_passphrase_env, not both");
         }
         if (1..30).contains(&self.storage.hub_share_days) {
             bail!(
