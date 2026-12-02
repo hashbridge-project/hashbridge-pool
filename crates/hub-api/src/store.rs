@@ -6374,7 +6374,16 @@ mod tests {
         let mut total_deleted = 0usize;
         loop {
             let step = s
-                .prune_old_referenced_snapshots(Path::Federation, 100, 8, cut_ms, scan, 1, 50, false)
+                .prune_old_referenced_snapshots(
+                    Path::Federation,
+                    100,
+                    8,
+                    cut_ms,
+                    scan,
+                    1,
+                    50,
+                    false,
+                )
                 .unwrap();
             total_deleted += step.deleted;
             match step.next_scan_seq {
