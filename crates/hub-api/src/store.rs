@@ -220,7 +220,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
   PRIMARY KEY (snapshot_seq, path)
 );
 CREATE INDEX IF NOT EXISTS snapshots_prunable ON snapshots (template_id) WHERE referenced_by IS NULL;
-CREATE INDEX IF NOT EXISTS snapshots_path_taken ON snapshots (path, taken_at_ms);
+CREATE INDEX IF NOT EXISTS snapshots_path_seq ON snapshots (path, snapshot_seq);
 CREATE TABLE IF NOT EXISTS rescales (
   path            TEXT NOT NULL,
   scale_gen_new   INTEGER NOT NULL,
@@ -294,9 +294,9 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   period_day      INTEGER
 );
 CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
-CREATE INDEX IF NOT EXISTS entries_created ON ledger_entries (created_ms);
 -- Durable running balance per account and path (schema 12), kept in lockstep with
--- `ledger_entries` so ancient settled entries can be pruned without losing balances.
+-- `ledger_entries` so startup loads O(miners) balances without loading the whole
+-- `ledger_entries` table into RAM (`ledger_entries` stays permanent on disk).
 CREATE TABLE IF NOT EXISTS account_balances (
   npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
@@ -630,6 +630,15 @@ pub struct SizeReport {
     pub total_bytes: u64,
     /// `(object, table it belongs to, bytes)`.
     pub by_object: Vec<(String, String, u64)>,
+}
+
+/// Result of one bounded step of [`Store::prune_old_referenced_snapshots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPruneStep {
+    /// Snapshots deleted in this step.
+    pub deleted: usize,
+    /// Next `snapshot_seq` cursor for continuing the current sweep (`None` when complete).
+    pub next_scan_seq: Option<u32>,
 }
 
 pub struct Store {
@@ -1778,26 +1787,30 @@ impl Store {
                     .or_default() += c.count;
             }
         }
-        {
-            let from_day = from_ms / DAY_MS as u64;
-            let to_day = to_ms.saturating_sub(1) / DAY_MS as u64;
+        let day_ms = DAY_MS as u64;
+        let first_full_day = from_ms.div_ceil(day_ms);
+        let end_full_day = to_ms / day_ms;
+        if first_full_day < end_full_day {
             let mut st = self.conn.prepare(
                 "SELECT day, verdict, code, target, count, pool
-                 FROM pool_share_day_counts WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+                 FROM pool_share_day_counts WHERE day >= ?1 AND day < ?2 ORDER BY day",
             )?;
-            let rows = st.query_map(params![day_i64(from_day), day_i64(to_day)], |r| {
-                let verdict: String = r.get(1)?;
-                let code: String = r.get(2)?;
-                let pool: String = r.get(5)?;
-                Ok(PoolShareCount {
-                    day: r.get::<_, i64>(0)? as u64,
-                    verdict: PoolVerdict::parse(&verdict).unwrap_or(PoolVerdict::Pending),
-                    code: (!code.is_empty()).then_some(code),
-                    target: r.get(3)?,
-                    count: r.get::<_, i64>(4)? as u64,
-                    pool: (!pool.is_empty()).then_some(pool),
-                })
-            })?;
+            let rows = st.query_map(
+                params![day_i64(first_full_day), day_i64(end_full_day)],
+                |r| {
+                    let verdict: String = r.get(1)?;
+                    let code: String = r.get(2)?;
+                    let pool: String = r.get(5)?;
+                    Ok(PoolShareCount {
+                        day: r.get::<_, i64>(0)? as u64,
+                        verdict: PoolVerdict::parse(&verdict).unwrap_or(PoolVerdict::Pending),
+                        code: (!code.is_empty()).then_some(code),
+                        target: r.get(3)?,
+                        count: r.get::<_, i64>(4)? as u64,
+                        pool: (!pool.is_empty()).then_some(pool),
+                    })
+                },
+            )?;
             for row in rows {
                 let c = row?;
                 *merged
@@ -3497,141 +3510,224 @@ impl Store {
         )?)
     }
 
-    /// Prune up to `limit` snapshots on `path` older than `before_ms` (including formerly
-    /// referenced snapshots and ancient upstream day-closing snapshots), once past retention:
-    /// never `keep_seq` or live job templates, never while referenced by remaining
-    /// `hub_shares` or `fallback_snapshots`, never while any referencing `payout_shares` /
-    /// `window_payouts` / `standalone_blocks` has not matured before `before_ms`, and on
-    /// `Path::Upstream` never while referenced by an `upstream_days` row at or past the cutoff.
+    /// Prune up to `delete_limit` snapshots on `path` older than `before_ms` (inspecting at
+    /// most `scan_limit` rows per call from `max(scan_after_seq, persistent_cursor)` in
+    /// `snapshot_seq` order).
+    ///
+    /// Permanently kept snapshots (block `hub_shares` and `fallback_snapshots` on federation;
+    /// block-referenced `referenced_by IS NOT NULL` and `standalone_blocks` on upstream) are
+    /// skipped and the persistent `hub_meta` cursor (`snapshots_ancient_cursor:<path>`) advances
+    /// past them so future runs never rescan them. Temporarily protected snapshots (non-block
+    /// `hub_shares`, unmatured or recent `window_payouts` / `standalone_blocks` / `upstream_days`)
+    /// freeze the persistent cursor so they will be revisited once `before_ms` passes, while the
+    /// in-sweep `next_scan_seq` continues scanning past them.
+    #[allow(clippy::too_many_arguments)]
     pub fn prune_old_referenced_snapshots(
         &mut self,
         path: Path,
         min_live_template: u64,
         keep_seq: u32,
         before_ms: u64,
-        limit: usize,
-    ) -> Result<usize> {
-        if before_ms == 0 || limit == 0 {
-            return Ok(0);
+        scan_after_seq: u32,
+        delete_limit: usize,
+        scan_limit: usize,
+    ) -> Result<SnapshotPruneStep> {
+        if before_ms == 0 || delete_limit == 0 || scan_limit == 0 {
+            return Ok(SnapshotPruneStep {
+                deleted: 0,
+                next_scan_seq: None,
+            });
         }
-        let n = match path {
-            Path::Federation => self.conn.execute(
-                "DELETE FROM snapshots WHERE rowid IN (
-                   SELECT s.rowid FROM snapshots s
-                   WHERE s.path = 'federation'
-                     AND s.taken_at_ms < ?1
-                     AND s.template_id < ?2
-                     AND s.snapshot_seq <> ?3
-                     AND NOT EXISTS (
-                       SELECT 1 FROM hub_shares h WHERE h.snapshot_seq = s.snapshot_seq
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM fallback_snapshots f WHERE f.snapshot_seq = s.snapshot_seq
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM payout_shares p
-                       JOIN window_payouts w ON w.block_hash = p.block_hash
-                       WHERE p.snapshot_seq = s.snapshot_seq
-                         AND (w.matured_ms IS NULL OR w.matured_ms >= ?1)
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM standalone_blocks b
-                       WHERE b.path = 'federation' AND b.snapshot_seq = s.snapshot_seq
-                         AND (b.paid = 0 OR EXISTS (
-                           SELECT 1 FROM window_payouts w
-                           WHERE w.block_hash = b.block_hash
-                             AND (w.matured_ms IS NULL OR w.matured_ms >= ?1)
-                         ))
-                     )
-                   ORDER BY s.taken_at_ms LIMIT ?4)",
-                params![
-                    ms_i64(before_ms),
-                    ms_i64(min_live_template),
-                    keep_seq,
-                    limit as i64,
-                ],
-            )?,
-            Path::Upstream => {
-                let before_day = before_ms / DAY_MS as u64;
-                self.conn.execute(
-                    "DELETE FROM snapshots WHERE rowid IN (
-                       SELECT s.rowid FROM snapshots s
-                       WHERE s.path = 'upstream'
-                         AND s.taken_at_ms < ?1
-                         AND s.template_id < ?2
-                         AND s.snapshot_seq <> ?3
-                         AND NOT EXISTS (
-                           SELECT 1 FROM upstream_days u
-                           WHERE u.snapshot_seq = s.snapshot_seq
-                             AND (u.day >= ?4 OR u.settled_ms >= ?1)
-                         )
-                       ORDER BY s.taken_at_ms LIMIT ?5)",
-                    params![
-                        ms_i64(before_ms),
-                        ms_i64(min_live_template),
-                        keep_seq,
-                        day_i64(before_day),
-                        limit as i64,
-                    ],
-                )?
-            }
+        let meta_key = match path {
+            Path::Federation => "snapshots_ancient_cursor:federation",
+            Path::Upstream => "snapshots_ancient_cursor:upstream",
         };
-        Ok(n)
-    }
+        let persistent_cursor = self.meta_u64(meta_key)?.unwrap_or(0).min(u32::MAX as u64) as u32;
+        let start_seq = scan_after_seq.max(persistent_cursor);
+        let mut can_advance_persistent = scan_after_seq <= persistent_cursor;
 
-    /// Prune up to `batch` ancient settled `ledger_entries` rows created before `before_ms`.
-    /// Account balances are preserved durably in `account_balances`. Unmatured payouts,
-    /// unconfirmed distributions, and recent upstream days are never pruned.
-    pub fn prune_ledger_entries(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
-        if before_ms == 0 || batch == 0 {
-            return Ok(0);
-        }
-        let before_day = before_ms / DAY_MS as u64;
         let tx = self.conn.transaction()?;
-        let n = tx.execute(
-            "DELETE FROM ledger_entries WHERE id IN (
-               SELECT e.id FROM ledger_entries e
-               WHERE e.created_ms < ?1
-                 AND (e.block_hash IS NULL OR NOT EXISTS (
-                   SELECT 1 FROM window_payouts w
-                   WHERE w.block_hash = e.block_hash
-                     AND (w.matured_ms IS NULL OR w.matured_ms >= ?1)
-                 ))
-                 AND (e.txid IS NULL OR NOT EXISTS (
-                   SELECT 1 FROM distributions d
-                   WHERE d.txid = e.txid AND d.status NOT IN ('confirmed', 'replaced')
-                 ))
-                 AND (e.period_day IS NULL OR e.period_day < ?2)
-               ORDER BY e.created_ms, e.id LIMIT ?3)",
-            params![ms_i64(before_ms), day_i64(before_day), batch as i64],
-        )?;
-        if n > 0 {
-            let prev: u64 = tx
-                .query_row(
-                    "SELECT value FROM hub_meta WHERE key = 'ledger_entries_pruned_before_ms'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if before_ms > prev {
-                Self::put_meta_tx(
-                    &tx,
-                    "ledger_entries_pruned_before_ms",
-                    before_ms.to_string(),
-                )?;
+        let rows: Vec<(u32, u64, u64, bool)> = {
+            let mut q = tx.prepare_cached(
+                "SELECT snapshot_seq, template_id, taken_at_ms, referenced_by IS NOT NULL
+                 FROM snapshots
+                 WHERE path = ?1 AND snapshot_seq > ?2
+                 ORDER BY snapshot_seq
+                 LIMIT ?3",
+            )?;
+            let mapped =
+                q.query_map(params![path.as_str(), start_seq, scan_limit as i64], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+
+        enum Disposition {
+            PermanentlyKept,
+            TemporarilyProtected,
+            Prunable,
+        }
+
+        let before_i64 = ms_i64(before_ms);
+        let before_day = day_i64(before_ms / DAY_MS as u64);
+        let mut deleted = 0usize;
+        let mut last_seen_seq = start_seq;
+        let mut new_persistent = persistent_cursor;
+        let mut reached_cutoff = false;
+        let mut hit_delete_limit = false;
+
+        for &(seq, template_id, taken_at_ms, is_referenced) in &rows {
+            if taken_at_ms >= before_ms || template_id >= min_live_template || seq == keep_seq {
+                reached_cutoff = true;
+                break;
             }
+            let disp = match path {
+                Path::Federation => {
+                    let hs: Option<i64> = tx.query_row(
+                        "SELECT MAX(CASE WHEN block_hash IS NOT NULL THEN 2 ELSE 1 END)
+                         FROM hub_shares WHERE snapshot_seq = ?1",
+                        [seq],
+                        |r| r.get(0),
+                    )?;
+                    if hs == Some(2) {
+                        Disposition::PermanentlyKept
+                    } else if hs == Some(1) {
+                        Disposition::TemporarilyProtected
+                    } else {
+                        let is_fallback: bool = tx
+                            .query_row(
+                                "SELECT 1 FROM fallback_snapshots WHERE snapshot_seq = ?1 LIMIT 1",
+                                [seq],
+                                |_| Ok(true),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if is_fallback {
+                            Disposition::PermanentlyKept
+                        } else {
+                            let recent_payout: bool = tx
+                                .query_row(
+                                    "SELECT 1 FROM payout_shares p
+                                     JOIN window_payouts w ON w.block_hash = p.block_hash
+                                     WHERE p.snapshot_seq = ?1
+                                       AND (w.matured_ms IS NULL OR w.matured_ms >= ?2)
+                                     LIMIT 1",
+                                    params![seq, before_i64],
+                                    |_| Ok(true),
+                                )
+                                .optional()?
+                                .unwrap_or(false);
+                            let recent_standalone: bool = !recent_payout
+                                && tx
+                                    .query_row(
+                                        "SELECT 1 FROM standalone_blocks b
+                                         WHERE b.path = 'federation' AND b.snapshot_seq = ?1
+                                           AND (b.paid = 0 OR EXISTS (
+                                             SELECT 1 FROM window_payouts w
+                                             WHERE w.block_hash = b.block_hash
+                                               AND (w.matured_ms IS NULL OR w.matured_ms >= ?2)
+                                           ))
+                                         LIMIT 1",
+                                        params![seq, before_i64],
+                                        |_| Ok(true),
+                                    )
+                                    .optional()?
+                                    .unwrap_or(false);
+                            if recent_payout || recent_standalone {
+                                Disposition::TemporarilyProtected
+                            } else {
+                                Disposition::Prunable
+                            }
+                        }
+                    }
+                }
+                Path::Upstream => {
+                    if is_referenced {
+                        Disposition::PermanentlyKept
+                    } else {
+                        let is_block: bool = tx
+                            .query_row(
+                                "SELECT 1 FROM standalone_blocks
+                                 WHERE path = 'upstream' AND snapshot_seq = ?1 LIMIT 1",
+                                [seq],
+                                |_| Ok(true),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if is_block {
+                            Disposition::PermanentlyKept
+                        } else {
+                            let recent_day: bool = tx
+                                .query_row(
+                                    "SELECT 1 FROM upstream_days
+                                     WHERE snapshot_seq = ?1
+                                       AND (day >= ?2 OR settled_ms >= ?3)
+                                     LIMIT 1",
+                                    params![seq, before_day, before_i64],
+                                    |_| Ok(true),
+                                )
+                                .optional()?
+                                .unwrap_or(false);
+                            if recent_day {
+                                Disposition::TemporarilyProtected
+                            } else {
+                                Disposition::Prunable
+                            }
+                        }
+                    }
+                }
+            };
+
+            match disp {
+                Disposition::PermanentlyKept => {
+                    last_seen_seq = seq;
+                    if can_advance_persistent {
+                        new_persistent = seq;
+                    }
+                }
+                Disposition::TemporarilyProtected => {
+                    last_seen_seq = seq;
+                    can_advance_persistent = false;
+                }
+                Disposition::Prunable => {
+                    tx.execute(
+                        "DELETE FROM snapshots WHERE snapshot_seq = ?1 AND path = ?2",
+                        params![seq, path.as_str()],
+                    )?;
+                    deleted += 1;
+                    last_seen_seq = seq;
+                    if can_advance_persistent {
+                        new_persistent = seq;
+                    }
+                    if deleted >= delete_limit {
+                        hit_delete_limit = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if new_persistent > persistent_cursor {
+            Self::put_meta_tx(&tx, meta_key, new_persistent.to_string())?;
         }
         tx.commit()?;
-        Ok(n)
-    }
 
-    /// Timestamp before which ancient settled `ledger_entries` have been pruned (0 if never).
-    pub fn ledger_entries_pruned_before_ms(&self) -> Result<u64> {
-        Ok(self
-            .meta_u64("ledger_entries_pruned_before_ms")?
-            .unwrap_or(0))
+        let next_scan_seq = if reached_cutoff {
+            None
+        } else if hit_delete_limit || rows.len() == scan_limit {
+            Some(last_seen_seq)
+        } else {
+            None
+        };
+        Ok(SnapshotPruneStep {
+            deleted,
+            next_scan_seq,
+        })
     }
 
     /// Fold the WAL back into the main file (on shutdown, and before measuring size).
@@ -5950,8 +6046,9 @@ mod tests {
     }
 
     /// Schema v11 -> v12 in-place migration populates `account_balances` from existing
-    /// `ledger_entries` (including zero-sum paid-out accounts and both paths), and balances
-    /// survive pruning ancient settled `ledger_entries` and reloading.
+    /// `ledger_entries` (including zero-sum paid-out accounts and both paths), and reloading
+    /// with more than `MAX_IN_MEMORY_LEDGER_ENTRIES` rows keeps all rows on disk while
+    /// bounding RAM and reconstructing exact balances from `account_balances`.
     #[test]
     fn version_11_migrates_to_12_and_preserves_balances() {
         let p = std::env::temp_dir().join(format!(
@@ -6007,19 +6104,40 @@ mod tests {
         );
         assert_eq!(st.balance(&project), 250);
 
-        // Prune ancient settled ledger_entries; balances reload identically from account_balances.
-        let pruned = s.prune_ledger_entries(100 * day, 100).unwrap();
-        assert_eq!(pruned, 6);
-        assert_eq!(s.count("ledger_entries").unwrap(), 0);
-        assert_eq!(s.ledger_entries_pruned_before_ms().unwrap(), 100 * day);
+        // Append more than MAX_IN_MEMORY_LEDGER_ENTRIES rows via write_entries; disk keeps
+        // every row while reload bounds RAM and reads exact balances from account_balances.
+        let extra = crate::state::MAX_IN_MEMORY_LEDGER_ENTRIES + 50;
+        let tx = s.conn.transaction().unwrap();
+        let bulk: Vec<LedgerEntry> = (0..extra)
+            .map(|i| LedgerEntry {
+                npub: m1,
+                path: Path::Federation,
+                kind: EntryKind::Credit,
+                sats: 1,
+                block_hash: None,
+                snapshot_seq: None,
+                txid: None,
+                created_ms: 2 * day + i as u64,
+                period_day: None,
+            })
+            .collect();
+        Store::write_entries(&tx, &bulk).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(s.count("ledger_entries").unwrap(), (6 + extra) as u64);
         drop(s);
 
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
         let (st2, _) = s.load(fresh()).unwrap();
-        assert_eq!(st2.ledger_entries.len(), 0);
-        assert_eq!(st2.path_balance(&m1, Path::Federation), 4_950);
+        assert_eq!(
+            st2.ledger_entries.len(),
+            crate::state::MAX_IN_MEMORY_LEDGER_ENTRIES
+        );
+        assert_eq!(
+            st2.path_balance(&m1, Path::Federation),
+            4_950 + extra as i64
+        );
         assert_eq!(st2.path_balance(&m1, Path::Upstream), 2_000);
-        assert_eq!(st2.balance(&m1), 6_950);
+        assert_eq!(st2.balance(&m1), 6_950 + extra as i64);
         assert_eq!(st2.balance(&m2), 0);
         assert!(st2.balances.contains_key(&(m2, Path::Federation)));
         assert_eq!(st2.balance(&project), 250);
@@ -6030,8 +6148,9 @@ mod tests {
     }
 
     /// Bounded pruning of ancient `pool_shares` (preserving day counts in
-    /// `pool_share_day_counts`), closed `upstream_outages` / `upstream_pool_periods`,
-    /// expired referenced snapshots, and index-backed query plans.
+    /// `pool_share_day_counts` with exact full-day edge semantics), closed
+    /// `upstream_outages` / `upstream_pool_periods`, expired referenced snapshots
+    /// (with persistent cursor and upstream block protection), and index-backed query plans.
     #[test]
     fn ancient_upstream_and_referenced_snapshot_pruning() {
         let mut s = store();
@@ -6094,6 +6213,32 @@ mod tests {
             "post-prune totals match via pool_share_day_counts"
         );
         assert_eq!(s.first_pool_share_ms().unwrap(), Some(d_old * day));
+        // Mid-day edge windows over rolled-up d_old must NOT include the whole-day rollup
+        // (only live rows within [from_ms, to_ms) apply).
+        assert_eq!(
+            s.pool_share_counts(d_old * day + 1_000, (d_old + 1) * day)
+                .unwrap(),
+            vec![],
+            "mid-day start must not overcount rolled-up day"
+        );
+        let early = s
+            .pool_share_counts(d_old * day, d_old * day + 1_000)
+            .unwrap();
+        assert_eq!(
+            early.len(),
+            1,
+            "mid-day end must only return live pending row, not rolled-up finalized rows"
+        );
+        assert_eq!(early[0].verdict, PoolVerdict::Pending);
+        assert_eq!(
+            s.pool_share_counts(d_old * day, (d_old + 1) * day)
+                .unwrap()
+                .iter()
+                .map(|c| c.count)
+                .sum::<u64>(),
+            4,
+            "exact whole-day range includes rolled-up + live rows"
+        );
 
         // 2. upstream_outages & upstream_pool_periods: closed old pruned; open & recent kept.
         let o_old = s.open_outage(d_old * day, "old").unwrap();
@@ -6126,16 +6271,18 @@ mod tests {
             .collect();
         assert_eq!(rem_p, vec![p_open, p_new]);
 
-        // 3. Expired referenced snapshots:
+        // 3. Expired referenced snapshots with persistent cursor + upstream block protection:
         // Federation:
-        //   seq 1: old, referenced_by set, no hub_shares/fallbacks, paid & matured before cut -> PRUNED
-        //   seq 2: old, still referenced by a hub_shares row -> KEPT
-        //   seq 3: old, referenced by fallback_snapshots -> KEPT
-        //   seq 4: old, paid by payout_shares whose window_payout matured AFTER cut -> KEPT
-        //   seq 5: old, unpaid standalone_block -> KEPT
-        //   seq 6: newest (keep_seq) -> KEPT
-        for seq in 1..=6u32 {
-            let at = if seq == 6 {
+        //   seq 1: old block hub-share -> PERMANENTLY KEPT (cursor advances past 1)
+        //   seq 2: old non-block referenced, matured before cut -> PRUNED (cursor advances past 2)
+        //   seq 3: old fallback snapshot -> PERMANENTLY KEPT (cursor advances past 3)
+        //   seq 4: old non-block hub-share still present -> TEMPORARILY KEPT (cursor freezes at 3)
+        //   seq 5: old payout matured AFTER cut -> TEMPORARILY KEPT
+        //   seq 6: old unpaid standalone_block -> TEMPORARILY KEPT
+        //   seq 7: old non-block referenced, no blockers -> PRUNED (same sweep via next_scan_seq)
+        //   seq 8: newest (keep_seq) -> KEPT
+        for seq in 1..=8u32 {
+            let at = if seq == 8 {
                 d_new * day
             } else {
                 d_old * day + seq as u64
@@ -6150,17 +6297,28 @@ mod tests {
             s.set_snapshot_referenced(Path::Federation, seq, &Key32([seq as u8; 32]))
                 .unwrap();
         }
-        // seq 1 matured before cut_ms
+        // seq 1 block hub-share
+        s.put_hub_share(&HubShareRow {
+            share_hash: Key32([1; 32]),
+            snapshot_seq: 1,
+            height: 10,
+            sent_ms: d_old * day,
+            accepted: Some(true),
+            reason: None,
+            block: true,
+        })
+        .unwrap();
+        // seq 2 matured before cut_ms
         s.put_window_payout(
             &WindowPayoutRow {
-                block_hash: Key32([0xa1; 32]),
+                block_hash: Key32([0xa2; 32]),
                 height: 10,
                 total_sats: 100,
                 donation_sats: 0,
                 received_ms: d_old * day + 1_000,
                 shares: vec![PaidShareRow {
-                    share_hash: Key32([1; 32]),
-                    snapshot_seq: 1,
+                    share_hash: Key32([2; 32]),
+                    snapshot_seq: 2,
                     sats: 100,
                 }],
             },
@@ -6168,10 +6326,13 @@ mod tests {
             &[],
         )
         .unwrap();
-        // seq 2 still has a hub_shares row
+        // seq 3 referenced by fallback
+        let fb = s.open_fallback(d_old * day, "down").unwrap();
+        s.add_fallback_snapshot(fb, 3).unwrap();
+        // seq 4 non-block hub-share
         s.put_hub_share(&HubShareRow {
-            share_hash: Key32([2; 32]),
-            snapshot_seq: 2,
+            share_hash: Key32([4; 32]),
+            snapshot_seq: 4,
             height: 11,
             sent_ms: d_old * day,
             accepted: Some(true),
@@ -6179,20 +6340,17 @@ mod tests {
             block: false,
         })
         .unwrap();
-        // seq 3 referenced by fallback
-        let fb = s.open_fallback(d_old * day, "down").unwrap();
-        s.add_fallback_snapshot(fb, 3).unwrap();
-        // seq 4 matured AFTER cut_ms
+        // seq 5 matured AFTER cut_ms
         s.put_window_payout(
             &WindowPayoutRow {
-                block_hash: Key32([0xa4; 32]),
+                block_hash: Key32([0xa5; 32]),
                 height: 12,
                 total_sats: 100,
                 donation_sats: 0,
                 received_ms: cut_ms + 1_000,
                 shares: vec![PaidShareRow {
-                    share_hash: Key32([4; 32]),
-                    snapshot_seq: 4,
+                    share_hash: Key32([5; 32]),
+                    snapshot_seq: 5,
                     sats: 100,
                 }],
             },
@@ -6200,52 +6358,116 @@ mod tests {
             &[],
         )
         .unwrap();
-        // seq 5 unpaid standalone block
+        // seq 6 unpaid standalone block
         s.put_standalone_block(&StandaloneBlock {
-            block_hash: Key32([0xa5; 32]),
+            block_hash: Key32([0xa6; 32]),
             height: 13,
             value: 100,
-            snapshot_seq: 5,
+            snapshot_seq: 6,
             paid: false,
             path: Path::Federation,
         })
         .unwrap();
 
-        assert_eq!(
-            s.prune_old_referenced_snapshots(Path::Federation, 100, 6, cut_ms, 10)
-                .unwrap(),
-            1
-        );
-        assert!(s.snapshot(Path::Federation, 1).unwrap().is_none());
-        for kept_seq in 2..=6u32 {
+        let mut scan = 0u32;
+        let mut total_deleted = 0usize;
+        loop {
+            let step = s
+                .prune_old_referenced_snapshots(Path::Federation, 100, 8, cut_ms, scan, 1, 50)
+                .unwrap();
+            total_deleted += step.deleted;
+            match step.next_scan_seq {
+                Some(next) => scan = next,
+                None => break,
+            }
+        }
+        assert_eq!(total_deleted, 2);
+        assert!(s.snapshot(Path::Federation, 2).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 7).unwrap().is_none());
+        for kept_seq in [1, 3, 4, 5, 6, 8] {
             assert!(
                 s.snapshot(Path::Federation, kept_seq).unwrap().is_some(),
                 "federation snapshot {kept_seq} should be kept"
             );
         }
-
-        // Upstream: seq 1 old day-close (pruned), seq 2 newest (kept).
-        s.put_snapshot(
-            &bare_snapshot(Path::Upstream, 1, d_old * day),
-            &ledger,
-            2,
-            Meta::default(),
-        )
-        .unwrap();
-        s.put_snapshot(
-            &bare_snapshot(Path::Upstream, 2, d_new * day),
-            &ledger,
-            3,
-            Meta::default(),
-        )
-        .unwrap();
         assert_eq!(
-            s.prune_old_referenced_snapshots(Path::Upstream, 100, 2, cut_ms, 10)
-                .unwrap(),
-            1
+            s.meta_u64("snapshots_ancient_cursor:federation").unwrap(),
+            Some(3),
+            "persistent cursor advances past permanently kept seq 1 & 3 and freezes before temp seq 4"
         );
+
+        // Once seq 4's non-block hub-share is pruned and cut_ms passes seq 5's maturity,
+        // a new sweep (scan_after_seq = 0) picks up at cursor 3, prunes 4 & 5, and advances to 5.
+        assert_eq!(s.prune_hub_shares(cut_ms, 10).unwrap(), 1);
+        let later_cut = cut_ms + 10_000;
+        let mut scan = 0u32;
+        let mut deleted_later = 0usize;
+        loop {
+            let step = s
+                .prune_old_referenced_snapshots(Path::Federation, 100, 8, later_cut, scan, 5, 50)
+                .unwrap();
+            deleted_later += step.deleted;
+            match step.next_scan_seq {
+                Some(next) => scan = next,
+                None => break,
+            }
+        }
+        assert_eq!(deleted_later, 2);
+        assert!(s.snapshot(Path::Federation, 4).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 5).unwrap().is_none());
+        assert!(s.snapshot(Path::Federation, 6).unwrap().is_some());
+        assert_eq!(
+            s.meta_u64("snapshots_ancient_cursor:federation").unwrap(),
+            Some(5)
+        );
+
+        // Upstream:
+        //   seq 1: old day-close -> PRUNED
+        //   seq 2: old solo upstream block (standalone_blocks) -> PERMANENTLY KEPT
+        //   seq 3: old SV2 custom-job block (referenced_by set) -> PERMANENTLY KEPT
+        //   seq 4: old day-close -> PRUNED
+        //   seq 5: newest (keep_seq) -> KEPT
+        for seq in 1..=5u32 {
+            let at = if seq == 5 {
+                d_new * day
+            } else {
+                d_old * day + seq as u64
+            };
+            s.put_snapshot(
+                &bare_snapshot(Path::Upstream, seq, at),
+                &ledger,
+                seq + 1,
+                Meta::default(),
+            )
+            .unwrap();
+        }
+        s.put_standalone_block(&StandaloneBlock {
+            block_hash: Key32([0xb2; 32]),
+            height: 20,
+            value: 500,
+            snapshot_seq: 2,
+            paid: false,
+            path: Path::Upstream,
+        })
+        .unwrap();
+        s.set_snapshot_referenced(Path::Upstream, 3, &Key32([0xb3; 32]))
+            .unwrap();
+
+        let step = s
+            .prune_old_referenced_snapshots(Path::Upstream, 100, 5, cut_ms, 0, 10, 50)
+            .unwrap();
+        assert_eq!(step.deleted, 2);
+        assert_eq!(step.next_scan_seq, None);
         assert!(s.snapshot(Path::Upstream, 1).unwrap().is_none());
         assert!(s.snapshot(Path::Upstream, 2).unwrap().is_some());
+        assert!(s.snapshot(Path::Upstream, 3).unwrap().is_some());
+        assert!(s.snapshot(Path::Upstream, 4).unwrap().is_none());
+        assert!(s.snapshot(Path::Upstream, 5).unwrap().is_some());
+        assert_eq!(
+            s.meta_u64("snapshots_ancient_cursor:upstream").unwrap(),
+            Some(4),
+            "upstream cursor advances past permanently kept block snapshots"
+        );
 
         // 4. Verify index-backed query plans for the new pruning queries.
         let plan = |sql: &str| -> String {
@@ -6274,12 +6496,8 @@ mod tests {
                 "upstream_pool_periods_end",
             ),
             (
-                "SELECT rowid FROM snapshots WHERE path = 'federation' AND taken_at_ms < ?1 ORDER BY taken_at_ms LIMIT ?2",
-                "snapshots_path_taken",
-            ),
-            (
-                "SELECT id FROM ledger_entries WHERE created_ms < ?1 ORDER BY created_ms, id LIMIT ?2",
-                "entries_created",
+                "SELECT snapshot_seq FROM snapshots WHERE path = 'federation' AND snapshot_seq > ?1 ORDER BY snapshot_seq LIMIT ?2",
+                "snapshots_path_seq",
             ),
         ] {
             let p = plan(sql);

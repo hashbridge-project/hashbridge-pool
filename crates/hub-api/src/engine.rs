@@ -82,9 +82,10 @@ const RECEIPTS_IN_MINER_VIEW: usize = 100;
 /// Rows a retention job deletes at a time. A row costs about 0.2 ms on a table of millions, in
 /// its index pages, so 10,000 at a time would hold the engine's lock for 2 s, over and over.
 const PRUNE_BATCH: usize = 50;
-/// Bounded batch size for ancient upstream/ledger retention deletes (`pool_shares`,
-/// `upstream_outages`, `upstream_pool_periods`, settled `ledger_entries`).
-const PRUNE_ANCIENT_BATCH: usize = 500;
+/// Bounded batch size for ancient upstream retention deletes (`pool_shares`,
+/// `upstream_outages`, `upstream_pool_periods`), matching [`PRUNE_BATCH`] so each
+/// engine-lock step stays around 10 ms.
+const PRUNE_ANCIENT_BATCH: usize = PRUNE_BATCH;
 /// Snapshots a retention job deletes at a time. One holds every miner's leaf, so a hub of 5,000
 /// miners has a quarter of a megabyte in each row and a few hundred due at once.
 const PRUNE_SNAPSHOTS: usize = 5;
@@ -454,16 +455,14 @@ struct Retention {
     /// A snapshot prune in progress, by [`Path::byte`]: `(min_live_template, keep_seq)`.
     snapshots_below: [Option<(u64, u32)>; 2],
     /// Expired referenced / day-closing snapshot prune, by [`Path::byte`]:
-    /// `(min_live_template, keep_seq, before_ms)`.
-    old_snapshots_before: [Option<(u64, u32, u64)>; 2],
+    /// `(min_live_template, keep_seq, before_ms, scan_after_seq)`.
+    old_snapshots_before: [Option<(u64, u32, u64, u32)>; 2],
     /// Finalized `pool_shares` prune in progress (rolled into `pool_share_day_counts`).
     pool_shares_before: Option<u64>,
     /// Closed `upstream_outages` prune in progress.
     upstream_outages_before: Option<u64>,
     /// Closed `upstream_pool_periods` prune in progress.
     upstream_pool_periods_before: Option<u64>,
-    /// Ancient settled `ledger_entries` prune in progress (`account_balances` stays intact).
-    ledger_entries_before: Option<u64>,
     /// When the last step ended, which is what the next may spend from.
     last_step: Option<std::time::Instant>,
 }
@@ -513,7 +512,6 @@ pub struct Metrics {
     pub pool_shares_pruned: u64,
     pub upstream_outages_pruned: u64,
     pub upstream_pool_periods_pruned: u64,
-    pub ledger_entries_pruned: u64,
     /// SQLite share-commit transactions executed (coalesced by Stratum group commit).
     pub share_commit_batches: u64,
     /// The SV2 upstream link (TDR 06 §5.2): sessions opened, job sets
@@ -2352,6 +2350,19 @@ impl Engine {
         let pl = self.state.path_mut(path);
         let outcome = pl.ledger.credit(npub, weight);
         let next_snapshot_seq = pl.next_snapshot_seq;
+        let rescale = outcome.rescale.map(|r| {
+            let mut ev = Rescale {
+                hub_npub: self.hub,
+                path,
+                scale_gen_old: r.scale_gen_old,
+                scale_gen_new: r.scale_gen_new,
+                factor_fp: r.factor_fp,
+                at_snapshot_seq: next_snapshot_seq,
+                sig: [0; 64],
+            };
+            ev.sign(&self.key);
+            ev
+        });
         let mut receipt = Receipt {
             hub_npub: self.hub,
             path,
@@ -2379,6 +2390,8 @@ impl Engine {
         extranonce.extend_from_slice(&p.extranonce2);
         let mut touched_paths = [false; 2];
         touched_paths[slot] = true;
+        let mut full_scores = [false; 2];
+        full_scores[slot] = rescale.is_some();
         let mut touched_miners: [BTreeSet<Key32>; 2] = [BTreeSet::new(), BTreeSet::new()];
         touched_miners[slot].insert(npub);
         let s = StagedShare {
@@ -2400,7 +2413,7 @@ impl Engine {
             meets_federation,
             meets_bitcoin,
             accepted_ms: now,
-            rescale: None,
+            rescale,
             receipt: Some(StoredReceipt { seq, receipt }),
             address_binding: None,
             new_miner,
@@ -2418,7 +2431,7 @@ impl Engine {
         self.commit_staged(
             vec![s],
             touched_paths,
-            [false; 2],
+            full_scores,
             touched_miners,
             &mut results,
         );
@@ -3079,17 +3092,20 @@ impl Engine {
         self.run_retention(self.now());
     }
 
-    /// One step of the retention jobs (Reference schemas, "Retention jobs"). Hourly:
-    /// shares past `retention_shares` that no hub-share references, and unreferenced
-    /// snapshots of stale job sets, per path (an upstream snapshot that closed a
-    /// UTC day stays, TDR 06 §5.1). Daily: federation receipts
-    /// `receipts_days_after_maturity` past the maturity of the block that paid
-    /// them, and upstream receipts of settled days that much older than now
-    /// (TDR 06 §5.7: the auditor recomputes a day from them). Daily too, with
-    /// `hub_share_days`: hub-shares and their proofs. Deletes are small batches, for
-    /// no more than [`PRUNE_DUTY`]'s share of the time, so the engine lock is never
-    /// held for long. `ledger_entries`, `distributions`, `window_payouts`, `rescales`
-    /// and referenced snapshots are never deleted.
+    /// One step of the retention jobs (Reference schemas, "Retention jobs"; amendment 46).
+    /// Hourly: shares past `retention_shares` that no hub-share references, and unreferenced
+    /// snapshots of stale job sets, per path (an upstream snapshot that closed a UTC day stays
+    /// while within retention, TDR 06 §5.1). Daily: federation receipts
+    /// `receipts_days_after_maturity` past the maturity of the block that paid them; upstream
+    /// receipts of settled days that much older than now (TDR 06 §5.7: the auditor recomputes a
+    /// day from them); non-block hub-shares and proofs past `hub_share_days`; and once past
+    /// `max(hub_share_days, receipts_days_after_maturity + 35)` days (and past unsettled FPPS
+    /// days), finalized `pool_shares` (atomically rolled into `pool_share_day_counts`), closed
+    /// `upstream_outages` and `upstream_pool_periods`, and expired non-block referenced /
+    /// upstream day-closing `snapshots`. Deletes are small batches, for no more than
+    /// [`PRUNE_DUTY`]'s share of the time, so the engine lock is never held for long.
+    /// `ledger_entries`, `account_balances`, `pool_share_day_counts`, `distributions`,
+    /// `window_payouts`, `rescales`, and block snapshots are never deleted.
     pub fn run_retention(&mut self, now: u64) {
         if self.storage_error.is_some() {
             return;
@@ -3171,7 +3187,6 @@ impl Engine {
                     self.retention.upstream_outages_before = Some(upstream_cutoff_ms);
                     self.retention.upstream_pool_periods_before = Some(upstream_cutoff_ms);
                 }
-                self.retention.ledger_entries_before = Some(base_cutoff_ms);
                 for path in [Path::Federation, Path::Upstream] {
                     let cutoff = match path {
                         Path::Federation => base_cutoff_ms,
@@ -3187,7 +3202,7 @@ impl Engine {
                             .unwrap_or(u64::MAX);
                         let newest = self.state.path(path).newest_seq();
                         self.retention.old_snapshots_before[path.byte() as usize] =
-                            Some((min_live, newest, cutoff));
+                            Some((min_live, newest, cutoff, 0));
                     }
                 }
             }
@@ -3289,20 +3304,22 @@ impl Engine {
                     r.receipts_below = None;
                 }
             }
-        } else if let Some((path, (min_live, keep, before))) = old_snapshots {
+        } else if let Some((path, (min_live, keep, before, scan_after))) = old_snapshots {
             let slot = path.byte() as usize;
             match self.store.prune_old_referenced_snapshots(
                 path,
                 min_live,
                 keep,
                 before,
+                scan_after,
                 PRUNE_SNAPSHOTS,
+                PRUNE_BATCH,
             ) {
-                Ok(n) => {
-                    self.metrics.snapshots_pruned += n as u64;
-                    if n < PRUNE_SNAPSHOTS {
-                        r.old_snapshots_before[slot] = None;
-                    }
+                Ok(step) => {
+                    self.metrics.snapshots_pruned += step.deleted as u64;
+                    r.old_snapshots_before[slot] = step
+                        .next_scan_seq
+                        .map(|next| (min_live, keep, before, next));
                 }
                 Err(e) => {
                     tracing::warn!("retention ({} old snapshots): {e:#}", path.as_str());
@@ -3354,19 +3371,6 @@ impl Engine {
                     r.upstream_pool_periods_before = None;
                 }
             }
-        } else if let Some(before) = r.ledger_entries_before {
-            match self.store.prune_ledger_entries(before, PRUNE_ANCIENT_BATCH) {
-                Ok(n) => {
-                    self.metrics.ledger_entries_pruned += n as u64;
-                    if n < PRUNE_ANCIENT_BATCH {
-                        r.ledger_entries_before = None;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("retention (ledger entries): {e:#}");
-                    r.ledger_entries_before = None;
-                }
-            }
         }
         r.snapshots_below.iter().any(Option::is_some)
             || r.hub_shares_before.is_some()
@@ -3377,7 +3381,6 @@ impl Engine {
             || r.pool_shares_before.is_some()
             || r.upstream_outages_before.is_some()
             || r.upstream_pool_periods_before.is_some()
-            || r.ledger_entries_before.is_some()
     }
 
     fn apply_window_payout(

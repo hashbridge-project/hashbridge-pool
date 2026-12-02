@@ -530,10 +530,11 @@ fn rate_change_after_a_snapshot_keeps_its_list_and_split() {
     cleanup(&db);
 }
 
-/// Crash/reload recovery reconstructs exact miner & project balances even after ancient
-/// `ledger_entries`, `pool_shares`, `upstream_outages`, `upstream_pool_periods`, and
-/// expired referenced `snapshots` are pruned, while recent rows within retention stay
-/// intact and pass Auditor verification.
+/// Crash/reload recovery reconstructs exact miner & project balances via `account_balances`
+/// (with bounded in-memory `HubState.ledger_entries`) after ancient `pool_shares`,
+/// `upstream_outages`, `upstream_pool_periods`, and expired non-block referenced `snapshots`
+/// are pruned, while SQLite `ledger_entries` stays intact for reattribution, Rule 9, and
+/// `/miner/:npub` `by_block`, and recent rows pass Auditor verification.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pruning_ancient_history_preserves_balances_and_passes_auditor() {
     use hub_api::engine::PROJECT_ACCOUNT;
@@ -670,8 +671,12 @@ async fn pruning_ancient_history_preserves_balances_and_passes_auditor() {
     e.tick();
     e.run_retention_to_end(t100);
 
-    // Verify ancient data was pruned while recent data and day-0 pool count rollup survive.
-    assert!(e.metrics.ledger_entries_pruned >= entries_day0);
+    // Verify ancient upstream & expired referenced snapshots were pruned while SQLite
+    // ledger_entries (for reattribution, Rule 9, and by_block) and day-0 pool rollups survive.
+    assert!(
+        e.store().count("ledger_entries").unwrap() > entries_day0,
+        "SQLite ledger_entries must remain unpruned on disk"
+    );
     assert_eq!(e.metrics.pool_shares_pruned, 1);
     assert_eq!(e.metrics.upstream_outages_pruned, 1);
     assert_eq!(e.metrics.upstream_pool_periods_pruned, 1);
@@ -694,6 +699,14 @@ async fn pruning_ancient_history_preserves_balances_and_passes_auditor() {
         e.store().pool_share_counts(0, u64::MAX).unwrap().len(),
         2,
         "both rolled-up day-0 and live day-100 pool counts visible"
+    );
+    // All matured blocks (ancient + recent) remain visible in /miner/:npub by_block.
+    let miner_view = e.miner_body(Path::Federation, &miners.address_id());
+    let by_block_len = miner_view["balance"]["by_block"].as_array().unwrap().len();
+    assert!(
+        by_block_len >= blocks + recent_blocks,
+        "expected ancient and recent matured blocks in by_block: {by_block_len} < {}",
+        blocks + recent_blocks
     );
 
     // Record exact balances for every miner and the project account before simulated crash.

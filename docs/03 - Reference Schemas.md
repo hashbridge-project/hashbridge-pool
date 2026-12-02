@@ -311,7 +311,7 @@ CREATE TABLE payout_shares (                 -- V_s per hub-share for that block
   sats            INTEGER NOT NULL,
   PRIMARY KEY (block_hash, share_hash)
 );
-CREATE TABLE ledger_entries (                -- append-only within retention; durable balances live in account_balances
+CREATE TABLE ledger_entries (                -- append-only, permanent on disk; HubState holds a bounded recent window in RAM
   id              INTEGER PRIMARY KEY,
   npub            BLOB(32) NOT NULL,
   path            TEXT NOT NULL,
@@ -324,8 +324,7 @@ CREATE TABLE ledger_entries (                -- append-only within retention; du
   period_day      INTEGER
 );
 CREATE INDEX entries_npub ON ledger_entries (npub, created_ms);
-CREATE INDEX entries_created ON ledger_entries (created_ms);
-CREATE TABLE account_balances (              -- schema v12: durable running SUM(sats) per account and path
+CREATE TABLE account_balances (              -- schema v12: durable running SUM(sats) per account and path for O(miners) startup load
   npub            BLOB(32) NOT NULL,
   path            TEXT NOT NULL,
   balance_sats    INTEGER NOT NULL,
@@ -393,7 +392,7 @@ CREATE TABLE verdicts (snapshot_seq INTEGER, rule INTEGER, passed INTEGER, detai
 CREATE TABLE evidence (event_id BLOB(32) PRIMARY KEY, rule INTEGER, snapshot_seq INTEGER, published_ms INTEGER, raw_event TEXT);
 ```
 
-**Retention jobs.** Hourly: delete `shares` older than `retention_shares` that are not referenced by `hub_shares`; delete `snapshots` with `referenced_by IS NULL` whose `template_id` is stale (keeping each UTC day's closing snapshot on the upstream path while within retention). Daily: delete `receipts` older than `receipts_days_after_maturity` past the maturity of the last block that paid their epoch (and upstream receipts of settled days past that window); delete non-block `hub_shares` and proofs older than `hub_share_days`; and once past `cutoff_days = max(hub_share_days, receipts_days_after_maturity + 35)` (and past any unsettled FPPS days), prune in bounded batches: finalized `pool_shares` (rolling their day totals into `pool_share_day_counts` in the same transaction so `/upstream/statements` stays intact), closed `upstream_outages` and `upstream_pool_periods`, expired referenced/day-closing `snapshots` that are neither live/newest nor referenced by remaining `hub_shares`/`federation_fallbacks` or unmatured/recent payouts, and ancient settled `ledger_entries` (whose balances remain durable in `account_balances`). Never delete `account_balances`, `pool_share_day_counts`, `distributions`, `window_payouts`, `rescales`, or block `hub_shares`. Sizing: at 2,000 workers and one share per 15 s per worker, `shares` grows ~133 rows/s, about 2.3 GB/day at ~200 bytes per row before indexes, which is why the retention window is short and `receipts` carry the audit, not `shares`.
+**Retention jobs.** Hourly: delete `shares` older than `retention_shares` that are not referenced by `hub_shares`; delete `snapshots` with `referenced_by IS NULL` whose `template_id` is stale (keeping each UTC day's closing snapshot on the upstream path while within retention). Daily: delete `receipts` older than `receipts_days_after_maturity` past the maturity of the last block that paid their epoch (and upstream receipts of settled days past that window); delete non-block `hub_shares` and proofs older than `hub_share_days`; and once past `cutoff_days = max(hub_share_days, receipts_days_after_maturity + 35)` (and past any unsettled FPPS days), prune in bounded batches (50 rows / 5 snapshots): finalized `pool_shares` (rolling their day totals into `pool_share_day_counts` in the same transaction so `/upstream/statements` stays intact), closed `upstream_outages` and `upstream_pool_periods`, and expired non-block referenced / upstream day-closing `snapshots` that are neither live/newest nor referenced by remaining `hub_shares`/`federation_fallbacks`/`standalone_blocks` or unmatured/recent payouts. Never delete `ledger_entries` (kept permanent on disk while `HubState` holds a bounded recent window in RAM and loads `account_balances` in `O(miners)`), `account_balances`, `pool_share_day_counts`, `distributions`, `window_payouts`, `rescales`, block `hub_shares`, or block snapshots. Sizing: at 2,000 workers and one share per 15 s per worker, `shares` grows ~133 rows/s, about 2.3 GB/day at ~200 bytes per row before indexes, which is why the retention window is short and `receipts` carry the audit, not `shares`.
 
 ## Nostr event schemas
 

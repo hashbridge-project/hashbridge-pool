@@ -659,7 +659,7 @@ async fn group_commit_coalesces_detects_intra_batch_dupes_and_fail_stops_on_comm
     }
 
     // Intra-batch duplicate detection: submit the exact same fresh share twice in one
-    // batch via Engine::submit_batch (guaranteed same batch) AND over Stratum.
+    // batch via Engine::submit_batch (guaranteed same batch).
     let c0 = &mut clients[0];
     let job = c0.jobs[0].clone();
     let s = c0.grind(&job, |v| v <= target);
