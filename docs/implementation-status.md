@@ -44,7 +44,8 @@ What is built, what is simulated, and what is not started, against the spec
 | Hub key rotation, kind 1382: `hb-hub rotate-key`, audits across it, a hidden rotation caught from relays (Phase 2.8, amendment 22) | `hubledger::keyrot`, `hub_api::store`, `auditor` | `fixtures/v1/key-rotation.json` reproduced by pyledger and `web/hb.test.js`; `tests/rotation.rs` |
 | Esplora for auditors: each block checked against its hash, proof of work and merkle root (amendment 23) | `auditor::esplora` | unit tests with forged blocks; field names and `mediantime` checked against a public instance; a full audit through `lab/two-hubs/esplora-shim.py` |
 | A hub joining a federation mines standalone until its node has work; blocks below the share target reach the node (amendment 24) | `hub_api::engine` | `tests/node.rs`; `lab/two-hubs` |
-| Decoders survive random and damaged bytes (Phase 2.8, without cargo-fuzz) | every decoder of outside input | `tests/hostile_bytes.rs` |
+| Decoders survive random and damaged bytes (Phase 2.8, with `cargo-fuzz`) | every decoder of outside input (`fuzz/` in both repos) | `tests/hostile_bytes.rs`; 4 `cargo-fuzz` ASan targets in `fuzz/` + 2 in `hashbridge-node/fuzz/` |
+| Production hardening (Milestones 1–2, amendments 46–48): SQLite `synchronous = "full"` + group commit + schema 13 retention pruning; BIP-125 RBF, multi-tx batching, `HBENC1` encrypted & watch-only `psbt_dir` descriptors; job-declaring SV2 probes, make-before-break failback, `split=auto` midnight carry; node multi-batch DAG sync + PEX + DNS seeds | `hub_api::{store,wallet,walletcrypt,engine,sv2_upstream}`, `hashbridge-node` | `tests/storage.rs`, `tests/wallet.rs` (33 tests), `scripts/core-rbf-check.sh`, `tests/sv2.rs`, `tests/split_auto.rs`, `hashbridge-node` `header_sync_test` & `node_swarm_test` |
 | Running a hub: one script, Compose profiles, alert rules and a Grafana board, operator and miner guides, OpenAPI, NIP draft (Phase 1.4, 1.9, 1.11, 3.6) | `scripts/hub-up.sh`, `docker-compose.yml`, `docker/monitoring`, `docs/` | run on the server in a fresh directory (`docs/operator.md`) |
 | Faults against that federation: a node, a hub and a Bitcoin node killed, a partition, a silently dead link, latency and loss (Phase 2.6's list, in minutes rather than 72 h) | `lab/two-hubs/chaos.sh` | all ten miners pass rules 1 to 7 afterwards, across a live key rotation (`lab/README.md`) |
 | The federation itself, on real software: two hubs, each with its own Bitcoin Core and HashBridge node, peered over P2P, ten CPU miners (`HASHBRIDGE_SHARE_FLOOR_BITS` for the hashrate) | `lab/two-hubs` | every miner audited on its own hub (`lab/README.md`) |
@@ -68,14 +69,11 @@ Software that could be written and is not:
 - Cashu mode B (3.4). Its plan item depends on the legal opinion in 3.8.
 - SV2 ingress for miners (spec §4, "optional"): the hub's stratum port is V1. The
   plan's 3.3 is the Job Declaration path, which is built (amendment 18).
-- `cargo-fuzz` targets (2.8): `tests/hostile_bytes.rs` covers the same decoders
-  with fixed seeds, not coverage-guided.
 - Published artifacts (3.5): `RELEASING.md` has the policy, and nothing is signed or
   published until the project has a key and a registry. Config migration tooling.
 - `join.sh`'s public seed list and status page (3.1), and changing a running network's
   parameters (2.5): these need a public network to exist first. The parameter files are built
   (amendment 26).
-- A wallet that hands unsigned PSBTs to a signer elsewhere: the BDK wallet's key is hot (amendment 29).
 - Switching to a backup pool without an outage gap when the active pool stops taking jobs
   (amendment 43); primary failback uses make-before-break and full job-declaring probes
   (amendment 48).
