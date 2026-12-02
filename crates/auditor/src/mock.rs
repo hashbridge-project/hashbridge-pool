@@ -1256,3 +1256,55 @@ fn rule_10_judges_a_day_once_it_is_over() {
     assert_eq!(c.report.days[0].fails, Some(true));
     assert_eq!(c.failures.len(), 1, "{:?}", c.failures);
 }
+
+#[test]
+fn rule_5_groups_same_snapshot_shares_per_block_like_the_hub() {
+    let mut w = world();
+    let leaf = w
+        .leaves
+        .iter()
+        .find(|l| l.miner_npub == w.cfg.miner_npub)
+        .unwrap()
+        .clone();
+    let total = w.header.total_stored;
+    let bps = leaf.donation_bps.unwrap();
+    // Pick two share payouts on snapshot 1 where summing `sats` first yields a
+    // 1-sat higher floored hub fee (so 1-sat lower net due) than flooring per share.
+    let (s1, s2, grouped_net) = (10_000u64..30_000)
+        .find_map(|s| {
+            let per_share = miner_due(s, leaf.stored_score, total, bps, 0, FEE_BPS)
+                .net
+                .saturating_mul(2);
+            let grouped = miner_due(s * 2, leaf.stored_score, total, bps, 0, FEE_BPS).net;
+            (grouped + 1 == per_share).then_some((s, s, grouped))
+        })
+        .expect("a pair where per-snapshot fee floor differs by 1 sat from per-share");
+    let share_b = Key32([0xac; 32]);
+    let mut s_row = w.hub.shares[0].clone();
+    s_row.index = 1;
+    s_row.share_hash = share_b;
+    s_row.is_block = false;
+    w.hub.shares.push(s_row);
+    w.hub.blocks[0].total_sats = s1 + s2;
+    w.hub.blocks[0].hubs[0].sats = s1 + s2;
+    w.hub.blocks[0].hubs[0].shares = vec![
+        PaidShare {
+            share_hash: w.hub.shares[0].share_hash,
+            snapshot_seq: 1,
+            sats: s1,
+            paid_on_chain: vec![],
+        },
+        PaidShare {
+            share_hash: share_b,
+            snapshot_seq: 1,
+            sats: s2,
+            paid_on_chain: vec![],
+        },
+    ];
+    w.hub.payments[0].sats = grouped_net;
+    w.cfg.max_unpaid_sats = Some(0);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(r.ok(), "{:?}", r.failures);
+    assert_eq!(r.expected_sats, grouped_net);
+    assert_eq!(r.received_sats, grouped_net);
+}

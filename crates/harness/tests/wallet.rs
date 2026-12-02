@@ -1773,16 +1773,23 @@ async fn bumped_and_batched_distributions_pass_rule_5() {
         .await;
     assert!(paid, "hub 0 never paid in several bumped transactions");
     net.stop_mining();
-    // Every distribution in a block.
+    // Mature every block found before `stop_mining` (`coinbase_maturity = 2`), then wait
+    // for every resulting bumped distribution to confirm.
+    let h_stop = net.chain.height();
+    assert!(
+        net.wait_for(Duration::from_secs(30), |n| n.chain.height() >= h_stop + 3)
+            .await
+    );
     let settled = net
         .wait_for(Duration::from_secs(60), |n| {
             n.chain.stalled().is_empty()
                 && n.hubs.iter().all(|h| {
-                    h.engine
-                        .lock()
-                        .unwrap()
-                        .unconfirmed_distributions()
-                        .is_empty()
+                    let e = h.engine.lock().unwrap();
+                    e.unconfirmed_distributions().is_empty()
+                        && n.miners.iter().filter(|m| m.hub == 0).all(|m| {
+                            (e.state.balance(&m.key.pubkey()).max(0) as u64)
+                                < e.cfg.wallet.distribution_min_sats
+                        })
                 })
         })
         .await;

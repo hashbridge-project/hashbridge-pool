@@ -1447,6 +1447,10 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             };
             cx.report.blocks_checked += 1;
             first_block.get_or_insert(b.block_hash);
+            // Match Engine::begin_payout (amendment 26): within one block, hub-shares
+            // sharing `(snapshot_seq, paid_on_chain)` sum `sats` first and floor once
+            // per snapshot rather than per share.
+            let mut by_snapshot: BTreeMap<(u32, &[Vec<u8>]), u64> = BTreeMap::new();
             for ps in &hp.shares {
                 let view = match snaps.get(&ps.snapshot_seq) {
                     Some(v) => Some(v),
@@ -1477,19 +1481,31 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
                     *foreign.entry(ps.snapshot_seq).or_default() += 1;
                     continue;
                 }
-                if let Some(leaf) = &view.leaf {
+                if view.leaf.is_some() {
                     // TDR 05 §4: the share's payee list paid this in the coinbase,
                     // which rule 6 checks; the hub owes the miner nothing more.
                     if ps.paid_on_chain.contains(script) {
                         continue;
                     }
+                    let acc = by_snapshot
+                        .entry((ps.snapshot_seq, ps.paid_on_chain.as_slice()))
+                        .or_default();
+                    *acc = acc.saturating_add(ps.sats);
+                }
+            }
+            for ((seq, _), sats) in by_snapshot {
+                let view = snaps
+                    .get(&seq)
+                    .or_else(|| late.get(&seq).and_then(|v| v.as_ref()))
+                    .expect("validated snapshot view");
+                if let Some(leaf) = &view.leaf {
                     // ADR-004: the coinbase took no donation; the miner's rate
                     // and the hub fee come off its proportional share. The rate
                     // is the one the leaf commits (version 2, checked above
                     // against the miner's), else the miner's own.
                     expected = expected.saturating_add(
                         miner_due(
-                            ps.sats,
+                            sats,
                             leaf.stored_score,
                             view.header.total_stored,
                             leaf.donation_bps.unwrap_or(my_bps),
