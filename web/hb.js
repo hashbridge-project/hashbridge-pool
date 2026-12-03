@@ -719,17 +719,23 @@
     };
   }
 
+  /** The effective upstream protocol of a pool (`'sv1'` or `'sv2'`, default `'sv2'`). */
+  function poolProtocol(p) {
+    return p && p.protocol === 'sv1' ? 'sv1' : 'sv2';
+  }
+
   /**
    * The upstream pool a hub mines for, from `/hub`'s `upstream`: its name and
-   * label (vetted or custom, TDR 06b), and which backup it is; null without
-   * pools.
+   * label (vetted or custom, TDR 06b), protocol when SV1, and which backup it is;
+   * null without pools.
    */
   function upstreamPool(u) {
     if (!u || !Array.isArray(u.pools) || u.pools.length === 0) return null;
     const i = Math.max(0, u.pools.findIndex((p) => p.name === u.active_pool));
     const p = u.pools[i];
+    const proto = poolProtocol(p) === 'sv1' ? ', SV1' : '';
     const backup = i > 0 ? `, backup ${i} of ${u.pools.length - 1}` : '';
-    return `${p.name} (${p.label})${backup}`;
+    return `${p.name} (${p.label}${proto})${backup}`;
   }
 
   /**
@@ -816,7 +822,7 @@
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
-    tomlString, pacer, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,
+    tomlString, pacer, poolProtocol, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;
   else root.HB = HB;

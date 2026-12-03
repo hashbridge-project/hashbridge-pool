@@ -590,6 +590,7 @@ fn upstream_world(leaf_bps: u16) -> (World, hubledger::fpps::TermsVersion) {
             user_identity: "hub".into(),
             scheme: "fpps".into(),
             pool_fee_bps: 200,
+            protocol: None,
         }],
         arrangements: vec![1],
         hub_fee_bps: FEE_BPS,

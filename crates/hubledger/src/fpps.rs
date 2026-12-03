@@ -72,6 +72,65 @@ pub struct PoolTerms {
     /// `fpps` (the only scheme built).
     pub scheme: String,
     pub pool_fee_bps: u16,
+    /// `"sv1"` for a Stratum V1 pool-template upstream; `None` (or `"sv2"`)
+    /// for an SV2 Job Declaration upstream. Omitted when `None` so existing
+    /// SV2 terms events keep their exact bytes and event ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+impl PoolTerms {
+    /// Effective protocol (`"sv2"` when `protocol` is omitted).
+    pub fn protocol_str(&self) -> &str {
+        self.protocol.as_deref().unwrap_or("sv2")
+    }
+
+    /// Why this pool entry cannot be used, or `None` if valid.
+    pub fn problem(&self) -> Option<String> {
+        match self.protocol_str() {
+            "sv2" => {
+                if self.jds_url.is_empty() || self.authority_pubkey.is_empty() {
+                    return Some(format!(
+                        "pool {:?} is sv2 without jds_url and authority_pubkey",
+                        self.name
+                    ));
+                }
+            }
+            "sv1" => {
+                if !self.jds_url.is_empty() || !self.authority_pubkey.is_empty() {
+                    return Some(format!(
+                        "pool {:?} is sv1 with jds_url or authority_pubkey",
+                        self.name
+                    ));
+                }
+            }
+            other => {
+                return Some(format!(
+                    "pool {:?} names unknown protocol {other:?}",
+                    self.name
+                ));
+            }
+        }
+        if self.mining_url.is_empty() {
+            return Some(format!("pool {:?} has empty mining_url", self.name));
+        }
+        if self.user_identity.is_empty() {
+            return Some(format!("pool {:?} has empty user_identity", self.name));
+        }
+        if self.scheme != "fpps" {
+            return Some(format!(
+                "pool {:?} names scheme {:?}, not fpps",
+                self.name, self.scheme
+            ));
+        }
+        if self.pool_fee_bps > BPS as u16 {
+            return Some(format!(
+                "pool {:?} has pool_fee_bps {} above {BPS}",
+                self.name, self.pool_fee_bps
+            ));
+        }
+        None
+    }
 }
 
 /// A terms version: the content of its kind-1383 event, as canonical JSON in
@@ -246,6 +305,11 @@ pub fn check_terms_chain_by(
         }
         if t.pools.first().is_none_or(|p| p.scheme != "fpps") {
             problems.push((t.seq, "names no FPPS pool".into()));
+        }
+        for p in &t.pools {
+            if let Some(why) = p.problem() {
+                problems.push((t.seq, why));
+            }
         }
         if let Some(why) = t.split.as_ref().and_then(|s| s.problem()) {
             problems.push((t.seq, format!("has split terms that cannot be used: {why}")));
@@ -826,6 +890,7 @@ mod tests {
                 user_identity: "hub1".into(),
                 scheme: "fpps".into(),
                 pool_fee_bps: pool_fee,
+                protocol: None,
             }],
             arrangements: vec![1],
             hub_fee_bps: 100,
@@ -911,5 +976,75 @@ mod tests {
             "{problems:?}"
         );
         assert!(problems[0].1.contains("for chain \"regtest\""));
+    }
+
+    #[test]
+    fn pool_terms_protocol_validation_and_backward_compat() {
+        let k = SigningKey::from_seed("terms-sv1");
+        let hub = k.pubkey();
+        let t0 = 1_800_000_000u64;
+
+        // Omitting protocol serializes without a "protocol" key and defaults to "sv2".
+        let sv2_default = terms(1, None, t0, 200);
+        assert_eq!(sv2_default.pools[0].protocol_str(), "sv2");
+        assert!(sv2_default.pools[0].problem().is_none());
+        let json = serde_json::to_string(&sv2_default).unwrap();
+        assert!(!json.contains("\"protocol\""), "{json}");
+
+        // Valid 2-event SV1 chain.
+        let mk_sv1 = |seq: u32, prev: Option<&Event>, eff: u64, fee: u16| Terms {
+            seq,
+            prev: prev.map(|e| e.id.clone()),
+            effective_from: eff,
+            pools: vec![PoolTerms {
+                name: "sv1.example".into(),
+                mining_url: "sv1.example:3333".into(),
+                jds_url: String::new(),
+                authority_pubkey: String::new(),
+                user_identity: "hub1".into(),
+                scheme: "fpps".into(),
+                pool_fee_bps: fee,
+                protocol: Some("sv1".into()),
+            }],
+            arrangements: vec![1],
+            hub_fee_bps: 100,
+            donation_bps: 100,
+            settle_days: 1,
+            fpps_method: METHOD.into(),
+            payout_address: "bcrt1q".into(),
+            split: None,
+        };
+        let v1 = mk_sv1(1, None, t0, 200).to_event(&k, t0, "signet");
+        let v2 = mk_sv1(2, Some(&v1), t0 + 100 + DAY_S, 250).to_event(&k, t0 + 100, "signet");
+        let (vs, problems) = check_terms_chain(&hub, &[v1, v2]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(vs.len(), 2);
+        assert_eq!(vs[0].terms.pools[0].protocol_str(), "sv1");
+
+        // Invalid: sv1 with jds_url.
+        let mut bad_sv1 = mk_sv1(1, None, t0, 200);
+        bad_sv1.pools[0].jds_url = "sv1.example:3334".into();
+        let (_, probs) = check_terms_chain(&hub, &[bad_sv1.to_event(&k, t0, "signet")]);
+        assert_eq!(probs.len(), 1);
+        assert!(probs[0]
+            .1
+            .contains("is sv1 with jds_url or authority_pubkey"));
+
+        // Invalid: sv2 without authority_pubkey.
+        let mut bad_sv2 = terms(1, None, t0, 200);
+        bad_sv2.pools[0].protocol = Some("sv2".into());
+        bad_sv2.pools[0].authority_pubkey.clear();
+        let (_, probs) = check_terms_chain(&hub, &[bad_sv2.to_event(&k, t0, "signet")]);
+        assert_eq!(probs.len(), 1);
+        assert!(probs[0]
+            .1
+            .contains("is sv2 without jds_url and authority_pubkey"));
+
+        // Invalid: unknown protocol.
+        let mut bad_proto = mk_sv1(1, None, t0, 200);
+        bad_proto.pools[0].protocol = Some("sv3".into());
+        let (_, probs) = check_terms_chain(&hub, &[bad_proto.to_event(&k, t0, "signet")]);
+        assert_eq!(probs.len(), 1);
+        assert!(probs[0].1.contains("names unknown protocol \"sv3\""));
     }
 }

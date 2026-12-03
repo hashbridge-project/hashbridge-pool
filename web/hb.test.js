@@ -177,6 +177,33 @@ test('upstreamPool: the active pool, its label, and which backup', () => {
   assert.strictEqual(HB.upstreamPool(undefined), null);
 });
 
+test('poolProtocol and upstreamPool: SV1 and SV2 pools and upstream-fpps.json sv1 terms', () => {
+  assert.strictEqual(HB.poolProtocol({ name: 'a' }), 'sv2');
+  assert.strictEqual(HB.poolProtocol({ name: 'a', protocol: 'sv2' }), 'sv2');
+  assert.strictEqual(HB.poolProtocol({ name: 's', protocol: 'sv1' }), 'sv1');
+  assert.strictEqual(HB.poolProtocol(null), 'sv2');
+  const mixed = [
+    { name: 'sv2pool', label: 'vetted', protocol: 'sv2' },
+    { name: 'sv1pool', label: 'custom', protocol: 'sv1' },
+  ];
+  assert.strictEqual(HB.upstreamPool({ active_pool: 'sv2pool', pools: mixed }), 'sv2pool (vetted)');
+  assert.strictEqual(HB.upstreamPool({ active_pool: 'sv1pool', pools: mixed }), 'sv1pool (custom, SV1), backup 1 of 1');
+  assert.strictEqual(HB.upstreamPool({ active_pool: 'sv1pool', pools: [mixed[1]] }), 'sv1pool (custom, SV1)');
+  const fpps = fx('upstream-fpps.json');
+  assert.strictEqual(fpps.terms.sv1.events.length, 2);
+  for (const ev of fpps.terms.sv1.events) {
+    assert(HB.verifyEvent(ev));
+    const t = JSON.parse(ev.content);
+    assert.strictEqual(HB.poolProtocol(t.pools[0]), 'sv1');
+  }
+  for (const ev of fpps.terms.events) {
+    assert(HB.verifyEvent(ev));
+    const t = JSON.parse(ev.content);
+    assert.strictEqual(t.pools[0].protocol, undefined);
+    assert.strictEqual(HB.poolProtocol(t.pools[0]), 'sv2');
+  }
+});
+
 test('parsePeerOrigins: validates http/https origins, dedupes, rejects unsafe schemes', () => {
   const r = HB.parsePeerOrigins('https://hub2.example/ui/#/federation, http://127.0.0.1:8081/  https://hub2.example javascript:alert(1) ftp://bad.example https://u:p@cred.example not-a-url');
   assert.deepStrictEqual(r.origins, ['https://hub2.example', 'http://127.0.0.1:8081']);

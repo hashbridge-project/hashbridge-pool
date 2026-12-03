@@ -697,6 +697,7 @@ mod tests {
                 user_identity: "h".into(),
                 scheme: "fpps".into(),
                 pool_fee_bps: 0,
+                protocol: None,
             }],
             arrangements: vec![1],
             hub_fee_bps: 0,

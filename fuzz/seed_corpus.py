@@ -22,6 +22,9 @@ fuzz session. Seeds:
   sv2_coinbase            a few pseudo-random inputs of 64 to 4096 bytes, long
                           enough to build a coinbase on the first runs (its
                           input is structured; short inputs stop early)
+  sv1_wire                mode 0: btcpool 0x7F ExMessage frames; modes 1 and 2:
+                          interleaved JSON-RPC lines + 0x7F binary frames; mode
+                          3: structured coinbase/short_job_id inputs
 """
 import hashlib
 import json
@@ -142,7 +145,7 @@ def noise(tag, size):
 
 def main(fixtures, out):
     n = {"hubledger_binary": 0, "ipc_and_payees": 0, "nostr_and_stratum_text": 0,
-         "sv2_coinbase": 0}
+         "sv2_coinbase": 0, "sv1_wire": 0}
 
     def seed(target, data):
         put(out, target, data)
@@ -199,6 +202,29 @@ def main(fixtures, out):
             seed("ipc_and_payees", bytes([mode]) + noise(b"ipc-%d-%d" % (mode, i), size))
     for i, size in enumerate([64, 128, 256, 512, 1024, 4096] * 4):
         seed("sv2_coinbase", noise(b"sv2-%d" % i, size))
+    sv1_ex_frames = [
+        bytes.fromhex("7f010e0002016862007269673100"),
+        bytes.fromhex("7f0406003412"),
+        bytes.fromhex("7f020f000702014433221188776655"),
+        bytes.fromhex("7f031300070201443322118877665522115065"),
+        bytes.fromhex("7f121300070201443322118877665500600000"),
+        bytes.fromhex("7f13170007020144332211887766552211506500600000"),
+        bytes.fromhex("7f050b000a020001000200"),
+        bytes.fromhex("7f100a002a0087962c6b"),
+    ]
+    for frame in sv1_ex_frames:
+        seed("sv1_wire", b"\x00" + frame)
+    interleaved = (
+        b'{"id":1,"result":true,"error":null}\n'
+        + sv1_ex_frames[-1]
+        + b'{"id":null,"method":"mining.set_difficulty","params":[16]}\r\n'
+        + sv1_ex_frames[-2]
+    )
+    for step in (1, 7, 32):
+        seed("sv1_wire", b"\x01" + bytes([step]) + interleaved)
+    seed("sv1_wire", b"\x02" + interleaved)
+    for i, size in enumerate([64, 128, 256, 1024]):
+        seed("sv1_wire", b"\x03" + noise(b"sv1-%d" % i, size))
     regressions = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
     if os.path.isdir(regressions):
         for target in sorted(os.listdir(regressions)):

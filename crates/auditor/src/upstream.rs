@@ -735,6 +735,7 @@ mod tests {
             user_identity: "hub1".into(),
             scheme: "fpps".into(),
             pool_fee_bps: 0,
+            protocol: None,
         };
         let terms = hf::Terms {
             seq: 1,

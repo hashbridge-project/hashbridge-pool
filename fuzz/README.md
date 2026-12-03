@@ -11,6 +11,7 @@ that runs with `cargo test`.
 | `ipc_and_payees` | byte 0 picks: `ipc::decode` (re-encodes and decodes again), `node_ipc::{frame_len, decode_body}` (likewise), or structured payee lists and windows through `payee::{check_list, payee_root, part_of, compute}` and `payout::compute` (never pays more than the total) |
 | `nostr_and_stratum_text` | `nostr::Event` JSON, `verify`, `keyrot::parse_rotation`, `fpps::parse_terms_event(_by)`, `relay::parse_relay_msg`, `keys::{parse_pubkey, parse_miner_id}`, `btc::{address_to_script (each chain), any_address_to_script, from_display_hex}`, `split::parse_password` on every port kind and default (a fixed split stays at most 100%) |
 | `sv2_coinbase` | `Sv2Coinbase::new` and arbitrary field values past `check()`; the legacy, SegWit and SV1 parts, `legacy_tx`/`segwit_tx`/`txid`; the pool's `pool_rebuild_coinbase` must equal the hub's legacy coinbase for every cut of the extranonce, and the JDS's scriptSig length must sit at offset 43; `parse_outputs` round trip and on raw bytes |
+| `sv1_wire` | `exmsg::{parse_header, ExFrame::decode}` + idempotent re-encoding; `wire::{try_decode_buf, WireReader}` interleaved JSON-RPC + `0x7F` framing across arbitrary chunk splits; `coinbase::{sv1_parts, encode_sv1_en2, short_job_id, prevhash_from_stratum}` and downstream/upstream coinbase equality |
 
 ## Run
 

@@ -2057,6 +2057,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sv1-link"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "primitive-types 0.12.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "sv2-link"
 version = "0.1.0"
 dependencies = [

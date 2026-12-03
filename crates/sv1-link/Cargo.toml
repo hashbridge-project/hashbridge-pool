@@ -1,0 +1,18 @@
+[package]
+name = "sv1-link"
+description = "Stratum V1 + btcpool/btcagent (0x7F ExMessage) client and mock pool simulator for the HashBridge hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hex.workspace = true
+primitive-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

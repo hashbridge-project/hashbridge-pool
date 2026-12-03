@@ -554,11 +554,40 @@ def check_terms_chain(hub_hex, events):
             problems.append((t["seq"], "names method %r" % t["fpps_method"]))
         if not t["pools"] or t["pools"][0]["scheme"] != "fpps":
             problems.append((t["seq"], "names no FPPS pool"))
+        for p in t["pools"]:
+            why = pool_problem(p)
+            if why:
+                problems.append((t["seq"], why))
         why = split_problem(t["split"]) if t.get("split") is not None else None
         if why:
             problems.append((t["seq"], "has split terms that cannot be used: " + why))
         versions.append((ev, t))
     return versions, problems
+
+
+def pool_problem(p):
+    """hubledger::fpps::PoolTerms::problem."""
+    proto = p.get("protocol")
+    if proto is None:
+        proto = "sv2"
+    name = json.dumps(p["name"])
+    if proto == "sv2":
+        if not p["jds_url"] or not p["authority_pubkey"]:
+            return f"pool {name} is sv2 without jds_url and authority_pubkey"
+    elif proto == "sv1":
+        if p["jds_url"] or p["authority_pubkey"]:
+            return f"pool {name} is sv1 with jds_url or authority_pubkey"
+    else:
+        return f"pool {name} names unknown protocol {json.dumps(proto)}"
+    if not p["mining_url"]:
+        return f"pool {name} has empty mining_url"
+    if not p["user_identity"]:
+        return f"pool {name} has empty user_identity"
+    if p["scheme"] != "fpps":
+        return f"pool {name} names scheme {json.dumps(p['scheme'])}, not fpps"
+    if p["pool_fee_bps"] > BPS:
+        return f"pool {name} has pool_fee_bps {p['pool_fee_bps']} above {BPS}"
+    return None
 
 
 def split_problem(sp):
@@ -671,6 +700,18 @@ def check_upstream(f, hub_sk):
     _, late = check_terms_chain(hub_hex, f["terms"]["late"]["events"])
     check(late == [(p["seq"], p["why"]) for p in f["terms"]["late"]["problems"]] and late,
           "fpps late terms refused")
+    sv1 = f["terms"]["sv1"]
+    for ev in sv1["events"] + [c["event"] for c in sv1["invalid"]]:
+        content = json.loads(ev["content"])
+        check(json.dumps(content, separators=(",", ":"), ensure_ascii=False) == ev["content"],
+              f"sv1 terms {ev['id'][:8]} canonical content")
+        check(schnorr_sign(H(ev["id"]), hub_sk).hex() == ev["sig"], f"sv1 terms {ev['id'][:8]} signature")
+    sv1_versions, sv1_problems = check_terms_chain(hub_hex, sv1["events"])
+    check(sv1_problems == [] and len(sv1_versions) == 2, "fpps sv1 terms chain")
+    for c in sv1["invalid"]:
+        _, probs = check_terms_chain(hub_hex, [c["event"]])
+        check(probs == [(p["seq"], p["why"]) for p in c["problems"]] and probs,
+              f"fpps sv1 invalid terms refused: {c['case']}")
     work, early = {}, 0
     for r in f["receipts"]:
         t = in_force(versions, r["unix_ms"])

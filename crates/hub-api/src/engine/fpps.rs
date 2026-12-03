@@ -117,6 +117,7 @@ impl Engine {
                     user_identity: p.user_identity,
                     scheme: p.scheme,
                     pool_fee_bps: p.pool_fee_bps,
+                    protocol: None,
                 })
                 .collect(),
             arrangements: vec![1],

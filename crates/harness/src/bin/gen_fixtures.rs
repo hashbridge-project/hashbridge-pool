@@ -517,6 +517,7 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             user_identity: "hub1".into(),
             scheme: "fpps".into(),
             pool_fee_bps: fee,
+            protocol: None,
         }]
     };
     let terms = |seq: u32,
@@ -549,6 +550,82 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     assert!(problems.is_empty(), "{problems:?}");
     let (_, late_problems) = hf::check_terms_chain(&hub.pubkey(), &[v1.clone(), late.clone()]);
     assert!(!late_problems.is_empty());
+
+    // SV1 terms chain (`protocol: "sv1"`, empty `jds_url`/`authority_pubkey`) and invalid cases.
+    let sv1_terms =
+        |seq: u32, prev: Option<&hubledger::nostr::Event>, eff: u64, pool: PoolTerms| Terms {
+            seq,
+            prev: prev.map(|e| e.id.clone()),
+            effective_from: eff,
+            pools: vec![pool],
+            arrangements: vec![1],
+            hub_fee_bps: 100,
+            donation_bps: 100,
+            settle_days: 1,
+            fpps_method: hf::METHOD.into(),
+            payout_address: "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".into(),
+            split: None,
+        };
+    let sv1_pool = |fee: u16| PoolTerms {
+        name: "sv1.example".into(),
+        mining_url: "sv1.example:3333".into(),
+        jds_url: String::new(),
+        authority_pubkey: String::new(),
+        user_identity: "hub1".into(),
+        scheme: "fpps".into(),
+        pool_fee_bps: fee,
+        protocol: Some("sv1".into()),
+    };
+    let sv1_v1 = sv1_terms(1, None, t1, sv1_pool(200)).to_event(hub, t1, "signet");
+    let sv1_v2 = sv1_terms(2, Some(&sv1_v1), c2 + hf::TERMS_DELAY_S, sv1_pool(250))
+        .to_event(hub, c2, "signet");
+    let sv1_events = vec![sv1_v1, sv1_v2];
+    let (sv1_versions, sv1_problems) = hf::check_terms_chain(&hub.pubkey(), &sv1_events);
+    assert!(sv1_problems.is_empty(), "{sv1_problems:?}");
+    assert_eq!(sv1_versions.len(), 2);
+
+    let sv1_invalid_cases = [
+        (
+            "sv1_with_jds_url",
+            PoolTerms {
+                jds_url: "sv1.example:3334".into(),
+                ..sv1_pool(200)
+            },
+        ),
+        (
+            "sv2_without_authority_pubkey",
+            PoolTerms {
+                name: "pool.example".into(),
+                mining_url: "pool.example:33333".into(),
+                jds_url: "pool.example:33334".into(),
+                authority_pubkey: String::new(),
+                user_identity: "hub1".into(),
+                scheme: "fpps".into(),
+                pool_fee_bps: 200,
+                protocol: Some("sv2".into()),
+            },
+        ),
+        (
+            "unknown_protocol",
+            PoolTerms {
+                protocol: Some("sv3".into()),
+                ..sv1_pool(200)
+            },
+        ),
+    ];
+    let sv1_invalid: Vec<Value> = sv1_invalid_cases
+        .into_iter()
+        .map(|(case, pool)| {
+            let ev = sv1_terms(1, None, t1, pool).to_event(hub, t1, "signet");
+            let (_, probs) = hf::check_terms_chain(&hub.pubkey(), std::slice::from_ref(&ev));
+            assert!(!probs.is_empty(), "expected problem for {case}");
+            json!({
+                "case": case,
+                "event": ev,
+                "problems": probs.iter().map(|p| json!({ "seq": p.0, "why": p.1 })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
 
     // Receipts: local targets 2^8, 2^16 and 2^24 times the block target's,
     // through the days and versions; one before version 1.
@@ -625,6 +702,7 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             "hub": hub.pubkey(),
             "events": events,
             "late": { "events": [v1, late], "problems": late_problems.iter().map(|p| json!({ "seq": p.0, "why": p.1 })).collect::<Vec<_>>() },
+            "sv1": { "events": sv1_events, "invalid": sv1_invalid },
         },
         "receipts": receipts.iter().map(|r| json!({ "miner": miners[r.0].pubkey(), "unix_ms": r.1, "local_target": r.2 })).collect::<Vec<_>>(),
         "early_receipts": early,
@@ -898,6 +976,7 @@ fn split_auto(hub: &SigningKey) -> Value {
                 user_identity: "hub1".into(),
                 scheme: "fpps".into(),
                 pool_fee_bps: 200,
+                protocol: None,
             }],
             arrangements: vec![1],
             hub_fee_bps: 100,

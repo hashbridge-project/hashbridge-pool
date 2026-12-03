@@ -901,10 +901,12 @@ dependencies = [
  "arbitrary",
  "base64 0.22.1",
  "fed-sidecar",
+ "hex",
  "hub-api",
  "hubledger",
  "libfuzzer-sys",
  "serde_json",
+ "sv1-link",
  "sv2-link",
 ]
 
@@ -1029,6 +1031,7 @@ dependencies = [
  "base64 0.22.1",
  "bdk_wallet",
  "bech32",
+ "chacha20poly1305",
  "clap",
  "fed-sidecar",
  "hex",
@@ -1046,6 +1049,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -2014,6 +2018,20 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "sv1-link"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "primitive-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "sv2-link"

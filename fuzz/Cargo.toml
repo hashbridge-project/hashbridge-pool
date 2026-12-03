@@ -25,7 +25,9 @@ base64 = "0.22"
 hubledger = { path = "../crates/hubledger" }
 fed-sidecar = { path = "../crates/fed-sidecar" }
 hub-api = { path = "../crates/hub-api" }
+sv1-link = { path = "../crates/sv1-link" }
 sv2-link = { path = "../crates/sv2-link" }
+hex = "0.4"
 
 # Overflow is a finding here, as it is in the shipped binaries
 # ([profile.release] overflow-checks in the root workspace).
@@ -58,6 +60,13 @@ bench = false
 [[bin]]
 name = "sv2_coinbase"
 path = "fuzz_targets/sv2_coinbase.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sv1_wire"
+path = "fuzz_targets/sv1_wire.rs"
 test = false
 doc = false
 bench = false
