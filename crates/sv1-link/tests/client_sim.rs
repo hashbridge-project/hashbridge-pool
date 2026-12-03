@@ -1,6 +1,7 @@
 //! Unit and async integration tests for `sv1-link`.
 
 use std::time::Duration;
+use sv1_link::client::{AGENT_USER_AGENT, STANDARD_USER_AGENT};
 use sv1_link::coinbase::{
     self, block_header, encode_sv1_en2, meets_target, merkle_root_from_branch, sha256d,
     short_job_id, sv1_parts, target_from_difficulty, Hash32,
@@ -496,8 +497,18 @@ async fn standard_sv1_coinbase_and_header_equality_en2_8_and_12() {
         let (handle, mut rx, info) = connect(cfg).await.unwrap();
         assert_eq!(info.mode, NegotiatedMode::StandardSv1);
         assert_eq!(info.extranonce2_size, en2_size);
-        // Auto fell back on the SAME socket without reconnecting!
-        assert_eq!(pool.stats().connections, 1);
+        // Auto drops the `"btccom-agent/"` probe connection and reconnects once
+        // with `STANDARD_USER_AGENT` so btcpool-derived servers never trap the
+        // session in `StratumMessageAgentDispatcher`.
+        let st = pool.stats();
+        assert_eq!(st.connections, 2);
+        assert_eq!(
+            st.subscribed_user_agents,
+            vec![
+                AGENT_USER_AGENT.to_string(),
+                STANDARD_USER_AGENT.to_string()
+            ]
+        );
 
         let job = recv_job(&mut rx).await;
         assert_eq!(job.en2_pad_len, en2_size - 8);
@@ -768,7 +779,7 @@ fn prevhash_stratum_roundtrip() {
 }
 
 #[tokio::test]
-async fn auto_mode_falls_back_on_silent_ignore_capabilities_same_socket() {
+async fn auto_mode_reconnects_plain_sv1_on_silent_ignore_capabilities() {
     let sim_cfg = SimConfig::silent_ignore_capabilities(8);
     let pool = MockSv1Pool::start(sim_cfg).await.unwrap();
 
@@ -777,8 +788,17 @@ async fn auto_mode_falls_back_on_silent_ignore_capabilities_same_socket() {
     cfg.suggest_difficulty = Some(64.0);
     let (handle, mut rx, info) = connect(cfg).await.unwrap();
     assert_eq!(info.mode, NegotiatedMode::StandardSv1);
-    // Must stay on the SAME authorized TCP connection without reconnecting.
-    assert_eq!(pool.stats().connections, 1);
+    // Must drop the `"btccom-agent/"` probe connection and reconnect once with
+    // `STANDARD_USER_AGENT`.
+    let st = pool.stats();
+    assert_eq!(st.connections, 2);
+    assert_eq!(
+        st.subscribed_user_agents,
+        vec![
+            AGENT_USER_AGENT.to_string(),
+            STANDARD_USER_AGENT.to_string()
+        ]
+    );
 
     let job = recv_job(&mut rx).await;
     let (share, cb, hdr, hash) = grind_downstream_share(
@@ -918,4 +938,57 @@ async fn handshake_rejects_excessive_buffered_notifications() {
         "unexpected error: {err:?}"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn auto_mode_reconnects_standard_ua_against_btcpool_with_disabled_or_slow_capabilities() {
+    // Both disabled (`capabilities: []`) and silently ignored `agent.get_capabilities`
+    // on a btcpool-like server (which silently drops JSON `mining.submit` on any
+    // `"btccom-agent/"` session!) must cause Auto mode to drop the probe socket,
+    // reconnect with `STANDARD_USER_AGENT`, and have JSON `mining.submit` shares accepted.
+    for (disable_caps, silent_caps) in [(true, false), (false, true)] {
+        let mut sim_cfg = SimConfig::btc_agent();
+        sim_cfg.disable_capabilities = disable_caps;
+        sim_cfg.silent_ignore_capabilities = silent_caps;
+        let pool = MockSv1Pool::start(sim_cfg).await.unwrap();
+
+        let mut cfg = ClientConfig::new(pool.endpoint(), "hub1");
+        cfg.reply_timeout = Duration::from_millis(200);
+        let (handle, mut rx, info) = connect(cfg).await.unwrap();
+        assert_eq!(info.mode, NegotiatedMode::StandardSv1);
+        let st = pool.stats();
+        assert_eq!(st.connections, 2);
+        assert_eq!(
+            st.subscribed_user_agents,
+            vec![
+                AGENT_USER_AGENT.to_string(),
+                STANDARD_USER_AGENT.to_string()
+            ]
+        );
+
+        let job = recv_job(&mut rx).await;
+        let (share, cb, hdr, hash) = grind_downstream_share(
+            &job,
+            [0, 0, 0, 7],
+            [0, 0, 0, 8],
+            job.ntime,
+            job.version,
+            job.difficulty,
+        );
+        handle.submit_share(77, share).unwrap();
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            Event::ShareSubmitted { tag: 77, .. }
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            Event::ShareAccepted { tag: 77, .. }
+        ));
+        let st = pool.stats();
+        assert_eq!(st.accepted_shares.len(), 1);
+        assert_eq!(st.accepted_shares[0].coinbase, cb);
+        assert_eq!(st.accepted_shares[0].header, hdr);
+        assert_eq!(st.accepted_shares[0].header_hash, hash);
+        handle.close();
+    }
 }

@@ -540,10 +540,28 @@ def _is_safe_token(s, max_len):
             and all(c.isalnum() or c in "._-" for c in s))
 
 
+def _valid_pool_name(s):
+    return (isinstance(s, str) and 1 <= len(s) <= 255
+            and all(0x21 <= ord(c) <= 0x7E and c not in "\"'\\" for c in s))
+
+
+def _no_dup_pairs(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key")
+        obj[k] = v
+    return obj
+
+
+def _reject_constant(c):
+    raise ValueError(f"invalid JSON constant: {c}")
+
+
 def parse_terms_json(raw):
     """Strict mirror of serde_json::from_str::<Terms> (#[serde(deny_unknown_fields)])."""
     try:
-        t = json.loads(raw)
+        t = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
     except Exception:
         return None
     if not isinstance(t, dict):
@@ -627,7 +645,7 @@ def check_terms_chain(hub_hex, events):
         if not t["pools"] or t["pools"][0]["scheme"] != "fpps":
             problems.append((t["seq"], "names no FPPS pool"))
         for idx, p in enumerate(t["pools"]):
-            why = pool_problem(p, is_primary=(idx == 0))
+            why = pool_problem(p, index=idx, is_primary=(idx == 0))
             if why:
                 problems.append((t["seq"], why))
         why = split_problem(t["split"]) if t.get("split") is not None else None
@@ -637,11 +655,11 @@ def check_terms_chain(hub_hex, events):
     return versions, problems
 
 
-def pool_problem(p, is_primary=False):
+def pool_problem(p, index=0, is_primary=False):
     """hubledger::fpps::PoolTerms::problem_in_chain."""
     name = p["name"]
-    if not _is_safe_token(name, 64):
-        return "has invalid pool name"
+    if not _valid_pool_name(name):
+        return f"pool {index + 1} has invalid pool name"
     proto = p.get("protocol")
     if proto is None:
         proto = "sv2"

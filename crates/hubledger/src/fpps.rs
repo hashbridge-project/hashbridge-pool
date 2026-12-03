@@ -85,10 +85,14 @@ fn is_safe_token(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Whether `name` is a valid pool identifier (1..=64 ASCII letters, digits,
-/// `.`, `_`, or `-`, matching `hub-api`'s config validator).
+/// Whether `name` is a valid pool identifier in published terms: 1..=255
+/// printable ASCII bytes without whitespace, quotes, or backslashes (allowing
+/// host-derived IPv6 literals such as `[2001:db8::1]` and long FQDNs).
 pub fn valid_pool_name(name: &str) -> bool {
-    is_safe_token(name, 64)
+    (1..=255).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !b"\"'\\".contains(&b))
 }
 
 impl PoolTerms {
@@ -99,12 +103,12 @@ impl PoolTerms {
 
     /// Why this pool entry cannot be used, or `None` if valid.
     pub fn problem(&self) -> Option<String> {
-        self.problem_in_chain(false)
+        self.problem_in_chain(0, false)
     }
 
-    fn problem_in_chain(&self, is_primary: bool) -> Option<String> {
+    fn problem_in_chain(&self, index: usize, is_primary: bool) -> Option<String> {
         if !valid_pool_name(&self.name) {
-            return Some("has invalid pool name".into());
+            return Some(format!("pool {} has invalid pool name", index + 1));
         }
         match self.protocol_str() {
             "sv2" => {
@@ -333,7 +337,7 @@ pub fn check_terms_chain_by(
             problems.push((t.seq, "names no FPPS pool".into()));
         }
         for (idx, p) in t.pools.iter().enumerate() {
-            if let Some(why) = p.problem_in_chain(idx == 0) {
+            if let Some(why) = p.problem_in_chain(idx, idx == 0) {
                 problems.push((t.seq, why));
             }
         }
@@ -1073,11 +1077,27 @@ mod tests {
         assert_eq!(probs.len(), 1);
         assert!(probs[0].1.contains("names unknown protocol \"sv3\""));
 
+        // Host-derived IPv6 literal and 255-byte FQDN pool names are accepted.
+        let mut ipv6_terms = mk_sv1(1, None, t0, 200);
+        ipv6_terms.pools[0].name = "[2001:db8::1]".into();
+        assert!(
+            check_terms_chain(&hub, &[ipv6_terms.to_event(&k, t0, "signet")])
+                .1
+                .is_empty()
+        );
+        let mut fqdn_terms = mk_sv1(1, None, t0, 200);
+        fqdn_terms.pools[0].name = "a".repeat(255);
+        assert!(
+            check_terms_chain(&hub, &[fqdn_terms.to_event(&k, t0, "signet")])
+                .1
+                .is_empty()
+        );
+
         // Invalid: non-ASCII pool name and non-ASCII protocol avoid debug-escaping divergence.
         let mut bad_name = mk_sv1(1, None, t0, 200);
         bad_name.pools[0].name = "bad pool/ñ".into();
         let (_, probs) = check_terms_chain(&hub, &[bad_name.to_event(&k, t0, "signet")]);
-        assert_eq!(probs, vec![(1, "has invalid pool name".into())]);
+        assert_eq!(probs, vec![(1, "pool 1 has invalid pool name".into())]);
 
         let mut bad_proto_utf8 = mk_sv1(1, None, t0, 200);
         bad_proto_utf8.pools[0].protocol = Some("sv1/ñ".into());

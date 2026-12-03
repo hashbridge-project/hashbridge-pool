@@ -6399,6 +6399,41 @@
           ]
         },
         {
+          "case": "primary_non_fpps",
+          "event": {
+            "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"sv1.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"pps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+            "created_at": 1762563600,
+            "id": "a164e58c3d1e2f4aa08fea0cbd762f86654cb48946becd09b225751cf4eea0e5",
+            "kind": 1383,
+            "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+            "sig": "9b2c0d8c573461f61ffcd22ae75a11bf7f883ca1a6d38d4d6a73b0e2b339af053c6c169785637efc49481048c915fc124ca502a7bf20e59afeb29c7e918bdb51",
+            "tags": [
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "effective_from",
+                "1762563600"
+              ],
+              [
+                "method",
+                "hb-fpps-1"
+              ],
+              [
+                "chain",
+                "signet"
+              ]
+            ]
+          },
+          "problems": [
+            {
+              "seq": 1,
+              "why": "names no FPPS pool"
+            }
+          ]
+        },
+        {
           "case": "backup_non_fpps",
           "event": {
             "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"sv1.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"},{\"name\":\"backup.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"pps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
@@ -6464,7 +6499,7 @@
           "problems": [
             {
               "seq": 1,
-              "why": "has invalid pool name"
+              "why": "pool 1 has invalid pool name"
             }
           ]
         }

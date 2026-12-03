@@ -65,6 +65,13 @@ pub struct SimConfig {
     /// If true, silently ignore `mining.configure` (tests timeout continuation
     /// on the same socket with `version_mask = 0`).
     pub silent_ignore_configure: bool,
+    /// If true on `BtcPoolAgent`, `agent.get_capabilities` returns an empty
+    /// capability list (omitting `"subres"`), testing `Auto` reconnect with
+    /// `STANDARD_USER_AGENT` so `btcpool` doesn't ignore JSON `mining.submit`.
+    pub disable_capabilities: bool,
+    /// If true on `BtcPoolAgent`, silently ignore `agent.get_capabilities`
+    /// (never reply), testing `Auto` timeout + reconnect with `STANDARD_USER_AGENT`.
+    pub silent_ignore_capabilities: bool,
 }
 
 impl SimConfig {
@@ -101,6 +108,8 @@ impl SimConfig {
             notify_before_diff: false,
             drop_on_configure: false,
             silent_ignore_configure: false,
+            disable_capabilities: false,
+            silent_ignore_capabilities: false,
         }
     }
 }
@@ -130,6 +139,7 @@ pub struct SimStats {
     pub unregistered_workers: Vec<u16>,
     pub suggested_difficulties: Vec<f64>,
     pub subres_enabled_count: usize,
+    pub subscribed_user_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,7 +503,8 @@ async fn handle_conn(
                             "mining.subscribe" => {
                                 let ua = params.first().and_then(|v| v.as_str()).unwrap_or("");
                                 let (en1_hex, en2_size, behavior) = {
-                                    let st = state.lock().unwrap();
+                                    let mut st = state.lock().unwrap();
+                                    st.stats.subscribed_user_agents.push(ua.to_string());
                                     (hex::encode(&st.cfg.extranonce1), st.en2_size(), st.cfg.behavior.clone())
                                 };
                                 is_agent = matches!(behavior, SimBehavior::BtcPoolAgent)
@@ -512,9 +523,30 @@ async fn handle_conn(
                                 }
                             }
                             "agent.get_capabilities" => {
-                                let behavior = state.lock().unwrap().cfg.behavior.clone();
+                                let (behavior, disable_caps, silent_caps) = {
+                                    let st = state.lock().unwrap();
+                                    (
+                                        st.cfg.behavior.clone(),
+                                        st.cfg.disable_capabilities,
+                                        st.cfg.silent_ignore_capabilities,
+                                    )
+                                };
                                 match behavior {
                                     SimBehavior::BtcPoolAgent if is_agent => {
+                                        if silent_caps {
+                                            continue;
+                                        }
+                                        if disable_caps {
+                                            let reply = json!({
+                                                "id": id,
+                                                "result": { "capabilities": [] },
+                                                "error": Value::Null,
+                                            });
+                                            if writer.write_json(&reply).await.is_err() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
                                         let requested_subres = params
                                             .first()
                                             .and_then(|v| v.as_array())
@@ -623,12 +655,10 @@ async fn handle_conn(
                             }
                             "mining.submit" => {
                                 if is_agent {
-                                    // Authentic btcpool rejects JSON mining.submit on agent connections.
-                                    let _ = writer.write_json(&json!({
-                                        "id": id,
-                                        "result": false,
-                                        "error": [26, "illegal-method", Value::Null],
-                                    })).await;
+                                    // Authentic btcpool (`StratumMessageDispatcher.cc:170-176`):
+                                    // once subscribed with `"btccom-agent/"` and authorized,
+                                    // `StratumMessageAgentDispatcher` silently ignores JSON
+                                    // `mining.submit` even if `subres` was never enabled.
                                     continue;
                                 }
                                 let (stall, disc) = {

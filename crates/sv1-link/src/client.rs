@@ -54,8 +54,10 @@ pub const AUTO_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(3);
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
     /// Probe `agent.get_capabilities` (post-authorize) on pools with
-    /// `extranonce2_size == 8`; fall back seamlessly to standard SV1 JSON-RPC
-    /// on JSON-RPC error, missing `"subres"`, silent timeout, or TCP drop.
+    /// `extranonce2_size == 8`; if `BtcAgent` is not negotiated for any reason
+    /// (`en2_size != 8`, error reply, missing `"subres"`, silent timeout, or
+    /// TCP drop), drop the `"btccom-agent/"` probe connection and reconnect
+    /// once with `STANDARD_USER_AGENT` in plain Stratum V1 mode.
     #[default]
     Auto,
     /// Require `btcagent` mode (`extranonce2_size == 8` and `"subres"`
@@ -329,6 +331,14 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv1Handle, mpsc::Receiver<Eve
                 );
                 try_agent = false;
             }
+            Err(HandshakeError::FallbackToStandard(reason)) if try_agent && !require_agent => {
+                debug!(
+                    endpoint = %cfg.endpoint,
+                    %reason,
+                    "btcagent not negotiated; reconnecting with standard user-agent in plain SV1 mode"
+                );
+                try_agent = false;
+            }
             Err(e) => return Err(e.into_error()),
         }
     };
@@ -394,6 +404,7 @@ struct HandshakeSuccess {
 enum HandshakeError {
     DroppedAtConfigure(Error),
     DroppedOnAgent(Error),
+    FallbackToStandard(String),
     Fatal(Error),
 }
 
@@ -403,6 +414,7 @@ impl HandshakeError {
             HandshakeError::DroppedAtConfigure(e)
             | HandshakeError::DroppedOnAgent(e)
             | HandshakeError::Fatal(e) => e,
+            HandshakeError::FallbackToStandard(reason) => Error::AgentUnsupported(reason),
         }
     }
 }
@@ -576,67 +588,70 @@ async fn connect_once(
     }
 
     // 4. Post-authorize `agent.get_capabilities` probe.
+    //    In real `btcpool`, subscribing with `"btccom-agent/..."` selects
+    //    `StratumMessageAgentDispatcher` at `mining.authorize`, which silently
+    //    ignores JSON `mining.submit`. Therefore, whenever `try_agent` fails to
+    //    negotiate `BtcAgent` for any reason in `Auto` mode, we drop this probe
+    //    connection and reconnect once with `STANDARD_USER_AGENT`.
     let mut mode = NegotiatedMode::StandardSv1;
     if try_agent {
         if extranonce2_size != MIN_EXTRANONCE2_SIZE {
-            if require_agent {
-                return Err(HandshakeError::Fatal(Error::AgentUnsupported(format!(
-                    "pool extranonce2_size is {extranonce2_size}; btcagent requires {MIN_EXTRANONCE2_SIZE}"
-                ))));
-            }
-            debug!(
-                extranonce2_size,
-                "pool extranonce2_size != 8; using StandardSv1"
+            let reason = format!(
+                "pool extranonce2_size is {extranonce2_size}; btcagent requires {MIN_EXTRANONCE2_SIZE}"
             );
+            if require_agent {
+                return Err(HandshakeError::Fatal(Error::AgentUnsupported(reason)));
+            }
+            return Err(HandshakeError::FallbackToStandard(reason));
+        }
+        let id = next_rpc_id;
+        next_rpc_id += 1;
+        let probe_timeout = if require_agent {
+            cfg.reply_timeout
         } else {
-            let id = next_rpc_id;
-            next_rpc_id += 1;
-            let probe_timeout = if require_agent {
-                cfg.reply_timeout
-            } else {
-                cfg.reply_timeout.min(AUTO_CAPABILITIES_TIMEOUT)
-            };
-            match rpc_call(
-                &mut reader,
-                &mut writer,
-                &mut buffered,
-                id,
-                "agent.get_capabilities",
-                json!([["verrol", "subres"]]),
-                probe_timeout,
-            )
-            .await
-            {
-                Ok(cap_reply) => {
-                    if reply_error_is_null(&cap_reply) {
-                        if let Some(caps) = cap_reply
-                            .get("result")
-                            .and_then(|r| r.get("capabilities"))
-                            .and_then(|c| c.as_array())
-                        {
-                            let has = |name: &str| caps.iter().any(|v| v.as_str() == Some(name));
-                            if has("subres") {
-                                mode = NegotiatedMode::BtcAgent {
-                                    verrol: has("verrol"),
-                                    subres: true,
-                                };
-                            }
+            cfg.reply_timeout.min(AUTO_CAPABILITIES_TIMEOUT)
+        };
+        match rpc_call(
+            &mut reader,
+            &mut writer,
+            &mut buffered,
+            id,
+            "agent.get_capabilities",
+            json!([["verrol", "subres"]]),
+            probe_timeout,
+        )
+        .await
+        {
+            Ok(cap_reply) => {
+                if reply_error_is_null(&cap_reply) {
+                    if let Some(caps) = cap_reply
+                        .get("result")
+                        .and_then(|r| r.get("capabilities"))
+                        .and_then(|c| c.as_array())
+                    {
+                        let has = |name: &str| caps.iter().any(|v| v.as_str() == Some(name));
+                        if has("subres") {
+                            mode = NegotiatedMode::BtcAgent {
+                                verrol: has("verrol"),
+                                subres: true,
+                            };
                         }
                     }
-                    if require_agent && !matches!(mode, NegotiatedMode::BtcAgent { .. }) {
-                        return Err(HandshakeError::Fatal(Error::AgentUnsupported(
-                            "pool did not advertise btcagent subres capability".into(),
-                        )));
+                }
+                if !matches!(mode, NegotiatedMode::BtcAgent { .. }) {
+                    let reason = "pool did not advertise btcagent subres capability".to_string();
+                    if require_agent {
+                        return Err(HandshakeError::Fatal(Error::AgentUnsupported(reason)));
                     }
+                    return Err(HandshakeError::FallbackToStandard(reason));
                 }
-                Err(Error::Timeout(_)) if !require_agent => {
-                    debug!(
-                        "agent.get_capabilities timed out; staying on authorized socket in StandardSv1"
-                    );
-                    push_ignored_id(&mut ignored_rpc_ids, id);
-                }
-                Err(e) => return Err(wrap_agent_step(e)),
             }
+            Err(Error::Timeout(_)) if !require_agent => {
+                return Err(HandshakeError::FallbackToStandard(
+                    "agent.get_capabilities timed out".into(),
+                ));
+            }
+            Err(e) => return Err(wrap_agent_step(e)),
         }
     }
 

@@ -589,7 +589,7 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     assert!(sv1_problems.is_empty(), "{sv1_problems:?}");
     assert_eq!(sv1_versions.len(), 2);
 
-    let sv1_invalid_cases: [(&str, Vec<PoolTerms>); 8] = [
+    let sv1_invalid_cases: [(&str, Vec<PoolTerms>); 9] = [
         (
             "sv1_with_jds_url",
             vec![PoolTerms {
@@ -639,6 +639,13 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             }],
         ),
         (
+            "primary_non_fpps",
+            vec![PoolTerms {
+                scheme: "pps".into(),
+                ..sv1_pool(200)
+            }],
+        ),
+        (
             "backup_non_fpps",
             vec![
                 sv1_pool(200),
@@ -663,6 +670,9 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             let ev = sv1_terms_pools(1, None, t1, pools).to_event(hub, t1, "signet");
             let (_, probs) = hf::check_terms_chain(&hub.pubkey(), std::slice::from_ref(&ev));
             assert!(!probs.is_empty(), "expected problem for {case}");
+            if case == "primary_non_fpps" {
+                assert_eq!(probs, vec![(1, "names no FPPS pool".into())]);
+            }
             json!({
                 "case": case,
                 "event": ev,

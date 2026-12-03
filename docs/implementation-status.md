@@ -1618,25 +1618,30 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       upstream). Existing SV2 hubs omit `protocol` so their kind-1383 events retain byte-identical
       canonical JSON, event ids, and signatures; because `PoolTerms` uses `#[serde(deny_unknown_fields)]`,
       kind-1383 events that publish `"protocol": "sv1"` require `>= 0.2.0` verifiers. `PoolTerms::problem`
-      (mirrored strictly in `pyledger.py` including unknown-field and type checks) requires valid ASCII
-      pool names (`1..=64` of `[A-Za-z0-9._-]`), requires `jds_url` + `authority_pubkey` for `"sv2"` and
-      forbids both for `"sv1"`, requires non-empty `mining_url` and `user_identity`, caps `pool_fee_bps`
-      at `10_000`, and checks `scheme == "fpps"` on backup pools without double-reporting `"names no FPPS
-      pool"` on the primary pool. `fixtures/v1/upstream-fpps.json` adds `terms.sv1` (a 2-event valid SV1
-      chain and 8 invalid cases) without altering any existing SV2 vector. `web/hb.js` adds
-      `poolProtocol(p)` and surfaces `, SV1` in `upstreamPool(u)` when active.
+      (mirrored strictly in `pyledger.py` including duplicate-key, `NaN`/`Infinity`, unknown-field, and
+      type checks) requires valid printable-ASCII pool names (`1..=255` bytes in `0x21..=0x7E` excluding
+      quotes and backslashes, so host-derived IPv6 literals such as `[2001:db8::1]` and long FQDNs pass),
+      requires `jds_url` + `authority_pubkey` for `"sv2"` and forbids both for `"sv1"`, requires non-empty
+      `mining_url` and `user_identity`, caps `pool_fee_bps` at `10_000`, and checks `scheme == "fpps"` on
+      backup pools without double-reporting `"names no FPPS pool"` on the primary pool.
+      `fixtures/v1/upstream-fpps.json` adds `terms.sv1` (a 2-event valid SV1 chain and 9 invalid cases)
+      without altering any existing SV2 vector. `web/hb.js` adds `poolProtocol(p)` and surfaces `, SV1`
+      in `upstreamPool(u)` when active.
     - **`crates/sv1-link` & `fuzz/fuzz_targets/sv1_wire.rs`.** Standalone async Stratum V1 +
       `btcpool`/`btcagent` (`0x7F` binary `ExMessage`) client library (`exmsg`, `coinbase`, `wire`,
       `client`, and feature-gated `sim` mock pool, kept out of production `hb-hub` builds). In
       `AgentMode::Auto`, `connect` sends optional `mining.configure`, `mining.subscribe`
       (`"btccom-agent/hb-0.2.0"`), and `mining.authorize` first, and probes `agent.get_capabilities`
       (`["verrol", "subres"]`) only after `mining.authorize` succeeds (matching `btcpool`'s
-      `StratumMessageNullDispatcher` -> `StratumMessageAgentDispatcher` transition), falling back
-      cleanly on JSON-RPC error, silent timeout, or TCP drop. All wire buffers, handshake buffers,
-      command queues (`4096`), pending share maps (`32_768`, never overwriting occupied `u16`
-      `ExMessage` slots), ignored RPC id queues (`128`), and socket writes (`30 s`) are strictly
-      bounded. `fuzz/fuzz_targets/sv1_wire.rs` fuzzes `exmsg`, interleaved `wire` chunking, and
-      `coinbase` invariants. Hub/auditor/installer integration follows in Slice 2.
+      `StratumMessageNullDispatcher` -> `StratumMessageAgentDispatcher` transition). Whenever a
+      `"btccom-agent/"` probe does not negotiate `BtcAgent` for any reason (`en2_size != 8`, error
+      reply, missing `"subres"`, silent timeout, or TCP drop), `AgentMode::Auto` drops the probe
+      socket and reconnects once with `STANDARD_USER_AGENT` (`"hashbridge-hub/0.2.0"`) so `btcpool`
+      servers never silently drop JSON `mining.submit`. All wire buffers, handshake buffers, command
+      queues (`4096`), pending share maps (`32_768`, never overwriting occupied `u16` `ExMessage`
+      slots), ignored RPC id queues (`128`), and socket writes (`30 s`) are strictly bounded.
+      `fuzz/fuzz_targets/sv1_wire.rs` fuzzes `exmsg`, interleaved `wire` chunking, and `coinbase`
+      invariants. Hub/auditor/installer integration follows in Slice 2.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
