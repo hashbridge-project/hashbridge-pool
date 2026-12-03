@@ -1,9 +1,10 @@
 //! Asynchronous Stratum V1 + `btcpool`/`btcagent` (`0x7F` `ExMessage`) client.
 //!
 //! [`connect`] connects to a Stratum V1 upstream pool, optionally negotiates
-//! BIP-310 version rolling (`mining.configure`), subscribes, auto-detects
-//! `btcagent` binary mode (`agent.get_capabilities`), authorizes, and spawns
-//! the session task returning `(Sv1Handle, mpsc::Receiver<Event>, SessionInfo)`.
+//! BIP-310 version rolling (`mining.configure`), subscribes, authorizes, and
+//! only after `mining.authorize` succeeds probes `agent.get_capabilities`
+//! (matching `btcpool`'s `StratumSession` dispatcher transition from
+//! `StratumMessageNullDispatcher` to `StratumMessageAgentDispatcher`).
 
 use crate::coinbase::{
     self, Hash32, MAX_EXTRANONCE1_SIZE, MAX_EXTRANONCE2_SIZE, MIN_EXTRANONCE2_SIZE,
@@ -13,13 +14,13 @@ use crate::exmsg::{self, ExFrame, MAX_SESSION_ID};
 use crate::wire::{WireMsg, WireReader, WireWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// User-agent string sent in `mining.subscribe` when probing or requiring
@@ -35,14 +36,26 @@ pub const STANDARD_USER_AGENT: &str = "hashbridge-hub/0.2.0";
 pub const MAX_MERKLE_BRANCH: usize = 32;
 /// Maximum `job_id` string length accepted in a `mining.notify`.
 pub const MAX_JOB_ID_LEN: usize = 128;
+/// Bounded command channel capacity between [`Sv1Handle`] and the session task.
+pub const COMMAND_QUEUE_CAP: usize = 4096;
+/// Maximum server notifications buffered during the initial handshake.
+pub const MAX_HANDSHAKE_BUFFERED: usize = 64;
+/// Maximum in-flight unacknowledged shares tracked per session.
+pub const MAX_PENDING_SHARES: usize = 32_768;
+/// Maximum fire-and-forget / timed-out RPC ids retained in `ignored_rpc_ids`.
+pub const MAX_IGNORED_RPC_IDS: usize = 128;
+/// Default per-write socket timeout so a zero-TCP-window peer cannot stall the loop.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum probe timeout for `agent.get_capabilities` in [`AgentMode::Auto`].
+pub const AUTO_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How [`connect`] negotiates `btcpool`/`btcagent` binary `ExMessage` mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
-    /// Probe `agent.get_capabilities` on pools with `extranonce2_size == 8`;
-    /// fall back seamlessly to standard SV1 JSON-RPC if unsupported or if the
-    /// pool drops the TCP connection during probing.
+    /// Probe `agent.get_capabilities` (post-authorize) on pools with
+    /// `extranonce2_size == 8`; fall back seamlessly to standard SV1 JSON-RPC
+    /// on JSON-RPC error, missing `"subres"`, silent timeout, or TCP drop.
     #[default]
     Auto,
     /// Require `btcagent` mode (`extranonce2_size == 8` and `"subres"`
@@ -90,6 +103,8 @@ pub struct ClientConfig {
     /// Maximum time with no bytes from the server before emitting
     /// [`Event::Disconnected`] with `"idle-timeout"`.
     pub read_idle_timeout: Duration,
+    /// Per-write socket timeout in the session loop (default 30s).
+    pub write_timeout: Duration,
 }
 
 impl fmt::Debug for ClientConfig {
@@ -106,6 +121,7 @@ impl fmt::Debug for ClientConfig {
             .field("reply_timeout", &self.reply_timeout)
             .field("share_ack_timeout", &self.share_ack_timeout)
             .field("read_idle_timeout", &self.read_idle_timeout)
+            .field("write_timeout", &self.write_timeout)
             .finish()
     }
 }
@@ -124,6 +140,7 @@ impl ClientConfig {
             reply_timeout: Duration::from_secs(10),
             share_ack_timeout: Duration::from_secs(60),
             read_idle_timeout: Duration::from_secs(180),
+            write_timeout: WRITE_TIMEOUT,
         }
     }
 }
@@ -197,13 +214,13 @@ pub enum Event {
     /// Share was written to the upstream socket. `seq` is the wrapping `u16`
     /// submission index in `BtcAgent` mode or the JSON-RPC `id` in `StandardSv1`.
     ShareSubmitted { tag: u64, seq: u64 },
-    /// Share failed local validation and was not sent upstream.
+    /// Share failed local validation or hit an in-flight bound and was not sent upstream.
     ShareDropped { tag: u64, reason: String },
     /// Pool accepted the share.
     ShareAccepted { tag: u64, seq: u64 },
     /// Pool rejected the share with `code`.
     ShareRejected { tag: u64, seq: u64, code: String },
-    /// Pending shares timed out (or wrapped the 16-bit index) without a verdict.
+    /// Pending shares timed out without a verdict.
     SharesUnconfirmed { tags: Vec<u64> },
     /// The session ended. No further events follow.
     Disconnected { reason: String },
@@ -224,13 +241,13 @@ enum Command {
     SuggestDifficulty {
         diff: f64,
     },
-    Close,
 }
 
 /// Cloneable command handle for a live Stratum V1 session.
 #[derive(Clone)]
 pub struct Sv1Handle {
-    cmd: mpsc::UnboundedSender<Command>,
+    cmd: mpsc::Sender<Command>,
+    close_tx: watch::Sender<bool>,
     info: Arc<Mutex<SessionInfo>>,
 }
 
@@ -241,7 +258,7 @@ impl Sv1Handle {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.cmd.is_closed()
+        self.cmd.is_closed() || *self.close_tx.borrow()
     }
 
     /// Register a downstream worker (`0x01` `REGISTER_WORKER` in `BtcAgent`
@@ -261,6 +278,7 @@ impl Sv1Handle {
 
     /// Forward a share upstream. `tag` is echoed in `ShareSubmitted`,
     /// `ShareDropped`, `ShareAccepted`, `ShareRejected`, or `SharesUnconfirmed`.
+    /// Returns [`Error::QueueFull`] if the bounded command queue is saturated.
     pub fn submit_share(&self, tag: u64, share: Sv1Share) -> Result<()> {
         self.send(Command::SubmitShare { tag, share })
     }
@@ -270,44 +288,53 @@ impl Sv1Handle {
         self.send(Command::SuggestDifficulty { diff })
     }
 
-    /// Ask the session task to close cleanly.
+    /// Ask the session task to close cleanly (succeeds even when the command
+    /// queue is full).
     pub fn close(&self) {
-        let _ = self.cmd.send(Command::Close);
+        let _ = self.close_tx.send(true);
     }
 
     fn send(&self, cmd: Command) -> Result<()> {
-        self.cmd.send(cmd).map_err(|_| Error::SessionEnded)
+        self.cmd.try_send(cmd).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => Error::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => Error::SessionEnded,
+        })
     }
 }
 
 /// Connect to an upstream Stratum V1 pool, complete the handshake, and spawn
 /// the session I/O loop.
 pub async fn connect(cfg: ClientConfig) -> Result<(Sv1Handle, mpsc::Receiver<Event>, SessionInfo)> {
-    let hs = match cfg.agent_mode {
-        AgentMode::Auto => match connect_once(&cfg, true, false, true).await {
-            Ok(hs) => hs,
-            Err(HandshakeError::DroppedAfterConnect { at_configure, err }) => {
+    let mut try_agent = !matches!(cfg.agent_mode, AgentMode::Off);
+    let require_agent = matches!(cfg.agent_mode, AgentMode::BtcAgent);
+    let mut send_configure = true;
+
+    let hs = loop {
+        match connect_once(&cfg, try_agent, require_agent, send_configure).await {
+            Ok(hs) => break hs,
+            Err(HandshakeError::DroppedAtConfigure(err)) if send_configure => {
                 warn!(
                     endpoint = %cfg.endpoint,
                     %err,
-                    at_configure,
+                    try_agent,
+                    "pool dropped TCP on mining.configure; retrying without mining.configure"
+                );
+                send_configure = false;
+            }
+            Err(HandshakeError::DroppedOnAgent(err)) if try_agent && !require_agent => {
+                warn!(
+                    endpoint = %cfg.endpoint,
+                    %err,
                     "pool dropped TCP during btcagent probe; retrying in plain SV1 mode"
                 );
-                connect_once(&cfg, false, false, !at_configure)
-                    .await
-                    .map_err(HandshakeError::into_error)?
+                try_agent = false;
             }
-            Err(HandshakeError::Fatal(e)) => return Err(e),
-        },
-        AgentMode::BtcAgent => connect_once(&cfg, true, true, true)
-            .await
-            .map_err(HandshakeError::into_error)?,
-        AgentMode::Off => connect_once(&cfg, false, false, true)
-            .await
-            .map_err(HandshakeError::into_error)?,
+            Err(e) => return Err(e.into_error()),
+        }
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE_CAP);
+    let (close_tx, close_rx) = watch::channel(false);
     let (ev_tx, ev_rx) = mpsc::channel(512);
 
     let info_shared = Arc::new(Mutex::new(hs.info.clone()));
@@ -343,10 +370,13 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv1Handle, mpsc::Receiver<Eve
     let snapshot = state.info.lock().unwrap().clone();
     let handle = Sv1Handle {
         cmd: cmd_tx,
+        close_tx,
         info: info_shared,
     };
 
-    tokio::spawn(run_session(state, hs.reader, writer, cmd_rx, ev_tx));
+    tokio::spawn(run_session(
+        state, hs.reader, writer, cmd_rx, close_rx, ev_tx,
+    ));
 
     Ok((handle, ev_rx, snapshot))
 }
@@ -357,19 +387,22 @@ struct HandshakeSuccess {
     info: SessionInfo,
     configured_version_mask: u32,
     next_rpc_id: u64,
-    ignored_rpc_ids: HashSet<u64>,
+    ignored_rpc_ids: VecDeque<u64>,
     buffered: Vec<WireMsg>,
 }
 
 enum HandshakeError {
-    DroppedAfterConnect { at_configure: bool, err: Error },
+    DroppedAtConfigure(Error),
+    DroppedOnAgent(Error),
     Fatal(Error),
 }
 
 impl HandshakeError {
     fn into_error(self) -> Error {
         match self {
-            HandshakeError::DroppedAfterConnect { err, .. } | HandshakeError::Fatal(err) => err,
+            HandshakeError::DroppedAtConfigure(e)
+            | HandshakeError::DroppedOnAgent(e)
+            | HandshakeError::Fatal(e) => e,
         }
     }
 }
@@ -385,6 +418,22 @@ fn is_drop_error(e: &Error) -> bool {
                 | std::io::ErrorKind::ConnectionAborted
         ),
         _ => false,
+    }
+}
+
+fn push_ignored_id(queue: &mut VecDeque<u64>, id: u64) {
+    if queue.len() >= MAX_IGNORED_RPC_IDS {
+        queue.pop_front();
+    }
+    queue.push_back(id);
+}
+
+fn take_ignored_id(queue: &mut VecDeque<u64>, id: u64) -> bool {
+    if let Some(pos) = queue.iter().position(|&x| x == id) {
+        queue.remove(pos);
+        true
+    } else {
+        false
     }
 }
 
@@ -407,17 +456,14 @@ async fn connect_once(
     let mut writer = WireWriter::new(write_half);
     let mut buffered = Vec::new();
     let mut next_rpc_id: u64 = 1;
-    let mut ignored_rpc_ids = HashSet::new();
+    let mut ignored_rpc_ids = VecDeque::new();
 
     let configured_version_mask = cfg.version_rolling_mask.unwrap_or(0);
     let mut version_mask: u32 = 0;
 
-    let wrap_step = |e: Error, at_configure: bool| -> HandshakeError {
+    let wrap_agent_step = |e: Error| -> HandshakeError {
         if try_agent && !require_agent && is_drop_error(&e) {
-            HandshakeError::DroppedAfterConnect {
-                at_configure,
-                err: e,
-            }
+            HandshakeError::DroppedOnAgent(e)
         } else {
             HandshakeError::Fatal(e)
         }
@@ -441,7 +487,7 @@ async fn connect_once(
         }
         let id = next_rpc_id;
         next_rpc_id += 1;
-        let reply = rpc_call(
+        match rpc_call(
             &mut reader,
             &mut writer,
             &mut buffered,
@@ -451,16 +497,28 @@ async fn connect_once(
             cfg.reply_timeout,
         )
         .await
-        .map_err(|e| wrap_step(e, true))?;
-
-        if let Some(res) = reply.get("result").and_then(|v| v.as_object()) {
-            if res.get("version-rolling") == Some(&Value::Bool(true)) {
-                if let Some(mask_str) = res.get("version-rolling.mask").and_then(|v| v.as_str()) {
-                    if let Some(parsed) = parse_hex_u32(mask_str) {
-                        version_mask = parsed & configured_version_mask;
+        {
+            Ok(reply) => {
+                if let Some(res) = reply.get("result").and_then(|v| v.as_object()) {
+                    if res.get("version-rolling") == Some(&Value::Bool(true)) {
+                        if let Some(mask_str) =
+                            res.get("version-rolling.mask").and_then(|v| v.as_str())
+                        {
+                            if let Some(parsed) = parse_hex_u32(mask_str) {
+                                version_mask = parsed & configured_version_mask;
+                            }
+                        }
                     }
                 }
             }
+            Err(Error::Timeout(_)) => {
+                debug!("mining.configure timed out; continuing with version_mask = 0");
+                push_ignored_id(&mut ignored_rpc_ids, id);
+            }
+            Err(e) if is_drop_error(&e) => {
+                return Err(HandshakeError::DroppedAtConfigure(e));
+            }
+            Err(e) => return Err(HandshakeError::Fatal(e)),
         }
     }
 
@@ -482,7 +540,7 @@ async fn connect_once(
         cfg.reply_timeout,
     )
     .await
-    .map_err(|e| wrap_step(e, false))?;
+    .map_err(wrap_agent_step)?;
 
     if !reply_error_is_null(&sub_reply) {
         return Err(HandshakeError::Fatal(Error::Protocol(format!(
@@ -493,7 +551,31 @@ async fn connect_once(
     let (extranonce1, extranonce2_size) =
         parse_subscribe_result(&sub_reply).map_err(HandshakeError::Fatal)?;
 
-    // 3. Optional `agent.get_capabilities` probe.
+    // 3. `mining.authorize` BEFORE `agent.get_capabilities`: real `btcpool`
+    //    keeps `StratumMessageNullDispatcher` (where `setSubmitResponse(true)`
+    //    is a no-op) until `mining.authorize` replaces it with
+    //    `StratumMessageAgentDispatcher`.
+    let id = next_rpc_id;
+    next_rpc_id += 1;
+    let auth_reply = rpc_call(
+        &mut reader,
+        &mut writer,
+        &mut buffered,
+        id,
+        "mining.authorize",
+        json!([cfg.user_identity, cfg.password]),
+        cfg.reply_timeout,
+    )
+    .await
+    .map_err(wrap_agent_step)?;
+
+    if !reply_error_is_null(&auth_reply) || auth_reply.get("result") != Some(&Value::Bool(true)) {
+        return Err(HandshakeError::Fatal(Error::AuthRefused(format_rpc_error(
+            &auth_reply,
+        ))));
+    }
+
+    // 4. Post-authorize `agent.get_capabilities` probe.
     let mut mode = NegotiatedMode::StandardSv1;
     if try_agent {
         if extranonce2_size != MIN_EXTRANONCE2_SIZE {
@@ -509,60 +591,53 @@ async fn connect_once(
         } else {
             let id = next_rpc_id;
             next_rpc_id += 1;
-            let cap_reply = rpc_call(
+            let probe_timeout = if require_agent {
+                cfg.reply_timeout
+            } else {
+                cfg.reply_timeout.min(AUTO_CAPABILITIES_TIMEOUT)
+            };
+            match rpc_call(
                 &mut reader,
                 &mut writer,
                 &mut buffered,
                 id,
                 "agent.get_capabilities",
                 json!([["verrol", "subres"]]),
-                cfg.reply_timeout,
+                probe_timeout,
             )
             .await
-            .map_err(|e| wrap_step(e, false))?;
-
-            if reply_error_is_null(&cap_reply) {
-                if let Some(caps) = cap_reply
-                    .get("result")
-                    .and_then(|r| r.get("capabilities"))
-                    .and_then(|c| c.as_array())
-                {
-                    let has = |name: &str| caps.iter().any(|v| v.as_str() == Some(name));
-                    if has("subres") {
-                        mode = NegotiatedMode::BtcAgent {
-                            verrol: has("verrol"),
-                            subres: true,
-                        };
+            {
+                Ok(cap_reply) => {
+                    if reply_error_is_null(&cap_reply) {
+                        if let Some(caps) = cap_reply
+                            .get("result")
+                            .and_then(|r| r.get("capabilities"))
+                            .and_then(|c| c.as_array())
+                        {
+                            let has = |name: &str| caps.iter().any(|v| v.as_str() == Some(name));
+                            if has("subres") {
+                                mode = NegotiatedMode::BtcAgent {
+                                    verrol: has("verrol"),
+                                    subres: true,
+                                };
+                            }
+                        }
+                    }
+                    if require_agent && !matches!(mode, NegotiatedMode::BtcAgent { .. }) {
+                        return Err(HandshakeError::Fatal(Error::AgentUnsupported(
+                            "pool did not advertise btcagent subres capability".into(),
+                        )));
                     }
                 }
-            }
-            if require_agent && !matches!(mode, NegotiatedMode::BtcAgent { .. }) {
-                return Err(HandshakeError::Fatal(Error::AgentUnsupported(
-                    "pool did not advertise btcagent subres capability".into(),
-                )));
+                Err(Error::Timeout(_)) if !require_agent => {
+                    debug!(
+                        "agent.get_capabilities timed out; staying on authorized socket in StandardSv1"
+                    );
+                    push_ignored_id(&mut ignored_rpc_ids, id);
+                }
+                Err(e) => return Err(wrap_agent_step(e)),
             }
         }
-    }
-
-    // 4. `mining.authorize`.
-    let id = next_rpc_id;
-    next_rpc_id += 1;
-    let auth_reply = rpc_call(
-        &mut reader,
-        &mut writer,
-        &mut buffered,
-        id,
-        "mining.authorize",
-        json!([cfg.user_identity, cfg.password]),
-        cfg.reply_timeout,
-    )
-    .await
-    .map_err(|e| wrap_step(e, false))?;
-
-    if !reply_error_is_null(&auth_reply) || auth_reply.get("result") != Some(&Value::Bool(true)) {
-        return Err(HandshakeError::Fatal(Error::AuthRefused(format_rpc_error(
-            &auth_reply,
-        ))));
     }
 
     // 5. Optional `mining.suggest_difficulty` in StandardSv1 mode.
@@ -571,15 +646,20 @@ async fn connect_once(
             if diff.is_finite() && diff > 0.0 {
                 let id = next_rpc_id;
                 next_rpc_id += 1;
-                ignored_rpc_ids.insert(id);
-                writer
-                    .write_json(&json!({
+                push_ignored_id(&mut ignored_rpc_ids, id);
+                tokio::time::timeout(
+                    cfg.write_timeout,
+                    writer.write_json(&json!({
                         "id": id,
                         "method": "mining.suggest_difficulty",
                         "params": [diff],
-                    }))
-                    .await
-                    .map_err(HandshakeError::Fatal)?;
+                    })),
+                )
+                .await
+                .map_err(|_| {
+                    HandshakeError::Fatal(Error::Timeout("mining.suggest_difficulty write".into()))
+                })?
+                .map_err(HandshakeError::Fatal)?;
             }
         }
     }
@@ -624,8 +704,10 @@ async fn rpc_call(
         "method": method,
         "params": params,
     });
-    writer.write_json(&req).await?;
     let deadline = Instant::now() + timeout;
+    tokio::time::timeout(timeout, writer.write_json(&req))
+        .await
+        .map_err(|_| Error::Timeout(format!("{method} write")))??;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -644,6 +726,11 @@ async fn rpc_call(
                 return Ok(v);
             }
             other => {
+                if buffered.len() >= MAX_HANDSHAKE_BUFFERED {
+                    return Err(Error::Protocol(
+                        "too many notifications during handshake".into(),
+                    ));
+                }
                 buffered.push(other);
             }
         }
@@ -795,7 +882,7 @@ struct SessionState {
     pending_ex: HashMap<u16, PendingShare>,
     next_rpc_id: u64,
     pending_rpc: HashMap<u64, PendingShare>,
-    ignored_rpc_ids: HashSet<u64>,
+    ignored_rpc_ids: VecDeque<u64>,
     info: Arc<Mutex<SessionInfo>>,
 }
 
@@ -811,6 +898,26 @@ impl SessionState {
 
     async fn emit(ev_tx: &mpsc::Sender<Event>, ev: Event) -> bool {
         ev_tx.send(ev).await.is_ok()
+    }
+
+    async fn write_json_timed(
+        &self,
+        writer: &mut WireWriter<OwnedWriteHalf>,
+        val: &Value,
+    ) -> Result<()> {
+        tokio::time::timeout(self.cfg.write_timeout, writer.write_json(val))
+            .await
+            .map_err(|_| Error::Timeout("write".into()))?
+    }
+
+    async fn write_ex_timed(
+        &self,
+        writer: &mut WireWriter<OwnedWriteHalf>,
+        frame: &ExFrame,
+    ) -> Result<()> {
+        tokio::time::timeout(self.cfg.write_timeout, writer.write_ex(frame))
+            .await
+            .map_err(|_| Error::Timeout("write".into()))?
     }
 
     fn parse_notify(&self, params: &[Value]) -> Result<ParsedNotify> {
@@ -1061,24 +1168,28 @@ impl SessionState {
                                     NegotiatedMode::BtcAgent { .. } => AGENT_USER_AGENT,
                                     NegotiatedMode::StandardSv1 => STANDARD_USER_AGENT,
                                 };
-                                writer
-                                    .write_json(&json!({
+                                self.write_json_timed(
+                                    writer,
+                                    &json!({
                                         "id": id,
                                         "result": ua,
                                         "error": Value::Null,
-                                    }))
-                                    .await?;
+                                    }),
+                                )
+                                .await?;
                             }
                         }
                         "mining.ping" => {
                             if let Some(id) = val.get("id").filter(|v| !v.is_null()) {
-                                writer
-                                    .write_json(&json!({
+                                self.write_json_timed(
+                                    writer,
+                                    &json!({
                                         "id": id,
                                         "result": "pong",
                                         "error": Value::Null,
-                                    }))
-                                    .await?;
+                                    }),
+                                )
+                                .await?;
                             }
                         }
                         other => {
@@ -1086,7 +1197,7 @@ impl SessionState {
                         }
                     }
                 } else if let Some(id) = val.get("id").and_then(json_id_u64) {
-                    if self.ignored_rpc_ids.remove(&id) {
+                    if take_ignored_id(&mut self.ignored_rpc_ids, id) {
                         return Ok(());
                     }
                     if let Some(pending) = self.pending_rpc.remove(&id) {
@@ -1126,7 +1237,7 @@ impl SessionState {
         cmd: Command,
         writer: &mut WireWriter<OwnedWriteHalf>,
         ev_tx: &mpsc::Sender<Event>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         match cmd {
             Command::RegisterWorker {
                 session_id,
@@ -1140,7 +1251,7 @@ impl SessionState {
                         client_agent: "hb".into(),
                         worker_name,
                     };
-                    writer.write_ex(&frame).await?;
+                    self.write_ex_timed(writer, &frame).await?;
                     self.registered.insert(session_id);
                 }
             }
@@ -1149,8 +1260,7 @@ impl SessionState {
                     && session_id <= MAX_SESSION_ID
                 {
                     self.registered.remove(&session_id);
-                    writer
-                        .write_ex(&ExFrame::UnregisterWorker { session_id })
+                    self.write_ex_timed(writer, &ExFrame::UnregisterWorker { session_id })
                         .await?;
                 }
             }
@@ -1164,19 +1274,20 @@ impl SessionState {
                 {
                     let id = self.next_rpc_id;
                     self.next_rpc_id += 1;
-                    self.ignored_rpc_ids.insert(id);
-                    writer
-                        .write_json(&json!({
+                    push_ignored_id(&mut self.ignored_rpc_ids, id);
+                    self.write_json_timed(
+                        writer,
+                        &json!({
                             "id": id,
                             "method": "mining.suggest_difficulty",
                             "params": [diff],
-                        }))
-                        .await?;
+                        }),
+                    )
+                    .await?;
                 }
             }
-            Command::Close => return Ok(false),
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn submit_share(
@@ -1238,26 +1349,33 @@ impl SessionState {
                         return Ok(());
                     }
                 }
-                if !self.registered.contains(&sid) {
-                    writer
-                        .write_ex(&ExFrame::RegisterWorker {
-                            session_id: sid,
-                            client_agent: "hb".into(),
-                            worker_name: format!("w-{sid:04x}"),
-                        })
-                        .await?;
-                    self.registered.insert(sid);
-                }
+                // Never evict/overwrite an occupied 16-bit slot (would misattribute
+                // a late `0x10` SUBMIT_RESPONSE to the new share) and enforce the
+                // in-flight cap.
                 let idx = self.next_submit_index;
-                self.next_submit_index = self.next_submit_index.wrapping_add(1);
-                if let Some(old) = self.pending_ex.remove(&idx) {
+                if self.pending_ex.len() >= MAX_PENDING_SHARES || self.pending_ex.contains_key(&idx)
+                {
                     let _ = Self::emit(
                         ev_tx,
-                        Event::SharesUnconfirmed {
-                            tags: vec![old.tag],
+                        Event::ShareDropped {
+                            tag,
+                            reason: "in-flight-full".into(),
                         },
                     )
                     .await;
+                    return Ok(());
+                }
+                if !self.registered.contains(&sid) {
+                    self.write_ex_timed(
+                        writer,
+                        &ExFrame::RegisterWorker {
+                            session_id: sid,
+                            client_agent: "hb".into(),
+                            worker_name: format!("w-{sid:04x}"),
+                        },
+                    )
+                    .await?;
+                    self.registered.insert(sid);
                 }
                 let frame = ExFrame::SubmitShare {
                     short_job_id,
@@ -1267,7 +1385,8 @@ impl SessionState {
                     ntime: (share.ntime != share.job_ntime).then_some(share.ntime),
                     version_mask: (vdiff != 0).then_some(vdiff),
                 };
-                writer.write_ex(&frame).await?;
+                self.write_ex_timed(writer, &frame).await?;
+                self.next_submit_index = idx.wrapping_add(1);
                 self.pending_ex.insert(
                     idx,
                     PendingShare {
@@ -1296,6 +1415,17 @@ impl SessionState {
                     .await;
                     return Ok(());
                 }
+                if self.pending_rpc.len() >= MAX_PENDING_SHARES {
+                    let _ = Self::emit(
+                        ev_tx,
+                        Event::ShareDropped {
+                            tag,
+                            reason: "in-flight-full".into(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
                 let rpc_id = self.next_rpc_id;
                 self.next_rpc_id += 1;
                 let en2_hex =
@@ -1310,13 +1440,15 @@ impl SessionState {
                 if self.version_mask != 0 {
                     params.push(json!(format!("{:08x}", share.version & self.version_mask)));
                 }
-                writer
-                    .write_json(&json!({
+                self.write_json_timed(
+                    writer,
+                    &json!({
                         "id": rpc_id,
                         "method": "mining.submit",
                         "params": params,
-                    }))
-                    .await?;
+                    }),
+                )
+                .await?;
                 self.pending_rpc.insert(
                     rpc_id,
                     PendingShare {
@@ -1360,7 +1492,8 @@ async fn run_session(
     mut state: SessionState,
     mut reader: WireReader<OwnedReadHalf>,
     mut writer: WireWriter<OwnedWriteHalf>,
-    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    mut cmd_rx: mpsc::Receiver<Command>,
+    mut close_rx: watch::Receiver<bool>,
     ev_tx: mpsc::Sender<Event>,
 ) {
     let mut last_rx = Instant::now();
@@ -1371,13 +1504,23 @@ async fn run_session(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let disconnect_reason = loop {
+        if *close_rx.borrow() {
+            break "closed".into();
+        }
         tokio::select! {
+            _ = close_rx.changed() => {
+                if *close_rx.borrow() {
+                    break "closed".into();
+                }
+            }
             msg = reader.read_msg() => {
                 match msg {
                     Ok(Some(m)) => {
                         last_rx = Instant::now();
-                        if let Err(e) = state.handle_wire_msg(m, &mut writer, &ev_tx).await {
-                            break format!("wire-error: {e}");
+                        match state.handle_wire_msg(m, &mut writer, &ev_tx).await {
+                            Ok(()) => {}
+                            Err(Error::Timeout(_)) => break "write-timeout".into(),
+                            Err(e) => break format!("wire-error: {e}"),
                         }
                     }
                     Ok(None) => {
@@ -1392,8 +1535,8 @@ async fn run_session(
                 match cmd {
                     Some(c) => {
                         match state.handle_command(c, &mut writer, &ev_tx).await {
-                            Ok(true) => {}
-                            Ok(false) => break "closed".into(),
+                            Ok(()) => {}
+                            Err(Error::Timeout(_)) => break "write-timeout".into(),
                             Err(e) => break format!("write-error: {e}"),
                         }
                     }

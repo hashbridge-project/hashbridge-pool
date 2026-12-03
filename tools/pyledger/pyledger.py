@@ -518,6 +518,75 @@ def tag_of(ev, name):
     return None
 
 
+TERMS_REQUIRED = {
+    "seq", "prev", "effective_from", "pools", "arrangements",
+    "hub_fee_bps", "donation_bps", "settle_days", "fpps_method", "payout_address",
+}
+TERMS_ALLOWED = TERMS_REQUIRED | {"split"}
+POOL_REQUIRED = {
+    "name", "mining_url", "jds_url", "authority_pubkey",
+    "user_identity", "scheme", "pool_fee_bps",
+}
+POOL_ALLOWED = POOL_REQUIRED | {"protocol"}
+SPLIT_KEYS = {"default", "share_interval_s", "target_blocks_per_month", "floor_bps"}
+
+
+def _is_uint(v, hi):
+    return type(v) is int and 0 <= v <= hi
+
+
+def _is_safe_token(s, max_len):
+    return (isinstance(s, str) and 1 <= len(s) <= max_len and s.isascii()
+            and all(c.isalnum() or c in "._-" for c in s))
+
+
+def parse_terms_json(raw):
+    """Strict mirror of serde_json::from_str::<Terms> (#[serde(deny_unknown_fields)])."""
+    try:
+        t = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(t, dict):
+        return None
+    keys = set(t.keys())
+    if not (TERMS_REQUIRED <= keys <= TERMS_ALLOWED):
+        return None
+    if not (_is_uint(t["seq"], 0xFFFF_FFFF)
+            and (t["prev"] is None or isinstance(t["prev"], str))
+            and _is_uint(t["effective_from"], U64)
+            and isinstance(t["pools"], list)
+            and isinstance(t["arrangements"], list)
+            and all(_is_uint(a, 0xFF) for a in t["arrangements"])
+            and _is_uint(t["hub_fee_bps"], 0xFFFF)
+            and _is_uint(t["donation_bps"], 0xFFFF)
+            and _is_uint(t["settle_days"], 0xFFFF_FFFF)
+            and isinstance(t["fpps_method"], str)
+            and isinstance(t["payout_address"], str)):
+        return None
+    for p in t["pools"]:
+        if not isinstance(p, dict):
+            return None
+        pkeys = set(p.keys())
+        if not (POOL_REQUIRED <= pkeys <= POOL_ALLOWED):
+            return None
+        if not (all(isinstance(p[k], str) for k in (
+                "name", "mining_url", "jds_url", "authority_pubkey", "user_identity", "scheme"))
+                and _is_uint(p["pool_fee_bps"], 0xFFFF)):
+            return None
+        if "protocol" in p and p["protocol"] is not None and not isinstance(p["protocol"], str):
+            return None
+    sp = t.get("split")
+    if sp is not None:
+        if not isinstance(sp, dict) or set(sp.keys()) != SPLIT_KEYS:
+            return None
+        if not (isinstance(sp["default"], str)
+                and _is_uint(sp["share_interval_s"], 0xFFFF_FFFF)
+                and _is_uint(sp["target_blocks_per_month"], 0xFFFF_FFFF)
+                and _is_uint(sp["floor_bps"], 0xFFFF)):
+            return None
+    return t
+
+
 def check_terms_chain(hub_hex, events):
     """hubledger::fpps::check_terms_chain: (versions, [(seq, why)])."""
     versions, problems = [], []
@@ -531,7 +600,10 @@ def check_terms_chain(hub_hex, events):
         if ev["pubkey"] != hub_hex or ev["kind"] != UPSTREAM_TERMS:
             problems.append((want, "the event is not the hub's terms"))
             continue
-        t = json.loads(ev["content"])
+        t = parse_terms_json(ev["content"])
+        if t is None:
+            problems.append((want, "the event holds no terms"))
+            continue
         if (tag_of(ev, "seq") != str(t["seq"]) or tag_of(ev, "effective_from") != str(t["effective_from"])
                 or tag_of(ev, "prev") != t["prev"]):
             problems.append((want, "the event has tags its content disagrees with"))
@@ -554,8 +626,8 @@ def check_terms_chain(hub_hex, events):
             problems.append((t["seq"], "names method %r" % t["fpps_method"]))
         if not t["pools"] or t["pools"][0]["scheme"] != "fpps":
             problems.append((t["seq"], "names no FPPS pool"))
-        for p in t["pools"]:
-            why = pool_problem(p)
+        for idx, p in enumerate(t["pools"]):
+            why = pool_problem(p, is_primary=(idx == 0))
             if why:
                 problems.append((t["seq"], why))
         why = split_problem(t["split"]) if t.get("split") is not None else None
@@ -565,28 +637,34 @@ def check_terms_chain(hub_hex, events):
     return versions, problems
 
 
-def pool_problem(p):
-    """hubledger::fpps::PoolTerms::problem."""
+def pool_problem(p, is_primary=False):
+    """hubledger::fpps::PoolTerms::problem_in_chain."""
+    name = p["name"]
+    if not _is_safe_token(name, 64):
+        return "has invalid pool name"
     proto = p.get("protocol")
     if proto is None:
         proto = "sv2"
-    name = json.dumps(p["name"])
     if proto == "sv2":
         if not p["jds_url"] or not p["authority_pubkey"]:
-            return f"pool {name} is sv2 without jds_url and authority_pubkey"
+            return f'pool "{name}" is sv2 without jds_url and authority_pubkey'
     elif proto == "sv1":
         if p["jds_url"] or p["authority_pubkey"]:
-            return f"pool {name} is sv1 with jds_url or authority_pubkey"
+            return f'pool "{name}" is sv1 with jds_url or authority_pubkey'
     else:
-        return f"pool {name} names unknown protocol {json.dumps(proto)}"
+        if _is_safe_token(proto, 32):
+            return f'pool "{name}" names unknown protocol "{proto}"'
+        return f'pool "{name}" names unknown protocol'
     if not p["mining_url"]:
-        return f"pool {name} has empty mining_url"
+        return f'pool "{name}" has empty mining_url'
     if not p["user_identity"]:
-        return f"pool {name} has empty user_identity"
-    if p["scheme"] != "fpps":
-        return f"pool {name} names scheme {json.dumps(p['scheme'])}, not fpps"
+        return f'pool "{name}" has empty user_identity'
+    if not is_primary and p["scheme"] != "fpps":
+        if _is_safe_token(p["scheme"], 32):
+            return f'pool "{name}" names scheme "{p["scheme"]}", not fpps'
+        return f'pool "{name}" names non-fpps scheme'
     if p["pool_fee_bps"] > BPS:
-        return f"pool {name} has pool_fee_bps {p['pool_fee_bps']} above {BPS}"
+        return f'pool "{name}" has pool_fee_bps {p["pool_fee_bps"]} above {BPS}'
     return None
 
 
@@ -970,7 +1048,7 @@ def check(cond, what):
 
 
 def main(d):
-    load = lambda n: json.load(open(f"{d}/{n}"))
+    load = lambda n: json.load(open(f"{d}/{n}", encoding="utf-8"))
     keys = load("keys.json")
     hub_sk = H(keys["hub"]["secret"])
     check(pubkey(hub_sk).hex() == keys["hub"]["pubkey"], "hub pubkey")

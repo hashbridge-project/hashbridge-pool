@@ -1609,6 +1609,35 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       envelopes on `/hub` and `/split/auto` while labeling plain `/health` honestly as unauthenticated
       runtime health.
 
+50. **Stratum V1 + `btcagent` (`0x7F` `ExMessage`) upstream client library and `PoolTerms.protocol`
+    pinning (Slice 1)** (amending amendment 19; additive kind-1383 field, no schema version).
+    - **`PoolTerms.protocol` (`hubledger::fpps`, `fixtures/v1/upstream-fpps.json`, `tools/pyledger`,
+      `web/hb.js`).** `PoolTerms` adds an optional trailing field
+      `#[serde(default, skip_serializing_if = "Option::is_none")] pub protocol: Option<String>`
+      (`"sv1"` for a Stratum V1 pool-template upstream; omitted or `"sv2"` for an SV2 Job Declaration
+      upstream). Existing SV2 hubs omit `protocol` so their kind-1383 events retain byte-identical
+      canonical JSON, event ids, and signatures; because `PoolTerms` uses `#[serde(deny_unknown_fields)]`,
+      kind-1383 events that publish `"protocol": "sv1"` require `>= 0.2.0` verifiers. `PoolTerms::problem`
+      (mirrored strictly in `pyledger.py` including unknown-field and type checks) requires valid ASCII
+      pool names (`1..=64` of `[A-Za-z0-9._-]`), requires `jds_url` + `authority_pubkey` for `"sv2"` and
+      forbids both for `"sv1"`, requires non-empty `mining_url` and `user_identity`, caps `pool_fee_bps`
+      at `10_000`, and checks `scheme == "fpps"` on backup pools without double-reporting `"names no FPPS
+      pool"` on the primary pool. `fixtures/v1/upstream-fpps.json` adds `terms.sv1` (a 2-event valid SV1
+      chain and 8 invalid cases) without altering any existing SV2 vector. `web/hb.js` adds
+      `poolProtocol(p)` and surfaces `, SV1` in `upstreamPool(u)` when active.
+    - **`crates/sv1-link` & `fuzz/fuzz_targets/sv1_wire.rs`.** Standalone async Stratum V1 +
+      `btcpool`/`btcagent` (`0x7F` binary `ExMessage`) client library (`exmsg`, `coinbase`, `wire`,
+      `client`, and feature-gated `sim` mock pool, kept out of production `hb-hub` builds). In
+      `AgentMode::Auto`, `connect` sends optional `mining.configure`, `mining.subscribe`
+      (`"btccom-agent/hb-0.2.0"`), and `mining.authorize` first, and probes `agent.get_capabilities`
+      (`["verrol", "subres"]`) only after `mining.authorize` succeeds (matching `btcpool`'s
+      `StratumMessageNullDispatcher` -> `StratumMessageAgentDispatcher` transition), falling back
+      cleanly on JSON-RPC error, silent timeout, or TCP drop. All wire buffers, handshake buffers,
+      command queues (`4096`), pending share maps (`32_768`, never overwriting occupied `u16`
+      `ExMessage` slots), ignored RPC id queues (`128`), and socket writes (`30 s`) are strictly
+      bounded. `fuzz/fuzz_targets/sv1_wire.rs` fuzzes `exmsg`, interleaved `wire` chunking, and
+      `coinbase` invariants. Hub/auditor/installer integration follows in Slice 2.
+
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and

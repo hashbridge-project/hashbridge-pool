@@ -79,6 +79,18 @@ pub struct PoolTerms {
     pub protocol: Option<String>,
 }
 
+fn is_safe_token(s: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Whether `name` is a valid pool identifier (1..=64 ASCII letters, digits,
+/// `.`, `_`, or `-`, matching `hub-api`'s config validator).
+pub fn valid_pool_name(name: &str) -> bool {
+    is_safe_token(name, 64)
+}
+
 impl PoolTerms {
     /// Effective protocol (`"sv2"` when `protocol` is omitted).
     pub fn protocol_str(&self) -> &str {
@@ -87,11 +99,18 @@ impl PoolTerms {
 
     /// Why this pool entry cannot be used, or `None` if valid.
     pub fn problem(&self) -> Option<String> {
+        self.problem_in_chain(false)
+    }
+
+    fn problem_in_chain(&self, is_primary: bool) -> Option<String> {
+        if !valid_pool_name(&self.name) {
+            return Some("has invalid pool name".into());
+        }
         match self.protocol_str() {
             "sv2" => {
                 if self.jds_url.is_empty() || self.authority_pubkey.is_empty() {
                     return Some(format!(
-                        "pool {:?} is sv2 without jds_url and authority_pubkey",
+                        "pool \"{}\" is sv2 without jds_url and authority_pubkey",
                         self.name
                     ));
                 }
@@ -99,33 +118,40 @@ impl PoolTerms {
             "sv1" => {
                 if !self.jds_url.is_empty() || !self.authority_pubkey.is_empty() {
                     return Some(format!(
-                        "pool {:?} is sv1 with jds_url or authority_pubkey",
+                        "pool \"{}\" is sv1 with jds_url or authority_pubkey",
                         self.name
                     ));
                 }
             }
             other => {
-                return Some(format!(
-                    "pool {:?} names unknown protocol {other:?}",
-                    self.name
-                ));
+                return Some(if is_safe_token(other, 32) {
+                    format!("pool \"{}\" names unknown protocol \"{other}\"", self.name)
+                } else {
+                    format!("pool \"{}\" names unknown protocol", self.name)
+                });
             }
         }
         if self.mining_url.is_empty() {
-            return Some(format!("pool {:?} has empty mining_url", self.name));
+            return Some(format!("pool \"{}\" has empty mining_url", self.name));
         }
         if self.user_identity.is_empty() {
-            return Some(format!("pool {:?} has empty user_identity", self.name));
+            return Some(format!("pool \"{}\" has empty user_identity", self.name));
         }
-        if self.scheme != "fpps" {
-            return Some(format!(
-                "pool {:?} names scheme {:?}, not fpps",
-                self.name, self.scheme
-            ));
+        // `check_terms_chain_by` already reports `"names no FPPS pool"` when
+        // the primary pool's scheme is not `"fpps"`; avoid double-reporting it.
+        if !is_primary && self.scheme != "fpps" {
+            return Some(if is_safe_token(&self.scheme, 32) {
+                format!(
+                    "pool \"{}\" names scheme \"{}\", not fpps",
+                    self.name, self.scheme
+                )
+            } else {
+                format!("pool \"{}\" names non-fpps scheme", self.name)
+            });
         }
         if self.pool_fee_bps > BPS as u16 {
             return Some(format!(
-                "pool {:?} has pool_fee_bps {} above {BPS}",
+                "pool \"{}\" has pool_fee_bps {} above {BPS}",
                 self.name, self.pool_fee_bps
             ));
         }
@@ -306,8 +332,8 @@ pub fn check_terms_chain_by(
         if t.pools.first().is_none_or(|p| p.scheme != "fpps") {
             problems.push((t.seq, "names no FPPS pool".into()));
         }
-        for p in &t.pools {
-            if let Some(why) = p.problem() {
+        for (idx, p) in t.pools.iter().enumerate() {
+            if let Some(why) = p.problem_in_chain(idx == 0) {
                 problems.push((t.seq, why));
             }
         }
@@ -1046,5 +1072,40 @@ mod tests {
         let (_, probs) = check_terms_chain(&hub, &[bad_proto.to_event(&k, t0, "signet")]);
         assert_eq!(probs.len(), 1);
         assert!(probs[0].1.contains("names unknown protocol \"sv3\""));
+
+        // Invalid: non-ASCII pool name and non-ASCII protocol avoid debug-escaping divergence.
+        let mut bad_name = mk_sv1(1, None, t0, 200);
+        bad_name.pools[0].name = "bad pool/ñ".into();
+        let (_, probs) = check_terms_chain(&hub, &[bad_name.to_event(&k, t0, "signet")]);
+        assert_eq!(probs, vec![(1, "has invalid pool name".into())]);
+
+        let mut bad_proto_utf8 = mk_sv1(1, None, t0, 200);
+        bad_proto_utf8.pools[0].protocol = Some("sv1/ñ".into());
+        let (_, probs) = check_terms_chain(&hub, &[bad_proto_utf8.to_event(&k, t0, "signet")]);
+        assert_eq!(
+            probs,
+            vec![(1, "pool \"sv1.example\" names unknown protocol".into())]
+        );
+
+        // Primary pool with non-fpps scheme reports ONLY "names no FPPS pool" (no duplicate).
+        let mut primary_non_fpps = mk_sv1(1, None, t0, 200);
+        primary_non_fpps.pools[0].scheme = "pps".into();
+        let (_, probs) = check_terms_chain(&hub, &[primary_non_fpps.to_event(&k, t0, "signet")]);
+        assert_eq!(probs, vec![(1, "names no FPPS pool".into())]);
+
+        // Backup pool with non-fpps scheme reports its own scheme problem.
+        let mut backup_non_fpps = mk_sv1(1, None, t0, 200);
+        let mut backup = backup_non_fpps.pools[0].clone();
+        backup.name = "backup.example".into();
+        backup.scheme = "pps".into();
+        backup_non_fpps.pools.push(backup);
+        let (_, probs) = check_terms_chain(&hub, &[backup_non_fpps.to_event(&k, t0, "signet")]);
+        assert_eq!(
+            probs,
+            vec![(
+                1,
+                "pool \"backup.example\" names scheme \"pps\", not fpps".into()
+            )]
+        );
     }
 }

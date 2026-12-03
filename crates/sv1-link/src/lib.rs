@@ -17,6 +17,7 @@ pub mod client;
 pub mod coinbase;
 pub mod error;
 pub mod exmsg;
+#[cfg(feature = "sim")]
 pub mod sim;
 pub mod wire;
 

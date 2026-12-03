@@ -6292,6 +6292,181 @@
               "why": "pool \"sv1.example\" names unknown protocol \"sv3\""
             }
           ]
+        },
+        {
+          "case": "empty_mining_url",
+          "event": {
+            "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"sv1.example\",\"mining_url\":\"\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+            "created_at": 1762563600,
+            "id": "55fd188a34886f2ea13b9e4eee526e2a7c6697cd59beeab4b851e0b9e5816078",
+            "kind": 1383,
+            "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+            "sig": "f9a98c34f2c2e5dcbfcad7d65293991a9836c1277223944f34c74c8382ac63e8924601c7b2f16a02b0bf53a3a9479943ebb84cec356a2d64fd26f7b96272ee44",
+            "tags": [
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "effective_from",
+                "1762563600"
+              ],
+              [
+                "method",
+                "hb-fpps-1"
+              ],
+              [
+                "chain",
+                "signet"
+              ]
+            ]
+          },
+          "problems": [
+            {
+              "seq": 1,
+              "why": "pool \"sv1.example\" has empty mining_url"
+            }
+          ]
+        },
+        {
+          "case": "empty_user_identity",
+          "event": {
+            "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"sv1.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"\",\"scheme\":\"fpps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+            "created_at": 1762563600,
+            "id": "f636fa10f4c599537e3f970f04a5202045fdfeb042ff1f24a355d2e7406ebf0c",
+            "kind": 1383,
+            "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+            "sig": "d987846692d54a8a9bcb9df07b9b294fbc892f624d37eb393bfdd391a9b1597e0dede9ae05460fdae78a512c28f1bf76f9eac65925c5a4b3240e0dc70e4be141",
+            "tags": [
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "effective_from",
+                "1762563600"
+              ],
+              [
+                "method",
+                "hb-fpps-1"
+              ],
+              [
+                "chain",
+                "signet"
+              ]
+            ]
+          },
+          "problems": [
+            {
+              "seq": 1,
+              "why": "pool \"sv1.example\" has empty user_identity"
+            }
+          ]
+        },
+        {
+          "case": "fee_above_10000",
+          "event": {
+            "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"sv1.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":10001,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+            "created_at": 1762563600,
+            "id": "ab22af0790532128410f52046c40b3bf17f56db9f612bbb5eda825bc4abd99d1",
+            "kind": 1383,
+            "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+            "sig": "c6aefbe975ed603b8ec8d2e0d739920de9e976c6458f542f994d838929ecbf776f1851847373fc510f35bb1183356bc079383827a9350c4950682ce56a8dc573",
+            "tags": [
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "effective_from",
+                "1762563600"
+              ],
+              [
+                "method",
+                "hb-fpps-1"
+              ],
+              [
+                "chain",
+                "signet"
+              ]
+            ]
+          },
+          "problems": [
+            {
+              "seq": 1,
+              "why": "pool \"sv1.example\" has pool_fee_bps 10001 above 10000"
+            }
+          ]
+        },
+        {
+          "case": "backup_non_fpps",
+          "event": {
+            "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"sv1.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"},{\"name\":\"backup.example\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"pps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+            "created_at": 1762563600,
+            "id": "60f9a83ea18ecdbe2019da1fe2703d9588703e36fa041054896eb35f1678e076",
+            "kind": 1383,
+            "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+            "sig": "4d33bb621e48529d7fbff85428e82df9bdf5914e130cfdb5acd4cc66a2ef8f3783839fd080a9329058fd9215e2f5e840495c551b835fa233f411d5a857370dfe",
+            "tags": [
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "effective_from",
+                "1762563600"
+              ],
+              [
+                "method",
+                "hb-fpps-1"
+              ],
+              [
+                "chain",
+                "signet"
+              ]
+            ]
+          },
+          "problems": [
+            {
+              "seq": 1,
+              "why": "pool \"backup.example\" names scheme \"pps\", not fpps"
+            }
+          ]
+        },
+        {
+          "case": "invalid_pool_name",
+          "event": {
+            "content": "{\"seq\":1,\"prev\":null,\"effective_from\":1762563600,\"pools\":[{\"name\":\"bad pool/ñ\",\"mining_url\":\"sv1.example:3333\",\"jds_url\":\"\",\"authority_pubkey\":\"\",\"user_identity\":\"hub1\",\"scheme\":\"fpps\",\"pool_fee_bps\":200,\"protocol\":\"sv1\"}],\"arrangements\":[1],\"hub_fee_bps\":100,\"donation_bps\":100,\"settle_days\":1,\"fpps_method\":\"hb-fpps-1\",\"payout_address\":\"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7\"}",
+            "created_at": 1762563600,
+            "id": "775dfae363dafa696308cff40bbe9e85c8911aeb948d4803cb4a4936d348a667",
+            "kind": 1383,
+            "pubkey": "636617c6aa614a81244001f3734deb47ccd94c5ff5197091e443ae63edbb4e10",
+            "sig": "2f8df8a29076c603f58beb025e1effe4783ce2e18d9088166e328912cdece8e1f3df758aa7713dec71d8e8e2e5301ea8885c88210492a17ce8c27e72ea153b3e",
+            "tags": [
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "effective_from",
+                "1762563600"
+              ],
+              [
+                "method",
+                "hb-fpps-1"
+              ],
+              [
+                "chain",
+                "signet"
+              ]
+            ]
+          },
+          "problems": [
+            {
+              "seq": 1,
+              "why": "has invalid pool name"
+            }
+          ]
         }
       ]
     }

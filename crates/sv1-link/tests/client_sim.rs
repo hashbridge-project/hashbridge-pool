@@ -379,6 +379,9 @@ async fn btcagent_coinbase_and_header_equality_all_submit_variants_and_lazy_reg(
     assert_eq!(info.extranonce2_size, 8);
     assert_eq!(info.version_mask, 0x1fff_e000);
     assert_eq!(pool.stats().connections, 1);
+    // Strict btcpool NullDispatcher check: agent.get_capabilities MUST have
+    // executed AFTER mining.authorize so subres_enabled became true.
+    assert_eq!(pool.stats().subres_enabled_count, 1);
 
     let job = recv_job(&mut rx).await;
     assert_eq!(job.short_job_id, Some(1));
@@ -762,4 +765,157 @@ fn prevhash_stratum_roundtrip() {
     }
     let s = coinbase::stratum_prevhash(&prev);
     assert_eq!(coinbase::prevhash_from_stratum(&s).unwrap(), prev);
+}
+
+#[tokio::test]
+async fn auto_mode_falls_back_on_silent_ignore_capabilities_same_socket() {
+    let sim_cfg = SimConfig::silent_ignore_capabilities(8);
+    let pool = MockSv1Pool::start(sim_cfg).await.unwrap();
+
+    let mut cfg = ClientConfig::new(pool.endpoint(), "hub1");
+    cfg.reply_timeout = Duration::from_millis(200);
+    cfg.suggest_difficulty = Some(64.0);
+    let (handle, mut rx, info) = connect(cfg).await.unwrap();
+    assert_eq!(info.mode, NegotiatedMode::StandardSv1);
+    // Must stay on the SAME authorized TCP connection without reconnecting.
+    assert_eq!(pool.stats().connections, 1);
+
+    let job = recv_job(&mut rx).await;
+    let (share, cb, hdr, hash) = grind_downstream_share(
+        &job,
+        [0, 0, 0, 1],
+        [0, 0, 0, 2],
+        job.ntime,
+        job.version,
+        job.difficulty,
+    );
+    handle.submit_share(42, share).unwrap();
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        Event::ShareSubmitted { tag: 42, .. }
+    ));
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        Event::ShareAccepted { tag: 42, .. }
+    ));
+    let stats = pool.stats();
+    assert_eq!(stats.suggested_difficulties, vec![64.0]);
+    assert_eq!(stats.accepted_shares.len(), 1);
+    assert_eq!(stats.accepted_shares[0].coinbase, cb);
+    assert_eq!(stats.accepted_shares[0].header, hdr);
+    assert_eq!(stats.accepted_shares[0].header_hash, hash);
+    handle.close();
+}
+
+#[tokio::test]
+async fn configure_drop_and_silent_timeout_preserve_btcagent_negotiation() {
+    // 1. Pool drops TCP on mining.configure: retry skips mining.configure
+    //    WITHOUT clearing try_agent, so BtcAgent + 0x10 SUBMIT_RESPONSE still succeed.
+    let mut drop_cfg = SimConfig::btc_agent();
+    drop_cfg.drop_on_configure = true;
+    drop_cfg.version_mask = 0;
+    let pool = MockSv1Pool::start(drop_cfg).await.unwrap();
+
+    let cfg = ClientConfig::new(pool.endpoint(), "hub1");
+    let (handle, mut rx, info) = connect(cfg).await.unwrap();
+    assert_eq!(
+        info.mode,
+        NegotiatedMode::BtcAgent {
+            verrol: false,
+            subres: true,
+        }
+    );
+    assert_eq!(info.version_mask, 0);
+    assert_eq!(pool.stats().connections, 2);
+    assert_eq!(pool.stats().subres_enabled_count, 1);
+
+    let job = recv_job(&mut rx).await;
+    let (share, ..) = grind_downstream_share(
+        &job,
+        [0, 0, 0, 3],
+        [0, 0, 0, 4],
+        job.ntime,
+        job.version,
+        job.difficulty,
+    );
+    handle.submit_share(51, share).unwrap();
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        Event::ShareSubmitted { tag: 51, .. }
+    ));
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        Event::ShareAccepted { tag: 51, .. }
+    ));
+    handle.close();
+
+    // 2. Pool silently ignores mining.configure: continues on same socket with
+    //    version_mask = 0 and still negotiates BtcAgent.
+    let mut ignore_cfg = SimConfig::btc_agent();
+    ignore_cfg.silent_ignore_configure = true;
+    ignore_cfg.version_mask = 0;
+    let pool2 = MockSv1Pool::start(ignore_cfg).await.unwrap();
+
+    let mut cfg2 = ClientConfig::new(pool2.endpoint(), "hub1");
+    cfg2.reply_timeout = Duration::from_millis(200);
+    let (handle2, mut rx2, info2) = connect(cfg2).await.unwrap();
+    assert_eq!(
+        info2.mode,
+        NegotiatedMode::BtcAgent {
+            verrol: false,
+            subres: true,
+        }
+    );
+    assert_eq!(info2.version_mask, 0);
+    assert_eq!(pool2.stats().connections, 1);
+    assert_eq!(pool2.stats().subres_enabled_count, 1);
+
+    let job2 = recv_job(&mut rx2).await;
+    let (share2, ..) = grind_downstream_share(
+        &job2,
+        [0, 0, 0, 5],
+        [0, 0, 0, 6],
+        job2.ntime,
+        job2.version,
+        job2.difficulty,
+    );
+    handle2.submit_share(52, share2).unwrap();
+    assert!(matches!(
+        recv_event(&mut rx2).await,
+        Event::ShareSubmitted { tag: 52, .. }
+    ));
+    assert!(matches!(
+        recv_event(&mut rx2).await,
+        Event::ShareAccepted { tag: 52, .. }
+    ));
+    handle2.close();
+}
+
+#[tokio::test]
+async fn handshake_rejects_excessive_buffered_notifications() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // Flood > MAX_HANDSHAKE_BUFFERED notifications without answering RPCs.
+        let note = b"{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[1]}\n";
+        for _ in 0..80 {
+            if stream.write_all(note).await.is_err() {
+                break;
+            }
+        }
+        let _ = stream.flush().await;
+        // Keep socket open while the client reads past MAX_HANDSHAKE_BUFFERED.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let mut cfg = ClientConfig::new(addr.to_string(), "hub1");
+    cfg.version_rolling_mask = None;
+    let err = connect(cfg).await.err().expect("expected Protocol error");
+    assert!(
+        matches!(err, Error::Protocol(ref msg) if msg.contains("too many notifications")),
+        "unexpected error: {err:?}"
+    );
+    server.abort();
 }

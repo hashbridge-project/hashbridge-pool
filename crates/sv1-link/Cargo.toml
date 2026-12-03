@@ -7,6 +7,13 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = []
+# Deterministic in-process mock pool (`sim` module). Enabled only for this
+# crate's tests and the hub's harness so production `hb-hub` builds never
+# compile simulator code.
+sim = []
+
 [dependencies]
 hex.workspace = true
 primitive-types.workspace = true
@@ -16,3 +23,6 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+sv1-link = { path = ".", features = ["sim"] }

@@ -18,13 +18,15 @@ use tokio::task::JoinHandle;
 /// Behavior profile of a [`MockSv1Pool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimBehavior {
-    /// Authentic `btcpool` C++ behavior: activates agent mode only when
+    /// Authentic `btcpool` C++ behavior (`StratumSession.cc:102, 389`,
+    /// `StratumSessionBitcoin.cc:177-187`): activates agent mode only when
     /// `mining.subscribe` `params[0]` starts with `"btccom-agent/"`, sets
-    /// `extranonce2_size = 8`, responds to `agent.get_capabilities` with
-    /// `["verrol", "subres"]`, rejects JSON `mining.submit` when `is_agent`,
-    /// handles `0x01`/`0x04`/`0x02`/`0x03`/`0x12`/`0x13` with exact frame
-    /// lengths and `btcpool` coinbase + `job_version ^ version_mask` PoW rules,
-    /// and replies with `0x10` `SUBMIT_RESPONSE`.
+    /// `extranonce2_size = 8`, keeps `subres_enabled = false` until
+    /// `agent.get_capabilities` is received AFTER `mining.authorize` succeeds
+    /// (modeling `StratumMessageNullDispatcher` -> `StratumMessageAgentDispatcher`),
+    /// sends `0x10` `SUBMIT_RESPONSE` only when `subres_enabled == true`,
+    /// rejects JSON `mining.submit` when `is_agent`, and verifies `0x01`/`0x04`/
+    /// `0x02`/`0x03`/`0x12`/`0x13` with exact `btcpool` coinbase & XOR version rules.
     BtcPoolAgent,
     /// Standard Stratum V1 pool (e.g. CKPool/Braiins/Foundry/SRI).
     /// Either replies with JSON-RPC error `[20, "unknown method", null]` to
@@ -34,6 +36,10 @@ pub enum SimBehavior {
         en2_size: usize,
         drop_on_capabilities: bool,
     },
+    /// Standard Stratum V1 pool that silently ignores `agent.get_capabilities`
+    /// (never replies to it), exercising `AgentMode::Auto` timeout fallback on
+    /// the same authorized TCP socket.
+    SilentIgnoreCapabilities { en2_size: usize },
 }
 
 /// Configuration for [`MockSv1Pool::start`].
@@ -53,6 +59,12 @@ pub struct SimConfig {
     pub merkle_branch: Vec<Hash32>,
     pub send_initial_job: bool,
     pub notify_before_diff: bool,
+    /// If true, drop TCP immediately on `mining.configure` (tests retry without
+    /// `mining.configure` while keeping `try_agent` enabled).
+    pub drop_on_configure: bool,
+    /// If true, silently ignore `mining.configure` (tests timeout continuation
+    /// on the same socket with `version_mask = 0`).
+    pub silent_ignore_configure: bool,
 }
 
 impl SimConfig {
@@ -65,6 +77,10 @@ impl SimConfig {
             en2_size,
             drop_on_capabilities,
         })
+    }
+
+    pub fn silent_ignore_capabilities(en2_size: usize) -> Self {
+        Self::with_behavior(SimBehavior::SilentIgnoreCapabilities { en2_size })
     }
 
     fn with_behavior(behavior: SimBehavior) -> Self {
@@ -83,6 +99,8 @@ impl SimConfig {
             merkle_branch: Vec::new(),
             send_initial_job: true,
             notify_before_diff: false,
+            drop_on_configure: false,
+            silent_ignore_configure: false,
         }
     }
 }
@@ -111,6 +129,7 @@ pub struct SimStats {
     pub registered_workers: HashMap<u16, (String, String)>,
     pub unregistered_workers: Vec<u16>,
     pub suggested_difficulties: Vec<f64>,
+    pub subres_enabled_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +174,8 @@ impl SharedState {
     fn en2_size(&self) -> usize {
         match self.cfg.behavior {
             SimBehavior::BtcPoolAgent => 8,
-            SimBehavior::StandardSv1 { en2_size, .. } => en2_size,
+            SimBehavior::StandardSv1 { en2_size, .. }
+            | SimBehavior::SilentIgnoreCapabilities { en2_size } => en2_size,
         }
     }
 
@@ -416,6 +436,8 @@ async fn handle_conn(
     let mut writer = WireWriter::new(wh);
 
     let mut is_agent = false;
+    let mut authorized = false;
+    let mut subres_enabled = false;
     let mut submit_index: u16 = 0;
 
     loop {
@@ -433,7 +455,16 @@ async fn handle_conn(
                         let params = val.get("params").and_then(|p| p.as_array()).cloned().unwrap_or_default();
                         match method {
                             "mining.configure" => {
-                                let mask = state.lock().unwrap().version_mask;
+                                let (drop_cfg, ignore_cfg, mask) = {
+                                    let st = state.lock().unwrap();
+                                    (st.cfg.drop_on_configure, st.cfg.silent_ignore_configure, st.version_mask)
+                                };
+                                if drop_cfg {
+                                    break;
+                                }
+                                if ignore_cfg {
+                                    continue;
+                                }
                                 let mut res = serde_json::Map::new();
                                 if let Some(exts) = params.first().and_then(|v| v.as_array()) {
                                     if exts.iter().any(|v| v.as_str() == Some("version-rolling")) {
@@ -484,6 +515,17 @@ async fn handle_conn(
                                 let behavior = state.lock().unwrap().cfg.behavior.clone();
                                 match behavior {
                                     SimBehavior::BtcPoolAgent if is_agent => {
+                                        let requested_subres = params
+                                            .first()
+                                            .and_then(|v| v.as_array())
+                                            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("subres")));
+                                        // Authentic btcpool NullDispatcher model:
+                                        // setSubmitResponse(true) only takes effect AFTER
+                                        // mining.authorize has created StratumMessageAgentDispatcher.
+                                        if authorized && requested_subres {
+                                            subres_enabled = true;
+                                            state.lock().unwrap().stats.subres_enabled_count += 1;
+                                        }
                                         let has_verrol = state.lock().unwrap().version_mask != 0;
                                         let mut caps = vec!["subres"];
                                         if has_verrol {
@@ -501,6 +543,10 @@ async fn handle_conn(
                                     SimBehavior::StandardSv1 { drop_on_capabilities: true, .. } => {
                                         // Drop TCP immediately to test Auto reconnect fallback.
                                         break;
+                                    }
+                                    SimBehavior::SilentIgnoreCapabilities { .. } => {
+                                        // Silently ignore without replying to test Auto timeout fallback.
+                                        continue;
                                     }
                                     _ => {
                                         let reply = json!({
@@ -534,6 +580,13 @@ async fn handle_conn(
                                     };
                                     (ok, st.cfg.send_initial_job, st.cfg.notify_before_diff, st.pool_diff, job)
                                 };
+                                if ok {
+                                    // Authentic btcpool: mining.authorize replaces NullDispatcher
+                                    // with a fresh StratumMessageAgentDispatcher whose
+                                    // enableSubmitResponse_ starts false.
+                                    authorized = true;
+                                    subres_enabled = false;
+                                }
                                 let reply = if ok {
                                     json!({"id": id, "result": true, "error": Value::Null})
                                 } else {
@@ -644,7 +697,7 @@ async fn handle_conn(
                                     ntime,
                                     version_mask,
                                 );
-                                if stall {
+                                if stall || !subres_enabled {
                                     continue;
                                 }
                                 if writer.write_ex(&ExFrame::SubmitResponse { index: idx, status }).await.is_err() {

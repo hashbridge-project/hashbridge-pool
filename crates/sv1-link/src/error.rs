@@ -22,6 +22,8 @@ pub enum Error {
     AgentUnsupported(String),
     #[error("coinbase: {0}")]
     Coinbase(String),
+    #[error("command queue is full")]
+    QueueFull,
     #[error("the session has ended")]
     SessionEnded,
 }

@@ -552,12 +552,12 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     assert!(!late_problems.is_empty());
 
     // SV1 terms chain (`protocol: "sv1"`, empty `jds_url`/`authority_pubkey`) and invalid cases.
-    let sv1_terms =
-        |seq: u32, prev: Option<&hubledger::nostr::Event>, eff: u64, pool: PoolTerms| Terms {
+    let sv1_terms_pools =
+        |seq: u32, prev: Option<&hubledger::nostr::Event>, eff: u64, pools: Vec<PoolTerms>| Terms {
             seq,
             prev: prev.map(|e| e.id.clone()),
             effective_from: eff,
-            pools: vec![pool],
+            pools,
             arrangements: vec![1],
             hub_fee_bps: 100,
             donation_bps: 100,
@@ -576,25 +576,30 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
         pool_fee_bps: fee,
         protocol: Some("sv1".into()),
     };
-    let sv1_v1 = sv1_terms(1, None, t1, sv1_pool(200)).to_event(hub, t1, "signet");
-    let sv1_v2 = sv1_terms(2, Some(&sv1_v1), c2 + hf::TERMS_DELAY_S, sv1_pool(250))
-        .to_event(hub, c2, "signet");
+    let sv1_v1 = sv1_terms_pools(1, None, t1, vec![sv1_pool(200)]).to_event(hub, t1, "signet");
+    let sv1_v2 = sv1_terms_pools(
+        2,
+        Some(&sv1_v1),
+        c2 + hf::TERMS_DELAY_S,
+        vec![sv1_pool(250)],
+    )
+    .to_event(hub, c2, "signet");
     let sv1_events = vec![sv1_v1, sv1_v2];
     let (sv1_versions, sv1_problems) = hf::check_terms_chain(&hub.pubkey(), &sv1_events);
     assert!(sv1_problems.is_empty(), "{sv1_problems:?}");
     assert_eq!(sv1_versions.len(), 2);
 
-    let sv1_invalid_cases = [
+    let sv1_invalid_cases: [(&str, Vec<PoolTerms>); 8] = [
         (
             "sv1_with_jds_url",
-            PoolTerms {
+            vec![PoolTerms {
                 jds_url: "sv1.example:3334".into(),
                 ..sv1_pool(200)
-            },
+            }],
         ),
         (
             "sv2_without_authority_pubkey",
-            PoolTerms {
+            vec![PoolTerms {
                 name: "pool.example".into(),
                 mining_url: "pool.example:33333".into(),
                 jds_url: "pool.example:33334".into(),
@@ -603,20 +608,59 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
                 scheme: "fpps".into(),
                 pool_fee_bps: 200,
                 protocol: Some("sv2".into()),
-            },
+            }],
         ),
         (
             "unknown_protocol",
-            PoolTerms {
+            vec![PoolTerms {
                 protocol: Some("sv3".into()),
                 ..sv1_pool(200)
-            },
+            }],
+        ),
+        (
+            "empty_mining_url",
+            vec![PoolTerms {
+                mining_url: String::new(),
+                ..sv1_pool(200)
+            }],
+        ),
+        (
+            "empty_user_identity",
+            vec![PoolTerms {
+                user_identity: String::new(),
+                ..sv1_pool(200)
+            }],
+        ),
+        (
+            "fee_above_10000",
+            vec![PoolTerms {
+                pool_fee_bps: 10_001,
+                ..sv1_pool(200)
+            }],
+        ),
+        (
+            "backup_non_fpps",
+            vec![
+                sv1_pool(200),
+                PoolTerms {
+                    name: "backup.example".into(),
+                    scheme: "pps".into(),
+                    ..sv1_pool(200)
+                },
+            ],
+        ),
+        (
+            "invalid_pool_name",
+            vec![PoolTerms {
+                name: "bad pool/ñ".into(),
+                ..sv1_pool(200)
+            }],
         ),
     ];
     let sv1_invalid: Vec<Value> = sv1_invalid_cases
         .into_iter()
-        .map(|(case, pool)| {
-            let ev = sv1_terms(1, None, t1, pool).to_event(hub, t1, "signet");
+        .map(|(case, pools)| {
+            let ev = sv1_terms_pools(1, None, t1, pools).to_event(hub, t1, "signet");
             let (_, probs) = hf::check_terms_chain(&hub.pubkey(), std::slice::from_ref(&ev));
             assert!(!probs.is_empty(), "expected problem for {case}");
             json!({
