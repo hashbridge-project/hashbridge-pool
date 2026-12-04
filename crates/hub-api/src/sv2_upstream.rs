@@ -305,6 +305,9 @@ pub struct Sv1Link {
     pub last_job: Option<Instant>,
     /// Since when the hub's tip has been at or past the pool's job height.
     pub behind_since: Option<Instant>,
+    /// The newest job goes out again at the session's next tick: a session
+    /// id's `0x05` difficulty was forgotten (`Engine::upstream_sv1_republish_due`).
+    pub republish: bool,
 }
 
 impl Sv1Link {
@@ -905,14 +908,17 @@ pub(crate) fn spawn_standby(
 
 /// A standby failback task ended: cut over to the primary (whichever
 /// protocol either pool speaks), publish its job, send the backup's queued
-/// shares on the backup's link (`send_backup`) and close it
-/// (`close_backup`). `Some` hands the primary's link to the run loop;
+/// shares on the backup's link (`send_backup`: `Ok` with the tags its full
+/// queue refused, `Err` when the link is gone) and close it
+/// (`close_backup`). Shares handed to the backup are unconfirmed
+/// (`failback`), refused ones dropped (`queue-full`), and all of them dropped
+/// (`link-down`) when the backup is gone. `Some` hands the primary's link to the run loop;
 /// `None` keeps the backup session (the failback failed and backs off).
 pub(crate) async fn finish_standby(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
     res: std::result::Result<std::result::Result<Standby, String>, tokio::task::JoinError>,
-    send_backup: impl FnOnce(Vec<Outgoing>) -> bool,
+    send_backup: impl FnOnce(Vec<Outgoing>) -> std::result::Result<Vec<u64>, ()>,
     close_backup: impl FnOnce(),
 ) -> Result<Option<SessionEnd>> {
     let ready = match res {
@@ -969,10 +975,22 @@ pub(crate) async fn finish_standby(
     match cut {
         Ok((new_session, notify, backup_out, out_tags)) => {
             crate::stratum::publish_newer(jobs, notify);
-            let sent = backup_out.is_empty() || send_backup(backup_out);
+            let sent = if backup_out.is_empty() {
+                Ok(Vec::new())
+            } else {
+                send_backup(backup_out)
+            };
             if !out_tags.is_empty() {
-                on_engine(engine, move |e| {
-                    e.upstream_finish_backup_out(&out_tags, sent)
+                on_engine(engine, move |e| match sent {
+                    Ok(refused) => {
+                        e.upstream_drop_shares(&refused, "queue-full");
+                        let handed: Vec<u64> = out_tags
+                            .into_iter()
+                            .filter(|t| !refused.contains(t))
+                            .collect();
+                        e.upstream_finish_backup_out(&handed, true);
+                    }
+                    Err(()) => e.upstream_finish_backup_out(&out_tags, false),
                 })
                 .await?;
             }
@@ -1181,7 +1199,7 @@ async fn session(
                     engine,
                     jobs,
                     res,
-                    move |out| send_out(&backup, out),
+                    move |out| if send_out(&backup, out) { Ok(Vec::new()) } else { Err(()) },
                     move || close.close(),
                 )
                 .await?

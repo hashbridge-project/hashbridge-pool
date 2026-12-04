@@ -58,6 +58,7 @@ impl Engine {
             job_height: 0,
             last_job: None,
             behind_since: None,
+            republish: false,
         });
         self.sv1_register_all();
         self.sv2.session
@@ -80,6 +81,8 @@ impl Engine {
     /// first worker: with an SV1 pool up, register it under its session id
     /// alone (never the miner's address, npub or worker names).
     pub fn downstream_session_opened(&mut self, sid: u16) {
+        // A new worker on the id starts at the pool's own difficulty.
+        self.sv1_forget_session(sid);
         if self.sv2.downstream.insert(sid) && self.sv2.sv1.as_ref().is_some_and(|l| l.agent) {
             self.sv2.outbox.push(Outgoing::RegisterWorker {
                 session_id: sid,
@@ -97,6 +100,115 @@ impl Engine {
                 .outbox
                 .push(Outgoing::UnregisterWorker { session_id: sid });
         }
+        self.sv1_forget_session(sid);
+    }
+
+    /// The pool forgets a session id's `0x05` difficulty when its worker
+    /// goes (`btcpool` starts the next worker on the id at its default), so
+    /// the hub does too: the id's entry leaves the session's difficulties and
+    /// every live job's targets, and the ceilings are published again (at
+    /// the session's next tick) so a new session on the id is not held to
+    /// the old one's.
+    fn sv1_forget_session(&mut self, sid: u16) {
+        let Some(l) = self.sv2.sv1.as_mut() else {
+            return;
+        };
+        let mut forgot = l.session_diffs.remove(&sid).is_some();
+        let session = self.sv2.session;
+        let ids: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| {
+                j.sv1
+                    .as_ref()
+                    .is_some_and(|s| s.session == session && s.session_targets.contains_key(&sid))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let mut job = (*self.jobs[&id]).clone();
+            if let Some(s) = job.sv1.as_mut() {
+                let mut targets = (*s.session_targets).clone();
+                targets.remove(&sid);
+                s.session_targets = Arc::new(targets);
+                forgot = true;
+            }
+            self.jobs.insert(id, Arc::new(job));
+        }
+        if forgot {
+            if let Some(l) = self.sv2.sv1.as_mut() {
+                l.republish = true;
+            }
+        }
+    }
+
+    /// The newest job again when the session's ceilings changed under it
+    /// ([`Self::sv1_forget_session`]): polled by the session loop.
+    pub fn upstream_sv1_republish_due(&mut self) -> Option<JobNotify> {
+        let l = self.sv2.sv1.as_mut()?;
+        if !std::mem::take(&mut l.republish) {
+            return None;
+        }
+        self.sv1_republish(true, |_| {})
+    }
+
+    /// Issue the session's newest SV1 job again as a new job, after `f`
+    /// changes its `Sv1Job` (a narrower version mask, other ceilings), so
+    /// miners take it at once: a new snapshot first (ordering invariant 1),
+    /// the same coinbase and header space, not clean (the older job stays
+    /// valid under what it was issued with). `None` when the session has no
+    /// live job, or `f` changed nothing and `force` is false.
+    fn sv1_republish(&mut self, force: bool, f: impl FnOnce(&mut Sv1Job)) -> Option<JobNotify> {
+        if self.storage_error.is_some() {
+            return None;
+        }
+        let session = self.sv2.session;
+        let newest = self
+            .current_job_on(Path::Upstream)
+            .filter(|j| j.sv1.as_ref().is_some_and(|s| s.session == session))?
+            .clone();
+        let mut job = newest;
+        let s = job.sv1.as_mut()?;
+        let (mask, targets) = (s.version_mask, s.session_targets.clone());
+        f(s);
+        if !force && s.version_mask == mask && s.session_targets == targets {
+            return None;
+        }
+        let template_id = self.state.next_template_id;
+        self.state.next_template_id += 1;
+        let header = match self.take_snapshot(Path::Upstream, template_id) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("upstream snapshot for a re-issued SV1 job failed: {e:#}");
+                return None;
+            }
+        };
+        job.job_id = self.next_job_id;
+        self.next_job_id += 1;
+        job.template_id = template_id;
+        job.snapshot_seq = header.snapshot_seq;
+        job.clean = false;
+        let s = job.sv1.as_ref()?;
+        let ceilings: HashMap<u16, f64> = s
+            .session_targets
+            .iter()
+            .map(|(sid, (t, _))| (*sid, difficulty_from_target(*t)))
+            .collect();
+        let notify = JobNotify {
+            max_difficulty: Some(difficulty_from_target(s.pool_target)),
+            version_mask: Some(s.version_mask),
+            session_ceilings: (!ceilings.is_empty()).then(|| Arc::new(ceilings)),
+            ..Self::notify_for(&job)
+        };
+        tracing::debug!(
+            job_id = job.job_id,
+            mask = %format!("{:08x}", s.version_mask),
+            "upstream SV1 pool job issued again with new ceilings or mask"
+        );
+        self.insert_job(job);
+        self.metrics.upstream_jobs_active += 1;
+        self.persist();
+        Some(notify)
     }
 
     /// Whether a pool job at `height` is behind the hub's own tip: the hub
@@ -129,13 +241,23 @@ impl Engine {
                         l.session_diffs.insert(*sid, difficulty);
                     }
                 }
-                self.sv1_tighten(Some(&session_ids), difficulty);
+                // `btcpool` applies a session's difficulty at once, up or
+                // down: a lower one caps what the hub credits now, and its
+                // ceiling goes out with the newest job again.
+                if self.sv1_tighten(Some(&session_ids), difficulty) {
+                    return self.sv1_republish(true, |_| {});
+                }
             }
             Sv1Event::VersionMaskChanged { mask } => {
                 if let Some(l) = self.sv2.sv1.as_mut() {
                     l.version_mask = mask;
                 }
-                tracing::info!(mask = %format!("{mask:08x}"), "the SV1 pool changed its version-rolling mask: later jobs take it");
+                tracing::info!(mask = %format!("{mask:08x}"), "the SV1 pool changed its version-rolling mask");
+                // Jobs already sent keep the mask they went out with (their
+                // shares go to the pool against it); the newest goes out again
+                // with the narrower one, which miners are told first
+                // (`mining.set_version_mask`).
+                return self.sv1_republish(false, |s| s.version_mask &= mask);
             }
             Sv1Event::ShareSubmitted { tag, seq } => {
                 let now = self.now();
@@ -173,14 +295,18 @@ impl Engine {
         None
     }
 
-    /// The pool raised a difficulty while its jobs are out: the session's
-    /// live jobs take the harder target at once (a pool may judge shares on
-    /// them by it), so no share the pool would refuse as low is sent. A lower
-    /// one waits for the next job: a share meeting the old target meets it.
-    fn sv1_tighten(&mut self, sids: Option<&[u16]>, difficulty: f64) {
+    /// The pool changed a difficulty while its jobs are out. Its
+    /// `mining.set_difficulty` (`sids` `None`) binds the next job, but a
+    /// pool may judge shares by it at once: a raised one is taken by the
+    /// session's live jobs (no share the pool would refuse as low is sent), a
+    /// lower one waits for the next job. A `btcagent` session's `0x05` binds
+    /// at once both ways: a lower one also caps what the hub credits the
+    /// session. Returns whether a session's difficulty went down.
+    fn sv1_tighten(&mut self, sids: Option<&[u16]>, difficulty: f64) -> bool {
         if !difficulty.is_finite() || difficulty <= 0.0 {
-            return;
+            return false;
         }
+        let mut lowered = false;
         let (t, bits) = target_of(difficulty);
         let session = self.sv2.session;
         let ids: Vec<u64> = self
@@ -205,7 +331,8 @@ impl Engine {
                     let mut targets = (*s.session_targets).clone();
                     for sid in sids {
                         let cur = targets.get(sid).map_or(s.pool_target, |x| x.0);
-                        if t < cur {
+                        if t != cur {
+                            lowered |= t > cur;
                             targets.insert(*sid, (t, bits));
                             changed = true;
                         }
@@ -217,6 +344,7 @@ impl Engine {
                 self.jobs.insert(id, Arc::new(job));
             }
         }
+        lowered
     }
 
     /// The pool sent a job: freeze an upstream snapshot, then issue it with
@@ -567,6 +695,144 @@ mod tests {
         let a = pool_job_num("6577f0a1", None);
         assert_eq!(a, pool_job_num("6577f0a1", None));
         assert_ne!(a, pool_job_num("6577f0a2", None));
+    }
+
+    fn pool_job(mask: u32, now_s: u32) -> PoolJob {
+        PoolJob {
+            pool_job_id: "1".into(),
+            short_job_id: Some(1),
+            prevhash_stratum: "00".repeat(32),
+            prev_hash: [7; 32],
+            pool_coinb1: vec![1, 2, 3],
+            pool_coinb2: vec![4, 5, 6],
+            hub_coinb1: vec![1, 2, 3, 0xaa],
+            hub_coinb2: vec![4, 5, 6],
+            en2_pad_len: 0,
+            merkle_branch: vec![],
+            version: 0x2000_0000,
+            nbits: 0x207f_ffff,
+            ntime: now_s,
+            clean_jobs: true,
+            difficulty: 1.0 / 8192.0,
+            version_mask: mask,
+        }
+    }
+
+    /// Review findings HIGH-1, HIGH-2 and LOW-1: a session id's `0x05`
+    /// difficulty binds the live jobs both ways and is forgotten when the id
+    /// is closed or reused; a narrower version mask goes out with the newest
+    /// job again, the earlier job keeping its own, and a share outside its
+    /// job's mask is refused.
+    #[test]
+    fn session_difficulties_and_masks_follow_the_pool() {
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let mut e = super::super::split_auto::test_engine(clock.clone(), Default::default());
+        let info = SessionInfo {
+            mode: sv1_link::NegotiatedMode::BtcAgent {
+                verrol: true,
+                subres: true,
+            },
+            extranonce1: vec![0xaa],
+            extranonce2_size: 8,
+            version_mask: 0x1fff_e000,
+            difficulty: 1.0 / 8192.0,
+        };
+        let session = e.upstream_sv1_link_up(&info);
+        let now_s = (clock.now_ms() / 1000) as u32;
+        let n = e
+            .upstream_sv1_event(session, Sv1Event::JobActive(pool_job(0x1fff_e000, now_s)))
+            .expect("the pool's job issued");
+        assert_eq!(n.version_mask, Some(0x1fff_e000));
+        let first = e.current_job_on(Path::Upstream).unwrap().job_id;
+        let pool_target = target_of(1.0 / 8192.0);
+        let sv1 = |e: &Engine| {
+            e.current_job_on(Path::Upstream)
+                .unwrap()
+                .sv1
+                .clone()
+                .unwrap()
+        };
+        e.downstream_session_opened(7);
+
+        // A raised difficulty binds the live job; no ceiling went down.
+        let raised = Sv1Event::SessionDifficultyChanged {
+            session_ids: vec![7],
+            difficulty: 4.0,
+        };
+        assert!(e.upstream_sv1_event(session, raised).is_none());
+        assert_eq!(sv1(&e).target_for(&[0, 0, 0, 7]).0, target_of(4.0).0);
+        // A lower one binds it too, and the job goes out again with it.
+        let lowered = Sv1Event::SessionDifficultyChanged {
+            session_ids: vec![7],
+            difficulty: 1.0 / 65536.0,
+        };
+        let n = e.upstream_sv1_event(session, lowered).expect("re-issued");
+        let c = n.session_ceilings.as_ref().unwrap()[&7];
+        assert!((c - 1.0 / 65536.0).abs() < 1e-12, "{c}");
+        assert_eq!(
+            sv1(&e).target_for(&[0, 0, 0, 7]).0,
+            target_of(1.0 / 65536.0).0
+        );
+        assert!(e.jobs[&first]
+            .sv1
+            .as_ref()
+            .unwrap()
+            .session_targets
+            .contains_key(&7));
+
+        // The session goes: its difficulty with it, the ceilings out again.
+        e.downstream_session_closed(7);
+        assert!(!e.sv2.sv1.as_ref().unwrap().session_diffs.contains_key(&7));
+        assert!(e
+            .jobs
+            .values()
+            .filter_map(|j| j.sv1.as_ref())
+            .all(|s| !s.session_targets.contains_key(&7)));
+        let n = e.upstream_sv1_republish_due().expect("ceilings out again");
+        assert_eq!(n.session_ceilings, None);
+        assert!(e.upstream_sv1_republish_due().is_none());
+        // A new session on the id is at the pool's target.
+        e.downstream_session_opened(7);
+        assert_eq!(sv1(&e).target_for(&[0, 0, 0, 7]).0, pool_target.0);
+
+        // A narrower mask: the newest job again with it; the earlier keeps its own.
+        let before = e.current_job_on(Path::Upstream).unwrap().job_id;
+        let n = e
+            .upstream_sv1_event(session, Sv1Event::VersionMaskChanged { mask: 0x0000_6000 })
+            .expect("re-issued with the narrower mask");
+        assert_eq!(n.version_mask, Some(0x0000_6000));
+        let newest = e.current_job_on(Path::Upstream).unwrap().clone();
+        assert_ne!(newest.job_id, before);
+        assert!(!newest.clean);
+        assert_eq!(
+            e.jobs[&before].sv1.as_ref().unwrap().version_mask,
+            0x1fff_e000
+        );
+        // The same mask again changes nothing.
+        assert!(e
+            .upstream_sv1_event(session, Sv1Event::VersionMaskChanged { mask: 0x0000_6000 })
+            .is_none());
+        // A share rolling a bit outside its job's mask is refused before
+        // anything is credited or sent.
+        let p = SubmitParams {
+            extranonce1: vec![0, 0, 0, 7],
+            extranonce2: vec![0, 0, 0, 1],
+            job_id: newest.job_id,
+            ntime: now_s,
+            nonce: 0,
+            version: 0x2000_0000 ^ 0x0800_0000,
+            target: hubledger::target::target_from_difficulty(1.0 / 65536.0),
+        };
+        let miner = SigningKey::from_seed("sv1-mask").pubkey();
+        match e.submit(miner, "w", &p) {
+            Err(SubmitError::Invalid(why)) => assert!(why.contains("pool's mask"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!e
+            .sv2
+            .outbox
+            .iter()
+            .any(|o| matches!(o, Outgoing::Sv1Share { .. })));
     }
 
     #[test]

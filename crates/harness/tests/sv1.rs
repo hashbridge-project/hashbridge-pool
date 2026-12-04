@@ -111,6 +111,8 @@ struct Setup {
     cheats: CheatFlags,
     at_ms: Option<u64>,
     bits: u32,
+    /// The rest of the network finds a block every 2 s.
+    blocks: bool,
 }
 
 impl Setup {
@@ -121,6 +123,7 @@ impl Setup {
             cheats: CheatFlags::default(),
             at_ms: None,
             bits: bits_for(1.0),
+            blocks: true,
         }
     }
 }
@@ -291,7 +294,7 @@ async fn start(s: Setup, tweak: impl FnOnce(&mut HubConfig)) -> Hub {
     let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", al.local_addr().unwrap());
     tokio::spawn(api::serve(engine.clone(), al));
-    {
+    if s.blocks {
         // The rest of the network: a block every 2 s.
         let chain = chain.clone();
         tokio::spawn(async move {
@@ -602,6 +605,8 @@ struct Raw {
     masks: Vec<String>,
     /// The newest `mining.notify`'s params, and whether a mask came before it.
     last_notify: Option<Value>,
+    /// Each share's extranonce2 is new, so no two of them are one share.
+    en2_seq: u16,
 }
 
 impl Raw {
@@ -617,6 +622,7 @@ impl Raw {
             queued: Default::default(),
             masks: vec![],
             last_notify: None,
+            en2_seq: 0,
         };
         let configured = match mask {
             Some(m) => {
@@ -700,55 +706,7 @@ impl Raw {
     async fn submit_rolled(&mut self, roll: u32) -> (u32, u32, u32, Value) {
         for _ in 0..10 {
             let n = self.newest_job().await;
-            let hexu = |i: usize| u32::from_str_radix(n[i].as_str().unwrap(), 16).unwrap();
-            let (job_version, nbits, job_ntime) = (hexu(5), hexu(6), hexu(7));
-            let version = job_version ^ roll;
-            let ntime = job_ntime + 1;
-            let coinb1 = hex::decode(n[2].as_str().unwrap()).unwrap();
-            let coinb2 = hex::decode(n[3].as_str().unwrap()).unwrap();
-            let branch: Vec<[u8; 32]> = n[4]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|h| {
-                    hex::decode(h.as_str().unwrap())
-                        .unwrap()
-                        .try_into()
-                        .unwrap()
-                })
-                .collect();
-            let prev = sv1_link::coinbase::prevhash_from_stratum(n[1].as_str().unwrap()).unwrap();
-            let en2 = [0xab, 0xcd, 0x00, 0x01];
-            let cb = hubledger::btc::assemble_coinbase(&coinb1, &self.en1, &en2, &coinb2);
-            let root = hubledger::btc::merkle_root_from_branch(&hubledger::btc::txid(&cb), &branch);
-            let target = target_from_difficulty(POOL_DIFF);
-            let nonce = (0u32..)
-                .find(|&nonce| {
-                    let h = hubledger::btc::Header {
-                        version,
-                        prev_hash: prev,
-                        merkle_root: root,
-                        time: ntime,
-                        bits: nbits,
-                        nonce,
-                    }
-                    .hash();
-                    meets(&h, target)
-                })
-                .unwrap();
-            let res = self
-                .call(
-                    "mining.submit",
-                    json!([
-                        self.user.clone(),
-                        n[0],
-                        hex::encode(en2),
-                        format!("{ntime:08x}"),
-                        format!("{nonce:08x}"),
-                        format!("{version:08x}"),
-                    ]),
-                )
-                .await;
+            let (version, ntime, nonce, res) = self.submit_on(&n, roll).await;
             // Stale (a new tip): again on the newer job.
             if res["error"][0] == 21 {
                 continue;
@@ -756,6 +714,63 @@ impl Raw {
             return (version, ntime, nonce, res);
         }
         panic!("every rolled share went stale");
+    }
+
+    /// Grind and submit on job `n` a share meeting the pool's difficulty, with
+    /// `roll` XORed into the version and the ntime one past the job's.
+    async fn submit_on(&mut self, n: &Value, roll: u32) -> (u32, u32, u32, Value) {
+        let hexu = |i: usize| u32::from_str_radix(n[i].as_str().unwrap(), 16).unwrap();
+        let (job_version, nbits, job_ntime) = (hexu(5), hexu(6), hexu(7));
+        let version = job_version ^ roll;
+        let ntime = job_ntime + 1;
+        let coinb1 = hex::decode(n[2].as_str().unwrap()).unwrap();
+        let coinb2 = hex::decode(n[3].as_str().unwrap()).unwrap();
+        let branch: Vec<[u8; 32]> = n[4]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                hex::decode(h.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            })
+            .collect();
+        let prev = sv1_link::coinbase::prevhash_from_stratum(n[1].as_str().unwrap()).unwrap();
+        self.en2_seq += 1;
+        let [hi, lo] = self.en2_seq.to_be_bytes();
+        let en2 = [0xab, 0xcd, hi, lo];
+        let cb = hubledger::btc::assemble_coinbase(&coinb1, &self.en1, &en2, &coinb2);
+        let root = hubledger::btc::merkle_root_from_branch(&hubledger::btc::txid(&cb), &branch);
+        let target = target_from_difficulty(POOL_DIFF);
+        let nonce = (0u32..)
+            .find(|&nonce| {
+                let h = hubledger::btc::Header {
+                    version,
+                    prev_hash: prev,
+                    merkle_root: root,
+                    time: ntime,
+                    bits: nbits,
+                    nonce,
+                }
+                .hash();
+                meets(&h, target)
+            })
+            .unwrap();
+        let res = self
+            .call(
+                "mining.submit",
+                json!([
+                    self.user.clone(),
+                    n[0],
+                    hex::encode(en2),
+                    format!("{ntime:08x}"),
+                    format!("{nonce:08x}"),
+                    format!("{version:08x}"),
+                ]),
+            )
+            .await;
+        (version, ntime, nonce, res)
     }
 
     /// A rolled share the hub takes and the pool accepts: a share the pool
@@ -1127,7 +1142,16 @@ async fn auto_falls_back_to_standard_sv1_on_error_timeout_and_drop() {
     // the pool, bits outside are refused.
     let mut c = sv1_cfg(SimConfig::standard_sv1(8, false));
     c.version_mask = 0x1800_0000;
-    let hub = start(Setup::new(vec![Spec::Sv1(c, "auto")]), |_| {}).await;
+    // No blocks: the jobs stay until the pool sends new ones, so a share can
+    // be sent on an earlier one.
+    let hub = start(
+        Setup {
+            blocks: false,
+            ..Setup::new(vec![Spec::Sv1(c, "auto")])
+        },
+        |_| {},
+    )
+    .await;
     let primary = pool_name(&hub, 0);
     hub.wait(60, "SV1 jobs", |h| h.jobs() == "sv1").await;
     let user = format!(
@@ -1156,6 +1180,52 @@ async fn auto_falls_back_to_standard_sv1_on_error_timeout_and_drop() {
         "{:?}",
         stats.rejected_shares
     );
+
+    // Review HIGH-1: the pool narrows its mask mid-session, with no new job.
+    // The hub sends its newest job again under the narrower mask, telling
+    // the miner first; a share on the earlier job, rolling a bit that job
+    // allowed, is still credited and sent to the pool (whose verdict it is),
+    // never dropped by the client; the new job refuses that bit.
+    let earlier = raw.newest_job().await;
+    let rows_before = hub.rows().len();
+    hub.pools[0].sv1().pool.set_version_mask(0x0800_0000);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while raw.masks.last().map(String::as_str) != Some("08000000") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the narrower mask was not announced: {:?}",
+            raw.masks
+        );
+        raw.newest_job().await;
+    }
+    let newer = raw.newest_job().await;
+    assert_ne!(
+        newer[0], earlier[0],
+        "the job went out again under a new id"
+    );
+    let (_, _, _, res) = raw.submit_on(&earlier, 0x1000_0000).await;
+    assert_eq!(res["result"], true, "{res}");
+    hub.wait(30, "the earlier job's share judged by the pool", |h| {
+        h.rows()[rows_before..]
+            .iter()
+            .any(|r| matches!(r.verdict, PoolVerdict::Accepted | PoolVerdict::Rejected))
+    })
+    .await;
+    assert!(
+        hub.rows()
+            .iter()
+            .all(|r| r.code.as_deref() != Some("version-mask-violation")),
+        "a credited share was dropped by the client"
+    );
+    let (_, _, _, res) = raw.submit_on(&newer, 0x1000_0000).await;
+    assert!(
+        res["error"][1]
+            .as_str()
+            .is_some_and(|m| m.contains("outside the negotiated mask")),
+        "{res}"
+    );
+    let (_, _, _, res) = raw.submit_on(&newer, 0x0800_0000).await;
+    assert_eq!(res["result"], true, "{res}");
 }
 
 fn periods(hub: &Hub) -> Vec<hub_api::state::PoolPeriodRow> {

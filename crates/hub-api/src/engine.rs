@@ -2621,6 +2621,16 @@ impl Engine {
         if p.ntime < lo || p.ntime > hi {
             return Err(SubmitError::Invalid("ntime out of range".into()));
         }
+        // An SV1 pool's job takes only the version bits its pool rolled when
+        // it was issued: `sv1-link` sends nothing else, and nothing the pool
+        // would not take is credited.
+        if let Some(s) = &job.sv1 {
+            if (p.version ^ s.job_version) & !s.version_mask != 0 {
+                return Err(SubmitError::Invalid(
+                    "version bits outside the pool's mask".into(),
+                ));
+            }
+        }
         let dedupe = format!(
             "{}:{:08x}:{:08x}:{:08x}:{}{}",
             p.job_id,
@@ -2818,7 +2828,9 @@ impl Engine {
         // accounting, a block-level one included: the pool submits it.
         if let Some(s) = &job.sv1 {
             let (target, bits, channel_id) = s.target_for(&p.extranonce1);
-            if meets(&hash, target) {
+            // A block-level share goes to the pool whatever its difficulty:
+            // only the pool can submit the block.
+            if meets(&hash, target) || meets_bitcoin {
                 let mut miner_en1 = [0u8; 4];
                 let mut miner_en2 = [0u8; 4];
                 miner_en1.copy_from_slice(&p.extranonce1);
@@ -2834,6 +2846,7 @@ impl Engine {
                     ntime: p.ntime,
                     nonce: p.nonce,
                     version: p.version,
+                    job_version_mask: s.version_mask,
                 };
                 self.queue_sv1_share(&job, s, share_hash, share, meets_bitcoin, bits, channel_id);
             }
@@ -6168,7 +6181,7 @@ impl Engine {
         self.sv2.standby_in_flight = false;
         self.sv2.probe.failback_gen = self.sv2.probe.failback_gen.wrapping_add(1);
         for o in std::mem::take(&mut self.sv2.outbox) {
-            if let Outgoing::Share { tag, .. } = o {
+            if let Outgoing::Share { tag, .. } | Outgoing::Sv1Share { tag, .. } = o {
                 self.pool_share_final(tag, PoolVerdict::Dropped, Some("link-down".into()), None);
             }
         }

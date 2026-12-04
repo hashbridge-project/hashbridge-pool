@@ -1704,6 +1704,17 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       a wedged SV1 primary failing over and back with no gap, both pools down routing every port to
       the federation, and SV2 → SV1 backup → SV2; `fpps_short`, `late_terms` and `skew_split`
       caught by rules 9, 8 and 10.
+    - **Review fixes.** A pool's mid-session `mining.set_version_mask` binds later work only (BIP 310):
+      `Sv1Share.job_version_mask` carries the mask its job was issued with, which `sv1-link` checks and
+      submits by, the engine refuses a share outside its SV1 job's mask, and the newest job goes out
+      again (new snapshot, not clean) under the narrower mask, which sessions announce; a session's
+      sent id also keys on the mask. A `btcagent` `0x05` binds live jobs both ways at once (a lower
+      one caps credit and re-issues the newest job with its ceilings); a session id's difficulty is
+      forgotten when the id closes or is reused (`btcpool` starts a new worker at its default), and
+      the ceilings go out again. A block-level share goes to an SV1 pool whatever its pool target. A
+      failback's backup shares refused by a full queue are dropped (`queue-full`), and `sv1-link`
+      writes what a closing handle queued before it closes. A session's registration is an RAII
+      guard dropped before its extranonce1 slot; `HubConfig::redacted` clears SV1 passwords.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

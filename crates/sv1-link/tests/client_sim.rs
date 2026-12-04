@@ -351,6 +351,7 @@ fn grind_downstream_share(
                 ntime,
                 nonce,
                 version,
+                job_version_mask: job.version_mask,
             };
             return (share, coinbase, header, hash);
         }
@@ -655,6 +656,7 @@ async fn rejections_local_drops_and_unconfirmed_timeout() {
         ntime: job.ntime,
         nonce: 0,
         version: job.version,
+        job_version_mask: job.version_mask,
     };
 
     let mut bad_en1 = base_share.clone();
@@ -991,4 +993,53 @@ async fn auto_mode_reconnects_standard_ua_against_btcpool_with_disabled_or_slow_
         assert_eq!(st.accepted_shares[0].header_hash, hash);
         handle.close();
     }
+}
+
+/// A pool's `mining.set_version_mask` binds later jobs (BIP 310): a share on
+/// a job sent before it, rolling bits that job allowed, goes to the pool (whose
+/// verdict it is), and only a share outside its own job's mask is dropped.
+#[tokio::test]
+async fn a_narrower_version_mask_binds_later_jobs_not_shares_on_earlier_ones() {
+    let pool = MockSv1Pool::start(SimConfig::standard_sv1(8, false))
+        .await
+        .unwrap();
+    let (handle, mut rx, _) = connect(ClientConfig::new(pool.endpoint(), "hub1"))
+        .await
+        .unwrap();
+    let job = recv_job(&mut rx).await;
+    assert_eq!(job.version_mask, 0x1fff_e000);
+    pool.set_version_mask(0x0000_2000);
+    loop {
+        if let Event::VersionMaskChanged { mask } = recv_event(&mut rx).await {
+            assert_eq!(mask, 0x0000_2000);
+            break;
+        }
+    }
+    let (share, ..) = grind_downstream_share(
+        &job,
+        [0, 0, 0, 9],
+        [0, 0, 0, 1],
+        job.ntime,
+        job.version ^ 0x0800_0000,
+        1.0 / 65536.0,
+    );
+    assert_eq!(share.job_version_mask, 0x1fff_e000);
+    handle.submit_share(1, share.clone()).unwrap();
+    match recv_event(&mut rx).await {
+        Event::ShareSubmitted { tag: 1, .. } => {}
+        other => panic!("a share on the earlier job was not sent: {other:?}"),
+    }
+    match recv_event(&mut rx).await {
+        Event::ShareRejected { tag: 1, .. } | Event::ShareAccepted { tag: 1, .. } => {}
+        other => panic!("no verdict from the pool: {other:?}"),
+    }
+    let mut narrow = share;
+    narrow.job_version_mask = 0x0000_2000;
+    narrow.nonce = narrow.nonce.wrapping_add(1);
+    handle.submit_share(2, narrow).unwrap();
+    match recv_event(&mut rx).await {
+        Event::ShareDropped { tag: 2, reason } => assert_eq!(reason, "version-mask-violation"),
+        other => panic!("{other:?}"),
+    }
+    handle.close();
 }

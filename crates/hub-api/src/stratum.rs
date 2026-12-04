@@ -836,6 +836,22 @@ impl En1Slot {
     }
 }
 
+/// A session's registration at an SV1 pool (`Engine::downstream_session_opened`),
+/// ended when it drops.
+struct Registration {
+    engine: SharedEngine,
+    sid: u16,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .downstream_session_closed(self.sid);
+    }
+}
+
 impl Drop for En1Slot {
     fn drop(&mut self) {
         if let Some(s) = self.slot {
@@ -985,10 +1001,14 @@ struct Session {
     /// The mask the miner was last told: the negotiated one, or a job's
     /// narrower one (`mining.set_version_mask`).
     announced_mask: u32,
+    /// The `btcagent` session id the engine registered for the session,
+    /// unregistered when the session drops. Declared before `en1_slot`, so
+    /// it drops first: however the session ends (a panic, an aborted task),
+    /// the pool reads the unregistration before a new session's registration
+    /// of the same id.
+    registered: Option<Registration>,
     /// The session's extranonce1 slot, freed when it ends.
     en1_slot: Option<En1Slot>,
-    /// The `btcagent` session id the engine registered for the session.
-    registered: Option<u16>,
     subscribed: bool,
     window_shares: u32,
     /// The window's shares' work, at the difficulty each was credited at:
@@ -1187,7 +1207,10 @@ impl Session {
 
     fn sent_id(&mut self, job: &Arc<JobNotify>, diff: f64) -> String {
         let engine_job = u64::from_str_radix(&job.job_id, 16).unwrap_or(u64::MAX);
-        let same = |j: &SentJob| j.job == engine_job && j.diff.to_bits() == diff.to_bits();
+        let mask = self.job_mask(job);
+        let same = |j: &SentJob| {
+            j.job == engine_job && j.diff.to_bits() == diff.to_bits() && j.mask == mask
+        };
         if let Some(i) = self.sent.iter().position(same) {
             // Sent before at this difficulty: the same id, kept the longest.
             let mut j = self.sent.remove(i).expect("a position in the list");
@@ -1428,11 +1451,8 @@ async fn handle(
     if !s.workers.is_empty() {
         engine.lock().unwrap().end_route(s.id(), &s.worker_ids());
     }
-    // Unregistered at the pool before the slot is freed (when `s` drops):
-    // a new session given the same id registers after this.
-    if let Some(sid) = s.registered.take() {
-        engine.lock().unwrap().downstream_session_closed(sid);
-    }
+    // Unregistered at the pool before the slot is freed: `Registration`
+    // drops before `En1Slot`.
     drop(s);
     res
 }
@@ -1664,7 +1684,10 @@ fn authorize(
     if first && s.serves.has(Path::Upstream) {
         if let Some(sid) = s.sid() {
             engine.lock().unwrap().downstream_session_opened(sid);
-            s.registered = Some(sid);
+            s.registered = Some(Registration {
+                engine: engine.clone(),
+                sid,
+            });
         }
     }
     s.split = Some(split);

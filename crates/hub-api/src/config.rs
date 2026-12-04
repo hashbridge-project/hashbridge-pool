@@ -1209,6 +1209,13 @@ impl HubConfig {
         hide(&mut c.sidecar.api_password);
         hide(&mut c.sidecar.node_token);
         hide(&mut c.identity.hub_nsec);
+        // Never serialized either; cleared so no copy of it is held here.
+        if let Some(u) = c.upstream.as_mut() {
+            u.password = "<redacted>".into();
+            for b in &mut u.backup {
+                b.password = "<redacted>".into();
+            }
+        }
         c
     }
 
@@ -1547,6 +1554,11 @@ mod tests {
         assert_eq!((u.mode(), u.agent.as_str()), ("pool_template", "auto"));
         assert_eq!(u.pools()[0].protocol, "sv1");
         assert_eq!(u.pools()[0].password, "secret-not-leaked");
+        assert_eq!(
+            c.redacted().upstream.unwrap().password,
+            "<redacted>",
+            "redacted() clears the password"
+        );
         for shown in [
             format!("{u:?}"),
             format!("{:?}", u.pools()[0]),

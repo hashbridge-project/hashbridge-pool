@@ -905,14 +905,15 @@ fn verify_ex_submit(
         .copied()
         .unwrap_or(st.pool_diff);
     let target = coinbase::target_from_difficulty(diff).unwrap_or_default();
-    if !coinbase::meets_target(&header_hash, target) {
+    // A valid block is the pool's to submit, whatever its share difficulty.
+    let is_block = coinbase::meets_target(&header_hash, coinbase::target_from_bits(job.nbits));
+    if !coinbase::meets_target(&header_hash, target) && !is_block {
         st.stats
             .rejected_shares
             .push((job_id, "low-difficulty".into()));
         return STATUS_LOW_DIFFICULTY;
     }
 
-    let is_block = coinbase::meets_target(&header_hash, coinbase::target_from_bits(job.nbits));
     st.stats.accepted_shares.push(AcceptedShare {
         job_id,
         session_id: Some(session_id),
@@ -1027,14 +1028,15 @@ fn verify_json_submit(
     let header_hash = coinbase::sha256d(&header);
 
     let target = coinbase::target_from_difficulty(st.pool_diff).unwrap_or_default();
-    if !coinbase::meets_target(&header_hash, target) {
+    // A valid block is the pool's to submit, whatever its share difficulty.
+    let is_block = coinbase::meets_target(&header_hash, coinbase::target_from_bits(job.nbits));
+    if !coinbase::meets_target(&header_hash, target) && !is_block {
         st.stats
             .rejected_shares
             .push((job_id, "low-difficulty".into()));
         return Err((23, "low-difficulty".into()));
     }
 
-    let is_block = coinbase::meets_target(&header_hash, coinbase::target_from_bits(job.nbits));
     st.stats.accepted_shares.push(AcceptedShare {
         job_id,
         session_id: None,

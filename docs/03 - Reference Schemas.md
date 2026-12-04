@@ -111,7 +111,7 @@ outage_solo_secs = 600               # P  solo fallback window before every port
 failover_secs = 60                   # O  1..=86400; trouble duration before moving to next pool
 failback_secs = 300                  # O  0..=604800; passing probe window before returning to primary (0 = stay)
 token_pool = 2                       # O  1..=16 allocated mining-job tokens
-commit_root = true                   # P  include OP_RETURN "HBR1" || upstream_root in upstream coinbase (SV2 only; /hub shows false on an sv1 primary)
+commit_root = true                   # P  include OP_RETURN "HBR1" || upstream_root in upstream coinbase (SV2 only; /hub shows false while an sv1 pool is active)
 connect_timeout_secs = 10            # O  >= 1
 reply_timeout_secs = 10              # O  >= 1
 declare_timeout_secs = 10            # O  >= 1

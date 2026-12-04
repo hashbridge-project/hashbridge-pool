@@ -195,7 +195,7 @@ async fn session_inner(
                     engine,
                     jobs,
                     res,
-                    move |out| send_out(&backup, out).is_ok(),
+                    move |out| send_out(&backup, out),
                     move || close.close(),
                 )
                 .await?
@@ -236,9 +236,17 @@ async fn session_inner(
                 }
             }
             _ = out_tick.tick() => {
-                let out = on_engine(engine, |e| e.take_upstream_out()).await?;
+                let (out, again) = on_engine(engine, |e| {
+                    (e.take_upstream_out(), e.upstream_sv1_republish_due())
+                })
+                .await?;
                 if !flush(engine, h, out).await? {
                     return Ok(SessionEnd::Down("the session ended".into()));
+                }
+                // A session id's difficulty forgotten: the newest job again,
+                // with the ceilings the pool now holds.
+                if let Some(n) = again {
+                    crate::stratum::publish_newer(jobs, n);
                 }
             }
         }

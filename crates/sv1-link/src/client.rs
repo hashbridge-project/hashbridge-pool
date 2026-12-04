@@ -196,6 +196,11 @@ pub struct Sv1Share {
     pub ntime: u32,
     pub nonce: u32,
     pub version: u32,
+    /// The version-rolling mask in force when the share's job was issued
+    /// (`PoolJob::version_mask`). A share is checked against its own job's
+    /// mask, not one the pool sent later (`mining.set_version_mask` binds
+    /// future work, BIP 310): the miner had not heard of it.
+    pub job_version_mask: u32,
 }
 
 /// Asynchronous events emitted by the session loop.
@@ -1350,8 +1355,8 @@ impl SessionState {
                     return Ok(());
                 };
                 if vdiff != 0 {
-                    let allowed =
-                        (verrol || self.version_mask != 0) && (vdiff & !self.version_mask) == 0;
+                    let allowed = (verrol || share.job_version_mask != 0)
+                        && (vdiff & !share.job_version_mask) == 0;
                     if !allowed {
                         let _ = Self::emit(
                             ev_tx,
@@ -1419,7 +1424,9 @@ impl SessionState {
                 .await;
             }
             NegotiatedMode::StandardSv1 => {
-                if vdiff != 0 && (self.version_mask == 0 || (vdiff & !self.version_mask) != 0) {
+                if vdiff != 0
+                    && (share.job_version_mask == 0 || (vdiff & !share.job_version_mask) != 0)
+                {
                     let _ = Self::emit(
                         ev_tx,
                         Event::ShareDropped {
@@ -1452,8 +1459,11 @@ impl SessionState {
                     json!(format!("{:08x}", share.ntime)),
                     json!(format!("{:08x}", share.nonce)),
                 ];
-                if self.version_mask != 0 {
-                    params.push(json!(format!("{:08x}", share.version & self.version_mask)));
+                if share.job_version_mask != 0 {
+                    params.push(json!(format!(
+                        "{:08x}",
+                        share.version & share.job_version_mask
+                    )));
                 }
                 self.write_json_timed(
                     writer,
@@ -1503,6 +1513,25 @@ impl SessionState {
     }
 }
 
+/// A graceful close: what the handle queued before it closed (a failback
+/// hands the old pool its last shares just before closing it) is written
+/// first, then the session ends.
+async fn drain_and_close(
+    state: &mut SessionState,
+    writer: &mut WireWriter<OwnedWriteHalf>,
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    ev_tx: &mpsc::Sender<Event>,
+) -> String {
+    while let Ok(c) = cmd_rx.try_recv() {
+        match state.handle_command(c, writer, ev_tx).await {
+            Ok(()) => {}
+            Err(Error::Timeout(_)) => return "write-timeout".into(),
+            Err(e) => return format!("write-error: {e}"),
+        }
+    }
+    "closed".into()
+}
+
 async fn run_session(
     mut state: SessionState,
     mut reader: WireReader<OwnedReadHalf>,
@@ -1520,12 +1549,12 @@ async fn run_session(
 
     let disconnect_reason = loop {
         if *close_rx.borrow() {
-            break "closed".into();
+            break drain_and_close(&mut state, &mut writer, &mut cmd_rx, &ev_tx).await;
         }
         tokio::select! {
             _ = close_rx.changed() => {
                 if *close_rx.borrow() {
-                    break "closed".into();
+                    break drain_and_close(&mut state, &mut writer, &mut cmd_rx, &ev_tx).await;
                 }
             }
             msg = reader.read_msg() => {
