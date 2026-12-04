@@ -11,7 +11,7 @@ fuzz session. Seeds:
                           receipts and rescales (body || sig), and JSON
                           objects as text; from account-receipt.json, every
                           account receipt's bytes and JSON, the bytes and
-                          JSON it refuses, and every pool user
+                          JSON it refuses or reads, and every pool user
   ipc_and_payees          mode 0: version-1 sidecar IPC frames built here (and
                           the node's v3 frames, which it must refuse); mode 1:
                           the node IPC v3 frame bodies; modes 2 and 3:
@@ -268,10 +268,10 @@ def main(fixtures, out):
         ac = json.load(f)
     for r in ac["receipts"]:
         seed("hubledger_binary", bytes.fromhex(r["hex"]))
-        seed("hubledger_binary", json.dumps(r["fields"], separators=(",", ":")).encode())
+        seed("hubledger_binary", r["json"].encode())
     for t in ac["tampered"] + ac["refused_bytes"]:
         seed("hubledger_binary", bytes.fromhex(t["hex"]))
-    for t in ac["refused_json"]:
+    for t in ac["refused_json"] + ac["forged_fields"] + ac["accepted_json"]:
         seed("hubledger_binary", t["json"].encode())
     for u in ac["pool_users"]["valid"] + [u["user"] for u in ac["pool_users"]["invalid"]]:
         seed("hubledger_binary", u.encode())

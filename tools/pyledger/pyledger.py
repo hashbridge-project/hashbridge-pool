@@ -560,12 +560,26 @@ def _reject_constant(c):
     raise ValueError(f"invalid JSON constant: {c}")
 
 
+def _parse_int(s):
+    # serde_json reads -0 as the float -0.0, which no unsigned field takes.
+    return -0.0 if s == "-0" else int(s)
+
+
+def _strict_json(raw):
+    """json.loads as serde_json reads text: a str only, no duplicate keys, no NaN
+    or Infinity, -0 a float; None for anything it refuses (or too deep to read)."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        return json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant,
+                          parse_int=_parse_int)
+    except (ValueError, RecursionError):
+        return None
+
+
 def parse_terms_json(raw):
     """Strict mirror of serde_json::from_str::<Terms> (#[serde(deny_unknown_fields)])."""
-    try:
-        t = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
-    except Exception:
-        return None
+    t = _strict_json(raw)
     if not isinstance(t, dict):
         return None
     keys = set(t.keys())
@@ -662,11 +676,11 @@ def check_terms_chain(hub_hex, events):
 
 def arrangements_problem(a):
     """hubledger::fpps::arrangements_problem: [1] or [1, 2]."""
-    if not a:
+    if not isinstance(a, list) or not a:
         return "lists no arrangements"
     for x in a:
-        if x not in (1, 2):
-            return f"lists unknown arrangement {x}"
+        if type(x) is not int or x not in (1, 2):
+            return f"lists unknown arrangement {x!r}"
     if any(x >= y for x, y in zip(a, a[1:])):
         return "lists arrangements out of order or twice"
     if a[0] != 1:
@@ -840,6 +854,11 @@ def check_upstream(f, hub_sk):
         _, probs = check_terms_chain(hub_hex, [c["event"]])
         check(probs == [(p["seq"], p["why"]) for p in c["problems"]] and len(probs) == 1,
               f"fpps terms arrangements {c['arrangements']} refused")
+    for c in arr["unparsable"]:
+        check(schnorr_sign(H(c["event"]["id"]), hub_sk).hex() == c["event"]["sig"],
+              f"arrangements terms {c['arrangements']} signature")
+        vs, probs = check_terms_chain(hub_hex, [c["event"]])
+        check(vs == [] and probs == [(1, c["problem"])], f"fpps terms arrangements {c['arrangements']} unparsable")
     work, early = {}, 0
     for r in f["receipts"]:
         t = in_force(versions, r["unix_ms"])
@@ -1712,7 +1731,7 @@ def segwit_decode(s):
     """bech32 0.11's segwit::decode: (hrp, version, program) or None. At most 90
     characters, one case, v0 with the bech32 checksum and v1 to v16 with bech32m,
     zero padding of at most 4 bits, programs of 2 to 40 bytes and 20 or 32 for v0."""
-    if len(s) > 90 or not s.isascii() or (s != s.lower() and s != s.upper()):
+    if not isinstance(s, str) or len(s) > 90 or not s.isascii() or (s != s.lower() and s != s.upper()):
         return None
     s = s.lower()
     pos = s.rfind("1")
@@ -1742,7 +1761,7 @@ def segwit_decode(s):
 def from_base58check(s):
     """btc.rs from_base58check: the payload, or None (more than 50 characters,
     a character outside the alphabet, or a bad checksum)."""
-    if len(s) > 50:
+    if not isinstance(s, str) or len(s) > 50:
         return None
     n = 0
     for c in s:
@@ -1758,30 +1777,61 @@ def from_base58check(s):
 
 
 def is_bitcoin_address(s):
-    """btc.rs any_address_to_script succeeds: rust-bitcoin's Address::from_str on
-    any network, segwit first and then base58."""
+    """hubledger::account::is_bitcoin_address: segwit with HRP bc, tb or bcrt, or
+    else base58check P2PKH or P2SH (a string that is segwit only under another HRP
+    is still read as base58check, as base58-first parsers read it)."""
     seg = segwit_decode(s)
-    if seg is not None:
-        return seg[0] in ("bc", "tb", "bcrt")
+    if seg is not None and seg[0] in ("bc", "tb", "bcrt"):
+        return True
     p = from_base58check(s)
     return p is not None and len(p) == 21 and p[0] in (0x00, 0x05, 0x6F, 0xC4)
 
 
 def valid_pool_user(s):
-    """hubledger::account::valid_pool_user."""
+    """hubledger::account::valid_pool_user: no address, nor an address then '.'
+    and a worker (SRI's solo mode splits at the first '.')."""
+    if not isinstance(s, str):
+        return False
     b = s.encode("utf-8")
     return (1 <= len(b) <= POOL_USER_MAX and b[0] in _ALNUM
-            and all(c in _POOL_USER_BYTES for c in b) and not is_bitcoin_address(s))
+            and all(c in _POOL_USER_BYTES for c in b) and not is_bitcoin_address(s)
+            and not is_bitcoin_address(s.split(".", 1)[0]))
 
 
 def pool_account_id(pool_name, pool_user):
     return tagged_hash("hashbridge/pool-account", pool_name.encode() + b"\0" + pool_user.encode())
 
 
+def _is_hex(v, n):
+    return isinstance(v, str) and len(v) == 2 * n and all(c in "0123456789abcdefABCDEF" for c in v)
+
+
 def account_receipt_body(f) -> bytes:
+    """AccountReceipt::body_bytes from its fields; ValueError unless every field
+    is what the receipt's JSON holds (exact-length hex, integers in range, a
+    boolean sent, version 1), so no field can borrow a neighbour's bytes."""
+    if not isinstance(f, dict):
+        raise ValueError("account receipt fields: expected a dict")
+    for k, n in ACCOUNT_RECEIPT_HEX.items():
+        if not _is_hex(f.get(k), n):
+            raise ValueError(f"account receipt fields: {k}")
+    for k, hi in ACCOUNT_RECEIPT_INTS.items():
+        if not _is_uint(f.get(k), hi):
+            raise ValueError(f"account receipt fields: {k}")
+    if f["version"] != ACCOUNT_RECEIPT_V1 or type(f.get("sent")) is not bool:
+        raise ValueError("account receipt fields: version or sent")
     return (bytes([f["version"]]) + H(f["hub_npub"]) + H(f["miner_npub"]) + H(f["share_hash"])
             + le(f["local_target"], 4) + H(f["account_id"]) + le(f["pool_target"], 4)
             + bytes([1 if f["sent"] else 0]) + le(f["unix_ms"], 8))
+
+
+def verify_account_receipt(f):
+    """AccountReceipt::verify over its fields; False for malformed fields."""
+    try:
+        body = account_receipt_body(f)
+    except ValueError:
+        return False
+    return schnorr_verify(tagged_hash("hubledger/account-receipt", body), H(f["hub_npub"]), H(f["sig"]))
 
 
 def decode_account_receipt(b):
@@ -1802,17 +1852,13 @@ ACCOUNT_RECEIPT_INTS = {"version": 0xFF, "local_target": 0xFFFF_FFFF, "pool_targ
 def account_receipt_from_json(raw):
     """serde_json::from_str::<AccountReceipt>: every field once, no other, the
     version 1; or None."""
-    try:
-        f = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
-    except Exception:
-        return None
+    f = _strict_json(raw)
     if not isinstance(f, dict) or set(f) != set(ACCOUNT_RECEIPT_HEX) | set(ACCOUNT_RECEIPT_INTS) | {"sent"}:
         return None
     for k, n in ACCOUNT_RECEIPT_HEX.items():
-        v = f[k]
-        if not (isinstance(v, str) and len(v) == 2 * n and all(c in "0123456789abcdefABCDEF" for c in v)):
+        if not _is_hex(f[k], n):
             return None
-        f[k] = v.lower()
+        f[k] = f[k].lower()
     if not all(_is_uint(f[k], hi) for k, hi in ACCOUNT_RECEIPT_INTS.items()):
         return None
     if type(f["sent"]) is not bool or f["version"] != ACCOUNT_RECEIPT_V1:
@@ -1821,7 +1867,10 @@ def account_receipt_from_json(raw):
 
 
 def from_compact_checked(bits):
-    """target::from_compact_checked: None for a negative target or one past 256 bits."""
+    """target::from_compact_checked: None for a negative target or one past 256 bits
+    (and for anything but a u32)."""
+    if not _is_uint(bits, 0xFFFF_FFFF):
+        return None
     size, word = bits >> 24, bits & 0x7FFFFF
     if size <= 3:
         word, shift = word >> (8 * (3 - size)), 0
@@ -1842,7 +1891,9 @@ def usable_target(bits):
 def account_meets_pool_target(f):
     """AccountReceipt::meets_pool_target: the share hash read little-endian."""
     t = usable_target(f["pool_target"])
-    return None if t is None else int.from_bytes(H(f["share_hash"]), "little") <= t
+    if t is None or not _is_hex(f["share_hash"], 32):
+        return None
+    return int.from_bytes(H(f["share_hash"]), "little") <= t
 
 
 def account_share_weight(f):
@@ -1876,8 +1927,11 @@ def check_account_receipts(f, hub_sk):
         check(decode_account_receipt(H(r["hex"])) == fl, f"account receipt {i} decode")
         text = json.dumps(fl, separators=(",", ":"))
         check(account_receipt_from_json(text) == fl, f"account receipt {i} JSON")
+        check(json.loads(r["json"]) == fl and account_receipt_from_json(r["json"]) == fl, f"account receipt {i} serde JSON")
+        check(verify_account_receipt(fl), f"account receipt {i} verify fields")
         check(account_meets_pool_target(fl) == r["meets_pool_target"], f"account receipt {i} meets pool target")
-        check(account_share_weight(fl) == r["share_weight"], f"account receipt {i} share weight")
+        w = account_share_weight(fl)
+        check((None if w is None else str(w)) == r["share_weight"], f"account receipt {i} share weight")
     for t in f["tampered"]:
         fl = decode_account_receipt(H(t["hex"]))
         ok = fl is not None and schnorr_verify(
@@ -1887,6 +1941,19 @@ def check_account_receipts(f, hub_sk):
         check(decode_account_receipt(H(t["hex"])) is None, f"account receipt bytes refused: {t['why']}")
     for t in f["refused_json"]:
         check(account_receipt_from_json(t["json"]) is None, f"account receipt JSON refused: {t['why']}")
+    for t in f["forged_fields"]:
+        check(account_receipt_from_json(t["json"]) is None, f"account receipt forged JSON refused: {t['why']}")
+        check(not verify_account_receipt(json.loads(t["json"])), f"account receipt forged fields do not verify: {t['why']}")
+    for t in f["accepted_json"]:
+        check(account_receipt_from_json(t["json"]) == t["fields"], f"account receipt JSON read: {t['why']}")
+        check(verify_account_receipt(json.loads(t["json"])), f"account receipt JSON verifies: {t['why']}")
+    for bad in (None, 7, b"alice", ["alice"]):
+        check(valid_pool_user(bad) is False and not is_bitcoin_address(bad), f"pool user {bad!r} refused")
+        check(account_receipt_from_json(bad) is None and not verify_account_receipt(bad), f"receipt {bad!r} refused")
+    for bits in (-1, 1 << 32, 0x1_1D00_FFFF, True, 1.5, None):
+        check(from_compact_checked(bits) is None, f"compact {bits!r} refused")
+    for a in ([True], [True, 2], [1.0], [1.0, 2.0], [1 + 0j], (1, 2), 1, {1: "a"}, {1, 2}, None, "12"):
+        check(arrangements_problem(a) is not None, f"arrangements {a!r} refused")
     return len(f["receipts"]), len(f["pool_users"]["valid"]) + len(f["pool_users"]["invalid"])
 
 

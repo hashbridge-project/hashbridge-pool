@@ -525,6 +525,14 @@ pub fn any_address_to_script(addr: &str) -> Result<Vec<u8>, AddressError> {
             _ => Err(AddressError::NotAnAddress(addr.into())),
         };
     }
+    legacy_address_to_script(addr)
+}
+
+/// The scriptPubKey of a base58check P2PKH or P2SH address on any network
+/// (versions 0x00/0x05 and 0x6f/0xc4, 20-byte hashes), read as base58check-first
+/// parsers such as Bitcoin Core's `DecodeDestination` read it, whatever a segwit
+/// decoder would make of the same string.
+pub fn legacy_address_to_script(addr: &str) -> Result<Vec<u8>, AddressError> {
     let data = from_base58check(addr).ok_or_else(|| AddressError::NotAnAddress(addr.into()))?;
     match data.as_slice() {
         [0x00 | 0x6f, hash @ ..] if hash.len() == 20 => {

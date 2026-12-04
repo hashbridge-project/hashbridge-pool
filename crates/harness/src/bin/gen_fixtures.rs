@@ -367,8 +367,32 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             }
         }
     }
-    let upper = addresses[0].to_uppercase();
-    addresses.push(upper);
+    // A test-network P2PKH starting with n (and m above), segwit v1 and v16
+    // with 2-byte programs, and every network's segwit in upper case.
+    let n_p2pkh = (0u32..)
+        .map(|i| {
+            let h = &hubledger::sha256(format!("fixture-account-n-{i}").as_bytes())[..20];
+            script_to_address(
+                &[&[0x76, 0xa9, 0x14][..], h, &[0x88, 0xac]].concat(),
+                "signet",
+            )
+            .unwrap()
+        })
+        .find(|a| a.starts_with('n'))
+        .unwrap();
+    addresses.push(n_p2pkh);
+    for chain in ["mainnet", "signet", "regtest"] {
+        for s in [[0x51u8, 0x02, 0xbe, 0xef], [0x60, 0x02, 0xbe, 0xef]] {
+            addresses.push(script_to_address(&s, chain).expect("short witness program"));
+        }
+    }
+    let uppers: Vec<String> = addresses
+        .iter()
+        .filter(|a| a.starts_with("bc1q") || a.starts_with("tb1q") || a.starts_with("bcrt1q"))
+        .map(|a| a.to_uppercase())
+        .filter(|a| a.len() <= ac::POOL_USER_MAX)
+        .collect();
+    addresses.extend(uppers);
     for a in &addresses {
         assert!(any_address_to_script(a).is_ok(), "{a}");
     }
@@ -412,6 +436,8 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
         mixed,
         format!("{bech}0"),
         bech.replacen("bc1", "ltc1", 1),
+        format!("alice.{bech}"),
+        format!("{}.s19", flip(&bech, bech.len() - 1)),
     ]);
     for u in &valid_users {
         assert!(ac::valid_pool_user(u), "{u}");
@@ -436,6 +462,18 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     invalid_users.push(json!({ "user": "a".repeat(65), "why": "longer than 64 bytes" }));
     for a in &addresses {
         invalid_users.push(json!({ "user": a, "why": "a Bitcoin address" }));
+    }
+    // SRI's solo mode reads <address>[.<worker>], split at the first '.'.
+    let tb = addresses.iter().find(|a| a.starts_with("tb1q")).unwrap();
+    for u in [
+        format!("{bech}.s19"),
+        format!("{tb}.w"),
+        format!("{legacy}.rig1"),
+        format!("{legacy}."),
+        format!("{bech}.a.b"),
+    ] {
+        assert!(ac::is_bitcoin_address(u.split('.').next().unwrap()), "{u}");
+        invalid_users.push(json!({ "user": u, "why": "a Bitcoin address and a worker" }));
     }
     for v in &invalid_users {
         assert!(!ac::valid_pool_user(v["user"].as_str().unwrap()), "{v}");
@@ -467,7 +505,7 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     low[26..].fill(0);
     let mut be_low = [0u8; 32];
     be_low[31] = 0x01; // 1 read big-endian, 2^248 read little-endian
-    let cases: [(&str, Key32, u32, u32, bool); 9] = [
+    let base_cases: [(&str, Key32, u32, u32, bool); 9] = [
         (
             "above the pool target, kept",
             random,
@@ -526,11 +564,50 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
         ),
         ("zero local target", random, 0x0000_0000, 0x1d00_ffff, false),
     ];
+    let mut cases: Vec<(&str, Key32, u32, u32, bool, u64)> = base_cases
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h, l, p, s))| (w, h, l, p, s, 1_762_563_600_000 + i as u64 * 61_007))
+        .collect();
+    cases.extend([
+        (
+            "unix_ms at u64::MAX",
+            random,
+            0x1e00_ffff,
+            0x1d00_ffff,
+            false,
+            u64::MAX,
+        ),
+        (
+            "pool target past 256 bits (0x23010000)",
+            Key32(low),
+            0x1e00_ffff,
+            0x2301_0000,
+            true,
+            1_762_563_700_000,
+        ),
+        (
+            "pool target past 256 bits (0x22000100)",
+            Key32(low),
+            0x1e00_ffff,
+            0x2200_0100,
+            true,
+            1_762_563_700_001,
+        ),
+        (
+            "local target 1, weight saturated",
+            random,
+            0x0101_0000,
+            0x1d00_ffff,
+            false,
+            1_762_563_700_002,
+        ),
+    ]);
     let mut signed = Vec::new();
     let receipts: Vec<Value> = cases
         .iter()
         .enumerate()
-        .map(|(i, &(why, share, local, pool, sent))| {
+        .map(|(i, &(why, share, local, pool, sent, ms))| {
             let mut r = AccountReceipt::new(
                 hub.pubkey(),
                 miners[i % 2].pubkey(),
@@ -539,7 +616,7 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
                 account,
                 pool,
                 sent,
-                1_762_563_600_000 + i as u64 * 61_007,
+                ms,
             );
             r.sign(hub);
             assert!(r.verify());
@@ -551,12 +628,13 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             json!({
                 "why": why,
                 "fields": r,
+                "json": text,
                 "body_hex": hex::encode(r.body_bytes()),
                 "digest": hex::encode(r.digest()),
                 "sig": hex::encode(r.sig),
                 "hex": hex::encode(bytes),
                 "meets_pool_target": r.meets_pool_target(),
-                "share_weight": r.share_weight(),
+                "share_weight": r.share_weight().map(|w| w.to_string()),
             })
         })
         .collect();
@@ -572,11 +650,16 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             Some(true),
             Some(false),
             None,
-            Some(false)
+            Some(false),
+            Some(false),
+            None,
+            None,
+            Some(false),
         ]
     );
     assert_eq!(signed[0].share_weight(), Some(65_536 / 256));
     assert_eq!(signed[8].share_weight(), None);
+    assert_eq!(signed[12].share_weight(), Some(u64::MAX));
 
     // Bytes that decode but do not verify, and bytes that do not decode.
     let base = signed[1].to_bytes();
@@ -686,8 +769,51 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
         );
         refused_json.push(json!({ "why": why, "json": text }));
     }
+    let good_text = serde_json::to_string(&good).unwrap();
+    let num = |k: &str| format!("\"{k}\":{}", good[k]);
+    let order = [
+        "version",
+        "hub_npub",
+        "miner_npub",
+        "share_hash",
+        "local_target",
+        "account_id",
+        "pool_target",
+        "sent",
+        "unix_ms",
+        "sig",
+    ];
+    let positional = Value::Array(order.iter().map(|k| good[*k].clone()).collect());
     for (why, text) in [
         ("not an object", "[]".to_string()),
+        (
+            "the ten fields as a positional array",
+            positional.to_string(),
+        ),
+        (
+            "version -0",
+            good_text.replacen(&num("version"), "\"version\":-0", 1),
+        ),
+        (
+            "local_target -0",
+            good_text.replacen(&num("local_target"), "\"local_target\":-0", 1),
+        ),
+        (
+            "unix_ms -0",
+            good_text.replacen(&num("unix_ms"), "\"unix_ms\":-0", 1),
+        ),
+        (
+            "unix_ms 1e3",
+            good_text.replacen(&num("unix_ms"), "\"unix_ms\":1e3", 1),
+        ),
+        (
+            "deeply nested",
+            format!("{}{}", "[".repeat(3000), "]".repeat(3000)),
+        ),
+        (
+            "a nested field",
+            good_text.replacen('{', "{\"x\":{\"y\":[1]},", 1),
+        ),
         (
             "a duplicate field",
             serde_json::to_string(&good)
@@ -701,10 +827,105 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
         );
         refused_json.push(json!({ "why": why, "json": text }));
     }
+    for t in &refused_json {
+        assert_ne!(t["json"], json!(good_text), "{t}");
+    }
+
+    // JSON a loose reader might take for a receipt and verify: fields shifted
+    // across a boundary, integers out of range, a sent that is no boolean, hex
+    // with a space. Each is refused as JSON, and none verifies as an object.
+    let shift = {
+        let (m, s) = (
+            good["miner_npub"].as_str().unwrap(),
+            good["share_hash"].as_str().unwrap(),
+        );
+        let mut o = good.clone();
+        o["miner_npub"] = json!(format!("{m}{}", &s[..2]));
+        o["share_hash"] = json!(&s[2..]);
+        o
+    };
+    let spaced = |k: &str| {
+        let h = good[k].as_str().unwrap();
+        with(k, json!(format!("{} {}", &h[..2], &h[2..])))
+    };
+    let lt = good["local_target"].as_u64().unwrap();
+    let pt = good["pool_target"].as_u64().unwrap();
+    let ms = good["unix_ms"].as_u64().unwrap();
+    let mut forged = Vec::new();
+    for (why, text) in [
+        (
+            "miner_npub one byte long, share_hash one short",
+            shift.to_string(),
+        ),
+        (
+            "local_target plus 2^32",
+            with("local_target", json!(lt + (1 << 32))).to_string(),
+        ),
+        (
+            "local_target minus 2^32",
+            with("local_target", json!(lt as i64 - (1i64 << 32))).to_string(),
+        ),
+        (
+            "pool_target plus 2^32",
+            with("pool_target", json!(pt + (1 << 32))).to_string(),
+        ),
+        (
+            "unix_ms plus 2^64",
+            good_text.replacen(
+                &num("unix_ms"),
+                &format!("\"unix_ms\":{}", ms as u128 + (1u128 << 64)),
+                1,
+            ),
+        ),
+        (
+            "sent the string false",
+            with("sent", json!("false")).to_string(),
+        ),
+        ("sent 2", with("sent", json!(2)).to_string()),
+        ("sent 1", with("sent", json!(1)).to_string()),
+        ("version true", with("version", json!(true)).to_string()),
+        ("version 257", with("version", json!(257)).to_string()),
+        ("hub_npub with a space", spaced("hub_npub").to_string()),
+        ("sig with a space", spaced("sig").to_string()),
+        (
+            "sig of 63 bytes",
+            with("sig", json!(&good["sig"].as_str().unwrap()[2..])).to_string(),
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<AccountReceipt>(&text).is_err(),
+            "{why}"
+        );
+        forged.push(json!({ "why": why, "json": text }));
+    }
+
+    // JSON that reads as receipt 1: upper-case hex, and whitespace.
+    let upper_hex = {
+        let mut o = good.clone();
+        for k in ["hub_npub", "miner_npub", "share_hash", "account_id", "sig"] {
+            o[k] = json!(o[k].as_str().unwrap().to_uppercase());
+        }
+        o.to_string()
+    };
+    let mut accepted_json = Vec::new();
+    for (why, text) in [
+        ("upper-case hex", upper_hex),
+        (
+            "pretty-printed",
+            serde_json::to_string_pretty(&good).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<AccountReceipt>(&text).unwrap(),
+            signed[1],
+            "{why}"
+        );
+        accepted_json.push(json!({ "why": why, "json": text, "fields": good }));
+    }
 
     json!({
         "rules": {
-            "pool_user": "1 to 64 bytes of [A-Za-z0-9._-], the first ASCII alphanumeric, case kept, and not a Bitcoin address on any network: segwit (BIP-173 v0, BIP-350 v1 to v16, HRP bc, tb or bcrt, one case, programs of 2 to 40 bytes and 20 or 32 for v0) or base58check of version 0x00, 0x05, 0x6f or 0xc4 and 20 bytes",
+            "pool_user": "1 to 64 bytes of [A-Za-z0-9._-], the first ASCII alphanumeric, case kept, and neither a Bitcoin address on any network nor one followed by '.' and a worker (SRI's solo mode splits at the first '.'). An address is segwit (BIP-173 v0, BIP-350 v1 to v16, HRP bc, tb or bcrt, one case, programs of 2 to 40 bytes and 20 or 32 for v0) or base58check of version 0x00, 0x05, 0x6f or 0xc4 and 20 bytes; a string that is segwit only under another HRP is still read as base58check",
             "account_id": "TaggedHash(\"hashbridge/pool-account\", pool_name || 0x00 || pool_user)",
             "body": "version u8 (1) || hub_npub(32) || miner_npub(32) || share_hash(32) || local_target u32 LE || account_id(32) || pool_target u32 LE || sent u8 (0 or 1) || unix_ms u64 LE: 146 bytes",
             "wire": "body || BIP-340 signature by hub_npub over TaggedHash(\"hubledger/account-receipt\", body): 210 bytes",
@@ -718,6 +939,8 @@ fn account_receipt(hub: &SigningKey, miners: &[SigningKey]) -> Value {
         "tampered": tampered,
         "refused_bytes": refused_bytes,
         "refused_json": refused_json,
+        "forged_fields": forged,
+        "accepted_json": accepted_json,
     })
 }
 
@@ -1823,6 +2046,44 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
     })
     .collect();
 
+    // Arrangement lists that are no list of bytes: refused as content, before
+    // any rule reads them.
+    let base_terms = terms(1, None, t1, 200, 100);
+    let base_content = serde_json::to_string(&base_terms).unwrap();
+    let arrangement_unparsable: Vec<Value> = [
+        "[256]", "[-1]", "[-0]", "[true]", "[1.0]", "[1e0]", "[\"1\"]", "1", "{}", "null",
+    ]
+    .into_iter()
+    .map(|raw| {
+        let content = base_content.replacen(
+            "\"arrangements\":[1]",
+            &format!("\"arrangements\":{raw}"),
+            1,
+        );
+        assert_ne!(content, base_content);
+        let tags = vec![
+            hubledger::nostr::tag("seq", "1"),
+            hubledger::nostr::tag("effective_from", t1.to_string()),
+            hubledger::nostr::tag("method", hf::METHOD),
+            hubledger::nostr::tag("chain", "signet"),
+        ];
+        let ev = hubledger::nostr::Event::new_signed(
+            hub,
+            hubledger::nostr::kinds::UPSTREAM_TERMS,
+            tags,
+            content,
+            t1,
+        );
+        let (vs, probs) = hf::check_terms_chain(&hub.pubkey(), std::slice::from_ref(&ev));
+        assert!(vs.is_empty() && probs.len() == 1, "{raw}: {probs:?}");
+        assert!(
+            probs[0].1.starts_with("the event holds no terms"),
+            "{raw}: {probs:?}"
+        );
+        json!({ "arrangements": raw, "event": ev, "problem": "the event holds no terms" })
+    })
+    .collect();
+
     // Receipts: local targets 2^8, 2^16 and 2^24 times the block target's,
     // through the days and versions; one before version 1.
     let targets = [0x1803_4219u32, 0x1903_4219, 0x1a03_4219, 0x1903_a30c];
@@ -1899,7 +2160,7 @@ fn upstream_fpps(hub: &SigningKey, miners: &[SigningKey]) -> Value {
             "events": events,
             "late": { "events": [v1, late], "problems": late_problems.iter().map(|p| json!({ "seq": p.0, "why": p.1 })).collect::<Vec<_>>() },
             "sv1": { "events": sv1_events, "invalid": sv1_invalid },
-            "arrangements": { "events": arrangement_events, "invalid": arrangement_invalid },
+            "arrangements": { "events": arrangement_events, "invalid": arrangement_invalid, "unparsable": arrangement_unparsable },
         },
         "receipts": receipts.iter().map(|r| json!({ "miner": miners[r.0].pubkey(), "unix_ms": r.1, "local_target": r.2 })).collect::<Vec<_>>(),
         "early_receipts": early,

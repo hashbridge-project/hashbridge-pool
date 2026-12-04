@@ -529,25 +529,35 @@
     return eq(sha256d(payload).subarray(0, 4), data.subarray(data.length - 4)) ? payload : null;
   }
 
-  /** btc.rs any_address_to_script succeeds: an address on any network, segwit first, then base58. */
+  /**
+   * account.rs is_bitcoin_address: segwit with HRP bc, tb or bcrt, or else
+   * base58check P2PKH or P2SH (segwit under another HRP is still read as base58check).
+   */
   function isBitcoinAddress(s) {
     const seg = segwitDecode(s);
-    if (seg) return ['bc', 'tb', 'bcrt'].includes(seg.hrp);
+    if (seg && ['bc', 'tb', 'bcrt'].includes(seg.hrp)) return true;
     const p = fromBase58check(s);
     return !!p && p.length === 21 && [0x00, 0x05, 0x6f, 0xc4].includes(p[0]);
   }
 
-  /** account.rs valid_pool_user: 1 to 64 bytes of [A-Za-z0-9._-], the first alphanumeric, and no address. */
-  const validPoolUser = (s) => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s) && !isBitcoinAddress(s);
+  /**
+   * account.rs valid_pool_user: 1 to 64 bytes of [A-Za-z0-9._-], the first
+   * alphanumeric, no address, and no address then '.' and a worker (SRI's solo mode).
+   */
+  const validPoolUser = (s) =>
+    typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s) && !isBitcoinAddress(s) && !isBitcoinAddress(s.split('.')[0]);
 
   /** account.rs pool_account_id: TaggedHash("hashbridge/pool-account", pool_name || 0x00 || pool_user). */
   const poolAccountId = (poolName, poolUser) => taggedHash(TAGS.POOL_ACCOUNT, concat(utf8(poolName), new Uint8Array([0]), utf8(poolUser)));
 
   const ACCOUNT_RECEIPT = { V1: 1, BODY_LEN: 1 + 32 + 32 + 32 + 4 + 32 + 4 + 1 + 8, LEN: 1 + 32 + 32 + 32 + 4 + 32 + 4 + 1 + 8 + 64 };
 
+  /** An unsigned integer as n little-endian bytes; throws unless 0 <= v < 2^(8n). */
   function leBytes(v, n) {
-    const out = new Uint8Array(n);
+    if (typeof v !== 'bigint' && !Number.isSafeInteger(v)) throw new Error('expected an integer');
     let x = BigInt(v);
+    if (x < 0n || x >= 1n << BigInt(8 * n)) throw new Error('integer out of range');
+    const out = new Uint8Array(n);
     for (let i = 0; i < n; i++) {
       out[i] = Number(x & 0xffn);
       x >>= 8n;
@@ -558,8 +568,20 @@
   // A u64 as a Number when it is one exactly, else a BigInt.
   const u64Value = (n) => (n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n);
 
-  /** AccountReceipt::body_bytes from its JSON fields. */
+  const strictHex = (v, bytes) => typeof v === 'string' && v.length === 2 * bytes && /^[0-9a-fA-F]*$/.test(v);
+
+  /**
+   * AccountReceipt::body_bytes from its JSON fields. Throws unless every field is
+   * what the receipt's JSON holds: version 1, exact-length hex (so no field can
+   * borrow a neighbour's bytes), integers in range, a boolean sent.
+   */
   function accountReceiptBody(f) {
+    if (!f || typeof f !== 'object') throw new Error('account receipt fields: expected an object');
+    if (f.version !== ACCOUNT_RECEIPT.V1) throw new Error('account receipt fields: version');
+    for (const k of ['hub_npub', 'miner_npub', 'share_hash', 'account_id']) {
+      if (!strictHex(f[k], 32)) throw new Error('account receipt fields: ' + k);
+    }
+    if (typeof f.sent !== 'boolean') throw new Error('account receipt fields: sent');
     return concat(
       new Uint8Array([f.version]), unhex(f.hub_npub), unhex(f.miner_npub), unhex(f.share_hash),
       leBytes(f.local_target, 4), unhex(f.account_id), leBytes(f.pool_target, 4),
@@ -594,10 +616,16 @@
     return { fields: f, digest: taggedHash(TAGS.ACCOUNT_RECEIPT, b.subarray(0, ACCOUNT_RECEIPT.BODY_LEN)), sig: b.subarray(ACCOUNT_RECEIPT.BODY_LEN) };
   }
 
-  /** AccountReceipt::verify over its JSON fields. */
+  /** AccountReceipt::verify over its JSON fields; false for malformed fields. */
   function verifyAccountReceipt(f) {
-    if (f.version !== ACCOUNT_RECEIPT.V1) return false;
-    return schnorrVerify(unhex(f.hub_npub), taggedHash(TAGS.ACCOUNT_RECEIPT, accountReceiptBody(f)), unhex(f.sig));
+    let body;
+    try {
+      body = accountReceiptBody(f);
+    } catch (e) {
+      return false;
+    }
+    if (!strictHex(f.sig, 64)) return false;
+    return schnorrVerify(unhex(f.hub_npub), taggedHash(TAGS.ACCOUNT_RECEIPT, body), unhex(f.sig));
   }
 
   const ACCOUNT_RECEIPT_HEX = { hub_npub: 32, miner_npub: 32, share_hash: 32, account_id: 32, sig: 64 };
@@ -612,6 +640,9 @@
     const bad = (m) => {
       throw new Error('account receipt JSON: ' + m);
     };
+    if (typeof text !== 'string') bad('expected a string');
+    // A receipt is one flat object: anything nested is refused before parsing.
+    if (jsonTooDeep(text, 1)) bad('nested value');
     const tree = parseRaw(text);
     jsonStringsValid(tree);
     if (tree.t !== 'o') bad('expected an object');
@@ -647,6 +678,7 @@
 
   /** target.rs from_compact_checked: null for a negative target or one past 256 bits. */
   function fromCompactChecked(bits) {
+    if (!Number.isInteger(bits) || bits < 0 || bits > 0xffffffff) return null;
     const size = bits >>> 24;
     let word = bits & 0x7fffff;
     let shift = 0;
@@ -665,7 +697,8 @@
   /** AccountReceipt::meets_pool_target: the share hash read little-endian; null for an unusable pool target. */
   function accountMeetsPoolTarget(f) {
     const t = usableTarget(f.pool_target);
-    return t === null ? null : leInt(unhex(f.share_hash)) <= t;
+    if (t === null || !strictHex(f.share_hash, 32)) return null;
+    return leInt(unhex(f.share_hash)) <= t;
   }
 
   const DIFF1 = 0xffffn << 208n;
@@ -682,10 +715,31 @@
   /** fpps.rs arrangements_problem: a terms version lists [1] or [1, 2]; else why not. */
   function arrangementsProblem(a) {
     if (!Array.isArray(a) || a.length === 0) return 'lists no arrangements';
-    for (const x of a) if (x !== 1 && x !== 2) return 'lists unknown arrangement ' + x;
+    for (const x of a) if (x !== 1 && x !== 2) return 'lists unknown arrangement ' + (typeof x === 'number' ? String(x) : typeof x);
     for (let i = 1; i < a.length; i++) if (a[i - 1] >= a[i]) return 'lists arrangements out of order or twice';
     if (a[0] !== 1) return 'does not list arrangement 1';
     return null;
+  }
+
+  /**
+   * A kind-1383 content's arrangements, read from the raw lexemes as serde reads
+   * Vec<u8>: integers 0 to 255 written without sign, fraction or exponent.
+   * JSON.parse would read [1.0] and [1e0] as [1]. Throws otherwise.
+   */
+  function termsArrangements(content) {
+    const bad = (m) => {
+      throw new Error('terms arrangements: ' + m);
+    };
+    if (typeof content !== 'string') bad('expected a string');
+    if (jsonTooDeep(content, 8)) bad('too deep');
+    const tree = parseRaw(content);
+    if (tree.t !== 'o') bad('expected an object');
+    const hits = tree.entries.filter((e) => e[0] === 'arrangements');
+    if (hits.length !== 1 || hits[0][2].t !== 'a') bad('expected one list');
+    return hits[0][2].items.map((n) => {
+      if (n.t !== 's' || !/^(?:0|[1-9]\d{0,2})$/.test(n.raw) || Number(n.raw) > 255) bad('expected a byte');
+      return Number(n.raw);
+    });
   }
 
   /** `hub_ledger_root = TaggedHash("hubledger/root", header_bytes)`: audit rule 3's hash side. */
@@ -1581,7 +1635,7 @@
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     segwitDecode, fromBase58check, isBitcoinAddress, validPoolUser, poolAccountId, ACCOUNT_RECEIPT,
     accountReceiptBody, decodeAccountReceipt, verifyAccountReceipt, accountReceiptFromJson,
-    fromCompactChecked, accountMeetsPoolTarget, accountShareWeight, arrangementsProblem,
+    fromCompactChecked, accountMeetsPoolTarget, accountShareWeight, arrangementsProblem, termsArrangements,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
     tomlString, pacer, poolProtocol, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,

@@ -3,7 +3,9 @@
 //! Every decoder must answer arbitrary bytes with an error, never a panic.
 #![no_main]
 
-use hubledger::account::{pool_account_id, valid_pool_user, AccountReceipt, POOL_USER_MAX};
+use hubledger::account::{
+    is_bitcoin_address, pool_account_id, valid_pool_user, AccountReceipt, POOL_USER_MAX,
+};
 use hubledger::btc;
 use hubledger::canon::{canonical_json, Envelope};
 use hubledger::types::{leaves_from_bytes, LedgerLeaf, Receipt, Rescale, SnapshotHeader};
@@ -55,6 +57,14 @@ fuzz_target!(|data: &[u8]| {
         let _ = btc::prevhash_from_stratum(text);
         if valid_pool_user(text) {
             assert!(text.len() <= POOL_USER_MAX, "a pool user fits");
+            assert!(
+                !text.is_empty() && text.as_bytes()[0].is_ascii_alphanumeric(),
+                "a pool user starts alphanumeric"
+            );
+            assert!(
+                !is_bitcoin_address(text.split('.').next().unwrap_or("")),
+                "a pool user is no address with a worker"
+            );
             assert!(
                 text.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),

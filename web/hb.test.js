@@ -372,6 +372,11 @@ test('account: pool users, addresses on every network refused', () => {
   for (const u of acct.pool_users.invalid) {
     assert.strictEqual(HB.validPoolUser(u.user), false, JSON.stringify(u));
     if (u.why === 'a Bitcoin address') assert.strictEqual(HB.isBitcoinAddress(u.user), true, u.user);
+    if (u.why === 'a Bitcoin address and a worker') assert.strictEqual(HB.isBitcoinAddress(u.user.split('.')[0]), true, u.user);
+  }
+  for (const bad of [null, 7, ['alice'], { toString: () => 'alice' }]) {
+    assert.strictEqual(HB.validPoolUser(bad), false);
+    assert.strictEqual(HB.isBitcoinAddress(bad), false);
   }
   assert.strictEqual(HB.validPoolUser(undefined), false);
   assert.strictEqual(HB.validPoolUser('alice\n'), false);
@@ -383,6 +388,12 @@ test('account: receipts, bytes, signature, JSON, pool target and weight', () => 
   const k = fx('keys.json');
   assert.strictEqual(acct.hub, k.hub.pubkey);
   for (const r of acct.receipts) {
+    // require() reads a u64 past 2^53 as a rounded double; the serde text keeps it exact.
+    const loaded = r.fields;
+    r.fields = HB.accountReceiptFromJson(r.json);
+    for (const [k, v] of Object.entries(r.fields)) {
+      assert.strictEqual(typeof v === 'bigint' ? Number(v) : v, loaded[k], k);
+    }
     const body = HB.accountReceiptBody(r.fields);
     assert.strictEqual(body.length, HB.ACCOUNT_RECEIPT.BODY_LEN);
     assert.strictEqual(HB.hex(body), r.body_hex, r.why);
@@ -392,11 +403,24 @@ test('account: receipts, bytes, signature, JSON, pool target and weight', () => 
     assert.strictEqual(HB.hex(d.sig), r.sig);
     assert.strictEqual(HB.hex(HB.schnorrSign(HB.unhex(k.hub.secret), d.digest, zero)), r.sig);
     assert(HB.verifyAccountReceipt(d.fields), r.why);
-    assert.deepStrictEqual(HB.accountReceiptFromJson(JSON.stringify(r.fields)), r.fields, r.why);
     assert.strictEqual(HB.accountMeetsPoolTarget(r.fields), r.meets_pool_target, r.why);
     const w = HB.accountShareWeight(r.fields);
     assert.strictEqual(w, r.share_weight === null ? null : BigInt(r.share_weight), r.why);
   }
+  assert(acct.receipts.some((r) => typeof r.fields.unix_ms === 'bigint'), 'a unix_ms past 2^53 is pinned');
+  assert(acct.receipts.some((r) => r.share_weight === '18446744073709551615'), 'a saturated weight is pinned');
+  for (const t of acct.forged_fields) {
+    assert.throws(() => HB.accountReceiptFromJson(t.json), /JSON/, t.why);
+    assert.strictEqual(HB.verifyAccountReceipt(JSON.parse(t.json)), false, t.why);
+  }
+  for (const t of acct.accepted_json) {
+    assert.deepStrictEqual(HB.accountReceiptFromJson(t.json), t.fields, t.why);
+    assert.strictEqual(HB.verifyAccountReceipt(JSON.parse(t.json)), true, t.why);
+  }
+  for (const bad of [undefined, null, 7, 'x', [], {}]) assert.strictEqual(HB.verifyAccountReceipt(bad), false);
+  for (const bad of [undefined, 7, null, {}]) assert.throws(() => HB.accountReceiptFromJson(bad), /JSON/);
+  assert.throws(() => HB.accountReceiptFromJson('['.repeat(5000) + ']'.repeat(5000)), /JSON/);
+  for (const bits of [-1, 2 ** 32, 0x11d00ffff, 1.5, NaN, '0x1d00ffff', null]) assert.strictEqual(HB.fromCompactChecked(bits), null, String(bits));
   for (const t of acct.tampered) {
     const d = HB.decodeAccountReceipt(HB.unhex(t.hex));
     assert.strictEqual(HB.verifyAccountReceipt(d.fields), false, t.why);
@@ -420,6 +444,15 @@ test('upstream-fpps.json: arrangements [1] and [1, 2], and lists no version may 
     assert(HB.verifyEvent(c.event));
     assert.deepStrictEqual(JSON.parse(c.event.content).arrangements, c.arrangements);
     assert.strictEqual(HB.arrangementsProblem(c.arrangements), c.problems[0].why, JSON.stringify(c.arrangements));
+    assert.deepStrictEqual(HB.termsArrangements(c.event.content), c.arrangements);
+  }
+  for (const ev of arr.events) assert.deepStrictEqual(HB.termsArrangements(ev.content), JSON.parse(ev.content).arrangements);
+  for (const c of arr.unparsable) {
+    assert(HB.verifyEvent(c.event));
+    assert.throws(() => HB.termsArrangements(c.event.content), /terms arrangements/, c.arrangements);
+  }
+  for (const a of [[true], [1.5], ['1'], [null], [Symbol('x')], [Object.create(null)], 7, null]) {
+    assert.notStrictEqual(HB.arrangementsProblem(a), null);
   }
 });
 

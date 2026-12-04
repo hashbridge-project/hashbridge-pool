@@ -230,8 +230,10 @@ impl Terms {
 
     /// Whether the version offers arrangement 2: miners mining into their own
     /// account at the primary pool (`upstream=` in the password, B#6).
+    /// A list [`arrangements_problem`] refuses offers nothing.
     pub fn allows_miner_accounts(&self) -> bool {
-        self.arrangements.contains(&ARRANGEMENT_ACCOUNT)
+        arrangements_problem(&self.arrangements).is_none()
+            && self.arrangements.contains(&ARRANGEMENT_ACCOUNT)
     }
 
     /// The primary pool's fee.
@@ -1007,6 +1009,15 @@ mod tests {
             problems,
             vec![(1, "does not list arrangement 1".to_string())]
         );
+        // A list the chain check refuses offers no accounts, though it names 2.
+        assert!(!vs[0].terms.allows_miner_accounts());
+        for a in [vec![1, 2, 3], vec![2, 1], vec![1, 2, 2]] {
+            let t = Terms {
+                arrangements: a,
+                ..terms(1, None, t0, 200)
+            };
+            assert!(!t.allows_miner_accounts(), "{:?}", t.arrangements);
+        }
     }
 
     #[test]
