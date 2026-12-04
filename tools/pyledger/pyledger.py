@@ -1129,15 +1129,19 @@ def dleq_sign(a: int, b_):
     data = b"Cashu_DLEQ_R_v1" + ec_uncompressed(A) + ec_uncompressed(b_) + ec_uncompressed(c_)
     for ctr in range(256):
         r = _i(hmac_sha256(_b(a), data + bytes([ctr])))
-        if 0 < r < N:
-            break
-    else:
-        return None
-    e = hash_e(_mul(G, r), _mul(b_, r), A, c_)
-    return c_, e, _b((r + _i(e) * a) % N)
+        if not 0 < r < N:
+            continue
+        e = hash_e(_mul(G, r), _mul(b_, r), A, c_)
+        s = (r + _i(e) * a) % N
+        # An e of 0 or past n, or an s of 0: the next counter, as Rust does.
+        if 0 < _i(e) < N and s != 0:
+            return c_, e, _b(s)
+    return None
 
 
 def dleq_verify(A, b_, c_, e: bytes, s: bytes) -> bool:
+    if A is None or b_ is None or c_ is None or len(e) != 32 or len(s) != 32:
+        return False
     ei, si = _i(e), _i(s)
     if not (0 < ei < N and 0 < si < N):
         return False
@@ -1149,6 +1153,8 @@ def dleq_verify(A, b_, c_, e: bytes, s: bytes) -> bool:
 
 
 def dleq_verify_proof(A, secret: bytes, c, e, s, r) -> bool:
+    if A is None or c is None or len(r) != 32:
+        return False
     ri = _i(r)
     y = hash_to_curve(secret)
     if y is None or not 0 < ri < N:
@@ -1186,7 +1192,7 @@ def derive_keyset(seed: bytes, chain: str, day: int):
 
 def issuance_id(npub: bytes, keyset_id: str, outputs) -> bytes:
     outs = sorted((b, a) for a, b in outputs)
-    body = npub + compact_size(len(keyset_id)) + keyset_id.encode() + compact_size(len(outs))
+    body = npub + compact_size(len(keyset_id.encode())) + keyset_id.encode() + compact_size(len(outs))
     body += b"".join(le(a, 8) + b for b, a in outs)
     return tagged_hash("hashbridge/ehash-issuance", body)
 
@@ -1218,49 +1224,97 @@ class TokenError(Exception):
     pass
 
 
+EHASH_MAX_CBOR_DEPTH = 64
+EHASH_MAX_JSON_DEPTH = 64
+
+
+class _IndefBytes(bytes):
+    """Bytes read in chunks: ciborium leaves a bignum tag on them as a tag."""
+
+
 def _cbor_decode(b: bytes):
-    """The CBOR a token uses: definite lengths, unsigned and negative integers,
-    byte and text strings, arrays, maps (as lists of pairs), and simple values."""
+    """CBOR as ciborium reads a token into a Value: definite and indefinite
+    lengths, integers, byte and text strings, arrays, maps (as lists of pairs),
+    tags (kept as ("tag", n, v), except a bignum of at most 16 definite bytes
+    that fits a u64, which is an integer), floats, and false, true, null and
+    undefined. Arrays, maps and tags nest at most 64 deep."""
     pos = 0
+    brk = object()
 
     def take(n):
         nonlocal pos
-        if pos + n > len(b):
+        if n > len(b) - pos:
             raise TokenError("CBOR truncated")
         pos += n
         return b[pos - n:pos]
 
-    def item(depth):
-        if depth > 64:
-            raise TokenError("CBOR too deep")
+    def arg(ai):
+        if ai < 24:
+            return ai
+        if ai <= 27:
+            return int.from_bytes(take(1 << (ai - 24)), "big")
+        raise TokenError("CBOR length")
+
+    def string(major, ai):
+        if ai != 31:
+            return take(arg(ai)), False
+        parts = []
+        while True:
+            c = take(1)[0]
+            if c == 0xFF:
+                return b"".join(parts), True
+            if c >> 5 != major or c & 31 == 31:
+                raise TokenError("CBOR chunk")
+            parts.append(take(arg(c & 31)))
+
+    def item(depth, allow_break=False):
         ib = take(1)[0]
         major, ai = ib >> 5, ib & 31
-        if ai < 24:
-            n = ai
-        elif ai in (24, 25, 26, 27):
-            n = int.from_bytes(take(1 << (ai - 24)), "big")
-        else:
-            raise TokenError("CBOR length")
+        if ib == 0xFF:
+            if allow_break:
+                return brk
+            raise TokenError("CBOR break")
         if major == 0:
-            return n
+            return arg(ai)
         if major == 1:
-            return -1 - n
+            return -1 - arg(ai)
         if major == 2:
-            return bytes(take(n))
+            raw, chunked = string(2, ai)
+            return _IndefBytes(raw) if chunked else bytes(raw)
         if major == 3:
             try:
-                return take(n).decode("utf-8")
+                return string(3, ai)[0].decode("utf-8")
             except UnicodeDecodeError:
                 raise TokenError("CBOR text")
-        if major == 4:
-            return [item(depth + 1) for _ in range(n)]
-        if major == 5:
-            return ("map", [(item(depth + 1), item(depth + 1)) for _ in range(n)])
+        if major == 7:
+            if 20 <= ai <= 23:
+                return ("simple", ai)
+            if 25 <= ai <= 27:
+                take(1 << (ai - 24))
+                return ("float",)
+            raise TokenError("CBOR simple value")
+        if depth + 1 > EHASH_MAX_CBOR_DEPTH:
+            raise TokenError("CBOR nested too deep")
         if major == 6:
-            return item(depth + 1)
-        if major == 7 and ai in (20, 21, 22):
-            return ("simple", ai)
-        raise TokenError("CBOR item")
+            tag = arg(ai)
+            v = item(depth + 1)
+            if tag in (2, 3) and type(v) is bytes and len(v) <= 16 and _i(v) < 1 << 64:
+                return _i(v) if tag == 2 else -1 - _i(v)
+            return ("tag", tag, v)
+        out = []
+        if ai == 31:
+            while True:
+                k = item(depth + 1, True)
+                if k is brk:
+                    break
+                out.append((k, item(depth + 1)) if major == 5 else k)
+        else:
+            n = arg(ai)
+            if n * (2 if major == 5 else 1) > len(b) - pos:
+                raise TokenError("CBOR truncated")
+            for _ in range(n):
+                out.append((item(depth + 1), item(depth + 1)) if major == 5 else item(depth + 1))
+        return ("map", out) if major == 5 else out
 
     v = item(0)
     if pos != len(b):
@@ -1269,6 +1323,7 @@ def _cbor_decode(b: bytes):
 
 
 def _fields(v, known):
+    """A CBOR map's text keys in known, each at most once; other keys ignored."""
     if not (isinstance(v, tuple) and v[0] == "map"):
         raise TokenError("expected a map")
     out = {}
@@ -1328,113 +1383,185 @@ def _check_token(t):
             raise TokenError("secret")
         if p.get("witness") is not None and len(p["witness"].encode()) > EHASH_MAX_WITNESS_LEN:
             raise TokenError("witness")
+    if sum(p["amount"] for p in t["proofs"]) >= 1 << 64:
+        raise TokenError("proof amounts sum past 2^64 - 1")
+
+
+# -- cashuA JSON, read as serde_json reads it into hubledger's structs: a known
+#    field twice, or a lone surrogate in a known field's string or in any key of
+#    a struct, is refused; unknown fields are skipped whatever they hold.
+
+class _JObj(dict):
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.pairs = pairs
+
+
+def _lone_surrogate(s: str) -> bool:
+    # json.loads joins a valid pair into one code point; what is left is lone.
+    return any(0xD800 <= ord(c) <= 0xDFFF for c in s)
+
+
+def _struct(o, known):
+    if not isinstance(o, _JObj):
+        raise TokenError("expected an object")
+    out = {}
+    for k, v in o.pairs:
+        if _lone_surrogate(k):
+            raise TokenError("lone surrogate")
+        if k in known:
+            if k in out:
+                raise TokenError(f"duplicate field {k}")
+            out[k] = v
+    return out
+
+
+def _text(v, optional=False):
+    if v is None and optional:
+        return None
+    if not isinstance(v, str) or _lone_surrogate(v):
+        raise TokenError("expected a string")
+    return v
+
+
+def _json_too_deep(s: str, limit: int) -> bool:
+    """hubledger::ehash::json_too_deep."""
+    depth, in_str, esc = 0, False, False
+    for c in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif c in "]}":
+            depth = max(depth - 1, 0)
+    return False
+
+
+def _hex_exact(x, n):
+    if not isinstance(x, str) or len(x) != 2 * n or any(c not in "0123456789abcdefABCDEF" for c in x):
+        raise TokenError("hex")
+    return x.lower()
 
 
 def _proof_json(p):
     """A NUT-00 JSON proof, as serde reads hubledger::ehash::Proof."""
-    def h32(x):
-        if not isinstance(x, str) or len(x) != 64:
-            raise TokenError("hex32")
-        try:
-            return bytes.fromhex(x).hex()
-        except ValueError:
-            raise TokenError("hex32")
-    if not isinstance(p, dict):
-        raise TokenError("proof")
-    a, i, s, c = p.get("amount"), p.get("id"), p.get("secret"), p.get("C")
+    f = _struct(p, ("amount", "id", "secret", "C", "dleq", "witness"))
+    a, i = f.get("amount"), f.get("id")
     if not (isinstance(a, int) and not isinstance(a, bool) and 0 <= a < 1 << 64):
         raise TokenError("amount")
-    if not keyset_id_ok(i) or not isinstance(s, str) or not isinstance(c, str):
-        raise TokenError("proof fields")
-    try:
-        cb = bytes.fromhex(c)
-    except ValueError:
+    if not keyset_id_ok(i):
+        raise TokenError("id")
+    c = _hex_exact(f.get("C"), 33)
+    if ec_decode(bytes.fromhex(c)) is None:
         raise TokenError("C")
-    if ec_decode(cb) is None:
-        raise TokenError("C")
-    out = {"amount": a, "id": i, "secret": s, "C": cb.hex()}
-    d = p.get("dleq")
-    if d is not None:
-        if not isinstance(d, dict):
-            raise TokenError("dleq")
-        out["dleq"] = {k: h32(d.get(k)) for k in ("e", "s", "r")}
-    w = p.get("witness")
+    out = {"amount": a, "id": i, "secret": _text(f.get("secret")), "C": c}
+    if f.get("dleq") is not None:
+        d = _struct(f["dleq"], ("e", "s", "r"))
+        out["dleq"] = {k: _hex_exact(d.get(k), 32) for k in ("e", "s", "r")}
+    w = _text(f.get("witness"), optional=True)
     if w is not None:
-        if not isinstance(w, str):
-            raise TokenError("witness")
         out["witness"] = w
     return out
 
 
+def _parse_v3(body: bytes):
+    try:
+        text = body.decode("utf-8")
+        if _json_too_deep(text, EHASH_MAX_JSON_DEPTH):
+            raise TokenError("V3 JSON nests too deep")
+        doc = json.loads(text, object_pairs_hook=_JObj, parse_constant=_reject_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise TokenError("V3 JSON")
+    top = _struct(doc, ("token", "unit", "memo"))
+    entries = top.get("token")
+    if not isinstance(entries, list):
+        raise TokenError("V3 entries")
+    entries = [_struct(e, ("mint", "proofs")) for e in entries]
+    if not entries:
+        raise TokenError("V3 entries")
+    for e in entries:
+        _text(e.get("mint"))
+        if not isinstance(e.get("proofs"), list):
+            raise TokenError("V3 proofs")
+    if any(e["mint"] != entries[0]["mint"] for e in entries):
+        raise TokenError("V3 from more than one mint")
+    unit = _text(top.get("unit"), optional=True)
+    memo = _text(top.get("memo"), optional=True)
+    proofs = [_proof_json(p) for e in entries for p in e["proofs"]]
+    return {"mint": entries[0]["mint"], "unit": "sat" if unit is None else unit, "memo": memo, "proofs": proofs}
+
+
+def _parse_v4(body: bytes):
+    top = _fields(_cbor_decode(body), ("t", "d", "m", "u"))
+    if not isinstance(top.get("t"), list):
+        raise TokenError("t")
+    proofs = []
+    for g in top["t"]:
+        gf = _fields(g, ("i", "p"))
+        i, ps = gf.get("i"), gf.get("p")
+        if not isinstance(i, bytes) or len(i) not in (8, 33) or not keyset_id_ok(i.hex()):
+            raise TokenError("i")
+        if not isinstance(ps, list):
+            raise TokenError("p")
+        for p in ps:
+            if len(proofs) == EHASH_MAX_PROOFS:
+                raise TokenError("too many proofs")
+            pf = _fields(p, ("a", "s", "c", "d", "w"))
+            a, sec, c = pf.get("a"), pf.get("s"), pf.get("c")
+            if not (isinstance(a, int) and 0 <= a < 1 << 64) or not isinstance(sec, str):
+                raise TokenError("a or s")
+            if not isinstance(c, bytes) or ec_decode(c) is None:
+                raise TokenError("c")
+            out = {"amount": a, "id": i.hex(), "secret": sec, "C": c.hex()}
+            if "d" in pf:
+                df = _fields(pf["d"], ("e", "s", "r"))
+                if any(not isinstance(df.get(k), bytes) or len(df[k]) != 32 for k in "esr"):
+                    raise TokenError("d")
+                out["dleq"] = {k: df[k].hex() for k in "esr"}
+            if "w" in pf:
+                if not isinstance(pf["w"], str):
+                    raise TokenError("w")
+                out["witness"] = pf["w"]
+            proofs.append(out)
+    for k in ("m", "u"):
+        if not isinstance(top.get(k), str):
+            raise TokenError(k)
+    if "d" in top and not isinstance(top["d"], str):
+        raise TokenError("d")
+    return {"mint": top["m"], "unit": top["u"], "memo": top.get("d"), "proofs": proofs}
+
+
 def parse_token(s: str):
     """hubledger::ehash::parse_token: {mint, unit, memo, proofs} or TokenError."""
-    if len(s.encode()) > EHASH_MAX_TOKEN_LEN:
-        raise TokenError("too long")
-    if s.startswith("cashuA"):
-        try:
-            doc = json.loads(_b64url_decode(s[6:]).decode("utf-8"), object_pairs_hook=_no_dup_pairs)
-        except (ValueError, UnicodeDecodeError):
-            raise TokenError("V3 JSON")
-        if not isinstance(doc, dict) or not isinstance(doc.get("token"), list) or not doc["token"]:
-            raise TokenError("V3 entries")
-        entries = doc["token"]
-        if any(not isinstance(e, dict) or not isinstance(e.get("mint"), str)
-               or not isinstance(e.get("proofs"), list) for e in entries):
-            raise TokenError("V3 entry")
-        if any(e["mint"] != entries[0]["mint"] for e in entries):
-            raise TokenError("V3 from more than one mint")
-        unit, memo = doc.get("unit"), doc.get("memo")
-        if unit is not None and not isinstance(unit, str) or memo is not None and not isinstance(memo, str):
-            raise TokenError("V3 unit or memo")
-        proofs = [_proof_json(p) for e in entries for p in e["proofs"]]
-        t = {"mint": entries[0]["mint"], "unit": "sat" if unit is None else unit, "memo": memo, "proofs": proofs}
-    elif s.startswith("cashuB"):
-        top = _fields(_cbor_decode(_b64url_decode(s[6:])), ("t", "d", "m", "u"))
-        if not isinstance(top.get("t"), list):
-            raise TokenError("t")
-        proofs = []
-        for g in top["t"]:
-            gf = _fields(g, ("i", "p"))
-            i, ps = gf.get("i"), gf.get("p")
-            if not isinstance(i, bytes) or len(i) not in (8, 33) or not keyset_id_ok(i.hex()):
-                raise TokenError("i")
-            if not isinstance(ps, list):
-                raise TokenError("p")
-            for p in ps:
-                if len(proofs) == EHASH_MAX_PROOFS:
-                    raise TokenError("too many proofs")
-                pf = _fields(p, ("a", "s", "c", "d", "w"))
-                a, sec, c = pf.get("a"), pf.get("s"), pf.get("c")
-                if not (isinstance(a, int) and 0 <= a < 1 << 64) or not isinstance(sec, str):
-                    raise TokenError("a or s")
-                if not isinstance(c, bytes) or ec_decode(c) is None:
-                    raise TokenError("c")
-                out = {"amount": a, "id": i.hex(), "secret": sec, "C": c.hex()}
-                if "d" in pf:
-                    df = _fields(pf["d"], ("e", "s", "r"))
-                    if any(not isinstance(df.get(k), bytes) or len(df[k]) != 32 for k in "esr"):
-                        raise TokenError("d")
-                    out["dleq"] = {k: df[k].hex() for k in "esr"}
-                if "w" in pf:
-                    if not isinstance(pf["w"], str):
-                        raise TokenError("w")
-                    out["witness"] = pf["w"]
-                proofs.append(out)
-        for k in ("m", "u"):
-            if not isinstance(top.get(k), str):
-                raise TokenError(k)
-        if "d" in top and not isinstance(top["d"], str):
-            raise TokenError("d")
-        t = {"mint": top["m"], "unit": top["u"], "memo": top.get("d"), "proofs": proofs}
-    else:
-        raise TokenError("prefix")
-    _check_token(t)
+    try:
+        if len(s.encode()) > EHASH_MAX_TOKEN_LEN:
+            raise TokenError("too long")
+        if s.startswith("cashuA"):
+            t = _parse_v3(_b64url_decode(s[6:]))
+        elif s.startswith("cashuB"):
+            t = _parse_v4(_b64url_decode(s[6:]))
+        else:
+            raise TokenError("prefix")
+        _check_token(t)
+    except (RecursionError, UnicodeEncodeError):
+        raise TokenError("unreadable")
     return t
 
 
 def encode_token_v4(t) -> str:
     """hubledger::ehash::encode_token_v4: proofs grouped by id in first-seen
     order, keys t, d, m, u / i, p / a, s, c, d, w, padded base64_urlsafe."""
+    _check_token(t)
     groups = {}
     for p in t["proofs"]:
         m = {"a": p["amount"], "s": p["secret"], "c": bytes.fromhex(p["C"])}
@@ -1448,7 +1575,10 @@ def encode_token_v4(t) -> str:
         top["d"] = t["memo"]
     top["m"] = t["mint"]
     top["u"] = t["unit"]
-    return "cashuB" + base64.urlsafe_b64encode(_cbor_encode(top)).decode()
+    out = "cashuB" + base64.urlsafe_b64encode(_cbor_encode(top)).decode()
+    if len(out) > EHASH_MAX_TOKEN_LEN:
+        raise TokenError("encoded token too long")
+    return out
 
 
 def binding_mode(tags):
@@ -1484,6 +1614,9 @@ def check_ehash(f):
         ok = dleq_verify_proof(ec_decode(H(v["A"])), v["secret"].encode(), ec_decode(H(v["C"])),
                                H(v["e"]), H(v["s"]), H(v["r"]))
         check(ok == v["valid"], f"ehash dleq proof {i}")
+    for i, v in enumerate(f["unblind_infinity"]):
+        A = ec_decode(H(v["A"]))
+        check(_add(ec_decode(H(v["C_"])), ec_neg(_mul(A, _i(H(v["r"]))))) is None, f"ehash unblind to infinity {i}")
     for i, v in enumerate(f["keyset_ids"]):
         keys = [(int(a), ec_decode(H(p))) for a, p in v["keys"].items()]
         got = keyset_id_v1(keys) if v["version"] == 1 else keyset_id_v2(keys, v["unit"], v["input_fee_ppk"], v["final_expiry"])

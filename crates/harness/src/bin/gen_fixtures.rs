@@ -325,6 +325,8 @@ enum Cbor {
     B(Vec<u8>),
     A(Vec<Cbor>),
     M(Vec<(&'static str, Cbor)>),
+    /// Bytes written as they are: tags, floats, indefinite lengths, long heads.
+    Raw(Vec<u8>),
 }
 
 impl Cbor {
@@ -363,6 +365,7 @@ impl Cbor {
                 Self::head(out, 4, a.len() as u64);
                 a.iter().for_each(|v| v.write(out));
             }
+            Cbor::Raw(b) => out.extend_from_slice(b),
             Cbor::M(m) => {
                 Self::head(out, 5, m.len() as u64);
                 for (k, v) in m {
@@ -556,6 +559,85 @@ fn ehash() -> Value {
         dleq_proofs.push(t);
     }
 
+    // Boundary scalars and lengths: e or s of 0 or n, R1 at infinity (A = G and
+    // e = s = 1), and e, s or r one byte long or short. Rust's types hold exactly
+    // 32 bytes; Python and JS read hex of any length and must refuse these.
+    let n_hex = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+    let one_hex = format!("{}01", "00".repeat(31));
+    let published = dleq[1].clone();
+    let (pe, ps) = (
+        published["e"].as_str().unwrap().to_string(),
+        published["s"].as_str().unwrap().to_string(),
+    );
+    for (e, s) in [
+        (n_hex.to_string(), ps.clone()),
+        ("00".repeat(32), ps.clone()),
+        (pe.clone(), n_hex.to_string()),
+        (pe.clone(), "00".repeat(32)),
+        (one_hex.clone(), one_hex.clone()),
+        (format!("00{pe}"), ps.clone()),
+        (pe.clone(), format!("00{ps}")),
+        (pe[2..].to_string(), ps.clone()),
+    ] {
+        let mut t = published.clone();
+        t["e"] = json!(e);
+        t["s"] = json!(s);
+        t["valid"] = json!(false);
+        dleq.push(t);
+    }
+    let b32 = |v: &Value| <[u8; 32]>::try_from(hex::decode(v.as_str().unwrap()).unwrap()).ok();
+    let point = |v: &Value| eh::parse_point_hex(v.as_str().unwrap()).unwrap();
+    for t in &dleq {
+        if let (Some(e), Some(s)) = (b32(&t["e"]), b32(&t["s"])) {
+            let ok = eh::dleq_verify(
+                &point(&t["A"]),
+                &point(&t["B_"]),
+                &point(&t["C_"]),
+                &eh::DleqProof { e, s },
+            );
+            assert_eq!(json!(ok), t["valid"], "{t}");
+        }
+    }
+    let published = dleq_proofs[0].clone();
+    let pr_hex = published["r"].as_str().unwrap().to_string();
+    for r in [
+        "00".repeat(32),
+        n_hex.to_string(),
+        format!("00{pr_hex}"),
+        pr_hex[2..].to_string(),
+    ] {
+        let mut t = published.clone();
+        t["r"] = json!(r);
+        t["valid"] = json!(false);
+        dleq_proofs.push(t);
+    }
+    for t in &dleq_proofs {
+        if let (Some(e), Some(s), Some(r)) = (b32(&t["e"]), b32(&t["s"]), b32(&t["r"])) {
+            let ok = eh::dleq_verify_proof(
+                &point(&t["A"]),
+                t["secret"].as_str().unwrap().as_bytes(),
+                &point(&t["C"]),
+                &ProofDleq { e, s, r },
+            );
+            assert_eq!(json!(ok), t["valid"], "{t}");
+        }
+    }
+    // Unblinding r·A with r: the point at infinity, which no implementation
+    // may turn into a point.
+    let unblind_infinity: Vec<Value> = flows
+        .iter()
+        .map(|f| {
+            let a = point(&f["A"]);
+            let r = eh::parse_scalar(&b32(&f["r"]).unwrap()).unwrap();
+            let ra = a.mul_tweak(eh::secp(), &r.into()).unwrap();
+            assert_eq!(
+                eh::unblind_signature(&ra, &r, &a),
+                Err(eh::EhashError::Infinity)
+            );
+            json!({ "A": f["A"], "r": f["r"], "C_": hex::encode(ra.serialize()) })
+        })
+        .collect();
+
     let keyset_ids = json!([
         { "version": 1, "keys": keys_obj(&v::KEYSET_V1.0), "id": v::KEYSET_V1.1 },
         { "version": 2, "keys": keys_obj(&v::KEYSET_V2_FEE_EXPIRY.0), "unit": "sat",
@@ -635,7 +717,7 @@ fn ehash() -> Value {
     let v3_proof = proof_json(&hub_proofs[0]);
     let mut v3_structured = v3_proof.clone();
     v3_structured["secret"] = json!("  [\"P2PK\",{\"nonce\":\"00\",\"data\":\"02\"}]");
-    let invalid = vec![
+    let mut invalid = vec![
         json!({ "why": "wrong prefix", "token": v::TOKEN_V3_BAD_PREFIX }),
         json!({ "why": "no prefix", "token": &v::TOKEN_V3["cashuA".len()..] }),
         json!({ "why": "unknown version", "token": format!("cashuC{}", &v::TOKEN_V4_SINGLE["cashuB".len()..]) }),
@@ -662,13 +744,6 @@ fn ehash() -> Value {
             { "mint": "https://other.example", "proofs": [v3_proof.clone()] }] })) }),
         json!({ "why": "V3 without entries", "token": v3(json!({ "token": [] })) }),
     ];
-    for t in &invalid {
-        assert!(
-            eh::parse_token(t["token"].as_str().unwrap()).is_err(),
-            "{}",
-            t["why"]
-        );
-    }
     let unknown = tok(
         &id_bytes,
         vec![p(1, "a", &c_bytes)],
@@ -677,6 +752,173 @@ fn ehash() -> Value {
     .token(&[]);
     let mut valid = valid;
     valid.push(valid_token(unknown));
+
+    // What two reviews of the readers found, and the edges of CBOR and JSON
+    // where the three implementations must agree (ciborium and serde_json set
+    // what is accepted).
+    let raw = |b: &[u8]| Cbor::Raw(b.to_vec());
+    let pr = |a: Cbor, s: Cbor, c: Cbor| Cbor::M(vec![("a", a), ("s", s), ("c", c)]);
+    let cb = || Cbor::B(c_bytes.clone());
+    let one = |a: Cbor| tok(&id_bytes, vec![pr(a, Cbor::T("a".into()), cb())], vec![]);
+    let with_x = |x: Cbor| tok(&id_bytes, vec![p(1, "a", &c_bytes)], vec![("x", x)]);
+    let arrays = |k: usize, mid: &[u8]| {
+        let mut b = vec![0x81; k - 1];
+        b.extend_from_slice(mid);
+        b.push(0x80);
+        raw(&b)
+    };
+    let short = hex::decode(&k.id[..16]).unwrap();
+    let group =
+        |id: &[u8], ps: Vec<Cbor>| Cbor::M(vec![("i", Cbor::B(id.to_vec())), ("p", Cbor::A(ps))]);
+    let interleaved = Cbor::M(vec![
+        (
+            "t",
+            Cbor::A(vec![
+                group(&id_bytes, vec![p(1, "first", &c_bytes)]),
+                group(&short, vec![p(2, "second", &c_bytes)]),
+                group(&id_bytes, vec![p(4, "third", &c_bytes)]),
+            ]),
+        ),
+        ("m", Cbor::T("https://hub.example/ehash".into())),
+        ("u", Cbor::T("sat".into())),
+    ]);
+    let c_hex = hex::encode(&c_bytes);
+    let mut zoo = vec![0xbf, 0x62, b'i', b'a', 0x9f, 0x01, 0x20, 0xf9, 0x3c, 0x00];
+    zoo.extend_from_slice(&[0xfa, 0x3f, 0x80, 0, 0, 0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0]);
+    zoo.extend_from_slice(&[0xf7, 0xf6, 0xf5, 0xc6, 0x01, 0xc2, 0x51]);
+    zoo.extend_from_slice(&[1; 17]);
+    zoo.extend_from_slice(&[
+        0x7f, 0x61, b'a', 0x61, b'b', 0xff, 0x5f, 0x41, 0x01, 0xff, 0xff,
+    ]);
+    zoo.extend_from_slice(&[0x01, 0x02, 0xa1, 0x01, 0x02, 0x80, 0xff]);
+    let mut indef_c = vec![0x5f, 0x41, c_bytes[0], 0x58, 32];
+    indef_c.extend_from_slice(&c_bytes[1..]);
+    indef_c.push(0xff);
+    let mut big17 = vec![0xc2, 0x51];
+    big17.extend_from_slice(&[0; 16]);
+    big17.push(1);
+    let mut tagged_top = vec![0xc6];
+    ok("a").write(&mut tagged_top);
+    let mut tagged_c = vec![0xd8, 0x40, 0x58, 33];
+    tagged_c.extend_from_slice(&c_bytes);
+
+    let pj = serde_json::to_string(&hub_proofs[0]).unwrap();
+    let pj1 = serde_json::to_string(&hub_proofs[1]).unwrap();
+    let mut short_p = hub_proofs[1].clone();
+    short_p.id = eh::KeysetIdStr::parse(&k.id[..16]).unwrap();
+    let pj_short = serde_json::to_string(&short_p).unwrap();
+    let v3s = |s: &str| format!("cashuA{}", b64url(s.as_bytes()));
+    let entry = |proofs: &str| {
+        format!(r#"{{"token":[{{"mint":"https://hub.example/ehash","proofs":[{proofs}]}}]}}"#)
+    };
+    let top_with = |extra: &str| {
+        format!(r#"{{{extra}"token":[{{"mint":"https://hub.example/ehash","proofs":[{pj}]}}]}}"#)
+    };
+    let in_proof = |extra: &str| entry(&pj.replacen('{', &format!("{{{extra}"), 1));
+    let upper = pj.replace(&c_hex, &c_hex.to_uppercase()).replace(
+        &hex::encode(hub_proofs[0].dleq.unwrap().e),
+        &hex::encode(hub_proofs[0].dleq.unwrap().e).to_uppercase(),
+    );
+    let mut two_big = proof_json(&hub_proofs[0]);
+    two_big["amount"] = json!(1u64 << 63);
+    let two_big = serde_json::to_string(&two_big).unwrap();
+
+    valid.extend([
+        valid_token(interleaved.token(&[])),
+        valid_token(v3s(&entry(&format!("{pj},{pj_short},{pj1}")))),
+        valid_token(v3s(&top_with(
+            r#""__proto__":{"unit":"evil","memo":"spoofed"},"#,
+        ))),
+        valid_token(with_x(raw(&zoo)).token(&[])),
+        valid_token(with_x(arrays(eh::MAX_CBOR_DEPTH - 1, &[])).token(&[])),
+        valid_token(with_x(arrays(eh::MAX_CBOR_DEPTH - 2, &[0xc6])).token(&[])),
+        valid_token(v3s(&top_with(&format!(
+            r#""x":{}{},"#,
+            "[".repeat(eh::MAX_JSON_DEPTH - 1),
+            "]".repeat(eh::MAX_JSON_DEPTH - 1)
+        )))),
+        valid_token(one(raw(&[0xc2, 0x49, 0, 0, 0, 0, 0, 0, 0, 0, 1])).token(&[])),
+        valid_token(one(raw(&[0x18, 0x01])).token(&[])),
+        valid_token(
+            tok(
+                &id_bytes,
+                vec![pr(
+                    Cbor::U(1),
+                    raw(&[0x7f, 0x61, b'a', 0x61, b'b', 0xff]),
+                    raw(&indef_c),
+                )],
+                vec![],
+            )
+            .token(&[]),
+        ),
+        valid_token(tok(&id_bytes, vec![p(1 << 63, "a", &c_bytes)], vec![]).token(&[])),
+        valid_token(
+            tok(
+                &id_bytes,
+                vec![p(1, "a", &c_bytes)],
+                vec![("x", Cbor::U(1)), ("x", Cbor::U(2))],
+            )
+            .token(&[]),
+        ),
+        valid_token(v3s(&top_with(r#""x":1,"x":{"k":1,"k":2},"#))),
+        valid_token(v3s(&in_proof(r#""q":0,"q":1,"#))),
+        valid_token(v3s(&top_with(
+            r#""x":"\ud800","y":{"\udc00":[1.5e400,123456789012345678901234567890,-0]},"#,
+        ))),
+        valid_token(v3s(&entry(&upper))),
+        valid_token(v3s(&top_with(r#""unit":null,"memo":null,"#))),
+        // A byte order mark is a character of the secret (JS's TextDecoder drops
+        // a leading one unless told not to).
+        valid_token(tok(&id_bytes, vec![p(1, "\u{feff}a", &c_bytes)], vec![]).token(&[])),
+        valid_token(v3s(&top_with("\"memo\":\"\u{feff}m\","))),
+    ]);
+    let dleq_ws = pj.replacen(
+        &format!(r#""e":"{}""#, hex::encode(hub_proofs[0].dleq.unwrap().e)),
+        &format!(r#""e":"{}""#, " ".repeat(64)),
+        1,
+    );
+    invalid.extend([
+        json!({ "why": "amounts sum to 2^64", "token": tok(&id_bytes, vec![p(1 << 63, "a", &c_bytes), p(1 << 63, "b", &c_bytes)], vec![]).token(&[]) }),
+        json!({ "why": "amounts sum to 2^64 in V3", "token": v3s(&entry(&format!("{two_big},{two_big}"))) }),
+        json!({ "why": "V3 proof under __proto__", "token": v3s(&entry(&format!(r#"{{"__proto__":{pj}}}"#))) }),
+        json!({ "why": "V3 C padded with whitespace", "token": v3s(&entry(&pj.replace(&c_hex, &format!(" {c_hex}\n")))) }),
+        json!({ "why": "V3 dleq e of 64 spaces", "token": v3s(&entry(&dleq_ws)) }),
+        json!({ "why": "the token under a CBOR tag", "token": Cbor::Raw(tagged_top.clone()).token(&[]) }),
+        json!({ "why": "s under a tag", "token": tok(&id_bytes, vec![pr(Cbor::U(1), raw(&[0xc0, 0x61, b'a']), cb())], vec![]).token(&[]) }),
+        json!({ "why": "c under a tag", "token": tok(&id_bytes, vec![pr(Cbor::U(1), Cbor::T("a".into()), raw(&tagged_c))], vec![]).token(&[]) }),
+        json!({ "why": "CBOR nested 65 deep", "token": with_x(arrays(eh::MAX_CBOR_DEPTH, &[])).token(&[]) }),
+        json!({ "why": "CBOR nested 65 deep, a tag counting", "token": with_x(arrays(eh::MAX_CBOR_DEPTH - 1, &[0xc6])).token(&[]) }),
+        json!({ "why": "JSON nested 65 deep", "token": v3s(&top_with(&format!(r#""x":{}{},"#, "[".repeat(eh::MAX_JSON_DEPTH), "]".repeat(eh::MAX_JSON_DEPTH)))) }),
+        json!({ "why": "a as a bignum of 2^64", "token": one(raw(&[0xc2, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0])).token(&[]) }),
+        json!({ "why": "a as a 17-byte bignum", "token": one(raw(&big17)).token(&[]) }),
+        json!({ "why": "a as a bignum tag on an integer", "token": one(raw(&[0xc2, 0x01])).token(&[]) }),
+        json!({ "why": "a as a negative bignum", "token": one(raw(&[0xc3, 0x41, 0x00])).token(&[]) }),
+        json!({ "why": "a as a bignum of indefinite bytes", "token": one(raw(&[0xc2, 0x5f, 0x41, 0x01, 0xff])).token(&[]) }),
+        json!({ "why": "a as a float", "token": one(raw(&[0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0])).token(&[]) }),
+        json!({ "why": "a negative", "token": one(raw(&[0x20])).token(&[]) }),
+        json!({ "why": "simple value 0 in an unknown field", "token": with_x(raw(&[0xe0])).token(&[]) }),
+        json!({ "why": "simple value 32 in an unknown field", "token": with_x(raw(&[0xf8, 0x20])).token(&[]) }),
+        json!({ "why": "a break outside an indefinite item", "token": with_x(raw(&[0xff])).token(&[]) }),
+        json!({ "why": "V3 unit twice", "token": v3s(&top_with(r#""unit":"sat","unit":"sat","#)) }),
+        json!({ "why": "V3 secret twice", "token": v3s(&in_proof(r#""secret":"a","#)) }),
+        json!({ "why": "V3 NaN", "token": v3s(&top_with(r#""x":NaN,"#)) }),
+        json!({ "why": "V3 number with a leading zero", "token": v3s(&top_with(r#""x":01,"#)) }),
+        json!({ "why": "V3 lone surrogate in the memo", "token": v3s(&top_with(r#""memo":"\ud800","#)) }),
+        json!({ "why": "V3 lone low surrogate in a key of the token", "token": v3s(&top_with(r#""\udc00":1,"#)) }),
+        json!({ "why": "V3 lone surrogate in a key of a proof", "token": v3s(&in_proof(r#""\ud800":1,"#)) }),
+        json!({ "why": "V3 control character in a string", "token": v3s(&top_with("\"x\":\"a\u{1}b\",")) }),
+        json!({ "why": "V3 invalid escape", "token": v3s(&top_with(r#""x":"\q","#)) }),
+        json!({ "why": "V3 amount 1.0", "token": v3s(&entry(&pj.replacen(r#""amount":1,"#, r#""amount":1.0,"#, 1))) }),
+        json!({ "why": "V3 uppercase keyset id", "token": v3s(&entry(&pj.replace(&k.id, &k.id.to_uppercase()))) }),
+        json!({ "why": "V3 byte order mark", "token": v3s(&format!("\u{feff}{}", entry(&pj))) }),
+    ]);
+    for t in &invalid {
+        assert!(
+            eh::parse_token(t["token"].as_str().unwrap()).is_err(),
+            "{}",
+            t["why"]
+        );
+    }
 
     let npub = SigningKey::from_seed("fixture-miner-0").pubkey();
     let issuance = |o: &[(u64, [u8; 33])], id: &str| {
@@ -761,6 +1003,7 @@ fn ehash() -> Value {
         "keyset_ids": keyset_ids,
         "keysets": keysets,
         "flows": flows,
+        "unblind_infinity": unblind_infinity,
         "tokens": { "valid": valid, "invalid": invalid },
         "issuance_ids": issuance_ids,
         "redeem_ids": redeem_ids,

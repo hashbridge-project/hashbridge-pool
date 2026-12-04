@@ -59,6 +59,12 @@ pub const MAX_MINT_URL_LEN: usize = 1024;
 pub const MAX_UNIT_LEN: usize = 32;
 pub const MAX_MEMO_LEN: usize = 4096;
 pub const MAX_WITNESS_LEN: usize = 4096;
+/// The deepest nesting a token may hold: CBOR arrays, maps and tags in a
+/// `cashuB` token (ciborium's recursion limit), JSON arrays and objects in a
+/// `cashuA` one. The token's own fields nest 6 deep; deeper data can only be in
+/// fields a reader ignores.
+pub const MAX_CBOR_DEPTH: usize = 64;
+pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Tags of the hub's eHash tagged hashes. Changing any of these is a format break.
 pub mod tags {
@@ -262,11 +268,17 @@ pub fn dleq_prove(
             .mul_tweak(SECP256K1, &Scalar::from(r))
             .map_err(|_| EhashError::Infinity)?;
         let e = hash_e(&[r1, r2, *pub_a, *c_blind]);
-        let e_scalar = Scalar::from_be_bytes(e).map_err(|_| EhashError::BadScalar)?;
-        let s = a
+        // An e of 0 or past n, or an s of 0, has probability about 2^-127: the next
+        // counter gives another nonce, as an r out of range does.
+        let Ok(e_scalar) = Scalar::from_be_bytes(e) else {
+            continue;
+        };
+        let Ok(s) = a
             .mul_tweak(&e_scalar)
             .and_then(|ea| ea.add_tweak(&Scalar::from(r)))
-            .map_err(|_| EhashError::BadScalar)?;
+        else {
+            continue;
+        };
         return Ok(DleqProof {
             e,
             s: s.secret_bytes(),
@@ -500,7 +512,8 @@ pub fn check_secret(secret: &str) -> Result<(), EhashError> {
 
 // ---------------------------------------------------------------- NUT JSON types
 
-/// A compressed point, as 66 lowercase hex characters in JSON.
+/// A compressed point, as 66 hex characters in JSON: written lowercase, read in
+/// either case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Point(pub PublicKey);
 
@@ -658,8 +671,8 @@ pub struct Token {
 }
 
 impl Token {
-    /// Everything a decoder bounds: 1 to 256 proofs, each checked, and the
-    /// mint, unit and memo lengths.
+    /// Everything a decoder bounds: 1 to 256 proofs, each checked, their sum
+    /// within a u64, and the mint, unit and memo lengths.
     pub fn check(&self) -> Result<(), EhashError> {
         let bad = |m: String| Err(EhashError::Token(m));
         if self.proofs.is_empty() || self.proofs.len() > MAX_PROOFS {
@@ -674,13 +687,38 @@ impl Token {
         if self.memo.as_ref().is_some_and(|m| m.len() > MAX_MEMO_LEN) {
             return bad(format!("memo longer than {MAX_MEMO_LEN} bytes"));
         }
-        self.proofs.iter().try_for_each(Proof::check)
+        self.proofs.iter().try_for_each(Proof::check)?;
+        if self.amount().is_none() {
+            return bad("proof amounts sum past 2^64 - 1".into());
+        }
+        Ok(())
     }
 
-    pub fn amount(&self) -> u64 {
+    /// The proofs' sum; always `Some` for a token [`Token::check`] passes.
+    pub fn amount(&self) -> Option<u64> {
         self.proofs
             .iter()
-            .fold(0u64, |s, p| s.saturating_add(p.amount))
+            .try_fold(0u64, |s, p| s.checked_add(p.amount))
+    }
+
+    /// The token as [`encode_token_v4`] writes it and a reader gets it back: the
+    /// proofs grouped by keyset id, groups in the order their ids first appear,
+    /// each group in its own order.
+    pub fn grouped(&self) -> Token {
+        let mut ids: Vec<KeysetIdStr> = Vec::new();
+        for p in &self.proofs {
+            if !ids.contains(&p.id) {
+                ids.push(p.id);
+            }
+        }
+        let proofs = ids
+            .iter()
+            .flat_map(|id| self.proofs.iter().filter(move |p| p.id == *id).cloned())
+            .collect();
+        Token {
+            proofs,
+            ..self.clone()
+        }
     }
 }
 
@@ -738,7 +776,43 @@ struct V3Token {
     memo: Option<String>,
 }
 
+/// True when valid JSON nests arrays and objects more than `max` deep. serde_json
+/// skips an unknown field's value without a depth limit; this bound is what
+/// every implementation applies the same way.
+fn json_too_deep(b: &[u8], max: usize) -> bool {
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for &c in b {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn decode_v3(b: &[u8]) -> Result<Token, EhashError> {
+    if json_too_deep(b, MAX_JSON_DEPTH) {
+        return Err(EhashError::Token(format!(
+            "V3 JSON nests deeper than {MAX_JSON_DEPTH}"
+        )));
+    }
     let t: V3Token =
         serde_json::from_slice(b).map_err(|e| EhashError::Token(format!("V3 JSON: {e}")))?;
     let Some(first) = t.token.first() else {
@@ -823,8 +897,8 @@ fn array<'a>(v: Option<&'a Value>, what: &str) -> Result<&'a [Value], EhashError
 
 fn decode_v4(b: &[u8]) -> Result<Token, EhashError> {
     let mut r = b;
-    let v: Value =
-        ciborium::from_reader(&mut r).map_err(|e| EhashError::Token(format!("V4 CBOR: {e}")))?;
+    let v: Value = ciborium::de::from_reader_with_recursion_limit(&mut r, MAX_CBOR_DEPTH)
+        .map_err(|e| EhashError::Token(format!("V4 CBOR: {e}")))?;
     if !r.is_empty() {
         return terr("bytes after the token");
     }
@@ -879,6 +953,8 @@ fn tv(s: &str) -> Value {
 /// first appear, keys in the order `t, d, m, u` / `i, p` / `a, s, c, d, w`, CBOR
 /// with definite lengths and shortest heads, and padded `base64_urlsafe`. Map key
 /// order is not significant to a reader (NUT-00); this one is what pins the bytes.
+/// A token longer than [`MAX_TOKEN_LEN`] is refused, as [`parse_token`] would
+/// refuse it.
 pub fn encode_token_v4(t: &Token) -> Result<String, EhashError> {
     t.check()?;
     let mut groups: Vec<(KeysetIdStr, Vec<Value>)> = Vec::new();
@@ -924,7 +1000,13 @@ pub fn encode_token_v4(t: &Token) -> Result<String, EhashError> {
     let mut out = Vec::new();
     ciborium::into_writer(&Value::Map(top), &mut out)
         .map_err(|e| EhashError::Token(format!("V4 CBOR: {e}")))?;
-    Ok(format!("cashuB{}", general_purpose::URL_SAFE.encode(out)))
+    let s = format!("cashuB{}", general_purpose::URL_SAFE.encode(out));
+    if s.len() > MAX_TOKEN_LEN {
+        return Err(EhashError::Token(format!(
+            "encoded token longer than {MAX_TOKEN_LEN} bytes"
+        )));
+    }
+    Ok(s)
 }
 
 // ---------------------------------------------------------------- audit identifiers
@@ -1660,7 +1742,7 @@ mod tests {
         assert_eq!(t.unit, "sat");
         assert_eq!(t.memo.as_deref(), Some("Thank you."));
         assert_eq!(t.proofs.len(), 2);
-        assert_eq!(t.amount(), 10);
+        assert_eq!(t.amount(), Some(10));
         assert_eq!(t.proofs[0].id.as_str(), "009a1f293253e41e");
         assert_eq!(
             t.proofs[1].secret,
@@ -1808,6 +1890,125 @@ mod tests {
         let i = b.windows(33).position(|w| w == c).unwrap();
         b[i] = 0x04;
         assert!(parse_token(&format!("cashuB{}", general_purpose::URL_SAFE.encode(&b))).is_err());
+    }
+
+    #[test]
+    fn amounts_sum_within_u64() {
+        let mut big = proof("x");
+        big.amount = 1 << 63;
+        let t = token(vec![big.clone(), big.clone()]);
+        assert_eq!(t.amount(), None);
+        assert!(t.check().is_err());
+        assert!(encode_token_v4(&t).is_err());
+        assert!(parse_token(&raw_v4(&t)).is_err(), "2^63 + 2^63");
+        let one = token(vec![big]);
+        assert_eq!(one.amount(), Some(1 << 63));
+        assert!(parse_token(&raw_v4(&one)).is_ok());
+    }
+
+    #[test]
+    fn interleaved_keysets_round_trip_grouped() {
+        let mut other = proof("y");
+        other.id = KeysetIdStr::parse(v::KEYSET_V1.1).unwrap();
+        let t = token(vec![proof("a"), other, proof("b")]);
+        let enc = encode_token_v4(&t).unwrap();
+        let back = parse_token(&enc).unwrap();
+        assert_eq!(back, t.grouped());
+        let order: Vec<&str> = back.proofs.iter().map(|p| p.secret.as_str()).collect();
+        assert_eq!(order, ["a", "b", "y"]);
+        assert_eq!(encode_token_v4(&back).unwrap(), enc);
+        assert_eq!(back.grouped(), back);
+
+        // An encoding parse_token would refuse is not written.
+        let mut w = proof("x");
+        w.witness = Some("w".repeat(MAX_WITNESS_LEN));
+        assert!(encode_token_v4(&token(vec![w; 64])).is_err());
+    }
+
+    #[test]
+    fn dleq_boundary_scalars() {
+        let [big_a, b, c, e, s] = v::DLEQ_BLIND_SIGNATURE;
+        let n = b32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        for (e2, s2) in [
+            (n, b32(s)),
+            (b32(e), n),
+            (b32(e), [0; 32]),
+            ([0; 32], b32(s)),
+        ] {
+            let p = DleqProof { e: e2, s: s2 };
+            assert!(!dleq_verify(&pt(big_a), &pt(b), &pt(c), &p));
+        }
+        // A = G, e = s = 1: R1 = G - G is the point at infinity.
+        let g = pt(big_a);
+        assert!(!dleq_verify(
+            &g,
+            &pt(b),
+            &pt(c),
+            &DleqProof { e: one, s: one }
+        ));
+        let [big_a, secret, c, e, s, _] = v::DLEQ_PROOF;
+        for r in [[0u8; 32], n] {
+            let d = ProofDleq {
+                e: b32(e),
+                s: b32(s),
+                r,
+            };
+            assert!(!dleq_verify_proof(
+                &pt(big_a),
+                secret.as_bytes(),
+                &pt(c),
+                &d
+            ));
+        }
+        // Unblinding r·A with r gives the point at infinity, never a point.
+        let r = sk(v::BLIND[0].1);
+        let ra = g.mul_tweak(SECP256K1, &Scalar::from(r)).unwrap();
+        assert_eq!(unblind_signature(&ra, &r, &g), Err(EhashError::Infinity));
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let nested = |k: usize| {
+            let mut v = Value::Array(vec![]);
+            for _ in 1..k {
+                v = Value::Array(vec![v]);
+            }
+            v
+        };
+        let base = token(vec![proof("x")]);
+        let with_x = |x: Value| {
+            let Value::Map(mut top) = ciborium::from_reader::<Value, _>(
+                &b64_decode(&raw_v4(&base)["cashuB".len()..]).unwrap()[..],
+            )
+            .unwrap() else {
+                unreachable!()
+            };
+            top.push((tv("x"), x));
+            let mut out = Vec::new();
+            ciborium::into_writer(&Value::Map(top), &mut out).unwrap();
+            format!("cashuB{}", general_purpose::URL_SAFE.encode(out))
+        };
+        // The top map is the first level.
+        assert!(parse_token(&with_x(nested(MAX_CBOR_DEPTH - 1))).is_ok());
+        assert!(parse_token(&with_x(nested(MAX_CBOR_DEPTH))).is_err());
+
+        let v3 = |k: usize| {
+            let p = serde_json::to_string(&proof("x")).unwrap();
+            let j = format!(
+                r#"{{"x":{}{},"token":[{{"mint":"m","proofs":[{p}]}}]}}"#,
+                "[".repeat(k),
+                "]".repeat(k)
+            );
+            format!("cashuA{}", general_purpose::URL_SAFE.encode(j))
+        };
+        assert!(parse_token(&v3(MAX_JSON_DEPTH - 1)).is_ok());
+        assert!(parse_token(&v3(MAX_JSON_DEPTH)).is_err());
+        assert!(
+            !json_too_deep(br#"["[[[[", "\"[["]"#, 1),
+            "brackets in strings"
+        );
     }
 
     #[test]

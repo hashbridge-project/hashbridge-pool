@@ -268,6 +268,35 @@ test('ehash: NUT-12 DLEQ proofs, deterministic and tampered', () => {
   }
 });
 
+test('ehash: unblinding to infinity, and scalars out of range', () => {
+  for (const v of ehash.unblind_infinity) assert.strictEqual(HB.unblindSignature(pt(v.C_), BigInt('0x' + v.r), pt(v.A)), null);
+  const A = pt(ehash.flows[0].A);
+  assert.strictEqual(HB.blindMessage(HB.utf8('x'), 0n), null);
+  assert.strictEqual(HB.unblindSignature(null, 1n, A), null);
+  assert.strictEqual(HB.unblindSignature(A, 0n, A), null);
+});
+
+test('ehash: issuance and redemption ids sort by bytes in every locale', () => {
+  const lc = String.prototype.localeCompare;
+  // Danish and Norwegian collate 'aa' after 'z'; the ids must not depend on it.
+  String.prototype.localeCompare = function (that) {
+    return lc.call(this, that, 'da');
+  };
+  try {
+    const ys = ['02aa', '02ff'].map((p) => HB.unhex(p + '00'.repeat(31)));
+    const id = HB.hex(HB.redeemId(ys, new Uint8Array()));
+    assert.strictEqual(HB.hex(HB.redeemId(ys.slice().reverse(), new Uint8Array())), id);
+    const body = HB.concat(new Uint8Array([2]), ys[0], ys[1], new Uint8Array([0]));
+    assert.strictEqual(id, HB.hex(HB.taggedHash('hashbridge/ehash-redeem-id', body)));
+    for (const v of ehash.issuance_ids) {
+      const outs = v.outputs.map((o) => ({ amount: o.amount, B_: HB.unhex(o.B_) }));
+      assert.strictEqual(HB.hex(HB.issuanceId(HB.unhex(v.npub), v.keyset_id, outs)), v.id);
+    }
+  } finally {
+    String.prototype.localeCompare = lc;
+  }
+});
+
 test('ehash: NUT-02 keyset ids and the hub keysets', () => {
   for (const v of ehash.keyset_ids) {
     const id = v.version === 1 ? HB.keysetIdV1(v.keys) : HB.keysetIdV2(v.keys, v.unit, v.input_fee_ppk, v.final_expiry);
@@ -298,10 +327,17 @@ test('ehash: cashuA / cashuB tokens parsed, re-encoded, refused', () => {
   for (const v of ehash.tokens.valid) {
     const t = HB.parseToken(v.token);
     assert.deepStrictEqual([t.mint, t.unit, t.memo], [v.mint, v.unit, v.memo]);
-    assert.deepStrictEqual(t.proofs, v.proofs);
+    // require() reads 2^63 as a double, which holds it exactly; compare as BigInt.
+    const big = (ps) => ps.map((p) => ({ ...p, amount: BigInt(p.amount) }));
+    assert.deepStrictEqual(big(t.proofs), big(v.proofs));
     assert.strictEqual(HB.encodeTokenV4(t), v.v4);
   }
-  for (const v of ehash.tokens.invalid) assert.throws(() => HB.parseToken(v.token), undefined, v.why);
+  for (const v of ehash.tokens.invalid) assert.throws(() => HB.parseToken(v.token), /token|base64/, v.why);
+  // A token re-encodes with its proofs grouped by keyset; the grouped token reads back to the same bytes.
+  for (const v of ehash.tokens.valid) assert.strictEqual(HB.encodeTokenV4(HB.parseToken(v.v4)), v.v4);
+  const interleaved = ehash.tokens.valid.find((v) => new Set(v.proofs.map((p) => p.id)).size > 1 && v.proofs[0].id === v.proofs[2].id);
+  assert(interleaved, 'an interleaved [K1, K2, K1] token is pinned');
+  assert.deepStrictEqual(HB.parseToken(interleaved.v4).proofs.map((p) => p.secret), [0, 2, 1].map((i) => interleaved.proofs[i].secret));
   assert.strictEqual(HB.b64urlEncode(HB.b64urlDecode('YWJj')), 'YWJj');
 });
 

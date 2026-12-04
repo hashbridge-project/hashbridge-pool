@@ -28,15 +28,23 @@ fn token_round_trip(s: &str) {
         return;
     };
     assert!(!t.proofs.is_empty() && t.proofs.len() <= 256);
-    let enc = encode_token_v4(&t).expect("a parsed token encodes");
-    // CBOR with indefinite lengths can re-encode a few bytes longer.
-    if enc.len() <= MAX_TOKEN_LEN {
-        assert_eq!(parse_token(&enc).expect("an encoded token parses"), t);
-        assert_eq!(
-            encode_token_v4(&t).unwrap(),
-            enc,
-            "encoding is deterministic"
-        );
+    assert!(t.amount().is_some(), "a parsed token's sum fits a u64");
+    match encode_token_v4(&t) {
+        Ok(enc) => {
+            assert!(enc.len() <= MAX_TOKEN_LEN);
+            // V4 groups the proofs by keyset id, so [K1, K2, K1] comes back as
+            // [K1, K1, K2].
+            let t2 = parse_token(&enc).expect("an encoded token parses");
+            assert_eq!(t2, t.grouped());
+            assert_eq!(
+                encode_token_v4(&t2).expect("re-encodes"),
+                enc,
+                "encoding is deterministic"
+            );
+        }
+        // CBOR with indefinite lengths or long heads can encode longer than it
+        // parsed; the encoder refuses what parse_token would refuse.
+        Err(e) => assert!(e.to_string().contains("longer than"), "{e}"),
     }
     for p in &t.proofs {
         let _ = p.y();
