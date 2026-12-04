@@ -4,6 +4,7 @@
 //! (SV2 in `sv2_upstream`, which supervises every pool, and Stratum V1 in
 //! `sv1_upstream`), and the mode A distribution.
 
+pub mod accounts;
 pub mod api;
 pub mod bitcoind;
 pub mod chain;

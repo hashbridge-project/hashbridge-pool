@@ -380,14 +380,8 @@ pool's figures, which the hub republishes signed; a phantom miner dilutes
 others here, so this mode also needs an F2-style bound of credited work
 against the pool's reported accepted work.
 
-**Arrangement 2** (`upstream=<pool username>`, opt-in, `allow_miner_accounts`).
-The hub opens one more extended channel on the same connection with that
-`user_identity`, allocates that identity's tokens (SRI binds a token to it, so
-one token per account per job set, and in full-template mode one declaration
-each) and sends the same template as its own custom job. The pool pays the
-miner. That work is neither receipted nor credited: the hub owes nothing, and
-the miner checks the split against its pool dashboard and its device's
-accepted count against the federation receipts.
+**Arrangement 2** (`upstream=<pool username>`, opt-in, `allow_miner_accounts`, **amended as built in Amendment 53**).
+Rather than multiplexing channels onto the hub's Arrangement 1 connection (which could take down the hub's own channel on a per-account fault or entangle with `btcagent` and failover), each active `pool_user` owns an isolated upstream session to the **primary** pool only (`sv2_link::connect` declaring the hub's shared single-flight cached template with no `HBR1` root, or `sv1_link::connect` with `AgentMode::Off` and password `"x"`). The pool pays the miner directly; no ledger credit, snapshot, hub fee, or FPPS obligation is written. Unlike the original draft ("neither receipted nor credited"), each accepted Arrangement 2 share receives a signed 209-byte `AccountReceipt` (`TaggedHash("hubledger/account-receipt", ...)`, keyed by `account_id = TaggedHash("hashbridge/pool-account", pool || 0x00 || pool_user)`) served at `GET /upstream/accounts/:miner/receipts`, and per-day pool shares/verdicts/outages are served at `GET /upstream/accounts/:miner`. This preserves Rule 2 receipt parity, Rule 10 split enforcement (with account outages merged under the 6 h daily cap), and enables **Rule 11** (11a exact delivery of pool-target receipts; 11b optional `pool_days_file` check within 5% + 5σ). While an account link is down, its sessions route immediately to the federation (no solo window).
 
 **Arrangement 3** (per-identity payment by the pool) would ride extension
 0x0002, whose identity is at most 32 bytes (an alias, not an address). The pool

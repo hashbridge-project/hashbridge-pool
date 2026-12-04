@@ -123,7 +123,11 @@ impl Engine {
                     protocol: (p.protocol == "sv1").then(|| "sv1".to_string()),
                 })
                 .collect(),
-            arrangements: vec![1],
+            arrangements: if u.allow_miner_accounts {
+                vec![1, 2]
+            } else {
+                vec![1]
+            },
             hub_fee_bps: self.cfg.identity.fee_bps,
             donation_bps: self.cfg.identity.donation_bps,
             settle_days: u.settle_days,
@@ -1659,6 +1663,7 @@ mod tests {
             Job {
                 job_id: 1,
                 path: Path::Upstream,
+                account: None,
                 template_id: 1,
                 template,
                 snapshot_seq: 1,

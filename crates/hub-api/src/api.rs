@@ -338,6 +338,21 @@ struct ReceiptsQ {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct AccountReceiptsQ {
+    after: Option<u64>,
+    since: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AccountPoolSharesQ {
+    after: Option<u64>,
+    from: Option<u64>,
+    to: Option<u64>,
+    limit: Option<usize>,
+}
+
 /// Public read-only endpoints allow cross-origin browser reads from `/ui/federation.html`.
 fn public_cors(r: impl IntoResponse) -> Response {
     let mut resp = r.into_response();
@@ -536,6 +551,97 @@ async fn upstream_days(
         let (from, to) = q.range(e.now())?;
         e.upstream_days_body(&npub, from, to)?
     };
+    signed(&s.engine, body)
+}
+
+/// Signed `AccountReceipt`s for a miner's arrangement-2 work (B#6, amendment 53).
+/// Private (NIP-98). Reads SQLite off the engine lock via the API store reader
+/// (L3); `at` is captured under the engine lock before the reader snapshot and
+/// backed off by `group_commit_ms` (N1) so no staged-but-uncommitted receipt
+/// can fall before `at` while missing from the page.
+async fn upstream_account_receipts(
+    State(s): State<ApiState>,
+    AxPath(npub): AxPath<String>,
+    Query(q): Query<AccountReceiptsQ>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> ApiResult {
+    let npub = miner_arg(&s.engine, &npub)?;
+    check_private(&s, &npub, &headers, &uri)?;
+    let after = q.after.or(q.since).unwrap_or(0);
+    let limit = q.limit.unwrap_or(1000);
+    let (has_upstream, key, at) = {
+        let e = s.engine.lock().unwrap();
+        (
+            e.cfg.upstream.is_some(),
+            e.key().clone(),
+            e.account_receipts_read_cut_ms(),
+        )
+    };
+    let body = read_store(&s, move |st| {
+        Engine::upstream_account_receipts_body(st, has_upstream, &npub, after, limit)
+    })
+    .await??;
+    Ok(Json(Envelope::sign(&key, body, at)).into_response())
+}
+
+/// Paged `account_pool_shares` rows for a miner's arrangement-2 work (B#6, M1).
+/// Private (NIP-98). Reads SQLite off the engine lock via the API store reader.
+async fn upstream_account_pool_shares(
+    State(s): State<ApiState>,
+    AxPath(npub): AxPath<String>,
+    Query(q): Query<AccountPoolSharesQ>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> ApiResult {
+    let npub = miner_arg(&s.engine, &npub)?;
+    check_private(&s, &npub, &headers, &uri)?;
+    let after = q.after.unwrap_or(0);
+    let limit = q.limit.unwrap_or(1000);
+    let wq = WindowQ {
+        from: q.from,
+        to: q.to,
+    };
+    let (from, to, has_upstream, key, at) = {
+        let e = s.engine.lock().unwrap();
+        let now = e.now();
+        let (from, to) = wq.range(now)?;
+        (from, to, e.cfg.upstream.is_some(), e.key().clone(), now)
+    };
+    let body = read_store(&s, move |st| {
+        Engine::upstream_account_pool_shares_body(st, has_upstream, &npub, after, from, to, limit)
+    })
+    .await??;
+    Ok(Json(Envelope::sign(&key, body, at)).into_response())
+}
+
+/// Lightweight per-day summary of a miner's arrangement-2 pool account work,
+/// accepted pool work aggregates, and account outages (B#6, M1). Private
+/// (NIP-98). Individual pool shares are served via `/pool_shares`. Reads SQLite
+/// off the engine lock via the API store reader.
+async fn upstream_account_summary(
+    State(s): State<ApiState>,
+    AxPath(npub): AxPath<String>,
+    Query(q): Query<WindowQ>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> ApiResult {
+    let npub = miner_arg(&s.engine, &npub)?;
+    check_private(&s, &npub, &headers, &uri)?;
+    let (from, to, has_upstream, live_statuses) = {
+        let e = s.engine.lock().unwrap();
+        let (from, to) = q.range(e.now())?;
+        (
+            from,
+            to,
+            e.cfg.upstream.is_some(),
+            e.account_live_statuses(),
+        )
+    };
+    let body = read_store(&s, move |st| {
+        Engine::upstream_account_summary_body(st, has_upstream, &live_statuses, &npub, from, to)
+    })
+    .await??;
     signed(&s.engine, body)
 }
 
@@ -812,6 +918,15 @@ pub fn router(engine: SharedEngine) -> Router {
         .route("/upstream/statements", get(upstream_statements))
         .route("/upstream/terms", get(upstream_terms))
         .route("/upstream/days/:npub", get(upstream_days))
+        .route(
+            "/upstream/accounts/:npub/receipts",
+            get(upstream_account_receipts),
+        )
+        .route(
+            "/upstream/accounts/:npub/pool_shares",
+            get(upstream_account_pool_shares),
+        )
+        .route("/upstream/accounts/:npub", get(upstream_account_summary))
         .route("/split/auto", get(split_auto))
         .route(
             "/binding",
@@ -1016,6 +1131,91 @@ mod tests {
         assert_eq!(
             miner_r.2, None,
             "private /miner must not emit wildcard CORS"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_receipts_read_cut_backs_off_by_group_commit_ms_n1() {
+        let now = 1_700_000_050_000u64;
+        // In-memory store (no coalescing): watermark equals `engine.now()`.
+        let mem_engine = crate::engine::split_auto::test_engine(
+            hubledger::util::Clock::starting_at(now),
+            Default::default(),
+        );
+        let t0 = mem_engine.now();
+        let mem_cut = mem_engine.account_receipts_read_cut_ms();
+        let t1 = mem_engine.now();
+        assert!(
+            (t0..=t1).contains(&mem_cut),
+            "in-memory cut {mem_cut} outside [{t0}, {t1}]"
+        );
+
+        // File-backed store with `group_commit_ms = 50`: watermark backs off by 50 ms.
+        let mut engine = crate::engine::split_auto::test_engine(
+            hubledger::util::Clock::starting_at(now),
+            Default::default(),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "hb-api-n1-{}-{}",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let miner = Key32([9u8; 32]);
+        let hub_npub = engine.key().pubkey();
+        let aid = hubledger::account::pool_account_id("pool1", "alice.s19");
+        let db_path = dir.join("hub.sqlite");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let mut file_store =
+            crate::store::Store::open(Some(&db_path_str), "normal", hub_npub).unwrap();
+        file_store
+            .touch_miner_account(&miner, &aid, "pool1", now - 1_000)
+            .unwrap();
+        drop(file_store);
+        engine.cfg.api.nip98_for_miner_pages = false;
+        engine.cfg.storage.db_path = Some(db_path_str);
+        engine.cfg.storage.group_commit_ms = 50;
+        let f0 = engine.now();
+        let file_cut = engine.account_receipts_read_cut_ms();
+        let f1 = engine.now();
+        assert!(
+            (f0 - 50..=f1 - 50).contains(&file_cut),
+            "file-backed cut {file_cut} outside [{}, {}]",
+            f0 - 50,
+            f1 - 50
+        );
+
+        // Verify the HTTP endpoint itself signs `signed_at_ms == e.now() - 50` via `read_store`.
+        let shared = Arc::new(Mutex::new(engine));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_engine = shared.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve(server_engine, listener).await;
+        });
+
+        let before_http = shared.lock().unwrap().now();
+        let url = format!("http://{addr}/upstream/accounts/{}/receipts", miner.hex());
+        let env: Envelope = tokio::task::spawn_blocking(move || {
+            ureq::get(&url)
+                .call()
+                .expect("upstream_account_receipts call")
+                .into_json()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let after_http = shared.lock().unwrap().now();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(env.verify() && env.hub_npub == hub_npub);
+        assert!(
+            (before_http - 50..=after_http - 50).contains(&env.signed_at_ms),
+            "envelope signed_at_ms {} outside [{}, {}]",
+            env.signed_at_ms,
+            before_http - 50,
+            after_http - 50
         );
     }
 }

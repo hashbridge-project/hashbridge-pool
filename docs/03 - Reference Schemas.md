@@ -124,7 +124,11 @@ scheme = "fpps"                      # P  must be "fpps" ("pplns" refused)
 pool_fee_bps = 0                     # P  0..=10000; primary fee governs miner FPPS obligation
 payout_address = "bc1q..."           # P  optional; defaults to hub payout script
 settle_days = 1                      # P  0..=7 days after UTC day close to settle FPPS
-allow_miner_accounts = false         # P  must be false (arrangement 2 not built)
+allow_miner_accounts = false         # P  arrangement 2 (terms publish arrangements = [1, 2], amendment 53)
+max_miner_accounts = 16              # O  1..=64 concurrent per-account primary pool links
+allowed_miner_accounts = []          # O  empty = any valid pool_user (startup warning); else <= 256 exact users or prefixes before '.'
+miner_account_idle_secs = 600        # O  60..=86400; close 0-session account links after N idle seconds
+miner_account_open_secs = 10         # O  1..=30; max seconds authorize/open-channel waits for pool open reply
 
 [[upstream.backup]]                  # optional, up to 8 backups tried in order (each sv2 or sv1)
 name = "backup-1"                    # P  unique across primary + backups
@@ -254,6 +258,14 @@ donation_bps = 100                   # optional; defaults to hub's first-seen ra
 chain = "mainnet"                    # default "regtest"
 path = "federation"                  # optional; "federation" (default) | "upstream" (overridden by --path)
 split = "auto"                       # optional; "auto" or 0..=100 (enables Rule 10 on federation audit; --split)
+account = "alice.s19"                # optional; Arrangement 2 pool_user (enables Rule 11 & Rule 10 account checks; --account)
+# pool_days_file = "pool-days.json"  # optional; JSON/TOML { "YYYY-MM-DD": { "work": <u128>, "shares": <u64> } | <u128> } (UTC dates); { "work", "shares" } recommended over bare work for the tightest Rule 11(b) variance bound (--pool-days-file)
+# account_since_ms = 0               # optional; Unix ms scoping Arrangement 1 vs 2 mismatch checks (--account-since)
+# Or use the table form:
+# [miner.account]
+# user = "alice.s19"
+# pool_days_file = "pool-days.json"  # UTC "YYYY-MM-DD" dates -> { "work", "shares" } (recommended over bare work for the tightest variance bound) or bare work u128
+# since_ms = 0                       # optional Unix ms start for arrangement mismatch checks
 
 [hub]
 api_base = "https://hub.example"
@@ -710,9 +722,59 @@ CREATE TABLE IF NOT EXISTS split_auto (
   f_bps           INTEGER NOT NULL,
   computed_ms     INTEGER NOT NULL
 );
+-- Schema v14 (Amendment 53 — Arrangement 2 miner-owned pool accounts):
+CREATE TABLE IF NOT EXISTS miner_accounts (
+  npub            BLOB NOT NULL,
+  account_id      BLOB NOT NULL,
+  pool            TEXT NOT NULL,
+  first_seen_ms   INTEGER NOT NULL,
+  last_seen_ms    INTEGER NOT NULL,
+  PRIMARY KEY (npub, account_id)
+);
+CREATE TABLE IF NOT EXISTS account_receipts (
+  seq             INTEGER PRIMARY KEY,
+  share_hash      BLOB NOT NULL UNIQUE,
+  hub_npub        BLOB NOT NULL,
+  npub            BLOB NOT NULL,
+  account_id      BLOB NOT NULL,
+  local_target    INTEGER NOT NULL,
+  pool_target     INTEGER NOT NULL,
+  sent            INTEGER NOT NULL,
+  unix_ms         INTEGER NOT NULL,
+  sig             BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_receipts_npub_seq ON account_receipts (npub, seq);
+CREATE INDEX IF NOT EXISTS account_receipts_npub_ms  ON account_receipts (npub, unix_ms);
+CREATE TABLE IF NOT EXISTS account_pool_shares (
+  share_hash      BLOB PRIMARY KEY,
+  account_id      BLOB NOT NULL,
+  npub            BLOB NOT NULL,
+  job_id          INTEGER NOT NULL,
+  pool_job_id     INTEGER NOT NULL,
+  channel_id      INTEGER NOT NULL,
+  target          INTEGER NOT NULL,
+  seq             INTEGER,
+  verdict         TEXT NOT NULL,
+  code            TEXT,
+  ack_seq         INTEGER,
+  block           INTEGER NOT NULL,
+  created_ms      INTEGER NOT NULL,
+  updated_ms      INTEGER NOT NULL,
+  pool            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_pool_shares_npub_ms ON account_pool_shares (npub, created_ms);
+CREATE INDEX IF NOT EXISTS account_pool_shares_acct_ms ON account_pool_shares (account_id, created_ms);
+CREATE TABLE IF NOT EXISTS account_outages (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id      BLOB NOT NULL,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  reason          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_outages_acct_start ON account_outages (account_id, start_ms);
 ```
 
-**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47) -> v14 (`miner_accounts`, `account_receipts`, `account_pool_shares`, `account_outages`, `hub_meta.next_account_receipt_seq`; amendment 53). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
 **Retention jobs:**
 - **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot while within retention).
@@ -891,7 +953,7 @@ JSON over HTTP(S) (`crates/hub-api/src/api.rs`, `docs/openapi.yaml`). Every succ
 Errors are unsigned: `{ "error": { "code": "<code_str>", "message": "<detail>" } }`.
 Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` (404), `gone` (410, pruned), `rate_limited` (429 + `Retry-After: 1`), `mode_disabled` (501), `internal` (500). Request bodies are capped at 64 KiB (`POST /binding` at 16 KiB wire / 4 KiB event JSON; 413 on excess). Window queries (`from`, `to` in ms) clamp any timestamp more than 24 h ahead of the hub's clock. `{miner}` accepts `npub1...`, 64-hex ledger id, or a Bitcoin address on the hub's chain.
 
-**Authentication (NIP-98, Amendment 41):** `GET /miner/{miner}` and `GET /upstream/days/{miner}` require `Authorization: Nostr <base64 kind-27235>` signed by the miner unless `[api] nip98_for_miner_pages = false`, the miner is an address miner, or its binding sets `["public", "true"]`. The NIP-98 `u` tag must match the request path and query; if the query carries `hub=<hex|npub>` naming any key in the hub's rotation chain, any origin in `u` is accepted; if `hub=` names another key, it is refused; without `hub=`, `u`'s origin must match `[api] public_base_url` or a loopback origin.
+**Authentication (NIP-98, Amendment 41 & 53):** `GET /miner/{miner}`, `GET /upstream/days/{miner}`, `GET /upstream/accounts/{miner}`, `GET /upstream/accounts/{miner}/pool_shares`, and `GET /upstream/accounts/{miner}/receipts` require `Authorization: Nostr <base64 kind-27235>` signed by the miner unless `[api] nip98_for_miner_pages = false`, the miner is an address miner, or its binding sets `["public", "true"]`. The NIP-98 `u` tag must match the request path and query; if the query carries `hub=<hex|npub>` naming any key in the hub's rotation chain, any origin in `u` is accepted; if `hub=` names another key, it is refused; without `hub=`, `u`'s origin must match `[api] public_base_url` or a loopback origin.
 
 | Endpoint | Body (inside signed `Envelope`, unless noted) |
 | --- | --- |
@@ -911,6 +973,9 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 | `GET /federation/fallbacks` | `{ fallbacks: [{ start_ms, end_ms, reason, snapshots: [[lo, hi], ...] }] }` |
 | `GET /upstream/terms` | `{ method: "hb-fpps-1", delay_secs: 86400, in_force, first_day, terms: [{ seq, event_id, created_at, effective_from, status: "in_force"\|"pending"\|"superseded", terms: Terms, event: Event(1383) }] }` (404 without `[upstream]`) |
 | `GET /upstream/days/{miner}?from=&to=` | *(NIP-98 if private)* `{ miner, method: "hb-fpps-1", first_day, settled_through, from_ms, to_ms, days: [{ day, label, rate: DayRate, obligations: [{ terms_seq, work, receipts, snapshot_seq, donation_bps, value_sats, gross_sats, donation_sats, hub_fee_sats, net_sats, settled_ms }], entries: [{ kind, sats, snapshot_seq, created_ms }], credited_sats }] }` |
+| `GET /upstream/accounts/{miner}?from=&to=` | *(NIP-98 if private; served off engine lock; never exposes raw `pool_user`)* `{ miner, from_ms, to_ms, accounts: [{ account_id, pool, status, first_seen_ms, last_seen_ms }], days: [{ day, label, account_id, pool, work, receipts, pool_shares: { pending, submitted, accepted, rejected, unconfirmed, dropped }, accepted_pool_work, accepted_pool_shares }], outages: [{ account_id, start_ms, end_ms, reason }] }` |
+| `GET /upstream/accounts/{miner}/pool_shares?after=&limit=&from=&to=` | *(NIP-98 if private; served off engine lock)* `{ miner, shares: [{ seq, share_hash, account_id, pool, target, verdict, code, created_ms, updated_ms }], next }` (paged by `rowid`, max `limit = 1000`) |
+| `GET /upstream/accounts/{miner}/receipts?after=&limit=` | *(NIP-98 if private; served off engine lock)* `{ miner, receipts: [{ seq, hex }], next }` (`hex` = 209-byte canonical `AccountReceipt`, max `limit = 1000`) |
 | `GET /upstream/statements?from=&to=` | `{ pool, user_identity, method, terms_seq, payout_address, settled_through, from_ms, to_ms, days: [{ day, pool_shares, pools, rejected_by_code, dropped_by_reason, accepted_work, outages, periods, settled, rate, obligation, pool_value_sats, payments, payments_sats, cumulative: { obligation_sats, pool_value_sats, payments_sats, carried_sats } }] }` |
 | `GET /upstream/outages?from=&to=` | `{ from_ms, to_ms, outages: [{ start_ms, end_ms, routed_ms, reason }] }` |
 | `GET /upstream/pools?from=&to=` | `{ from_ms, to_ms, active, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], periods: [{ pool, start_ms, end_ms, end_reason }] }` (never a password) |

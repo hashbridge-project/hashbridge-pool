@@ -442,6 +442,7 @@ impl Engine {
         let job = Job {
             job_id,
             path: Path::Upstream,
+            account: None,
             template_id,
             snapshot_seq,
             fed_bits: pj.nbits,

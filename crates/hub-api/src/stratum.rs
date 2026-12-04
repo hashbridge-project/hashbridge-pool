@@ -519,10 +519,11 @@ pub async fn serve(
         let mut s = Session::new(en1.en1, &cfg);
         s.en1_slot = Some(en1);
         s.slot = Some(admitted);
+        let peer_ip = addr.ip();
         let (engine, cfg, feeds, batcher) =
             (engine.clone(), cfg.clone(), feeds.clone(), batcher.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(sock, s, engine, cfg, feeds, batcher).await {
+            if let Err(e) = handle(sock, peer_ip, s, engine, cfg, feeds, batcher).await {
                 tracing::debug!(%addr, "stratum session ended: {e}");
             }
         });
@@ -1171,6 +1172,11 @@ pub(crate) fn is_urgent_share_at(
     meets(&hash, urgent_target)
 }
 
+/// Maximum pool-to-local difficulty ratio allowed on an Arrangement 2 account
+/// job (`local_diff >= pool_ceiling / 32`). Gives a 2x safety margin under the
+/// auditor's 64x work-weighted daily ratio bound.
+pub(crate) const ACCOUNT_DIFF_RATIO_FLOOR: f64 = 32.0;
+
 pub(crate) struct Session {
     pub(crate) en1: [u8; EXTRANONCE1_SIZE],
     /// By username, as it resolved.
@@ -1219,6 +1225,12 @@ pub(crate) struct Session {
     slot: Option<Admitted>,
     /// The current job's `max_difficulty`.
     ceiling: Option<f64>,
+    /// Arrangement 2 account job floor (`pool_ceiling / 32`) so `pool_diff / local_diff <= 32`
+    /// holds by construction; `None` on federation and Arrangement 1 jobs.
+    job_floor: Option<f64>,
+    /// Session vardiff before `job_floor` pushed `diff` up, restored if leaving
+    /// the floored job before vardiff independently rises above the floor.
+    pre_floor_diff: Option<f64>,
     /// Optional per-channel minimum difficulty from SV2 `max_target`.
     pub(crate) client_min_diff: f64,
     pub(crate) serves: Serves,
@@ -1227,6 +1239,12 @@ pub(crate) struct Session {
     pub(crate) split: Option<Split>,
     /// The split's upstream fraction, in basis points.
     pub(crate) bps: u16,
+    /// Arrangement 2 (B#6): miner's own pool user on this connection (exact
+    /// case), its account id, RAII session lease, and status signal watcher.
+    pub(crate) account_user: Option<String>,
+    pub(crate) account_id: Option<Key32>,
+    pub(crate) account_guard: Option<crate::accounts::AccountGuard>,
+    pub(crate) account_status: Option<watch::Receiver<crate::accounts::AccountSignal>>,
     pub(crate) router: Router,
 }
 
@@ -1255,10 +1273,16 @@ impl Session {
             heard: Instant::now(),
             slot: None,
             ceiling: None,
+            job_floor: None,
+            pre_floor_diff: None,
             client_min_diff: 0.0,
             serves,
             split: None,
             bps: 0,
+            account_user: None,
+            account_id: None,
+            account_guard: None,
+            account_status: None,
             router: Router::new(serves),
         }
     }
@@ -1283,6 +1307,18 @@ impl Session {
             .or(job.max_difficulty)
     }
 
+    /// Floor difficulty for an Arrangement 2 account upstream job:
+    /// `pool_ceiling / 32`, or `None` for federation and Arrangement 1 jobs.
+    pub(crate) fn job_floor(&self, path: Path, ceiling: Option<f64>) -> Option<f64> {
+        if path == Path::Upstream && self.account_id.is_some() {
+            ceiling
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .map(|c| c / ACCOUNT_DIFF_RATIO_FLOOR)
+        } else {
+            None
+        }
+    }
+
     /// The version-rolling mask of `job` for this session.
     pub(crate) fn job_mask(&self, job: &JobNotify) -> u32 {
         self.version_mask & job.version_mask.unwrap_or(VERSION_ROLLING_MASK)
@@ -1296,24 +1332,46 @@ impl Session {
         } else {
             d
         };
+        // Arrangement 2 account jobs carry a floor of `pool_ceiling / 32` so an
+        // honest hub guarantees `pool_diff / local_diff <= 32` by construction.
+        let d = match self.job_floor {
+            Some(f) if f.is_finite() && f > 0.0 => d.max(f),
+            _ => d,
+        };
         // The job's ceiling lowers the difficulty, but not below the port's
         // floor: a miner may not mine below it (lab, 2026-10-31: an S21 sent
         // 1/65536 stopped hashing). A share above the ceiling is credited at
         // the ceiling, and on the upstream path the hub asks the pool to
         // re-target (`Engine::upstream_retarget_due`).
         let d = match self.ceiling {
-            Some(c) if c > 0.0 => d.min(c),
+            Some(c) if c.is_finite() && c > 0.0 => d.min(c),
             _ => d,
         };
         d.max(cfg.min_difficulty)
     }
 
-    /// Take a new job's ceiling; returns the lowered difficulty when the
-    /// session's is above it.
-    pub(crate) fn set_ceiling(&mut self, ceiling: Option<f64>, cfg: &StratumCfg) -> Option<f64> {
+    /// Update the active job's floor and ceiling bounds, clamping `self.diff`
+    /// into `[floor, ceiling]` (respecting `min_difficulty` when
+    /// `ceiling >= min_difficulty`). Returns the new difficulty if changed.
+    pub(crate) fn set_bounds(
+        &mut self,
+        floor: Option<f64>,
+        ceiling: Option<f64>,
+        cfg: &StratumCfg,
+    ) -> Option<f64> {
+        self.job_floor = floor;
         self.ceiling = ceiling;
-        let d = self.clamp(self.diff, cfg);
-        if d < self.diff {
+        let base = self.pre_floor_diff.unwrap_or(self.diff);
+        let d = self.clamp(base, cfg);
+        match floor {
+            Some(f) if f.is_finite() && f > 0.0 && d > base => {
+                self.pre_floor_diff = Some(base);
+            }
+            _ => {
+                self.pre_floor_diff = None;
+            }
+        }
+        if d.to_bits() != self.diff.to_bits() {
             self.diff = d;
             self.new_window();
             return Some(d);
@@ -1321,10 +1379,28 @@ impl Session {
         None
     }
 
+    /// Apply both ceiling and (for Arrangement 2 account upstream jobs) floor
+    /// bounds from `send`.
+    pub(crate) fn set_job_bounds(&mut self, send: &split::Send, cfg: &StratumCfg) -> Option<f64> {
+        let ceiling = self.job_ceiling(&send.job);
+        let floor = self.job_floor(send.path, ceiling);
+        self.set_bounds(floor, ceiling, cfg)
+    }
+
+    /// Take a new job's ceiling; returns the lowered difficulty when the
+    /// session's is above it.
+    #[cfg(test)]
+    pub(crate) fn set_ceiling(&mut self, ceiling: Option<f64>, cfg: &StratumCfg) -> Option<f64> {
+        self.set_bounds(None, ceiling, cfg)
+    }
+
     /// Apply a client difficulty hint (e.g. from SV2 `Open*Channel` or
     /// `UpdateChannel`), returning the clamped difficulty now in force.
     pub(crate) fn apply_diff_hint(&mut self, want: f64, cfg: &StratumCfg) -> f64 {
         let d = self.clamp(want, cfg);
+        if d > self.diff {
+            self.pre_floor_diff = None;
+        }
         if d.to_bits() != self.diff.to_bits() {
             self.diff = d;
             self.new_window();
@@ -1363,6 +1439,9 @@ impl Session {
         let new = self.clamp(new?, cfg);
         let r = new / self.diff;
         if !(0.8..=1.25).contains(&r) {
+            if new > self.diff {
+                self.pre_floor_diff = None;
+            }
             self.diff = new;
             self.new_window();
             self.last_share = Instant::now();
@@ -1579,10 +1658,9 @@ impl Session {
     }
 
     /// Protocol-neutral decision for sending a routed job after updating its
-    /// path ceiling.
+    /// path ceiling and (for Arrangement 2 account jobs) floor.
     pub(crate) fn job_decision(&mut self, send: &split::Send, cfg: &StratumCfg) -> NotifyDecision {
-        let ceiling = self.job_ceiling(&send.job);
-        self.set_ceiling(ceiling, cfg);
+        self.set_job_bounds(send, cfg);
         self.notify_decision(&send.job, send.clean)
     }
 
@@ -1616,7 +1694,11 @@ impl Session {
         match self.serves {
             Serves::One(Path::Federation) => return (self.bps, [0, 0]),
             Serves::One(Path::Upstream) => {
-                let routed = engine.lock().unwrap().upstream_routes_federation();
+                let e = engine.lock().unwrap();
+                let routed = match self.account_id {
+                    Some(aid) => e.account_routes_federation(&aid),
+                    None => e.upstream_routes_federation(),
+                };
                 return (if routed { 0 } else { self.bps }, [0, 0]);
             }
             Serves::Both => {}
@@ -1625,21 +1707,21 @@ impl Session {
         if let Some(split) = self.split {
             self.bps = e.split_bps(split);
         }
-        let bps = match e.upstream_routes_federation() {
-            true => 0,
-            false => self.bps,
+        let routed = match self.account_id {
+            Some(aid) => e.account_routes_federation(&aid),
+            None => e.upstream_routes_federation(),
         };
+        let bps = if routed { 0 } else { self.bps };
         if bps == 0 || bps >= ALL_BPS {
             return (bps, [0, 0]);
         }
         (bps, e.route_work(&self.worker_ids()))
     }
 
-    /// The lines that send a job: the job's path's ceiling may lower the
-    /// session difficulty first (`mining.set_difficulty` before the notify).
+    /// The lines that send a job: the job's path bounds may move the session
+    /// difficulty first (`mining.set_difficulty` before the notify).
     fn job_lines(&mut self, send: &split::Send, cfg: &StratumCfg) -> Vec<String> {
-        let ceiling = self.job_ceiling(&send.job);
-        self.set_ceiling(ceiling, cfg);
+        self.set_job_bounds(send, cfg);
         self.notify(&send.job, send.clean)
     }
 
@@ -1649,10 +1731,15 @@ impl Session {
         let (Some(split), Some(path)) = (self.split, self.router.current()) else {
             return;
         };
-        engine
-            .lock()
-            .unwrap()
-            .note_route(self.id(), workers, split, self.bps, path, switched);
+        engine.lock().unwrap().note_route_with_account(
+            self.id(),
+            workers,
+            split,
+            self.bps,
+            path,
+            switched,
+            self.account_id,
+        );
     }
 
     /// A feed has a new job: the router decides what, if anything, to send.
@@ -1751,15 +1838,25 @@ fn hex_u32(v: &Value) -> Option<u32> {
     u32::from_str_radix(v.as_str()?, 16).ok()
 }
 
+async fn status_changed(
+    rx: &mut Option<watch::Receiver<crate::accounts::AccountSignal>>,
+) -> Result<(), watch::error::RecvError> {
+    match rx {
+        Some(r) => r.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn handle(
     sock: TcpStream,
+    peer_ip: IpAddr,
     mut s: Session,
     engine: SharedEngine,
     cfg: StratumCfg,
     mut feeds: Feeds,
     batcher: ShareBatcher,
 ) -> std::io::Result<()> {
-    let res = session_loop(sock, &mut s, &engine, &cfg, &mut feeds, &batcher).await;
+    let res = session_loop(sock, peer_ip, &mut s, &engine, &cfg, &mut feeds, &batcher).await;
     if !s.workers.is_empty() {
         engine.lock().unwrap().end_route(s.id(), &s.worker_ids());
     }
@@ -1796,6 +1893,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(
 
 async fn session_loop(
     sock: TcpStream,
+    peer_ip: IpAddr,
     s: &mut Session,
     engine: &SharedEngine,
     cfg: &StratumCfg,
@@ -1817,7 +1915,7 @@ async fn session_loop(
             l = read_line(&mut r, &mut buf) => {
                 let Some(l) = l? else { return Ok(()) };
                 let Ok(req) = serde_json::from_slice::<Value>(&l) else { continue };
-                handle_request(&req, s, engine, cfg, batcher).await
+                handle_request(&req, peer_ip, s, engine, cfg, feeds, batcher).await
             }
             _ = evicted(&s.slot) => {
                 tracing::debug!(session = %format!("{:08x}", s.id()), "closing a stratum session: its place went to a new connection");
@@ -1829,9 +1927,46 @@ async fn session_loop(
                 s.on_feed(Path::Federation, job, engine, cfg)
             }
             ch = changed(&mut feeds.upstream) => {
-                if ch.is_err() { return Ok(()); }
-                let job = feeds.get(Path::Upstream).and_then(|f| f.borrow().clone());
-                s.on_feed(Path::Upstream, job, engine, cfg)
+                if ch.is_err() {
+                    if s.account_id.is_some() {
+                        // M3: if the pool refused this account on reconnect, disconnect
+                        // so the miner reconnects and sees error 24 instead of silently
+                        // mining the federation without an active account.
+                        let refused = s.account_status.as_ref().is_some_and(|rx| {
+                            matches!(*rx.borrow(), crate::accounts::AccountSignal::Refused(_))
+                        });
+                        if refused {
+                            tracing::debug!(
+                                session = %format!("{:08x}", s.id()),
+                                "closing stratum session: upstream account refused by pool"
+                            );
+                            return Ok(());
+                        }
+                        feeds.upstream = None;
+                        s.reroute(engine, cfg)
+                    } else {
+                        return Ok(());
+                    }
+                } else {
+                    let job = feeds.get(Path::Upstream).and_then(|f| f.borrow().clone());
+                    s.on_feed(Path::Upstream, job, engine, cfg)
+                }
+            }
+            st = status_changed(&mut s.account_status) => {
+                let refused = s.account_status.as_ref().is_some_and(|rx| {
+                    matches!(*rx.borrow(), crate::accounts::AccountSignal::Refused(_))
+                });
+                if refused {
+                    tracing::debug!(
+                        session = %format!("{:08x}", s.id()),
+                        "closing stratum session: upstream account refused by pool"
+                    );
+                    return Ok(());
+                }
+                if st.is_err() {
+                    s.account_status = None;
+                }
+                s.reroute(engine, cfg)
             }
             _ = idle.tick() => {
                 if let Some(why) = s.expired(cfg, opened) {
@@ -1865,9 +2000,11 @@ async fn session_loop(
 
 async fn handle_request(
     req: &Value,
+    peer_ip: IpAddr,
     s: &mut Session,
     engine: &SharedEngine,
     cfg: &StratumCfg,
+    feeds: &mut Feeds,
     batcher: &ShareBatcher,
 ) -> Vec<String> {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -1912,7 +2049,7 @@ async fn handle_request(
             }
             vec![ok(&id, result)]
         }
-        "mining.authorize" => authorize(&id, &params, s, engine, cfg),
+        "mining.authorize" => authorize(&id, &params, peer_ip, s, engine, cfg, feeds).await,
         "mining.extranonce.subscribe" | "mining.suggest_difficulty" | "mining.suggest_target" => {
             vec![ok(&id, json!(true))]
         }
@@ -1921,14 +2058,17 @@ async fn handle_request(
     }
 }
 
-/// `mining.authorize`: the password's split ([`split::parse_password`]),
-/// which must be the connection's if it has one, then the username.
-fn authorize(
+/// `mining.authorize`: the password's split and optional `upstream=<pool_user>`
+/// ([`split::parse_password`]), which must match the connection's if it has
+/// one, then the username.
+async fn authorize(
     id: &Value,
     params: &[Value],
+    peer_ip: IpAddr,
     s: &mut Session,
     engine: &SharedEngine,
     cfg: &StratumCfg,
+    feeds: &mut Feeds,
 ) -> Vec<String> {
     // An upstream-capable port requires a recycled 16-bit En1Slot (`0x0001..=0xFFFE`):
     // an overflow extranonce1 (`0x0001xxxx`) cannot register with an SV1 `btcagent`
@@ -1946,10 +2086,11 @@ fn authorize(
         let e = engine.lock().unwrap();
         (e.default_split(), e.auto_available())
     };
-    let split = match split::parse_password(password, s.serves, default) {
+    let route = match split::parse_password(password, s.serves, default) {
         Ok(x) => x,
         Err(e) => return vec![err(id, 24, &e)],
     };
+    let split = route.split;
     // `split=auto` follows the share chain (TDR 06 §5.4): a hub that cannot
     // read it, or publishes no terms for it, does not offer it.
     if split == Split::Auto && s.serves == Serves::Both && !auto_offered {
@@ -1960,7 +2101,8 @@ fn authorize(
              read API); use split=<0..100>",
         )];
     }
-    // SV1 sends one job stream per connection (TDR 06 §5.3).
+    // SV1 sends one job stream per connection (TDR 06 §5.3, step 7): a second
+    // worker must name the same split AND the same upstream account.
     if let Some(have) = s.split.filter(|h| *h != split) {
         return vec![err(
             id,
@@ -1971,6 +2113,13 @@ fn authorize(
                 have.label(),
                 split.label()
             ),
+        )];
+    }
+    if !s.workers.is_empty() && s.account_user != route.account {
+        return vec![err(
+            id,
+            24,
+            "this connection mines a different upstream account; open a connection of its own",
         )];
     }
     let new_worker = !s.workers.contains_key(user);
@@ -1998,12 +2147,34 @@ fn authorize(
             "this port's connections have as many workers as it takes: try again later",
         )];
     }
-    let worker = vec![(u.miner, u.worker.clone())];
     let first = s.workers.is_empty();
+    // Arrangement 2 (`upstream=<pool_user>`): acquire the account's isolated
+    // upstream link and wait off the engine lock up to `miner_account_open_secs`.
+    if first {
+        if let Some(pool_user) = route.account.clone() {
+            let acq = match crate::accounts::acquire_and_wait(engine, peer_ip, u.miner, &pool_user)
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => return vec![err(id, 24, &e)],
+            };
+            s.account_user = Some(pool_user);
+            s.account_id = Some(acq.account_id);
+            s.account_guard = Some(acq.guard);
+            s.account_status = Some(acq.status_rx);
+            // Replace the hub's arrangement-1 upstream feed with this account's own.
+            s.router.clear_path(Path::Upstream);
+            if let Some(job) = acq.feed_rx.borrow().clone() {
+                s.router.record(Path::Upstream, job);
+            }
+            feeds.upstream = Some(acq.feed_rx);
+        }
+    }
+    let worker = vec![(u.miner, u.worker.clone())];
     s.workers.insert(user.to_string(), u);
-    // The session's first worker: an SV1 pool's `btcagent` mode registers
-    // it under its session id alone, never the miner's name or address.
-    if first && s.serves.has(Path::Upstream) {
+    // The session's first worker: an arrangement-1 SV1 pool's `btcagent` mode
+    // registers it under its session id alone (arrangement 2 uses plain SV1).
+    if first && s.serves.has(Path::Upstream) && s.account_id.is_none() {
         if let Some(sid) = s.sid() {
             engine.lock().unwrap().downstream_session_opened(sid);
             s.registered = Some(Registration {
@@ -2027,8 +2198,7 @@ fn authorize(
             let (bps, work) = s.route(engine);
             match s.router.start(bps, work) {
                 Some(send) => {
-                    let ceiling = s.job_ceiling(&send.job);
-                    s.set_ceiling(ceiling, cfg);
+                    s.set_job_bounds(&send, cfg);
                     out.extend(s.notify(&send.job, send.clean));
                     s.report_route(engine, &worker, false);
                 }
@@ -2766,13 +2936,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sv1_authorize_refuses_overflow_en1_on_upstream_and_split_ports() {
+    #[tokio::test]
+    async fn sv1_authorize_refuses_overflow_en1_on_upstream_and_split_ports() {
         use crate::chain::{ChainBackend, Template};
         use crate::config::HubConfig;
         use crate::engine::Engine;
         use hubledger::btc::TxOut;
         use hubledger::hash::Hash32;
+        use std::net::{IpAddr, Ipv4Addr};
         use std::sync::{Arc, Mutex};
 
         struct DummyChain;
@@ -2822,14 +2993,28 @@ mod tests {
         ];
 
         // Overflow En1Slot (0x0001_0000, sid() == None) is refused on upstream and split ports.
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         for path in ["upstream", "split"] {
             let cfg = StratumCfg {
                 path: path.into(),
                 ..StratumCfg::default()
             };
             let mut s = Session::new(0x0001_0000, &cfg);
+            let mut feeds = super::Feeds {
+                federation: None,
+                upstream: None,
+            };
             assert!(s.sid().is_none());
-            let out = super::authorize(&serde_json::json!(1), &params, &mut s, &engine, &cfg);
+            let out = super::authorize(
+                &serde_json::json!(1),
+                &params,
+                peer_ip,
+                &mut s,
+                &engine,
+                &cfg,
+                &mut feeds,
+            )
+            .await;
             let resp: Value = serde_json::from_str(&out[0]).unwrap();
             assert!(
                 resp["error"].is_array()
@@ -2849,7 +3034,20 @@ mod tests {
             ..StratumCfg::default()
         };
         let mut s = Session::new(0x0001_0000, &fed_cfg);
-        let out = super::authorize(&serde_json::json!(1), &params, &mut s, &engine, &fed_cfg);
+        let mut feeds = super::Feeds {
+            federation: None,
+            upstream: None,
+        };
+        let out = super::authorize(
+            &serde_json::json!(1),
+            &params,
+            peer_ip,
+            &mut s,
+            &engine,
+            &fed_cfg,
+            &mut feeds,
+        )
+        .await;
         let resp: Value = serde_json::from_str(&out[0]).unwrap();
         assert_eq!(resp["result"], serde_json::json!(true), "{resp}");
     }
@@ -2901,5 +3099,82 @@ mod tests {
         assert!(pool.alloc(false).1.is_none());
         assert!(pool.alloc(true).1.is_some());
         assert_eq!(pool.free_u16(), 0);
+    }
+
+    /// S1 regression: Arrangement 2 account `Upstream` jobs floor session
+    /// difficulty at `pool_ceiling / 32` (respecting `min_difficulty` when
+    /// `pool_ceiling >= min_difficulty`), so `pool_diff / local_diff <= 32`
+    /// holds by construction while leaving Federation jobs unfloored.
+    #[test]
+    fn account_upstream_job_floors_difficulty_at_pool_ceiling_div_32() {
+        let cfg = StratumCfg {
+            path: "split".into(),
+            start_difficulty: 16.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            ..StratumCfg::default()
+        };
+        let mut s = Session::new(1, &cfg);
+        s.account_id = Some(hubledger::Key32([0x42; 32]));
+        s.announced = Some(16.0);
+
+        let mut r = Router::new(Serves::Both);
+        r.record(Path::Federation, job("f1", None));
+        r.record(Path::Upstream, job("u1", Some(32_768.0)));
+
+        // Account upstream job with pool_diff = 32_768 -> floored at 1_024!
+        let up = r.start(5_000, [0, 0]).unwrap();
+        assert_eq!(up.path, Path::Upstream);
+        let out = s.job_lines(&up, &cfg);
+        assert_eq!(
+            method(&out[0]),
+            ("mining.set_difficulty".into(), serde_json::json!([1024.0]))
+        );
+        assert_eq!(s.diff, 1024.0);
+
+        // Idle vardiff halving must NOT drop below the pool_ceiling / 32 floor.
+        s.set_last_share_for_test(
+            std::time::Instant::now()
+                - std::time::Duration::from_secs(cfg.vardiff_target_secs * 10),
+        );
+        assert_eq!(s.vardiff(&cfg, true), None);
+        assert_eq!(s.diff, 1024.0);
+
+        // Switching back to Federation (unfloored) restores pre-floor difficulty 16.0!
+        let fed = r
+            .on_job(Path::Federation, job("f2", None), 5_000, [0, 10])
+            .unwrap();
+        assert_eq!(fed.path, Path::Federation);
+        let out = s.job_lines(&fed, &cfg);
+        assert_eq!(
+            method(&out[0]),
+            ("mining.set_difficulty".into(), serde_json::json!([16.0]))
+        );
+        assert_eq!(s.diff, 16.0);
+
+        // Respects min_difficulty when pool_ceiling >= min_difficulty and pool_ceiling/32 < min_difficulty.
+        let low_up = Send {
+            path: Path::Upstream,
+            job: job("u2", Some(16.0)),
+            clean: false,
+            switched: true,
+        };
+        s.diff = 0.5;
+        s.set_job_bounds(&low_up, &cfg);
+        assert_eq!(s.diff, 1.0);
+
+        // Even when port max_difficulty < pool_ceiling / 32, account floor holds.
+        let capped_cfg = StratumCfg {
+            max_difficulty: 64.0,
+            ..cfg
+        };
+        let high_up = Send {
+            path: Path::Upstream,
+            job: job("u3", Some(32_768.0)),
+            clean: false,
+            switched: true,
+        };
+        s.set_job_bounds(&high_up, &capped_cfg);
+        assert_eq!(s.diff, 1024.0);
     }
 }

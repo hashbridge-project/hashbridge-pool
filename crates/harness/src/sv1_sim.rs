@@ -14,7 +14,9 @@ use hub_api::config::{PoolCfg, UpstreamCfg};
 use hubledger::util::Clock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-pub use sv1_link::sim::{AcceptedShare, MockSv1Pool, SimBehavior, SimConfig, SimStats};
+pub use sv1_link::sim::{
+    AcceptedShare, IdentityStats, MockSv1Pool, SimBehavior, SimConfig, SimStats,
+};
 
 /// The block version the mock's jobs carry.
 pub const JOB_VERSION: u32 = 0x2000_0000;

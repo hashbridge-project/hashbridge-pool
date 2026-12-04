@@ -309,8 +309,15 @@ pub(crate) struct Checked {
     pub report: SplitReport,
 }
 
-/// Rule 10 for the miner's receipts on both paths. `retention_days` is the
-/// longest receipt retention the hub has published, as the audit holds it to.
+/// Rule 10 for the miner's receipts on both paths (upstream includes both
+/// Arrangement 1 `Receipt`s and Arrangement 2 `AccountReceipt`s, given as
+/// `(unix_ms, local_target)`). When `account_outages` is `Some(acct)` (an
+/// Arrangement 2 miner), ONLY those per-account outages are left out under the
+/// single daily `max_outage_secs_per_day` cap—hub Arrangement 1
+/// `/upstream/outages` are skipped (`M2`). When `None`, `/upstream/outages`
+/// applies. `retention_days` is the longest receipt retention the hub has
+/// published, as the audit holds it to.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     cfg: &AuditConfig,
     keys: &HubKeys,
@@ -318,15 +325,19 @@ pub(crate) fn check(
     retention_days: u64,
     declared: Split,
     federation: &[Receipt],
-    upstream: &[Receipt],
+    upstream: &[(u64, u32)],
+    account_outages: Option<&[Outage]>,
 ) -> Result<Checked> {
-    let outages = outages(cfg, src)?;
+    let outages = match account_outages {
+        Some(acct) => acct.to_vec(),
+        None => outages(cfg, src)?,
+    };
     // Days past the hub's receipt retention are not judged. The receipts are dated
     // no more than a day past this auditor's clock (rule 2), so none moves it on.
     let newest_ms = federation
         .iter()
-        .chain(upstream)
         .map(|r| r.unix_ms)
+        .chain(upstream.iter().map(|&(ms, _)| ms))
         .max()
         .unwrap_or(0);
     let now_ms = cfg.clock.now_ms().max(newest_ms);
@@ -334,10 +345,11 @@ pub(crate) fn check(
         .max_outage_secs_per_day
         .unwrap_or(outage::MAX_OUTAGE_SECS_PER_DAY);
     let (left, outage_ms) = spans(&outages, cap_secs, now_ms.saturating_add(1));
-    let pick = |rs: &[Receipt]| -> Vec<(u64, u32)> {
-        rs.iter().map(|r| (r.unix_ms, r.local_target)).collect()
-    };
-    let days = tally(&pick(federation), &pick(upstream), &left);
+    let fed_items: Vec<(u64, u32)> = federation
+        .iter()
+        .map(|r| (r.unix_ms, r.local_target))
+        .collect();
+    let days = tally(&fed_items, upstream, &left);
     let left_ms = outage::per_day(
         &left
             .iter()

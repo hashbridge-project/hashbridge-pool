@@ -425,9 +425,20 @@ pub struct UpstreamCfg {
     /// obligations to the ledger): 1 matches a pool that pays the previous
     /// day each morning.
     pub settle_days: u32,
-    /// Arrangement 2, miners' own pool accounts (TDR 06 step 7): only
-    /// `false` until it is built.
+    /// Arrangement 2, miners' own pool accounts at the primary pool (TDR 06 step 7,
+    /// amendment 53). Turning this on publishes a terms version with `arrangements = [1, 2]`.
     pub allow_miner_accounts: bool,
+    /// Maximum concurrent per-account upstream links (1..=64, default 16). Operational.
+    pub max_miner_accounts: usize,
+    /// Optional allowlist of `pool_user`s (or prefix before the first `'.'`), at most
+    /// 256 entries. Empty allows any valid `pool_user`. Operational.
+    pub allowed_miner_accounts: Vec<String>,
+    /// Idle timeout (seconds) after an account link's last downstream session closes
+    /// before its upstream connection is torn down (60..=86400, default 600). Operational.
+    pub miner_account_idle_secs: u64,
+    /// Maximum time (seconds) `mining.authorize` / `Open*MiningChannel` waits off the
+    /// engine lock for the primary pool to answer a new account's open (1..=30, default 10).
+    pub miner_account_open_secs: u64,
 }
 
 impl Default for UpstreamCfg {
@@ -460,6 +471,10 @@ impl Default for UpstreamCfg {
             payout_address: None,
             settle_days: 1,
             allow_miner_accounts: false,
+            max_miner_accounts: 16,
+            allowed_miner_accounts: Vec::new(),
+            miner_account_idle_secs: 600,
+            miner_account_open_secs: 10,
         }
     }
 }
@@ -514,6 +529,10 @@ impl std::fmt::Debug for UpstreamCfg {
             .field("payout_address", &self.payout_address)
             .field("settle_days", &self.settle_days)
             .field("allow_miner_accounts", &self.allow_miner_accounts)
+            .field("max_miner_accounts", &self.max_miner_accounts)
+            .field("allowed_miner_accounts", &self.allowed_miner_accounts.len())
+            .field("miner_account_idle_secs", &self.miner_account_idle_secs)
+            .field("miner_account_open_secs", &self.miner_account_open_secs)
             .finish()
     }
 }
@@ -743,6 +762,34 @@ impl UpstreamCfg {
             .collect()
     }
 
+    /// Whether `pool_user` passes `allowed_miner_accounts`: empty allows any
+    /// valid pool user; otherwise an exact match or a match on the prefix
+    /// before the first `'.'`.
+    pub fn miner_account_allowed(&self, pool_user: &str) -> bool {
+        if self.allowed_miner_accounts.is_empty() {
+            return true;
+        }
+        let prefix = pool_user.split('.').next().unwrap_or(pool_user);
+        self.allowed_miner_accounts
+            .iter()
+            .any(|a| a == pool_user || a == prefix)
+    }
+
+    /// Startup / `config-check` warning when `allow_miner_accounts = true` with
+    /// an empty allowlist (any miner may open a primary-pool session up to
+    /// `max_miner_accounts`).
+    pub fn miner_accounts_warning(&self) -> Option<String> {
+        (self.allow_miner_accounts && self.allowed_miner_accounts.is_empty()).then(|| {
+            format!(
+                "upstream.allow_miner_accounts is enabled with an empty allowed_miner_accounts \
+                 list: any miner may open a primary-pool session (up to max_miner_accounts = {}, \
+                 at most {} live accounts per IP/IPv6 /64)",
+                self.max_miner_accounts,
+                crate::accounts::MAX_ACCOUNTS_PER_IP_OPEN,
+            )
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(name) = &self.name {
             if !valid_pool_name(name) {
@@ -820,8 +867,22 @@ impl UpstreamCfg {
         if self.settle_days > 7 {
             bail!("upstream.settle_days must be 0 to 7");
         }
-        if self.allow_miner_accounts {
-            bail!("upstream.allow_miner_accounts (arrangement 2) is not built (TDR 06 step 7)");
+        if !(1..=64).contains(&self.max_miner_accounts) {
+            bail!("upstream.max_miner_accounts must be 1 to 64");
+        }
+        if self.allowed_miner_accounts.len() > 256 {
+            bail!("upstream.allowed_miner_accounts: at most 256 entries");
+        }
+        for entry in &self.allowed_miner_accounts {
+            if !hubledger::account::valid_pool_user(entry) {
+                bail!("upstream.allowed_miner_accounts entry {entry:?} is not a valid pool user");
+            }
+        }
+        if !(60..=86_400).contains(&self.miner_account_idle_secs) {
+            bail!("upstream.miner_account_idle_secs must be 60 to 86400");
+        }
+        if !(1..=30).contains(&self.miner_account_open_secs) {
+            bail!("upstream.miner_account_open_secs must be 1 to 30");
         }
         for (key, v) in [
             ("connect_timeout_secs", self.connect_timeout_secs),
@@ -1125,6 +1186,10 @@ pub struct CheatFlags {
     /// pool takes, and never end it: every port mines the federation while the
     /// pool takes jobs (TDR 06b §4.9, rule 10).
     pub fake_outage: bool,
+    /// Arrangement 2 (B#6, rule 11): divert every fourth pool-target account
+    /// share instead of forwarding it on the miner's account link, while still
+    /// signing `sent = true` and recording it as accepted.
+    pub skim_account: bool,
 }
 
 impl CheatFlags {
@@ -1144,6 +1209,7 @@ impl CheatFlags {
             || self.equivocate_header
             || self.fake_fallback
             || self.fake_outage
+            || self.skim_account
     }
 }
 
@@ -1677,7 +1743,33 @@ mod tests {
             ("split", "scheme = \"pps\"", "must be fpps"),
             ("split", "pool_fee_bps = 10001", "pool_fee_bps"),
             ("split", "settle_days = 8", "settle_days"),
-            ("split", "allow_miner_accounts = true", "step 7"),
+            ("split", "max_miner_accounts = 0", "max_miner_accounts"),
+            ("split", "max_miner_accounts = 65", "max_miner_accounts"),
+            (
+                "split",
+                "miner_account_idle_secs = 59",
+                "miner_account_idle_secs",
+            ),
+            (
+                "split",
+                "miner_account_idle_secs = 86401",
+                "miner_account_idle_secs",
+            ),
+            (
+                "split",
+                "miner_account_open_secs = 0",
+                "miner_account_open_secs",
+            ),
+            (
+                "split",
+                "miner_account_open_secs = 31",
+                "miner_account_open_secs",
+            ),
+            (
+                "split",
+                "allowed_miner_accounts = [\"sri/solo\"]",
+                "allowed_miner_accounts",
+            ),
             (
                 "split",
                 "payout_address = \"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\"",
@@ -1718,6 +1810,43 @@ mod tests {
             let e = format!("{:#}", with_upstream("split", &lines).unwrap_err());
             assert!(e.contains(says), "{key}: {e}");
         }
+    }
+
+    #[test]
+    fn miner_accounts_allowlist_and_warning() {
+        let mut open = POOL.to_vec();
+        open.push("allow_miner_accounts = true");
+        let open_cfg = with_upstream("split", &open).unwrap();
+        let open_u = open_cfg.upstream.as_ref().unwrap();
+        assert!(open_u.allow_miner_accounts);
+        assert_eq!(
+            (
+                open_u.max_miner_accounts,
+                open_u.miner_account_idle_secs,
+                open_u.miner_account_open_secs,
+            ),
+            (16, 600, 10)
+        );
+        assert!(open_u.miner_accounts_warning().is_some());
+        assert!(open_u.miner_account_allowed("Alice.S21"));
+
+        let mut gated = POOL.to_vec();
+        gated.extend_from_slice(&[
+            "allow_miner_accounts = true",
+            "max_miner_accounts = 8",
+            "miner_account_idle_secs = 120",
+            "miner_account_open_secs = 5",
+            "allowed_miner_accounts = [\"Alice\", \"bob.rig1\"]",
+        ]);
+        let gated_cfg = with_upstream("split", &gated).unwrap();
+        let gated_u = gated_cfg.upstream.as_ref().unwrap();
+        assert!(gated_u.miner_accounts_warning().is_none());
+        assert!(gated_u.miner_account_allowed("Alice"));
+        assert!(gated_u.miner_account_allowed("Alice.S21"));
+        assert!(!gated_u.miner_account_allowed("alice.S21"));
+        assert!(gated_u.miner_account_allowed("bob.rig1"));
+        assert!(!gated_u.miner_account_allowed("bob.rig2"));
+        assert!(!gated_u.miner_account_allowed("charlie"));
     }
 
     /// A backup pool's table, `[[upstream.backup]]`.

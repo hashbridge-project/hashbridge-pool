@@ -707,6 +707,7 @@ mod tests {
         let job = Job {
             job_id: 1,
             path: Path::Federation,
+            account: None,
             template_id: 1,
             template,
             snapshot_seq: 0,

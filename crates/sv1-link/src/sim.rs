@@ -122,6 +122,7 @@ impl SimConfig {
 /// coinbase and 80-byte Bitcoin header for byte-for-byte verification in tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedShare {
+    pub user_identity: String,
     pub job_id: String,
     pub session_id: Option<u16>,
     pub coinbase: Vec<u8>,
@@ -133,12 +134,24 @@ pub struct AcceptedShare {
     pub is_block: bool,
 }
 
+/// Per-identity share accounting recorded by [`MockSv1Pool`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdentityStats {
+    pub accepted_shares: u64,
+    /// Accepted work in share-weight units (`difficulty * 65536`), matching
+    /// `hubledger::target::share_weight`.
+    pub accepted_work: u128,
+    pub rejected_shares: u64,
+}
+
 /// Snapshot of telemetry recorded by [`MockSv1Pool`].
 #[derive(Debug, Clone, Default)]
 pub struct SimStats {
     pub connections: usize,
     pub accepted_shares: Vec<AcceptedShare>,
     pub rejected_shares: Vec<(String, String)>,
+    pub per_identity: HashMap<String, IdentityStats>,
+    pub authorize_attempts: HashMap<String, u32>,
     pub registered_workers: HashMap<u16, (String, String)>,
     pub unregistered_workers: Vec<u16>,
     pub suggested_difficulties: Vec<f64>,
@@ -166,12 +179,14 @@ enum ControlMsg {
     SendMiningSetDiff { diff_exp: u8, session_ids: Vec<u16> },
     SetVersionMask(u32),
     Disconnect,
+    DisconnectUser(String),
     RawBytes(Vec<u8>),
 }
 
 struct SharedState {
     cfg: SimConfig,
     next_job_seq: u8,
+    last_job_id: Option<String>,
     jobs: HashMap<String, SimJob>,
     short_jobs: HashMap<u8, String>,
     pool_diff: f64,
@@ -179,8 +194,10 @@ struct SharedState {
     version_mask: u32,
     stall_submits: bool,
     force_reject_status: Option<i32>,
+    refused_users: HashMap<String, String>,
+    reject_user_shares: HashMap<String, (i32, String)>,
     disconnect_next_submit: bool,
-    seen_shares: HashSet<(String, Vec<u8>, u32, u32, u32)>,
+    seen_shares: HashSet<(String, String, Vec<u8>, u32, u32, u32)>,
     stats: SimStats,
 }
 
@@ -225,8 +242,33 @@ impl SharedState {
             self.seen_shares.clear();
         }
         self.short_jobs.insert(short, job_id.clone());
+        self.last_job_id = Some(job_id.clone());
         self.jobs.insert(job_id, job.clone());
         job
+    }
+
+    /// Return the current template job for a newly authorizing connection
+    /// without clearing existing connections' jobs.
+    fn initial_job_for_auth(&mut self) -> SimJob {
+        if let Some(id) = &self.last_job_id {
+            if let Some(existing) = self.jobs.get(id) {
+                if existing.prev_hash == self.cfg.initial_prev_hash
+                    && existing.nbits == self.cfg.initial_nbits
+                {
+                    let mut j = existing.clone();
+                    j.clean_jobs = true;
+                    return j;
+                }
+            }
+        }
+        let prev = self.cfg.initial_prev_hash;
+        let ver = self.cfg.initial_version;
+        let nbits = self.cfg.initial_nbits;
+        let ntime = self.cfg.initial_ntime;
+        let branch = self.cfg.merkle_branch.clone();
+        let mut j = self.build_job(prev, ver, nbits, ntime, branch, false);
+        j.clean_jobs = true;
+        j
     }
 }
 
@@ -315,6 +357,7 @@ impl MockSv1Pool {
         let state = Arc::new(Mutex::new(SharedState {
             cfg,
             next_job_seq: 1,
+            last_job_id: None,
             jobs: HashMap::new(),
             short_jobs: HashMap::new(),
             pool_diff: initial_diff,
@@ -322,6 +365,8 @@ impl MockSv1Pool {
             version_mask,
             stall_submits: false,
             force_reject_status: None,
+            refused_users: HashMap::new(),
+            reject_user_shares: HashMap::new(),
             disconnect_next_submit: false,
             seen_shares: HashSet::new(),
             stats: SimStats::default(),
@@ -459,6 +504,54 @@ impl MockSv1Pool {
         let _ = self.ctl.send(ControlMsg::Disconnect);
     }
 
+    /// Refuse `mining.authorize` for a specific `user_identity` with `reason`.
+    pub fn set_refused_user(&self, user: impl Into<String>, reason: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .refused_users
+            .insert(user.into(), reason.into());
+    }
+
+    pub fn clear_refused_user(&self, user: &str) {
+        self.state.lock().unwrap().refused_users.remove(user);
+    }
+
+    /// Reject every share submitted by a specific `user_identity`.
+    pub fn set_reject_user_shares(
+        &self,
+        user: impl Into<String>,
+        code: i32,
+        reason: impl Into<String>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .reject_user_shares
+            .insert(user.into(), (code, reason.into()));
+    }
+
+    pub fn clear_reject_user_shares(&self, user: &str) {
+        self.state.lock().unwrap().reject_user_shares.remove(user);
+    }
+
+    /// Disconnect only connections authorized as `user_identity`, leaving all
+    /// other connections (such as the hub's Arrangement 1 link) untouched.
+    pub fn disconnect_identity(&self, user: &str) {
+        let _ = self.ctl.send(ControlMsg::DisconnectUser(user.to_string()));
+    }
+
+    /// Per-identity accepted share count and total accepted work (in
+    /// share-weight units).
+    pub fn identity_accounting(&self, user: &str) -> (u64, u128) {
+        let st = self.state.lock().unwrap();
+        st.stats
+            .per_identity
+            .get(user)
+            .map(|s| (s.accepted_shares, s.accepted_work))
+            .unwrap_or((0, 0))
+    }
+
     pub fn send_raw_bytes(&self, bytes: Vec<u8>) {
         let _ = self.ctl.send(ControlMsg::RawBytes(bytes));
     }
@@ -490,6 +583,7 @@ async fn handle_conn(
 
     let mut is_agent = false;
     let mut authorized = false;
+    let mut conn_user = String::new();
     let mut subres_enabled = false;
     let mut submit_index: u16 = 0;
 
@@ -638,34 +732,33 @@ async fn handle_conn(
                             "mining.authorize" => {
                                 let user = params.first().and_then(|v| v.as_str()).unwrap_or("");
                                 let pass = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                                let (ok, send_initial, notify_before_diff, diff, initial_job) = {
+                                let (ok, refuse_reason, send_initial, notify_before_diff, diff, initial_job) = {
                                     let mut st = state.lock().unwrap();
+                                    *st.stats.authorize_attempts.entry(user.to_string()).or_default() += 1;
+                                    let refused = st.refused_users.get(user).cloned();
                                     let user_ok = st.cfg.expected_user.as_deref().is_none_or(|u| u == user);
                                     let pass_ok = st.cfg.expected_password.as_deref().is_none_or(|p| p == pass);
-                                    let ok = st.cfg.allow_authorize && user_ok && pass_ok;
+                                    let ok = refused.is_none() && st.cfg.allow_authorize && user_ok && pass_ok;
                                     let job = if ok && st.cfg.send_initial_job {
-                                        let prev = st.cfg.initial_prev_hash;
-                                        let ver = st.cfg.initial_version;
-                                        let nbits = st.cfg.initial_nbits;
-                                        let ntime = st.cfg.initial_ntime;
-                                        let branch = st.cfg.merkle_branch.clone();
-                                        Some(st.build_job(prev, ver, nbits, ntime, branch, true))
+                                        Some(st.initial_job_for_auth())
                                     } else {
                                         None
                                     };
-                                    (ok, st.cfg.send_initial_job, st.cfg.notify_before_diff, st.pool_diff, job)
+                                    (ok, refused, st.cfg.send_initial_job, st.cfg.notify_before_diff, st.pool_diff, job)
                                 };
                                 if ok {
                                     // Authentic btcpool: mining.authorize replaces NullDispatcher
                                     // with a fresh StratumMessageAgentDispatcher whose
                                     // enableSubmitResponse_ starts false.
                                     authorized = true;
+                                    conn_user = user.to_string();
                                     subres_enabled = false;
                                 }
                                 let reply = if ok {
                                     json!({"id": id, "result": true, "error": Value::Null})
                                 } else {
-                                    json!({"id": id, "result": false, "error": [24, "unauthorized", Value::Null]})
+                                    let msg = refuse_reason.unwrap_or_else(|| "unauthorized".into());
+                                    json!({"id": id, "result": false, "error": [24, msg, Value::Null]})
                                 };
                                 if writer.write_json(&reply).await.is_err() {
                                     break;
@@ -713,7 +806,7 @@ async fn handle_conn(
                                 if disc {
                                     break;
                                 }
-                                let verdict = verify_json_submit(&state, &params);
+                                let verdict = verify_json_submit(&state, &conn_user, &params);
                                 if stall {
                                     continue;
                                 }
@@ -763,6 +856,7 @@ async fn handle_conn(
                                 }
                                 let status = verify_ex_submit(
                                     &state,
+                                    &conn_user,
                                     short_job_id,
                                     session_id,
                                     ex_nonce2,
@@ -808,6 +902,11 @@ async fn handle_conn(
                         }
                     }
                     ControlMsg::Disconnect => break,
+                    ControlMsg::DisconnectUser(target_user) => {
+                        if authorized && conn_user == target_user {
+                            break;
+                        }
+                    }
                     ControlMsg::RawBytes(bytes) => {
                         if writer.write_raw(&bytes).await.is_err() {
                             break;
@@ -819,8 +918,17 @@ async fn handle_conn(
     }
 }
 
+fn diff_share_weight(diff: f64) -> u128 {
+    if !diff.is_finite() || diff <= 0.0 {
+        return 0;
+    }
+    (diff * 65_536.0).round().max(1.0) as u128
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_ex_submit(
     state: &Arc<Mutex<SharedState>>,
+    conn_user: &str,
     short_job_id: u8,
     session_id: u16,
     ex_nonce2: u32,
@@ -829,6 +937,17 @@ fn verify_ex_submit(
     version_mask: Option<u32>,
 ) -> i32 {
     let mut st = state.lock().unwrap();
+    if let Some((code, reason)) = st.reject_user_shares.get(conn_user).cloned() {
+        st.stats
+            .rejected_shares
+            .push((short_job_id.to_string(), reason));
+        st.stats
+            .per_identity
+            .entry(conn_user.to_string())
+            .or_default()
+            .rejected_shares += 1;
+        return code;
+    }
     if let Some(code) = st.force_reject_status {
         st.stats
             .rejected_shares
@@ -866,6 +985,7 @@ fn verify_ex_submit(
     let share_ntime = ntime.unwrap_or(job.ntime);
 
     let dedup_key = (
+        conn_user.to_string(),
         job_id.clone(),
         en2_bytes.clone(),
         share_ntime,
@@ -915,6 +1035,7 @@ fn verify_ex_submit(
     }
 
     st.stats.accepted_shares.push(AcceptedShare {
+        user_identity: conn_user.to_string(),
         job_id,
         session_id: Some(session_id),
         coinbase,
@@ -925,6 +1046,13 @@ fn verify_ex_submit(
         nonce,
         is_block,
     });
+    let id_st = st
+        .stats
+        .per_identity
+        .entry(conn_user.to_string())
+        .or_default();
+    id_st.accepted_shares = id_st.accepted_shares.saturating_add(1);
+    id_st.accepted_work = id_st.accepted_work.saturating_add(diff_share_weight(diff));
     if is_block {
         STATUS_SOLVED
     } else {
@@ -934,9 +1062,21 @@ fn verify_ex_submit(
 
 fn verify_json_submit(
     state: &Arc<Mutex<SharedState>>,
+    conn_user: &str,
     params: &[Value],
 ) -> std::result::Result<(), (i32, String)> {
     let mut st = state.lock().unwrap();
+    if let Some((code, reason)) = st.reject_user_shares.get(conn_user).cloned() {
+        st.stats
+            .rejected_shares
+            .push(("forced-user".into(), reason.clone()));
+        st.stats
+            .per_identity
+            .entry(conn_user.to_string())
+            .or_default()
+            .rejected_shares += 1;
+        return Err((code, reason));
+    }
     if let Some(code) = st.force_reject_status {
         let reason = exmsg::status_reason(code);
         st.stats
@@ -994,6 +1134,7 @@ fn verify_json_submit(
     };
 
     let dedup_key = (
+        conn_user.to_string(),
         job_id.clone(),
         en2_bytes.clone(),
         share_ntime,
@@ -1037,7 +1178,9 @@ fn verify_json_submit(
         return Err((23, "low-difficulty".into()));
     }
 
+    let diff = st.pool_diff;
     st.stats.accepted_shares.push(AcceptedShare {
+        user_identity: conn_user.to_string(),
         job_id,
         session_id: None,
         coinbase,
@@ -1048,5 +1191,12 @@ fn verify_json_submit(
         nonce,
         is_block,
     });
+    let id_st = st
+        .stats
+        .per_identity
+        .entry(conn_user.to_string())
+        .or_default();
+    id_st.accepted_shares = id_st.accepted_shares.saturating_add(1);
+    id_st.accepted_work = id_st.accepted_work.saturating_add(diff_share_weight(diff));
     Ok(())
 }

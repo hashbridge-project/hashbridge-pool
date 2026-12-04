@@ -119,6 +119,15 @@ pub struct Faults {
     pub refuse_setup: Option<(Conn, String)>,
     /// `OpenMiningChannel.Error` with this code.
     pub refuse_channel: Option<String>,
+    /// Refuse `OpenExtendedMiningChannel` for specific `user_identity` values
+    /// (`user_identity -> error_code`), leaving all other identities unaffected.
+    pub refuse_identities: HashMap<String, String>,
+    /// Reject every share submitted on channels opened by specific
+    /// `user_identity` values (`user_identity -> error_code`).
+    pub reject_identity_shares: HashMap<String, String>,
+    /// Delay `OpenExtendedMiningChannel.Success` for specific `user_identity`
+    /// values (tests non-blocking SV2 ingress opens while sibling channels run).
+    pub slow_open_identities: HashMap<String, Duration>,
     /// Mint the Noise certificate this many seconds in the past.
     pub certificate_age_secs: Option<u32>,
     pub refuse_declare: Option<Refuse>,
@@ -229,6 +238,9 @@ pub struct SimLog {
     pub setups: Vec<(Conn, u32)>,
     /// (channel id, user identity)
     pub channels: Vec<(u32, String)>,
+    /// Count of `OpenExtendedMiningChannel` attempts received per `user_identity`
+    /// (including refused attempts).
+    pub open_attempts: HashMap<String, u32>,
     pub tokens_allocated: u32,
     /// Every token presented, in `DeclareMiningJob` or `SetCustomMiningJob`.
     pub tokens_presented: Vec<Vec<u8>>,
@@ -303,6 +315,10 @@ struct State {
     next_channel: u32,
     /// channel id → (pool connection, channel)
     channels: HashMap<u32, (u64, ExtendedChannel)>,
+    /// channel id → user_identity
+    channel_users: HashMap<u32, String>,
+    /// user_identity → (accepted share count, accepted work in share-weight units)
+    identity_accounting: HashMap<String, (u64, u128)>,
     n_declares: u32,
     n_custom_jobs: u32,
     n_shares: u32,
@@ -376,6 +392,8 @@ impl Sim {
                 allocator,
                 next_channel: 1,
                 channels: HashMap::new(),
+                channel_users: HashMap::new(),
+                identity_accounting: HashMap::new(),
                 n_declares: 0,
                 n_custom_jobs: 0,
                 n_shares: 0,
@@ -485,6 +503,66 @@ impl Sim {
             (a.get_shares_accepted(), a.get_share_work_sum())
         })
     }
+
+    /// Per-identity accepted share count and total accepted work (in
+    /// `share_weight(compact_target)` units, matching `hubledger::target::share_weight`),
+    /// accumulated across reconnects for `user_identity`.
+    pub fn identity_accounting(&self, user: &str) -> (u64, u128) {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .identity_accounting
+            .get(user)
+            .copied()
+            .unwrap_or((0, 0))
+    }
+
+    /// Close only the pool connections owning channels opened for `user_identity`,
+    /// leaving every other identity's connection untouched.
+    pub fn disconnect_identity(&self, user: &str) {
+        let mut st = self.shared.state.lock().unwrap();
+        let conn_ids: Vec<u64> = st
+            .channels
+            .iter()
+            .filter(|(cid, _)| st.channel_users.get(cid).is_some_and(|u| u == user))
+            .map(|(_, (conn_id, _))| *conn_id)
+            .collect();
+        for cid in conn_ids {
+            st.close_conn(cid);
+        }
+    }
+}
+
+/// Share weight matching `hubledger::target::share_weight(compact)` without
+/// adding a crate dependency on `hubledger`.
+fn compact_share_weight(bits: u32) -> u64 {
+    let exp = bits >> 24;
+    let mant = (bits & 0x007f_ffff) as u128;
+    if bits & 0x0080_0000 != 0 || mant == 0 {
+        return u64::MAX;
+    }
+    if exp <= 3 {
+        let t = mant >> (8 * (3 - exp));
+        if t == 0 {
+            return u64::MAX;
+        }
+        return u64::MAX;
+    }
+    let shift = 8 * (exp - 3);
+    if shift > 224 {
+        let d = shift - 224;
+        if d >= 16 {
+            return 0;
+        }
+        return ((0xffffu128 >> d) / mant) as u64;
+    }
+    let rem = 224 - shift;
+    if rem > 111 {
+        return u64::MAX;
+    }
+    let w = (0xffffu128 << rem) / mant;
+    w.min(u128::from(u64::MAX)) as u64
 }
 
 async fn listen(shared: Arc<Shared>, kind: Conn, l: TcpListener) {
@@ -632,7 +710,18 @@ impl State {
                 self.pending.retain(|(owner, _), _| *owner != id);
                 self.last_declared.remove(&id);
             }
-            Conn::Pool => self.channels.retain(|_, (owner, _)| *owner != id),
+            Conn::Pool => {
+                let removed: Vec<u32> = self
+                    .channels
+                    .iter()
+                    .filter(|(_, (owner, _))| *owner == id)
+                    .map(|(cid, _)| *cid)
+                    .collect();
+                for cid in removed {
+                    self.channels.remove(&cid);
+                    self.channel_users.remove(&cid);
+                }
+            }
         }
     }
 
@@ -737,7 +826,12 @@ impl State {
                 )),
             )]
         };
+        let user = msg::text(&o.user_identity);
+        *self.log.open_attempts.entry(user.clone()).or_default() += 1;
         if let Some(code) = self.cfg.faults.refuse_channel.clone() {
+            return err(&code);
+        }
+        if let Some(code) = self.cfg.faults.refuse_identities.get(&user).cloned() {
             return err(&code);
         }
         let prefix = match self
@@ -752,7 +846,6 @@ impl State {
             }
         };
         let channel_id = self.next_channel;
-        let user = msg::text(&o.user_identity);
         let ch = ExtendedChannel::new_for_pool(
             channel_id,
             user.clone(),
@@ -782,12 +875,15 @@ impl State {
             extranonce_prefix: msg::b032(ch.get_extranonce_prefix().to_vec()).expect("≤ 32"),
             group_channel_id: 0,
         };
+        let delay = self.cfg.faults.slow_open_identities.get(&user).copied();
         self.channels.insert(channel_id, (conn, ch));
+        self.channel_users.insert(channel_id, user.clone());
         self.log.channels.push((channel_id, user));
-        vec![Action::Send(
-            conn,
-            msg::mining(MiningOwned::OpenExtendedMiningChannelSuccess(success)),
-        )]
+        let reply = msg::mining(MiningOwned::OpenExtendedMiningChannelSuccess(success));
+        vec![match delay {
+            Some(d) => Action::SendLater(conn, reply, d),
+            None => Action::Send(conn, reply),
+        }]
     }
 
     fn on_update_channel(&mut self, conn: u64, u: UpdateChannelOwned) -> Vec<Action> {
@@ -965,17 +1061,25 @@ impl State {
             }))
         };
         let mut out = Vec::new();
+        let user_for_ch = self.channel_users.get(&channel_id).cloned();
         let forced = self
             .cfg
             .faults
             .reject_shares
             .as_ref()
             .filter(|(every, _)| *every > 0 && n % every == 0)
-            .map(|(_, code)| code.clone());
+            .map(|(_, code)| code.clone())
+            .or_else(|| {
+                user_for_ch
+                    .as_deref()
+                    .and_then(|u| self.cfg.faults.reject_identity_shares.get(u).cloned())
+            });
+        let mut accepted_bits: Option<u32> = None;
         let result: std::result::Result<bool, String> =
             match (forced, self.channels.get_mut(&channel_id)) {
                 (Some(code), _) => Err(code),
                 (None, Some((owner, ch))) if *owner == conn => {
+                    let target_bits = ch.get_target().to_compact_lossy().to_consensus();
                     let res = ch.validate_share(s);
                     let acc = ch.get_share_accounting();
                     let ack = || {
@@ -988,6 +1092,7 @@ impl State {
                     };
                     match res {
                         Ok(ShareValidationResult::Valid(_)) => {
+                            accepted_bits = Some(target_bits);
                             if acc.should_acknowledge() {
                                 out.push(Action::Send(conn, ack()));
                                 self.log.acks.push((
@@ -999,6 +1104,7 @@ impl State {
                             Ok(false)
                         }
                         Ok(ShareValidationResult::BlockFound(..)) => {
+                            accepted_bits = Some(target_bits);
                             out.push(Action::Send(conn, ack()));
                             self.log.acks.push((
                                 acc.get_last_share_sequence_number(),
@@ -1021,6 +1127,11 @@ impl State {
                 }
                 (None, _) => Err(mining_sv2::ERROR_CODE_SUBMIT_SHARES_INVALID_CHANNEL_ID.into()),
             };
+        if let (Some(bits), Some(user)) = (accepted_bits, user_for_ch) {
+            let e = self.identity_accounting.entry(user).or_default();
+            e.0 = e.0.saturating_add(1);
+            e.1 = e.1.saturating_add(u128::from(compact_share_weight(bits)));
+        }
         if let Err(code) = &result {
             out.push(Action::Send(conn, error(code)));
         }

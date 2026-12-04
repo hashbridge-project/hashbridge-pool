@@ -89,8 +89,14 @@
 //! `psbt` for a distribution recorded and waiting for its signature, which an older build
 //! would never send: the version is raised, and the table rebuilt for its new CHECK.
 
+//! Schema version 14 (amendment 53, B#6) adds arrangement 2 (miners' own pool accounts at
+//! the primary upstream pool): `miner_accounts`, `account_receipts`, `account_pool_shares`
+//! (kept separate from `pool_shares` so no FPPS statement query counts them), and
+//! `account_outages`.
+
 use crate::state::*;
 use anyhow::{anyhow, bail, Context, Result};
+use hubledger::account::AccountReceipt;
 use hubledger::fpps::{DayRate, RateSource};
 use hubledger::keyrot::{self, HubKeys};
 use hubledger::nostr::Event;
@@ -103,7 +109,7 @@ use hubledger::{Hash32, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
@@ -519,6 +525,57 @@ CREATE TABLE IF NOT EXISTS split_auto (
   f_bps           INTEGER NOT NULL,
   computed_ms     INTEGER NOT NULL
 );
+-- Schema 14 (amendment 53, B#6): arrangement 2 (miners' own pool accounts at the primary pool).
+CREATE TABLE IF NOT EXISTS miner_accounts (
+  npub            BLOB NOT NULL,
+  account_id      BLOB NOT NULL,
+  pool            TEXT NOT NULL,
+  first_seen_ms   INTEGER NOT NULL,
+  last_seen_ms    INTEGER NOT NULL,
+  PRIMARY KEY (npub, account_id)
+);
+CREATE TABLE IF NOT EXISTS account_receipts (
+  seq             INTEGER PRIMARY KEY,
+  share_hash      BLOB NOT NULL UNIQUE,
+  hub_npub        BLOB NOT NULL,
+  npub            BLOB NOT NULL,
+  account_id      BLOB NOT NULL,
+  local_target    INTEGER NOT NULL,
+  pool_target     INTEGER NOT NULL,
+  sent            INTEGER NOT NULL,
+  unix_ms         INTEGER NOT NULL,
+  sig             BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_receipts_npub_seq ON account_receipts (npub, seq);
+CREATE INDEX IF NOT EXISTS account_receipts_npub_time ON account_receipts (npub, unix_ms);
+CREATE TABLE IF NOT EXISTS account_pool_shares (
+  share_hash      BLOB PRIMARY KEY,
+  account_id      BLOB NOT NULL,
+  npub            BLOB NOT NULL,
+  job_id          INTEGER NOT NULL,
+  pool_job_id     INTEGER NOT NULL,
+  channel_id      INTEGER NOT NULL,
+  target          INTEGER NOT NULL,
+  seq             INTEGER,
+  verdict         TEXT NOT NULL CHECK (verdict IN
+                    ('pending','submitted','accepted','rejected','unconfirmed','dropped')),
+  code            TEXT,
+  ack_seq         INTEGER,
+  block           INTEGER NOT NULL DEFAULT 0,
+  created_ms      INTEGER NOT NULL,
+  updated_ms      INTEGER NOT NULL,
+  pool            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_pool_shares_npub_time ON account_pool_shares (npub, created_ms);
+CREATE INDEX IF NOT EXISTS account_pool_shares_acct_time ON account_pool_shares (account_id, created_ms);
+CREATE TABLE IF NOT EXISTS account_outages (
+  id              INTEGER PRIMARY KEY,
+  account_id      BLOB NOT NULL,
+  start_ms        INTEGER NOT NULL,
+  end_ms          INTEGER,
+  reason          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_outages_acct_time ON account_outages (account_id, start_ms);
 "#;
 
 /// Counters kept in `hub_meta` that the reference schema has no column for.
@@ -526,6 +583,7 @@ CREATE TABLE IF NOT EXISTS split_auto (
 pub struct Meta {
     pub next_template_id: u64,
     pub next_receipt_seq: u64,
+    pub next_account_receipt_seq: u64,
     pub next_job_id: u64,
     pub last_distribution_ms: u64,
 }
@@ -564,6 +622,8 @@ pub struct BatchShareWrite<'a> {
     pub share: ShareWrite<'a>,
     pub rescale: Option<&'a Rescale>,
     pub receipt: Option<&'a StoredReceipt>,
+    pub account_receipt: Option<&'a StoredAccountReceipt>,
+    pub account_pool_share: Option<&'a AccountPoolShareRow>,
     /// Implicit first-share address binding `(binding, binding_state, miner_row)`.
     pub address_binding: Option<(&'a Binding, &'a BindingState, &'a MinerRow)>,
     pub new_miner: Option<&'a MinerRow>,
@@ -905,7 +965,7 @@ impl Store {
             // so a crash cannot add a column and keep the version.
             Some(v)
                 if [
-                    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+                    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
                 ]
                 .contains(&v.as_str()) =>
             {
@@ -1021,6 +1081,16 @@ impl Store {
                 worker_ids.insert(w, id);
             }
         }
+        // Any arrangement-2 pool shares still `pending` or `submitted` from a
+        // previous process can never receive a pool verdict after restart.
+        let restart_ms = ms_i64(hubledger::util::now_ms());
+        conn.execute(
+            "UPDATE account_pool_shares
+             SET verdict = 'unconfirmed', code = 'hub-restart',
+                 updated_ms = MAX(updated_ms, ?1)
+             WHERE verdict IN ('pending', 'submitted')",
+            params![restart_ms],
+        )?;
         Ok(Self {
             conn,
             synchronous_full: sync == "FULL",
@@ -1376,9 +1446,19 @@ impl Store {
         }
         // A share pruned before its receipt still has the receipt, which names
         // no job.
-        Ok(self
+        let rec = self
             .conn
             .prepare_cached("SELECT unix_ms FROM receipts WHERE share_hash = ?1")?
+            .query_row(params![blob(share_hash)], |r| {
+                Ok((None, r.get::<_, i64>(0)? as u64))
+            })
+            .optional()?;
+        if rec.is_some() {
+            return Ok(rec);
+        }
+        Ok(self
+            .conn
+            .prepare_cached("SELECT unix_ms FROM account_receipts WHERE share_hash = ?1")?
             .query_row(params![blob(share_hash)], |r| {
                 Ok((None, r.get::<_, i64>(0)? as u64))
             })
@@ -1459,6 +1539,53 @@ impl Store {
                     r.total_stored_after.to_string(),
                     r.unix_ms as i64,
                     &r.sig[..],
+                ])?;
+            }
+            if let Some(sar) = item.account_receipt {
+                let r = &sar.receipt;
+                tx.prepare_cached(
+                    "INSERT INTO account_receipts (seq, share_hash, hub_npub, npub, account_id,
+                       local_target, pool_target, sent, unix_ms, sig)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )?
+                .execute(params![
+                    sar.seq as i64,
+                    blob(&r.share_hash),
+                    blob(&r.hub_npub),
+                    blob(&r.miner_npub),
+                    blob(&r.account_id),
+                    r.local_target,
+                    r.pool_target,
+                    i64::from(r.sent),
+                    r.unix_ms as i64,
+                    &r.sig[..],
+                ])?;
+            }
+            if let Some(aps) = item.account_pool_share {
+                tx.prepare_cached(
+                    "INSERT INTO account_pool_shares (share_hash, account_id, npub, job_id, pool_job_id,
+                       channel_id, target, seq, verdict, code, ack_seq, block, created_ms, updated_ms, pool)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                     ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
+                       verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
+                       updated_ms = excluded.updated_ms",
+                )?
+                .execute(params![
+                    blob(&aps.share_hash),
+                    blob(&aps.account_id),
+                    blob(&aps.npub),
+                    aps.job_id as i64,
+                    aps.pool_job_id,
+                    aps.channel_id,
+                    aps.target,
+                    aps.seq,
+                    aps.verdict.as_str(),
+                    aps.code,
+                    aps.ack_seq,
+                    aps.block,
+                    ms_i64(aps.created_ms),
+                    ms_i64(aps.updated_ms),
+                    aps.pool,
                 ])?;
             }
             if let Some(ev) = item.rescale {
@@ -1598,6 +1725,8 @@ impl Store {
             },
             rescale,
             receipt,
+            account_receipt: None,
+            account_pool_share: None,
             address_binding: None,
             new_miner,
         };
@@ -1673,6 +1802,11 @@ impl Store {
     fn write_meta(tx: &Transaction<'_>, m: Meta) -> rusqlite::Result<()> {
         Self::put_meta_tx(tx, "next_template_id", m.next_template_id.to_string())?;
         Self::put_meta_tx(tx, "next_receipt_seq", m.next_receipt_seq.to_string())?;
+        Self::put_meta_tx(
+            tx,
+            "next_account_receipt_seq",
+            m.next_account_receipt_seq.to_string(),
+        )?;
         Self::put_meta_tx(tx, "next_job_id", m.next_job_id.to_string())?;
         Self::put_meta_tx(
             tx,
@@ -2048,6 +2182,485 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- arrangement 2: miner pool accounts (schema 14, amendment 53) ----
+
+    /// Record or update a `(npub, account_id)` association (no raw `pool_user` stored).
+    pub fn touch_miner_account(
+        &mut self,
+        npub: &Key32,
+        account_id: &Key32,
+        pool: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO miner_accounts (npub, account_id, pool, first_seen_ms, last_seen_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT (npub, account_id) DO UPDATE SET
+               pool = excluded.pool,
+               last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
+            params![blob(npub), blob(account_id), pool, ms_i64(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// All miner accounts associated with `npub`.
+    pub fn miner_accounts(&self, npub: &Key32) -> Result<Vec<MinerAccountRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT npub, account_id, pool, first_seen_ms, last_seen_ms
+             FROM miner_accounts WHERE npub = ?1 ORDER BY first_seen_ms, account_id",
+        )?;
+        let rows = st.query_map(params![blob(npub)], |r| {
+            Ok(MinerAccountRow {
+                npub: key(r.get(0)?)?,
+                account_id: key(r.get(1)?)?,
+                pool: r.get(2)?,
+                first_seen_ms: r.get::<_, i64>(3)? as u64,
+                last_seen_ms: r.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether `npub` has any stored arrangement-2 data (accounts, receipts, or pool shares).
+    pub fn has_any_account_data(&self, npub: &Key32) -> Result<bool> {
+        let found: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM miner_accounts WHERE npub = ?1)
+                 OR EXISTS(SELECT 1 FROM account_receipts WHERE npub = ?1)
+                 OR EXISTS(SELECT 1 FROM account_pool_shares WHERE npub = ?1)",
+            params![blob(npub)],
+            |r| r.get(0),
+        )?;
+        Ok(found)
+    }
+
+    /// Paged `account_receipts` for `npub` with `seq > after`, ascending.
+    pub fn account_receipts(
+        &self,
+        npub: &Key32,
+        after: u64,
+        limit: usize,
+    ) -> Result<(Vec<StoredAccountReceipt>, Option<u64>)> {
+        let cap = limit.clamp(1, 10_000);
+        let mut st = self.conn.prepare(
+            "SELECT seq, share_hash, hub_npub, npub, account_id, local_target, pool_target,
+                    sent, unix_ms, sig
+             FROM account_receipts
+             WHERE npub = ?1 AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![blob(npub), after as i64, (cap + 1) as i64], |r| {
+            let sig_vec: Vec<u8> = r.get(9)?;
+            let sig: [u8; 64] = sig_vec.try_into().map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    9,
+                    rusqlite::types::Type::Blob,
+                    "bad 64-byte signature".into(),
+                )
+            })?;
+            Ok(StoredAccountReceipt {
+                seq: r.get::<_, i64>(0)? as u64,
+                receipt: AccountReceipt {
+                    version: hubledger::account::ACCOUNT_RECEIPT_V1,
+                    hub_npub: key(r.get(2)?)?,
+                    miner_npub: key(r.get(3)?)?,
+                    share_hash: key(r.get(1)?)?,
+                    local_target: r.get(5)?,
+                    account_id: key(r.get(4)?)?,
+                    pool_target: r.get(6)?,
+                    sent: r.get::<_, i64>(7)? != 0,
+                    unix_ms: r.get::<_, i64>(8)? as u64,
+                    sig,
+                },
+            })
+        })?;
+        let mut out: Vec<StoredAccountReceipt> = rows.collect::<rusqlite::Result<_>>()?;
+        let next = if out.len() > cap {
+            out.truncate(cap);
+            out.last().map(|r| r.seq)
+        } else {
+            None
+        };
+        Ok((out, next))
+    }
+
+    /// `(day, account_id, local_target, count)` for `npub`'s `account_receipts`
+    /// in `[from_ms, to_ms)`, grouped so callers can sum exact `u128` work.
+    pub fn account_receipt_work_by_day(
+        &self,
+        npub: &Key32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<(u64, Key32, u32, u64)>> {
+        if from_ms >= to_ms {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT unix_ms / ?4 AS day, account_id, local_target, COUNT(*)
+             FROM account_receipts
+             WHERE npub = ?1 AND unix_ms >= ?2 AND unix_ms < ?3
+             GROUP BY day, account_id, local_target
+             ORDER BY day",
+        )?;
+        let rows = st.query_map(
+            params![blob(npub), ms_i64(from_ms), ms_i64(to_ms), DAY_MS],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    key(r.get(1)?)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? as u64,
+                ))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Insert or update an `account_pool_shares` row.
+    pub fn put_account_pool_share(&mut self, r: &AccountPoolShareRow) -> Result<()> {
+        self.put_account_pool_shares(std::slice::from_ref(r))
+    }
+
+    /// Insert or update multiple `account_pool_shares` rows in one transaction.
+    pub fn put_account_pool_shares(&mut self, rows: &[AccountPoolShareRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO account_pool_shares (share_hash, account_id, npub, job_id, pool_job_id,
+                   channel_id, target, seq, verdict, code, ack_seq, block, created_ms, updated_ms, pool)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
+                   verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
+                   updated_ms = excluded.updated_ms",
+            )?;
+            for r in rows {
+                st.execute(params![
+                    blob(&r.share_hash),
+                    blob(&r.account_id),
+                    blob(&r.npub),
+                    r.job_id as i64,
+                    r.pool_job_id,
+                    r.channel_id,
+                    r.target,
+                    r.seq,
+                    r.verdict.as_str(),
+                    r.code,
+                    r.ack_seq,
+                    r.block,
+                    ms_i64(r.created_ms),
+                    ms_i64(r.updated_ms),
+                    r.pool,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Per-day aggregates of `account_pool_shares` for `npub` in `[from_ms, to_ms)`,
+    /// grouped by `(day, account_id, pool, verdict, target)` so callers can compute
+    /// exact `u128` accepted pool work without loading unbounded per-share rows.
+    #[allow(clippy::type_complexity)]
+    pub fn account_pool_share_summary_by_day(
+        &self,
+        npub: &Key32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<(u64, Key32, String, PoolVerdict, u32, u64)>> {
+        if from_ms >= to_ms {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT created_ms / ?4 AS day, account_id, pool, verdict, target, COUNT(*)
+             FROM account_pool_shares
+             WHERE npub = ?1 AND created_ms >= ?2 AND created_ms < ?3
+             GROUP BY day, account_id, pool, verdict, target
+             ORDER BY day",
+        )?;
+        let rows = st.query_map(
+            params![blob(npub), ms_i64(from_ms), ms_i64(to_ms), DAY_MS],
+            |r| {
+                let verdict: String = r.get(3)?;
+                let pv = PoolVerdict::parse(&verdict).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        format!("unknown account pool share verdict {verdict}").into(),
+                    )
+                })?;
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    key(r.get(1)?)?,
+                    r.get(2)?,
+                    pv,
+                    r.get(4)?,
+                    r.get::<_, i64>(5)? as u64,
+                ))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Paged `account_pool_shares` for `npub` with `rowid > after` and
+    /// `created_ms` in `[from_ms, to_ms)`, ascending by `rowid`.
+    #[allow(clippy::type_complexity)]
+    pub fn account_pool_shares_paged(
+        &self,
+        npub: &Key32,
+        after: u64,
+        from_ms: u64,
+        to_ms: u64,
+        limit: usize,
+    ) -> Result<(Vec<(u64, AccountPoolShareRow)>, Option<u64>)> {
+        if from_ms >= to_ms {
+            return Ok((Vec::new(), None));
+        }
+        let cap = limit.clamp(1, 10_000);
+        let mut st = self.conn.prepare(
+            "SELECT rowid, share_hash, account_id, npub, job_id, pool_job_id, channel_id, target,
+                    seq, verdict, code, ack_seq, block, created_ms, updated_ms, pool
+             FROM account_pool_shares
+             WHERE npub = ?1 AND rowid > ?2 AND created_ms >= ?3 AND created_ms < ?4
+             ORDER BY rowid ASC
+             LIMIT ?5",
+        )?;
+        let rows = st.query_map(
+            params![
+                blob(npub),
+                after as i64,
+                ms_i64(from_ms),
+                ms_i64(to_ms),
+                (cap + 1) as i64,
+            ],
+            |r| {
+                let verdict: String = r.get(9)?;
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    AccountPoolShareRow {
+                        share_hash: key(r.get(1)?)?,
+                        account_id: key(r.get(2)?)?,
+                        npub: key(r.get(3)?)?,
+                        job_id: r.get::<_, i64>(4)? as u64,
+                        pool_job_id: r.get(5)?,
+                        channel_id: r.get(6)?,
+                        target: r.get(7)?,
+                        seq: r.get(8)?,
+                        verdict: PoolVerdict::parse(&verdict).ok_or_else(|| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                9,
+                                rusqlite::types::Type::Text,
+                                format!("unknown account pool share verdict {verdict}").into(),
+                            )
+                        })?,
+                        code: r.get(10)?,
+                        ack_seq: r.get(11)?,
+                        block: r.get(12)?,
+                        created_ms: r.get::<_, i64>(13)? as u64,
+                        updated_ms: r.get::<_, i64>(14)? as u64,
+                        pool: r.get(15)?,
+                    },
+                ))
+            },
+        )?;
+        let mut out: Vec<(u64, AccountPoolShareRow)> = rows.collect::<rusqlite::Result<_>>()?;
+        let next = if out.len() > cap {
+            out.truncate(cap);
+            out.last().map(|(seq, _)| *seq)
+        } else {
+            None
+        };
+        Ok((out, next))
+    }
+
+    /// Prune up to `batch` `account_receipts` rows strictly older than `before_ms`.
+    pub fn prune_account_receipts(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        if before_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM account_receipts WHERE seq IN (
+               SELECT seq FROM account_receipts WHERE unix_ms < ?1 ORDER BY seq LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
+    }
+
+    /// Prune up to `batch` finalized `account_pool_shares` rows strictly older than `before_ms`.
+    pub fn prune_account_pool_shares(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        if before_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM account_pool_shares WHERE rowid IN (
+               SELECT rowid FROM account_pool_shares
+               WHERE created_ms < ?1 AND verdict NOT IN ('pending', 'submitted')
+               ORDER BY created_ms, rowid LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
+    }
+
+    /// Prune up to `batch` closed `account_outages` rows whose `end_ms < before_ms`.
+    pub fn prune_account_outages(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        if before_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM account_outages WHERE id IN (
+               SELECT id FROM account_outages
+               WHERE end_ms IS NOT NULL AND end_ms < ?1
+               ORDER BY end_ms LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
+    }
+
+    /// Prune up to `batch` idle `miner_accounts` rows older than `before_ms` that have
+    /// no remaining receipts, pool shares, or outages.
+    pub fn prune_idle_miner_accounts(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+        if before_ms == 0 || batch == 0 {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM miner_accounts WHERE rowid IN (
+               SELECT m.rowid FROM miner_accounts m
+               WHERE m.last_seen_ms < ?1
+                 AND NOT EXISTS (
+                   SELECT 1 FROM account_receipts r
+                   WHERE r.npub = m.npub AND r.account_id = m.account_id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM account_pool_shares p
+                   WHERE p.npub = m.npub AND p.account_id = m.account_id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM account_outages o
+                   WHERE o.account_id = m.account_id
+                 )
+               ORDER BY m.last_seen_ms LIMIT ?2)",
+            params![ms_i64(before_ms), batch as i64],
+        )?)
+    }
+
+    /// All `account_pool_shares` rows for `npub` created in `[from_ms, to_ms)`, oldest first.
+    pub fn account_pool_shares(
+        &self,
+        npub: &Key32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<AccountPoolShareRow>> {
+        if from_ms >= to_ms {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT share_hash, account_id, npub, job_id, pool_job_id, channel_id, target, seq,
+                    verdict, code, ack_seq, block, created_ms, updated_ms, pool
+             FROM account_pool_shares
+             WHERE npub = ?1 AND created_ms >= ?2 AND created_ms < ?3
+             ORDER BY created_ms, rowid",
+        )?;
+        let rows = st.query_map(params![blob(npub), ms_i64(from_ms), ms_i64(to_ms)], |r| {
+            let verdict: String = r.get(8)?;
+            Ok(AccountPoolShareRow {
+                share_hash: key(r.get(0)?)?,
+                account_id: key(r.get(1)?)?,
+                npub: key(r.get(2)?)?,
+                job_id: r.get::<_, i64>(3)? as u64,
+                pool_job_id: r.get(4)?,
+                channel_id: r.get(5)?,
+                target: r.get(6)?,
+                seq: r.get(7)?,
+                verdict: PoolVerdict::parse(&verdict).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        8,
+                        rusqlite::types::Type::Text,
+                        format!("unknown account pool share verdict {verdict}").into(),
+                    )
+                })?,
+                code: r.get(9)?,
+                ack_seq: r.get(10)?,
+                block: r.get(11)?,
+                created_ms: r.get::<_, i64>(12)? as u64,
+                updated_ms: r.get::<_, i64>(13)? as u64,
+                pool: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Open an account outage; returns its id.
+    pub fn open_account_outage(
+        &mut self,
+        account_id: &Key32,
+        start_ms: u64,
+        reason: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO account_outages (account_id, start_ms, reason) VALUES (?1, ?2, ?3)",
+            params![blob(account_id), ms_i64(start_ms), reason],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Close one account outage, or (`id = None`) every open one, as of `end_ms`.
+    pub fn close_account_outage(&mut self, id: Option<i64>, end_ms: u64) -> Result<usize> {
+        Ok(match id {
+            Some(id) => self.conn.execute(
+                "UPDATE account_outages SET end_ms = ?2 WHERE id = ?1 AND end_ms IS NULL",
+                params![id, ms_i64(end_ms)],
+            )?,
+            None => self.conn.execute(
+                "UPDATE account_outages SET end_ms = ?1 WHERE end_ms IS NULL",
+                params![ms_i64(end_ms)],
+            )?,
+        })
+    }
+
+    /// Account outages for `account_id` that overlap `[from_ms, to_ms)`, oldest first.
+    pub fn account_outages(
+        &self,
+        account_id: &Key32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<AccountOutageRow>> {
+        if from_ms >= to_ms {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT id, account_id, start_ms, end_ms, reason FROM account_outages
+             WHERE account_id = ?1 AND start_ms < ?3 AND (end_ms IS NULL OR end_ms >= ?2)
+             ORDER BY start_ms, id",
+        )?;
+        let rows = st.query_map(
+            params![blob(account_id), ms_i64(from_ms), ms_i64(to_ms)],
+            |r| {
+                Ok(AccountOutageRow {
+                    id: r.get(0)?,
+                    account_id: key(r.get(1)?)?,
+                    start_ms: r.get::<_, i64>(2)? as u64,
+                    end_ms: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    reason: r.get(4)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Account outages for any of `ids` overlapping `[from_ms, to_ms)`, oldest first.
+    pub fn account_outages_for_ids(
+        &self,
+        ids: &[Key32],
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<AccountOutageRow>> {
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.account_outages(id, from_ms, to_ms)?);
+        }
+        out.sort_by_key(|o| (o.start_ms, o.id));
+        Ok(out)
     }
 
     // ---- federation fallbacks (schema 10) ----
@@ -4355,6 +4968,7 @@ impl Store {
                 Meta {
                     next_template_id: 1,
                     next_receipt_seq: 1,
+                    next_account_receipt_seq: 1,
                     next_job_id: 1,
                     last_distribution_ms: 0,
                 },
@@ -4673,12 +5287,21 @@ impl Store {
         }
         let max_receipt: i64 =
             c.query_row("SELECT IFNULL(MAX(seq), 0) FROM receipts", [], |r| r.get(0))?;
+        let max_account_receipt: i64 = c.query_row(
+            "SELECT IFNULL(MAX(seq), 0) FROM account_receipts",
+            [],
+            |r| r.get(0),
+        )?;
         let meta = Meta {
             next_template_id: self.meta_u64("next_template_id")?.unwrap_or(1),
             next_receipt_seq: self
                 .meta_u64("next_receipt_seq")?
                 .unwrap_or(1)
                 .max(max_receipt as u64 + 1),
+            next_account_receipt_seq: self
+                .meta_u64("next_account_receipt_seq")?
+                .unwrap_or(1)
+                .max(max_account_receipt as u64 + 1),
             next_job_id: self.meta_u64("next_job_id")?.unwrap_or(1),
             last_distribution_ms: self.meta_u64("last_distribution_ms")?.unwrap_or(0),
         };
@@ -4694,6 +5317,7 @@ impl Store {
         };
         st.next_template_id = meta.next_template_id;
         st.next_receipt_seq = meta.next_receipt_seq;
+        st.next_account_receipt_seq = meta.next_account_receipt_seq;
         st.last_distribution_ms = meta.last_distribution_ms;
         Ok((st, meta))
     }
@@ -5145,7 +5769,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         assert!(!s.unsent_distribution().unwrap());
         let raw = [0xab; 4];
         s.put_distribution(
@@ -5310,7 +5934,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -5543,7 +6167,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -5833,7 +6457,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -5953,7 +6577,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -6107,7 +6731,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -6301,7 +6925,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,
@@ -6613,7 +7237,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let id = s.open_pool_period("primary", 5).unwrap();
         assert!(id > 0);
         assert_eq!(s.pool_share_counts(0, u64::MAX).unwrap(), vec![]);
@@ -6702,7 +7326,7 @@ mod tests {
                 .is_err());
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.distributions.len(), 2, "rows kept");
         assert_eq!(st.balance(&miner), -10_000);
@@ -6913,7 +7537,7 @@ mod tests {
             }
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("13"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.path_balance(&m1, Path::Federation), 4_950);
         assert_eq!(st.path_balance(&m1, Path::Upstream), 2_000);
@@ -7342,5 +7966,412 @@ mod tests {
             let p = plan(sql);
             assert!(p.contains(idx), "{sql}: {p}");
         }
+    }
+
+    /// Schema 13 -> 14 in-place upgrade adds the Arrangement 2 account tables
+    /// (`miner_accounts`, `account_receipts`, `account_pool_shares`,
+    /// `account_outages`), preserves existing rows, round-trips account data
+    /// and `known_share`, and rejects future schema versions.
+    #[test]
+    fn schema_v13_to_v14_migration_and_account_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "hb-store-v14-{}-{}",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.db");
+        let db_str = db.to_str().unwrap();
+        let hub = Key32([0x42; 32]);
+
+        // Seed a v13 database by opening fresh, inserting a miner, then dropping
+        // the four v14 tables and resetting schema_version to 13.
+        {
+            let mut s = Store::open(Some(db_str), "normal", hub).unwrap();
+            let _ = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+            let miner = Key32([0x11; 32]);
+            s.conn
+                .execute(
+                    "INSERT INTO miners (npub, alias, first_seen_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![&miner.0[..], "keep-me", 1_000i64, 2_000i64],
+                )
+                .unwrap();
+            s.conn
+                .execute_batch(
+                    "DROP TABLE miner_accounts;
+                     DROP TABLE account_receipts;
+                     DROP TABLE account_pool_shares;
+                     DROP TABLE account_outages;
+                     DELETE FROM hub_meta WHERE key = 'next_account_receipt_seq';
+                     UPDATE hub_meta SET value = '13' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        // Re-open: upgrades v13 -> v14 in place, preserving existing rows.
+        let mut s = Store::open(Some(db_str), "normal", hub).unwrap();
+        let ver: String = s
+            .conn
+            .query_row(
+                "SELECT value FROM hub_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION.to_string());
+        let (st, meta) = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+        assert_eq!(
+            st.miners
+                .get(&Key32([0x11; 32]))
+                .and_then(|m| m.alias.as_deref()),
+            Some("keep-me")
+        );
+        assert_eq!(meta.next_account_receipt_seq, 1);
+
+        // Round-trip Arrangement 2 tables: miner_accounts, account_receipts,
+        // account_pool_shares, account_outages, and known_share dedup.
+        let miner = Key32([0x22; 32]);
+        let aid = hubledger::account::pool_account_id("pool1", "Alice.S21");
+        s.touch_miner_account(&miner, &aid, "pool1", 10_000)
+            .unwrap();
+        let accts = s.miner_accounts(&miner).unwrap();
+        assert_eq!(accts.len(), 1);
+        assert_eq!(accts[0].account_id, aid);
+        assert_eq!(accts[0].pool, "pool1");
+
+        let share_hash = Key32([0x00; 32]);
+        let key = hubledger::keys::SigningKey::from_secret_bytes(&[7u8; 32]).unwrap();
+        let mut ar = hubledger::account::AccountReceipt::new(
+            key.pubkey(),
+            miner,
+            share_hash,
+            0x1f00_ffff,
+            aid,
+            0x1e00_ffff,
+            true,
+            10_500,
+        );
+        ar.sign(&key);
+        let worker = WorkerId {
+            npub: miner,
+            name: "rig0".into(),
+            path: Path::Upstream,
+        };
+        let sar = StoredAccountReceipt {
+            seq: 1,
+            receipt: ar.clone(),
+        };
+        let row = AccountPoolShareRow {
+            share_hash,
+            account_id: aid,
+            npub: miner,
+            job_id: 9,
+            pool_job_id: 42,
+            channel_id: 1,
+            target: 0x1e00_ffff,
+            seq: Some(3),
+            verdict: PoolVerdict::Accepted,
+            code: None,
+            ack_seq: Some(3),
+            block: false,
+            created_ms: 10_500,
+            updated_ms: 10_600,
+            pool: "pool1".into(),
+        };
+        let batch_item = BatchShareWrite {
+            share: ShareWrite {
+                worker: &worker,
+                job_id: 9,
+                template_id: 0,
+                version: 0x2000_0000,
+                ntime: 10,
+                nonce: 1,
+                extranonce: &[0; 8],
+                share_hash,
+                local_target: 0x1f00_ffff,
+                weight: 1,
+                snapshot_seq: 0,
+                meets_federation: false,
+                meets_bitcoin: false,
+                accepted_ms: 10_500,
+            },
+            rescale: None,
+            receipt: None,
+            account_receipt: Some(&sar),
+            account_pool_share: Some(&row),
+            address_binding: None,
+            new_miner: None,
+        };
+        s.record_shares_batch(&[batch_item], &[], &[]).unwrap();
+        assert!(s.known_share(&share_hash).unwrap().is_some());
+        let (page, next) = s.account_receipts(&miner, 0, 10).unwrap();
+        assert!(next.is_none());
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, 1);
+        assert_eq!(page[0].receipt.to_bytes(), ar.to_bytes());
+
+        let ps = s.account_pool_shares(&miner, 0, i64::MAX as u64).unwrap();
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].verdict, PoolVerdict::Accepted);
+
+        let oid = s.open_account_outage(&aid, 20_000, "link lost").unwrap();
+        assert_eq!(s.close_account_outage(Some(oid), 25_000).unwrap(), 1);
+        let outs = s
+            .account_outages_for_ids(&[aid], 0, i64::MAX as u64)
+            .unwrap();
+        assert_eq!(outs.len(), 1);
+        assert_eq!((outs[0].start_ms, outs[0].end_ms), (20_000, Some(25_000)));
+
+        // A future schema version must be refused by this build.
+        s.conn
+            .execute(
+                "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
+                [(SCHEMA_VERSION + 1).to_string()],
+            )
+            .unwrap();
+        drop(s);
+        let err = Store::open(Some(db_str), "normal", hub).err().unwrap();
+        assert!(
+            err.to_string().contains("schema version"),
+            "unexpected error: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_tables_prune_page_and_recover_stale_on_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "hb-acct-prune-{}-{}",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.db");
+        let db_str = db.to_str().unwrap();
+        let hub = Key32([0x55; 32]);
+        let key = hubledger::keys::SigningKey::from_secret_bytes(&[9u8; 32]).unwrap();
+        let miner = Key32([0x33; 32]);
+        let aid_old = hubledger::account::pool_account_id("pool1", "old.acct");
+        let aid_new = hubledger::account::pool_account_id("pool1", "new.acct");
+        let day_ms = DAY_MS as u64;
+        let old_ms = 10 * day_ms + 1_000;
+        let new_ms = 50 * day_ms + 1_000;
+        let cutoff_ms = 30 * day_ms;
+
+        {
+            let mut s = Store::open(Some(db_str), "normal", hub).unwrap();
+            s.touch_miner_account(&miner, &aid_old, "pool1", old_ms)
+                .unwrap();
+            s.touch_miner_account(&miner, &aid_new, "pool1", new_ms)
+                .unwrap();
+
+            let worker = WorkerId {
+                npub: miner,
+                name: "r0".into(),
+                path: Path::Upstream,
+            };
+            let make_ar = |seq: u64, hbyte: u8, aid: Key32, ts: u64| {
+                let mut ar = hubledger::account::AccountReceipt::new(
+                    key.pubkey(),
+                    miner,
+                    Key32([hbyte; 32]),
+                    0x1f00_ffff,
+                    aid,
+                    0x1e00_ffff,
+                    true,
+                    ts,
+                );
+                ar.sign(&key);
+                StoredAccountReceipt { seq, receipt: ar }
+            };
+            let ar_old = make_ar(1, 0x01, aid_old, old_ms);
+            let ar_new = make_ar(2, 0x02, aid_new, new_ms);
+            let ps_old = AccountPoolShareRow {
+                share_hash: Key32([0x01; 32]),
+                account_id: aid_old,
+                npub: miner,
+                job_id: 1,
+                pool_job_id: 1,
+                channel_id: 1,
+                target: 0x1e00_ffff,
+                seq: Some(1),
+                verdict: PoolVerdict::Accepted,
+                code: None,
+                ack_seq: Some(1),
+                block: false,
+                created_ms: old_ms,
+                updated_ms: old_ms + 100,
+                pool: "pool1".into(),
+            };
+            let ps_new = AccountPoolShareRow {
+                share_hash: Key32([0x02; 32]),
+                account_id: aid_new,
+                npub: miner,
+                job_id: 2,
+                pool_job_id: 2,
+                channel_id: 1,
+                target: 0x1e00_ffff,
+                seq: Some(2),
+                verdict: PoolVerdict::Accepted,
+                code: None,
+                ack_seq: Some(2),
+                block: false,
+                created_ms: new_ms,
+                updated_ms: new_ms + 100,
+                pool: "pool1".into(),
+            };
+            let ps_pending = AccountPoolShareRow {
+                share_hash: Key32([0x03; 32]),
+                account_id: aid_new,
+                npub: miner,
+                job_id: 3,
+                pool_job_id: 3,
+                channel_id: 1,
+                target: 0x1e00_ffff,
+                seq: None,
+                verdict: PoolVerdict::Pending,
+                code: None,
+                ack_seq: None,
+                block: false,
+                created_ms: new_ms + 50,
+                updated_ms: new_ms + 50,
+                pool: "pool1".into(),
+            };
+            let ps_submitted = AccountPoolShareRow {
+                share_hash: Key32([0x04; 32]),
+                account_id: aid_new,
+                npub: miner,
+                job_id: 4,
+                pool_job_id: 4,
+                channel_id: 1,
+                target: 0x1e00_ffff,
+                seq: Some(4),
+                verdict: PoolVerdict::Submitted,
+                code: None,
+                ack_seq: None,
+                block: false,
+                created_ms: new_ms + 60,
+                updated_ms: new_ms + 60,
+                pool: "pool1".into(),
+            };
+            let items = [
+                BatchShareWrite {
+                    share: ShareWrite {
+                        worker: &worker,
+                        job_id: 1,
+                        template_id: 0,
+                        version: 0x2000_0000,
+                        ntime: 1,
+                        nonce: 1,
+                        extranonce: &[0; 8],
+                        share_hash: Key32([0x01; 32]),
+                        local_target: 0x1f00_ffff,
+                        weight: 1,
+                        snapshot_seq: 0,
+                        meets_federation: false,
+                        meets_bitcoin: false,
+                        accepted_ms: old_ms,
+                    },
+                    rescale: None,
+                    receipt: None,
+                    account_receipt: Some(&ar_old),
+                    account_pool_share: Some(&ps_old),
+                    address_binding: None,
+                    new_miner: None,
+                },
+                BatchShareWrite {
+                    share: ShareWrite {
+                        worker: &worker,
+                        job_id: 2,
+                        template_id: 0,
+                        version: 0x2000_0000,
+                        ntime: 2,
+                        nonce: 2,
+                        extranonce: &[0; 8],
+                        share_hash: Key32([0x02; 32]),
+                        local_target: 0x1f00_ffff,
+                        weight: 1,
+                        snapshot_seq: 0,
+                        meets_federation: false,
+                        meets_bitcoin: false,
+                        accepted_ms: new_ms,
+                    },
+                    rescale: None,
+                    receipt: None,
+                    account_receipt: Some(&ar_new),
+                    account_pool_share: Some(&ps_new),
+                    address_binding: None,
+                    new_miner: None,
+                },
+            ];
+            s.record_shares_batch(&items, &[], &[]).unwrap();
+            s.put_account_pool_shares(&[ps_pending, ps_submitted])
+                .unwrap();
+
+            // Paging across 4 pool shares with limit=2.
+            let (p1, n1) = s
+                .account_pool_shares_paged(&miner, 0, 0, u64::MAX, 2)
+                .unwrap();
+            assert_eq!(p1.len(), 2);
+            let after1 = n1.expect("next cursor");
+            let (p2, n2) = s
+                .account_pool_shares_paged(&miner, after1, 0, u64::MAX, 2)
+                .unwrap();
+            assert_eq!(p2.len(), 2);
+            assert!(n2.is_none());
+
+            // Closed old outage (prunable), recent closed outage, and open old outage (kept).
+            let o_old = s.open_account_outage(&aid_old, old_ms, "old").unwrap();
+            s.close_account_outage(Some(o_old), old_ms + 5_000).unwrap();
+            let o_new = s.open_account_outage(&aid_new, new_ms, "new").unwrap();
+            s.close_account_outage(Some(o_new), new_ms + 5_000).unwrap();
+            let _o_open = s
+                .open_account_outage(&aid_new, old_ms, "still-open")
+                .unwrap();
+
+            // Prune at cutoff_ms: old rows deleted, recent & open rows preserved.
+            assert_eq!(s.prune_account_receipts(cutoff_ms, 100).unwrap(), 1);
+            assert_eq!(s.prune_account_pool_shares(cutoff_ms, 100).unwrap(), 1);
+            assert_eq!(s.prune_account_outages(cutoff_ms, 100).unwrap(), 1);
+            assert_eq!(s.prune_idle_miner_accounts(cutoff_ms, 100).unwrap(), 1);
+
+            assert_eq!(s.account_receipts(&miner, 0, 100).unwrap().0.len(), 1);
+            assert_eq!(s.account_pool_shares(&miner, 0, u64::MAX).unwrap().len(), 3);
+            assert_eq!(
+                s.account_outages_for_ids(&[aid_old, aid_new], 0, u64::MAX)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            let remaining_accts = s.miner_accounts(&miner).unwrap();
+            assert_eq!(remaining_accts.len(), 1);
+            assert_eq!(remaining_accts[0].account_id, aid_new);
+        }
+
+        // Re-open Store: leftover `pending` and `submitted` rows become `unconfirmed`/`hub-restart`.
+        {
+            let s = Store::open(Some(db_str), "normal", hub).unwrap();
+            let rows = s.account_pool_shares(&miner, 0, u64::MAX).unwrap();
+            assert_eq!(rows.len(), 3);
+            let accepted = rows
+                .iter()
+                .filter(|r| r.verdict == PoolVerdict::Accepted)
+                .count();
+            let restarted = rows
+                .iter()
+                .filter(|r| {
+                    r.verdict == PoolVerdict::Unconfirmed
+                        && r.code.as_deref() == Some("hub-restart")
+                })
+                .count();
+            assert_eq!(accepted, 1);
+            assert_eq!(restarted, 2);
+
+            let summary = s
+                .account_pool_share_summary_by_day(&miner, 0, u64::MAX)
+                .unwrap();
+            assert_eq!(summary.len(), 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

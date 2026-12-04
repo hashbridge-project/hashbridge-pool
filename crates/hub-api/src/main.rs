@@ -172,6 +172,9 @@ async fn main() -> Result<()> {
                 for w in u.backup_fee_warnings() {
                     println!("# warning: {w}");
                 }
+                if let Some(w) = u.miner_accounts_warning() {
+                    println!("# warning: {w}");
+                }
             }
             Ok(())
         }

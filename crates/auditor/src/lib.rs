@@ -72,6 +72,7 @@
 //! upstream audit counts the upstream dues alone, which is all a miner that
 //! mines only upstream is owed.
 
+pub mod account;
 pub mod esplora;
 #[cfg(test)]
 mod mock;
@@ -229,6 +230,17 @@ pub struct AuditConfig {
     /// The split the miner's workers use (rule 10): `split=<n>`, or `auto`.
     /// `None`: rule 10 does not run.
     pub split: Option<hub_api::split::Split>,
+    /// Arrangement 2 (B#6): the miner's own pool username (`upstream=<pool_user>`).
+    /// Enables rule 11 and Arrangement 2 validation in rules 2 and 10.
+    pub account: Option<String>,
+    /// Optional pool statement file (`{ "YYYY-MM-DD": <accepted_work_u128>, ... }`,
+    /// UTC dates) for rule 11(b).
+    pub pool_days_file: Option<std::path::PathBuf>,
+    /// Optional Arrangement-2 start timestamp (Unix ms, `L1`): scopes arrangement
+    /// mismatch checks to receipts at or after this time (within retention) so a
+    /// miner switching between Arrangement 1 and Arrangement 2 does not fail on
+    /// historical receipts from before the switch.
+    pub account_since_ms: Option<u64>,
     /// `[rules] max_unpaid_sats`: the most of its due a hub may hold back unpaid
     /// before rule 5 fails, whatever distribution minimum it publishes. `None`:
     /// [`MAX_UNPAID_SATS`].
@@ -317,6 +329,9 @@ pub struct Report {
     /// outages left out, the 30-day check.
     #[serde(default)]
     pub split: Option<split::SplitReport>,
+    /// What rule 11 checked for Arrangement 2 account delivery.
+    #[serde(default)]
+    pub account: Option<account::AccountReport>,
     pub evidence: Vec<Event>,
     /// What this run could not judge, and why: a first run, receipts the hub's
     /// retention has deleted.
@@ -673,6 +688,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             terms: vec![],
             upstream_pools: vec![],
             split: None,
+            account: None,
             evidence: vec![],
             notes: vec![],
             memory: Memory::default(),
@@ -925,22 +941,72 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         }
         prev = Some(r);
     }
+    // ---- Arrangement 2 account receipts (rule 2 + rules 10 & 11) ----
+    let acct_fetched = account::fetch_receipts(cfg, &keys, src)?;
+    let acct_receipts_err = acct_fetched.failure_message(&format!(
+        "/upstream/accounts/{}/receipts",
+        cfg.miner_npub.hex()
+    ));
+    let (mut acct_receipts, acct_read_ms, has_account_endpoint) = match acct_fetched {
+        account::EndpointOutcome::Ok(f) => {
+            for why in &f.refused {
+                cx.fail(2, None, why.clone());
+            }
+            if !f.receipts.is_empty() && f.refused.is_empty() {
+                cx.pass(2);
+            }
+            (f.receipts, Some(f.read_ms), true)
+        }
+        _ => (Vec::new(), None, false),
+    };
+    // H2: reject any AccountReceipt that recycles a share_hash already present
+    // in the audited path's receipts (federation or arrangement-1 upstream).
+    if !acct_receipts.is_empty() {
+        let primary_hashes: HashSet<Key32> = receipts.iter().map(|(_, r)| r.share_hash).collect();
+        let mut clean = Vec::with_capacity(acct_receipts.len());
+        for (seq, ar) in acct_receipts {
+            if primary_hashes.contains(&ar.share_hash) {
+                cx.fail(
+                    2,
+                    None,
+                    format!(
+                        "account receipt seq {seq} recycles share_hash {} from {} receipts",
+                        ar.share_hash.short(),
+                        path.as_str()
+                    ),
+                );
+            } else {
+                clean.push((seq, ar));
+            }
+        }
+        acct_receipts = clean;
+    }
+    if !fed {
+        cx.report.receipts = cx.report.receipts.saturating_add(acct_receipts.len());
+    }
+
     if let Some(n) = cfg.accepted_shares {
         // The miner's own count covers every path it mined; a split port's
-        // worker is receipted on each share's job's path (TDR 06 §5.3).
+        // worker is receipted on each share's job's path (TDR 06 §5.3), and
+        // Arrangement 2 shares receive AccountReceipts (amendment 53).
         let other = match path {
             Path::Federation => Path::Upstream,
             Path::Upstream => Path::Federation,
         };
         let elsewhere = count_receipts(cfg, &keys, src, other)?;
-        let issued = receipts.len() + elsewhere;
+        let acct_n = acct_receipts.len();
+        let issued = receipts.len() + elsewhere + acct_n;
+        // H2: two-sided receipt parity. Allow small in-flight slack (4..=32 shares,
+        // <= 0.5% of n) so live shutdown races do not false-positive while hub-fabricated
+        // AccountReceipts cannot inflate Rule 10's W_up.
+        let inflight_slack = (4 + n / 200).min(32);
         if (issued as u64) < n {
             cx.fail(
                 2,
                 None,
                 format!(
                     "receipt parity: {n} shares accepted, {issued} receipts issued \
-                     ({} {}, {elsewhere} {})",
+                     ({} {}, {elsewhere} {}, {acct_n} account)",
                     receipts.len(),
                     path.as_str(),
                     other.as_str()
@@ -953,6 +1019,27 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
                 0,
                 None,
                 json!({ "accepted_shares": n, "receipts_issued": issued, "note": "receipts withheld" }),
+                src,
+            );
+        } else if (issued as u64) > n.saturating_add(inflight_slack) {
+            cx.fail(
+                2,
+                None,
+                format!(
+                    "receipt parity: {n} shares accepted, {issued} receipts issued \
+                     ({} {}, {elsewhere} {}, {acct_n} account; exceeds in-flight slack {inflight_slack})",
+                    receipts.len(),
+                    path.as_str(),
+                    other.as_str()
+                ),
+            );
+            emit_evidence(
+                cfg,
+                &mut cx,
+                2,
+                0,
+                None,
+                json!({ "accepted_shares": n, "receipts_issued": issued, "slack": inflight_slack, "note": "excess receipts issued" }),
                 src,
             );
         } else {
@@ -1200,7 +1287,12 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     // answer that it has none, from a hub that had one, lists one, or publishes
     // upstream terms (`upstream_path_owed`).
     let mut path_gone = false;
-    let upstream_read = if fed && (cfg.expected_script.is_some() || cfg.split.is_some()) {
+    let upstream_read = if fed
+        && (cfg.expected_script.is_some()
+            || cfg.split.is_some()
+            || cfg.account.is_some()
+            || !acct_receipts.is_empty())
+    {
         let read = fetch_receipts(cfg, &keys, src, Path::Upstream)?;
         match &read {
             Some(f) => {
@@ -1234,14 +1326,145 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     } else {
         None
     };
-    let serves_upstream = upstream_read.is_some();
+    let has_upstream_receipts_api = upstream_read.is_some();
+    let serves_upstream = has_upstream_receipts_api || has_account_endpoint || !fed;
     let Fetched {
         receipts: up_receipts,
         read_ms: up_read_ms,
         ..
     } = upstream_read.unwrap_or_default();
 
-    // ---- rule 10: the split (U3, TDR 06 §5.8) ----
+    // H2: cross-path share_hash deduplication against the *other* path's receipts
+    // (arrangement-1 upstream receipts on a federation audit, or federation receipts
+    // on an upstream audit).
+    if !acct_receipts.is_empty() {
+        let other_hashes: HashSet<Key32> = if fed {
+            up_receipts.iter().map(|r| r.share_hash).collect()
+        } else {
+            fetch_receipts(cfg, &keys, src, Path::Federation)?
+                .map(|f| f.receipts.into_iter().map(|r| r.share_hash).collect())
+                .unwrap_or_default()
+        };
+        if !other_hashes.is_empty() {
+            let other_label = if fed { "upstream" } else { "federation" };
+            let mut clean = Vec::with_capacity(acct_receipts.len());
+            for (seq, ar) in acct_receipts {
+                if other_hashes.contains(&ar.share_hash) {
+                    cx.fail(
+                        2,
+                        None,
+                        format!(
+                            "account receipt seq {seq} recycles share_hash {} from {other_label} receipts",
+                            ar.share_hash.short(),
+                        ),
+                    );
+                } else {
+                    clean.push((seq, ar));
+                }
+            }
+            acct_receipts = clean;
+        }
+    }
+
+    // M1: clamp account endpoint queries to the hub's published receipt retention
+    // window (`today - retention_days`, aligned on a UTC day boundary).
+    let retention_days = policy.receipts_retention_days.max(1);
+    let today_day = cfg.clock.now_ms() / split::DAY_MS;
+    let retention_from_ms = today_day
+        .saturating_sub(retention_days)
+        .saturating_mul(split::DAY_MS);
+
+    let need_account_meta = serves_upstream || cfg.account.is_some() || !acct_receipts.is_empty();
+    let primary_pools = if need_account_meta {
+        account::fetch_primary_pools(cfg, &keys, src, &info)?
+    } else {
+        account::PrimaryPools::default()
+    };
+    let acct_summary_outcome =
+        if cfg.account.is_some() || (fed && cfg.split.is_some() && !acct_receipts.is_empty()) {
+            account::fetch_summary(cfg, src, retention_from_ms)?
+        } else {
+            account::EndpointOutcome::NotFound("not requested".into())
+        };
+    let acct_pool_shares_outcome = if cfg.account.is_some() {
+        account::fetch_pool_shares(cfg, src, retention_from_ms)?
+    } else {
+        account::EndpointOutcome::NotFound("not requested".into())
+    };
+
+    // ---- Arrangement consistency checks (B#6, M6, L1, L2) ----
+    // Run on BOTH federation and standalone/100%-upstream audits, with or without
+    // `--split`, scoped to receipts within the active retention window (and optional
+    // `[miner] account_since_ms`).
+    if need_account_meta {
+        let scope_from_ms = retention_from_ms.max(cfg.account_since_ms.unwrap_or(0));
+        let arr1_in_scope = if fed {
+            up_receipts
+                .iter()
+                .filter(|r| r.unix_ms >= scope_from_ms)
+                .count()
+        } else {
+            receipts
+                .iter()
+                .filter(|(_, r)| r.unix_ms >= scope_from_ms)
+                .count()
+        };
+        if let Some(pool_user) = cfg.account.as_deref() {
+            if arr1_in_scope > 0 {
+                cx.fail(
+                    10,
+                    None,
+                    format!(
+                        "miner declared pool account {pool_user:?}, but hub issued {arr1_in_scope} \
+                         arrangement-1 upstream receipts (mined its own account)"
+                    ),
+                );
+            }
+            for &(seq, ref ar) in &acct_receipts {
+                if ar.unix_ms < scope_from_ms {
+                    continue;
+                }
+                match primary_pools.expected_aid_at(ar.unix_ms, pool_user) {
+                    Some((exp, pool_name)) => {
+                        if ar.account_id != exp {
+                            cx.fail(
+                                10,
+                                None,
+                                format!(
+                                    "account receipt seq {seq} names account {}, expected {} ({pool_name}/{pool_user})",
+                                    ar.account_id.short(),
+                                    exp.short(),
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        cx.fail(
+                            10,
+                            None,
+                            "hub issued account receipts but /hub and /upstream/terms name no primary upstream pool",
+                        );
+                    }
+                }
+            }
+        } else {
+            let acct_in_scope = acct_receipts
+                .iter()
+                .filter(|(_, r)| r.unix_ms >= scope_from_ms)
+                .count();
+            if acct_in_scope > 0 {
+                cx.fail(
+                    10,
+                    None,
+                    format!(
+                        "miner declared no pool account, but hub issued {acct_in_scope} arrangement-2 account receipts"
+                    ),
+                );
+            }
+        }
+    }
+
+    // ---- rule 10: the split (U3, TDR 06 §5.8, B#6 amendment 53) ----
     if let (true, Some(declared)) = (fed, cfg.split) {
         if !serves_upstream {
             // A split that sends work upstream, on a hub with nowhere to send it.
@@ -1265,26 +1488,66 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             // Both paths up to the earlier read: the rules above can take
             // minutes, and the later read holds work the earlier one could not
             // (lab, 2026-11-01: 89% upstream read for a miner at 70%).
-            let until = receipts_read_ms.min(up_read_ms);
+            let mut until = receipts_read_ms;
+            if has_upstream_receipts_api {
+                until = until.min(up_read_ms);
+            }
+            if let Some(ar_ms) = acct_read_ms {
+                until = until.min(ar_ms);
+            }
             let mine: Vec<Receipt> = receipts
                 .iter()
                 .map(|r| r.1.clone())
                 .filter(|r| r.unix_ms < until)
                 .collect();
-            let ups: Vec<Receipt> = up_receipts
+            let mut up_items: Vec<(u64, u32)> = up_receipts
                 .iter()
                 .filter(|r| r.unix_ms < until)
-                .cloned()
+                .map(|r| (r.unix_ms, r.local_target))
                 .collect();
-            let c = split::check(
+            up_items.extend(
+                acct_receipts
+                    .iter()
+                    .map(|(_, r)| r)
+                    .filter(|r| r.unix_ms < until)
+                    .map(|r| (r.unix_ms, r.local_target)),
+            );
+            // M2: for an Arrangement 2 miner, ONLY that account's own
+            // `account_outages` apply under the single daily cap (skip hub
+            // Arrangement 1 `/upstream/outages` completely).
+            let acct_outages: Option<Vec<split::Outage>> = cfg.account.as_deref().map(|pu| {
+                let allowed_aids = primary_pools.all_aids(pu);
+                acct_summary_outcome
+                    .as_ok()
+                    .map(|s| {
+                        s.outages
+                            .iter()
+                            .filter(|(aid, _)| {
+                                allowed_aids.is_empty() || allowed_aids.contains(aid)
+                            })
+                            .map(|(_, o)| o.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            let mut c = split::check(
                 cfg,
                 &keys,
                 src,
                 policy.receipts_retention_days,
                 declared,
                 &mine,
-                &ups,
+                &up_items,
+                acct_outages.as_deref(),
             )?;
+            if cfg.account.is_some() && cfg.pool_days_file.is_none() {
+                let note = "arrangement 2 split verification rests on the hub's signed \
+                            AccountReceipts alone; supply --pool-days-file (rule 11b) to bind \
+                            receipted account work to the pool's statement"
+                    .to_string();
+                c.report.notes.push(note.clone());
+                cx.report.notes.push(note);
+            }
             for f in &c.failures {
                 cx.fail(10, None, f.clone());
             }
@@ -1311,6 +1574,45 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         }
     }
 
+    // ---- rule 11: account delivery (B#6, amendment 53) ----
+    if let Some(pool_user) = cfg.account.as_deref() {
+        let c = account::check(
+            cfg,
+            pool_user,
+            &primary_pools,
+            &acct_receipts,
+            acct_read_ms,
+            acct_receipts_err,
+            &acct_summary_outcome,
+            &acct_pool_shares_outcome,
+            retention_from_ms,
+        )?;
+        for f in &c.failures {
+            cx.fail(11, None, f.clone());
+        }
+        if c.failures.is_empty() && c.judged {
+            cx.pass(11);
+        } else if !c.failures.is_empty() {
+            emit_evidence(
+                cfg,
+                &mut cx,
+                11,
+                0,
+                None,
+                json!({
+                    "account_id": c.report.account_id,
+                    "pool": c.report.pool,
+                    "days_checked": c.report.days_checked,
+                    "findings": c.failures,
+                    "note": "arrangement-2 account delivery check (rule 11)",
+                }),
+                src,
+            );
+        }
+        cx.report.notes.extend(c.report.notes.iter().cloned());
+        cx.report.account = Some(c.report);
+    }
+
     // ---- rules 8 and 9: upstream terms and obligations (TDR 06 step 5) ----
     // On the upstream path for themselves; on the federation path for the
     // upstream dues rule 5 adds to the federation's.
@@ -1331,7 +1633,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     let up = if !fed {
         let rs: Vec<Receipt> = receipts.iter().map(|r| r.1.clone()).collect();
         upstream::check(cfg, src, &ctx, &rs)?
-    } else if serves_upstream && cfg.expected_script.is_some() {
+    } else if has_upstream_receipts_api && cfg.expected_script.is_some() {
         upstream::check(cfg, src, &ctx, &up_receipts)?
     } else {
         None
@@ -1577,8 +1879,9 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
 /// the next run should remember.
 fn finish(mut cx: Ctx, memory: Memory) -> Report {
     // Rules 6 and 7 are the share chain's; 8 and 9 the upstream path's; 10
-    // the federation audit's, for a miner that declares its split.
-    for rule in 1..=10u8 {
+    // the federation audit's, for a miner that declares its split; 11 for a
+    // miner that declares an Arrangement 2 pool account.
+    for rule in 1..=11u8 {
         let st = match cx.touched.get(&rule) {
             Some(true) => Status::Pass,
             Some(false) => Status::Fail,

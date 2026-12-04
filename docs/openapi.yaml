@@ -169,6 +169,58 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Signed" }
         "401": { $ref: "#/components/responses/Error" }
+  /upstream/accounts/{miner}:
+    get:
+      summary: Lightweight per-day summary of a miner's Arrangement 2 pool account aggregates and account outages (audit rules 10 & 11)
+      description: Private as `/miner/{miner}` is, with the same NIP-98 token. Never exposes raw `pool_user` strings (only `account_id`). Individual pool shares are served via paged `/upstream/accounts/{miner}/pool_shares`.
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+        - { $ref: "#/components/parameters/hub" }
+      security: [{ nip98: [] }, {}]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /upstream/accounts/{miner}/pool_shares:
+    get:
+      summary: Paged Arrangement 2 pool-target shares and verdicts for a miner (audit rule 11)
+      description: Private as `/miner/{miner}` is, with the same NIP-98 token. Paginated by `after` cursor (`limit` 1..=1000), optionally bounded by `[from, to)` ms. Read off the engine lock.
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - name: after
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - { $ref: "#/components/parameters/from" }
+        - { $ref: "#/components/parameters/to" }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 }
+        - { $ref: "#/components/parameters/hub" }
+      security: [{ nip98: [] }, {}]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /upstream/accounts/{miner}/receipts:
+    get:
+      summary: Signed Arrangement 2 AccountReceipts for a miner (audit rules 2, 10 & 11)
+      description: Private as `/miner/{miner}` is, with the same NIP-98 token. Paginated by `after` cursor (`limit` 1..=1000). Read off the engine lock.
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - name: after
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 }
+        - { $ref: "#/components/parameters/hub" }
+      security: [{ nip98: [] }, {}]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /upstream/statements:
     get:
       summary: The pool's payments and the hub's obligations by day

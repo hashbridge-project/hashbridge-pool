@@ -174,6 +174,9 @@ pub struct Job {
     pub job_id: u64,
     /// The ledger a share on this job is credited to.
     pub path: Path,
+    /// Arrangement 2 (B#6): set to the miner's `account_id` for a per-account
+    /// upstream job (`path = Path::Upstream`, no ledger credit or snapshot).
+    pub account: Option<Key32>,
     pub template_id: u64,
     pub template: Template,
     /// The snapshot of `path`'s ledger whose root this job's coinbase commits.
@@ -505,6 +508,9 @@ struct StagedShare {
     accepted_ms: u64,
     rescale: Option<Rescale>,
     receipt: Option<StoredReceipt>,
+    account_receipt: Option<StoredAccountReceipt>,
+    account_pool_share: Option<AccountPoolShareRow>,
+    account_id: Option<Key32>,
     address_binding: Option<(Binding, BindingState, MinerRow)>,
     new_miner: Option<MinerRow>,
     dedupe: String,
@@ -545,6 +551,14 @@ struct Retention {
     upstream_outages_before: Option<u64>,
     /// Closed `upstream_pool_periods` prune in progress.
     upstream_pool_periods_before: Option<u64>,
+    /// Arrangement-2 `account_receipts` prune in progress.
+    account_receipts_before: Option<u64>,
+    /// Arrangement-2 finalized `account_pool_shares` prune in progress.
+    account_pool_shares_before: Option<u64>,
+    /// Arrangement-2 closed `account_outages` prune in progress.
+    account_outages_before: Option<u64>,
+    /// Arrangement-2 idle `miner_accounts` prune in progress.
+    miner_accounts_before: Option<u64>,
     /// When the last step ended, which is what the next may spend from.
     last_step: Option<std::time::Instant>,
 }
@@ -632,6 +646,9 @@ pub struct Metrics {
     /// Fee bumps (BIP-125 replacements) signed and recorded, of distributions, coin merges
     /// and sweeps no block had `rbf_after_blocks` after they were sent.
     pub rbf_bumps: u64,
+    /// Arrangement 2 (B#6): signed `AccountReceipt`s issued and per-account outages opened.
+    pub account_receipts: u64,
+    pub account_outages: u64,
 }
 
 /// A connected worker's routing on a split port (TDR 06 §5.3), as its
@@ -646,6 +663,8 @@ pub struct WorkerRoute {
     /// The path its session mines now.
     pub path: Path,
     pub switches: u64,
+    /// Arrangement 2 account id when the worker routes upstream to its own pool account.
+    pub account: Option<Key32>,
 }
 
 pub struct Engine {
@@ -654,7 +673,7 @@ pub struct Engine {
     hub: Key32,
     payout_script: Vec<u8>,
     pub state: HubState,
-    store: Store,
+    pub(crate) store: Store,
     /// Set when a store write failed; the hub then refuses shares and refreshes.
     pub storage_error: Option<String>,
     seen: BTreeMap<u64, JobSeen>,
@@ -665,8 +684,8 @@ pub struct Engine {
     sidecar: Option<Arc<dyn SidecarLink>>,
     /// Shared, so a share takes its job without copying the template's
     /// transactions under the lock.
-    jobs: BTreeMap<u64, Arc<Job>>,
-    next_job_id: u64,
+    pub(crate) jobs: BTreeMap<u64, Arc<Job>>,
+    pub(crate) next_job_id: u64,
     missed_refreshes: u32,
     pub standalone_fallback: bool,
     /// The open `federation_fallbacks` row while a federated hub mines standalone.
@@ -730,6 +749,8 @@ pub struct Engine {
     routes: HashMap<(Key32, String), WorkerRoute>,
     /// The SV2 upstream link's state (`[upstream]`, TDR 06 §5.2).
     pub sv2: LinkState,
+    /// Isolated per-account upstream links (arrangement 2, B#6).
+    pub accounts: crate::accounts::AccountLinks,
     /// Woken when a job brings a new Bitcoin tip, so the upstream link
     /// declares for it at once rather than on its next poll: a federation job
     /// usually learns the tip first, and a split session takes the first job
@@ -1015,6 +1036,15 @@ impl Engine {
         store.close_fallback(None, clock.now_ms())?;
         // And the pool the hub was mining for: it starts again on the primary.
         store.close_pool_period(None, clock.now_ms(), "hub stopped")?;
+        // Close any arrangement-2 account outages open before restart.
+        store.close_account_outage(None, clock.now_ms())?;
+        if let Some(w) = cfg
+            .upstream
+            .as_ref()
+            .and_then(|u| u.miner_accounts_warning())
+        {
+            tracing::warn!("{w}");
+        }
         let mut tip_seen = TipSeen::default();
         let _ = tip_seen.read(&*chain, clock.now_ms());
         let mut engine = Self {
@@ -1069,6 +1099,7 @@ impl Engine {
             node_root_tip: None,
             routes: HashMap::new(),
             sv2: LinkState::default(),
+            accounts: crate::accounts::AccountLinks::default(),
             tip_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             clock,
             terms: Vec::new(),
@@ -1119,12 +1150,12 @@ impl Engine {
         self.current_job_on(Path::Federation)
     }
 
-    /// The newest job on `path`.
+    /// The newest job on `path` (excluding arrangement-2 per-account jobs).
     pub fn current_job_on(&self, path: Path) -> Option<&Job> {
         self.jobs
             .values()
             .rev()
-            .find(|j| j.path == path)
+            .find(|j| j.path == path && j.account.is_none())
             .map(Arc::as_ref)
     }
 
@@ -1183,6 +1214,20 @@ impl Engine {
         path: Path,
         switched: bool,
     ) {
+        self.note_route_with_account(session, workers, split, bps, path, switched, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_route_with_account(
+        &mut self,
+        session: u32,
+        workers: &[(Key32, String)],
+        split: Split,
+        bps: u16,
+        path: Path,
+        switched: bool,
+        account: Option<Key32>,
+    ) {
         if switched {
             self.metrics.split_switches += 1;
         }
@@ -1196,12 +1241,14 @@ impl Engine {
                     bps,
                     path,
                     switches: 0,
+                    account,
                 });
             r.session = session;
             r.split = split;
             r.bps = bps;
             r.path = path;
             r.switches += switched as u64;
+            r.account = account;
         }
     }
 
@@ -1235,7 +1282,7 @@ impl Engine {
     }
 
     /// Record a failed store write and stop the hub (see the module docs).
-    fn storage_failed(&mut self, what: &str, e: anyhow::Error) {
+    pub(crate) fn storage_failed(&mut self, what: &str, e: anyhow::Error) {
         let msg = format!("storage write failed ({what}): {e:#}; hub stopped accepting shares");
         tracing::error!("{msg}");
         if self.storage_error.is_none() {
@@ -1244,7 +1291,7 @@ impl Engine {
         }
     }
 
-    fn check_store(&mut self, what: &str, r: anyhow::Result<()>) {
+    pub(crate) fn check_store(&mut self, what: &str, r: anyhow::Result<()>) {
         if let Err(e) = r {
             self.storage_failed(what, e);
         }
@@ -1254,6 +1301,7 @@ impl Engine {
         Meta {
             next_template_id: self.state.next_template_id,
             next_receipt_seq: self.state.next_receipt_seq,
+            next_account_receipt_seq: self.state.next_account_receipt_seq,
             next_job_id: self.next_job_id,
             last_distribution_ms: self.state.last_distribution_ms,
         }
@@ -1443,24 +1491,35 @@ impl Engine {
             .retain(|seq, s| live.contains(&s.template_id) || *seq == newest);
     }
 
-    /// Serve a new job: keep the newest [`JOBS_KEPT`] of its path, and forget
+    /// Serve a new job: keep the newest [`JOBS_KEPT`] per `(path, account)` so
+    /// per-account jobs never evict arrangement-1 jobs or each other, and forget
     /// the dedupe sets and cached snapshots of the jobs that go.
-    fn insert_job(&mut self, job: Job) {
+    pub(crate) fn insert_job(&mut self, job: Job) {
         let path = job.path;
+        let account = job.account;
         self.jobs.insert(job.job_id, Arc::new(job));
-        let on_path: Vec<u64> = self
+        let on_lane: Vec<u64> = self
             .jobs
             .values()
-            .filter(|j| j.path == path)
+            .filter(|j| j.path == path && j.account == account)
             .map(|j| j.job_id)
             .collect();
-        for id in &on_path[..on_path.len().saturating_sub(JOBS_KEPT)] {
+        for id in &on_lane[..on_lane.len().saturating_sub(JOBS_KEPT)] {
             self.jobs.remove(id);
         }
         let jobs = &self.jobs;
         self.seen.retain(|id, _| jobs.contains_key(id));
-        self.evict_snapshots(path);
-        self.metrics.path_jobs[path.byte() as usize] += 1;
+        if account.is_none() {
+            self.evict_snapshots(path);
+            self.metrics.path_jobs[path.byte() as usize] += 1;
+        }
+    }
+
+    /// Remove all live jobs belonging to a closed/evicted miner account.
+    pub(crate) fn remove_account_jobs(&mut self, account_id: Key32) {
+        self.jobs.retain(|_, j| j.account != Some(account_id));
+        let jobs = &self.jobs;
+        self.seen.retain(|id, _| jobs.contains_key(id));
     }
 
     /// Coinbase halves and merkle branch of a job on the hub's own template
@@ -1575,6 +1634,7 @@ impl Engine {
         let job = Job {
             job_id,
             path: Path::Federation,
+            account: None,
             template_id,
             snapshot_seq: header.snapshot_seq,
             template,
@@ -1626,6 +1686,7 @@ impl Engine {
         let job = Job {
             job_id,
             path: Path::Upstream,
+            account: None,
             template_id,
             snapshot_seq: header.snapshot_seq,
             fed_bits: template.bits,
@@ -1803,6 +1864,7 @@ impl Engine {
         let job = Job {
             job_id,
             path: Path::Federation,
+            account: None,
             template_id,
             snapshot_seq,
             template,
@@ -2387,6 +2449,8 @@ impl Engine {
                     },
                     rescale: s.rescale.as_ref(),
                     receipt: s.receipt.as_ref(),
+                    account_receipt: s.account_receipt.as_ref(),
+                    account_pool_share: s.account_pool_share.as_ref(),
                     address_binding: s.address_binding.as_ref().map(|(b, st, m)| (b, st, m)),
                     new_miner: s.new_miner.as_ref(),
                 })
@@ -2448,6 +2512,12 @@ impl Engine {
                 self.metrics.receipts_issued += 1;
                 self.metrics.path_receipts[s.path.byte() as usize] += 1;
             }
+            if s.account_receipt.is_some() {
+                self.metrics.account_receipts += 1;
+                if let Some(aid) = s.account_id {
+                    self.record_account_work(&aid, s.accepted_ms, share_weight(s.local_target));
+                }
+            }
             self.metrics.shares_accepted += 1;
             let seen = self.seen.entry(s.job_id).or_default();
             seen.keys.insert(s.dedupe, s.accepted_ms);
@@ -2458,7 +2528,15 @@ impl Engine {
                 last_seen_ms: s.accepted_ms,
             });
             m.last_seen_ms = s.accepted_ms;
-            let left_out = self.outage_left_out(s.accepted_ms);
+            let route_acct = s.account_id.or_else(|| {
+                self.routes
+                    .get(&(s.npub, s.worker.clone()))
+                    .and_then(|r| r.account)
+            });
+            let left_out = match route_acct {
+                Some(aid) => self.account_outage_left_out(&aid, s.accepted_ms),
+                None => self.outage_left_out(s.accepted_ms),
+            };
             let w = self.state.workers.entry(s.wid).or_default();
             w.accepted += 1;
             w.last_share_ms = s.accepted_ms;
@@ -2571,6 +2649,9 @@ impl Engine {
             accepted_ms: now,
             rescale,
             receipt: Some(StoredReceipt { seq, receipt }),
+            account_receipt: None,
+            account_pool_share: None,
+            account_id: None,
             address_binding: None,
             new_miner,
             dedupe,
@@ -2757,7 +2838,7 @@ impl Engine {
             (Some(_), _, _) => credited.max(from_compact(job.fed_bits)),
             (None, Some(s), _) => {
                 let pool = from_compact(s.pool_bits);
-                if credited < pool {
+                if job.account.is_none() && credited < pool {
                     let now = self.now();
                     self.upstream_prune_capped(now);
                     self.sv2
@@ -2771,7 +2852,10 @@ impl Engine {
             // a higher difficulty (`mining.suggest_difficulty`).
             (None, None, Some(s)) => {
                 let (pool, _, _) = s.target_for(&p.extranonce1);
-                if credited < pool && self.sv2.sv1.as_ref().is_some_and(|l| !l.agent) {
+                if job.account.is_none()
+                    && credited < pool
+                    && self.sv2.sv1.as_ref().is_some_and(|l| !l.agent)
+                {
                     let now = self.now();
                     self.upstream_prune_capped(now);
                     self.sv2
@@ -2825,6 +2909,196 @@ impl Engine {
             block_result = Some(res);
         }
         let sv1_block = meets_bitcoin && job.sv1.is_some();
+
+        // ---- Arrangement 2 (miner's own pool account, B#6): isolated path ----
+        if let Some(account_id) = job.account {
+            if !(matches!(block_result, Some(None)) || sv1_block)
+                && self.account_job_stale(account_id, &job)
+            {
+                return Err(SubmitError::Stale);
+            }
+            // Compare against `from_compact(pool_bits)` intentionally (L8) so the
+            // hub's `sent` decision agrees bit-for-bit with `AccountReceipt::meets_pool_target()`
+            // in Rule 11(a).
+            let (pool_bits, meets_pool, account_pool_share) = if let Some(s) = &job.sv2 {
+                let pool_bits = s.pool_bits;
+                let meets_pool = meets(&hash, from_compact(pool_bits));
+                let aps = if meets_pool || meets_bitcoin {
+                    let share = sv2_upstream::share(
+                        &s.fixed,
+                        &p.extranonce1,
+                        &p.extranonce2,
+                        p.ntime,
+                        p.nonce,
+                        p.version,
+                    );
+                    self.queue_account_sv2_share(
+                        account_id,
+                        npub,
+                        &job,
+                        s,
+                        share_hash,
+                        share,
+                        meets_pool,
+                        meets_bitcoin,
+                    )
+                } else {
+                    None
+                };
+                (pool_bits, meets_pool, aps)
+            } else if let Some(s) = &job.sv1 {
+                let (_, pool_bits, _) = s.target_for(&p.extranonce1);
+                let meets_pool = meets(&hash, from_compact(pool_bits));
+                let aps = if meets_pool || meets_bitcoin {
+                    let mut miner_en1 = [0u8; 4];
+                    let mut miner_en2 = [0u8; 4];
+                    miner_en1.copy_from_slice(&p.extranonce1);
+                    miner_en2.copy_from_slice(&p.extranonce2);
+                    let share = sv1_link::Sv1Share {
+                        pool_job_id: s.pool_job_id.clone(),
+                        short_job_id: s.short_job_id,
+                        job_ntime: s.job_ntime,
+                        job_version: s.job_version,
+                        miner_en1,
+                        miner_en2,
+                        en2_pad_len: s.en2_pad_len,
+                        ntime: p.ntime,
+                        nonce: p.nonce,
+                        version: p.version,
+                        job_version_mask: s.version_mask,
+                    };
+                    self.queue_account_sv1_share(
+                        account_id,
+                        npub,
+                        &job,
+                        s,
+                        share_hash,
+                        share,
+                        meets_pool,
+                        meets_bitcoin,
+                        pool_bits,
+                    )
+                } else {
+                    None
+                };
+                (pool_bits, meets_pool, aps)
+            } else {
+                return Err(SubmitError::Invalid("account job missing pool link".into()));
+            };
+            if self.storage_error.is_some() {
+                return Err(SubmitError::Invalid("hub storage unavailable".into()));
+            }
+            let now = self.now();
+            let address_binding = if let Some(script) = address {
+                let already_bound = self
+                    .state
+                    .bindings
+                    .get(&npub)
+                    .and_then(|b| b.active.as_ref())
+                    .is_some()
+                    || batch_bound.contains(&npub);
+                if already_bound {
+                    None
+                } else {
+                    let b = Binding {
+                        event_id: npub.hex(),
+                        payout_script: script.to_vec(),
+                        donation_bps: None,
+                        alias: None,
+                        public: true,
+                        created_at: now / 1000,
+                        effective_block: self
+                            .tip
+                            .or_else(|| self.chain.tip().ok())
+                            .map_or(0, |t| t.0),
+                        raw_event: None,
+                    };
+                    let row = self.state.miners.get(&npub).cloned().unwrap_or(MinerRow {
+                        alias: None,
+                        first_seen_ms: now,
+                        last_seen_ms: now,
+                    });
+                    let st = BindingState {
+                        active: Some(b.clone()),
+                        pending: None,
+                    };
+                    batch_bound.insert(npub);
+                    batch_miners.insert(npub);
+                    Some((b, st, row))
+                }
+            } else {
+                None
+            };
+            let new_miner = if address_binding.is_none()
+                && !self.state.miners.contains_key(&npub)
+                && batch_miners.insert(npub)
+            {
+                Some(MinerRow {
+                    alias: None,
+                    first_seen_ms: now,
+                    last_seen_ms: now,
+                })
+            } else {
+                None
+            };
+            let mut ar = hubledger::account::AccountReceipt::new(
+                self.hub,
+                npub,
+                share_hash,
+                credited_compact,
+                account_id,
+                pool_bits,
+                meets_pool,
+                now,
+            );
+            ar.sign(&self.key);
+            let seq = self.state.next_account_receipt_seq;
+            self.state.next_account_receipt_seq += 1;
+            let weight = share_weight(credited_compact);
+            let wid = Self::worker_id(&npub, worker, Path::Upstream);
+            let mut extranonce = p.extranonce1.clone();
+            extranonce.extend_from_slice(&p.extranonce2);
+            batch_seen_keys.insert((job.job_id, dedupe.clone()), now);
+            batch_seen_hashes.insert(share_hash, (job.job_id, now));
+            let best_diff = difficulty_from_target(hubledger::target::hash_value(&hash));
+            return Ok(StagedShare {
+                idx,
+                npub,
+                worker: worker.to_string(),
+                wid,
+                path: Path::Upstream,
+                job_id: job.job_id,
+                template_id: 0,
+                version: p.version,
+                ntime: p.ntime,
+                nonce: p.nonce,
+                extranonce,
+                share_hash,
+                local_target: credited_compact,
+                weight,
+                snapshot_seq: 0,
+                meets_federation: false,
+                meets_bitcoin,
+                accepted_ms: now,
+                rescale: None,
+                receipt: None,
+                account_receipt: Some(StoredAccountReceipt { seq, receipt: ar }),
+                account_pool_share,
+                account_id: Some(account_id),
+                address_binding,
+                new_miner,
+                dedupe,
+                best_diff,
+                accepted: Accepted {
+                    share_hash,
+                    credited_compact,
+                    meets_federation: false,
+                    meets_bitcoin,
+                    block_result,
+                },
+            });
+        }
+
         if job.path == Path::Upstream && (matches!(block_result, Some(None)) || sv1_block) {
             self.upstream_block(&job, share_hash);
         }
@@ -3160,6 +3434,9 @@ impl Engine {
             accepted_ms: now,
             rescale,
             receipt: stored_receipt,
+            account_receipt: None,
+            account_pool_share: None,
+            account_id: None,
             address_binding,
             new_miner,
             dedupe,
@@ -3212,6 +3489,7 @@ impl Engine {
 
     /// Process sidecar events, standalone maturity, binding activation and distribution.
     pub fn tick(&mut self) {
+        self.sweep_idle_accounts();
         if let Some(sc) = self.sidecar.clone() {
             for m in sc.poll() {
                 match m {
@@ -3400,6 +3678,18 @@ impl Engine {
                 Err(e) => tracing::warn!("retention (receipts): {e:#}"),
             }
             self.retention.upstream_receipts_before = self.upstream_receipt_cutoff(now);
+            // Arrangement-2 tables prune on a clean UTC day boundary aligned with
+            // the published receipt retention window (`receipts_days_after_maturity`).
+            let acct_keep_days = u64::from(self.cfg.storage.receipts_days_after_maturity).max(1);
+            let acct_cutoff_ms = (now / DAY_MS)
+                .saturating_sub(acct_keep_days)
+                .saturating_mul(DAY_MS);
+            if acct_cutoff_ms > 0 {
+                self.retention.account_receipts_before = Some(acct_cutoff_ms);
+                self.retention.account_pool_shares_before = Some(acct_cutoff_ms);
+                self.retention.account_outages_before = Some(acct_cutoff_ms);
+                self.retention.miner_accounts_before = Some(acct_cutoff_ms);
+            }
             let days = u64::from(self.cfg.storage.hub_share_days);
             if days > 0 {
                 self.retention.hub_shares_before = Some(now.saturating_sub(days * DAY_MS));
@@ -3606,6 +3896,66 @@ impl Engine {
                     r.upstream_pool_periods_before = None;
                 }
             }
+        } else if let Some(before) = r.account_receipts_before {
+            match self.store.prune_account_receipts(before, PRUNE_BATCH) {
+                Ok(n) => {
+                    self.metrics.receipts_pruned += n as u64;
+                    if n < PRUNE_BATCH {
+                        r.account_receipts_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (account receipts): {e:#}");
+                    r.account_receipts_before = None;
+                }
+            }
+        } else if let Some(before) = r.account_pool_shares_before {
+            match self
+                .store
+                .prune_account_pool_shares(before, PRUNE_ANCIENT_BATCH)
+            {
+                Ok(n) => {
+                    self.metrics.pool_shares_pruned += n as u64;
+                    if n < PRUNE_ANCIENT_BATCH {
+                        r.account_pool_shares_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (account pool shares): {e:#}");
+                    r.account_pool_shares_before = None;
+                }
+            }
+        } else if let Some(before) = r.account_outages_before {
+            match self
+                .store
+                .prune_account_outages(before, PRUNE_ANCIENT_BATCH)
+            {
+                Ok(n) => {
+                    self.metrics.upstream_outages_pruned += n as u64;
+                    if n < PRUNE_ANCIENT_BATCH {
+                        r.account_outages_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (account outages): {e:#}");
+                    r.account_outages_before = None;
+                }
+            }
+        } else if let Some(before) = r.miner_accounts_before {
+            match self
+                .store
+                .prune_idle_miner_accounts(before, PRUNE_ANCIENT_BATCH)
+            {
+                Ok(n) => {
+                    if n < PRUNE_ANCIENT_BATCH {
+                        r.miner_accounts_before = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("retention (miner accounts): {e:#}");
+                    r.miner_accounts_before = None;
+                }
+            }
         }
         r.snapshots_below.iter().any(Option::is_some)
             || r.hub_shares_before.is_some()
@@ -3616,6 +3966,10 @@ impl Engine {
             || r.pool_shares_before.is_some()
             || r.upstream_outages_before.is_some()
             || r.upstream_pool_periods_before.is_some()
+            || r.account_receipts_before.is_some()
+            || r.account_pool_shares_before.is_some()
+            || r.account_outages_before.is_some()
+            || r.miner_accounts_before.is_some()
     }
 
     fn apply_window_payout(
@@ -6112,7 +6466,10 @@ impl Engine {
              # TYPE hb_stale_blocks_total counter\nhb_stale_blocks_total {}\n\
              # TYPE hb_snapshot_age_seconds gauge\nhb_snapshot_age_seconds {lag}\n\
              # TYPE hb_standalone_fallback gauge\nhb_standalone_fallback {}\n\
-             # TYPE hb_miners gauge\nhb_miners {}\n{by_path}",
+             # TYPE hb_miners gauge\nhb_miners {}\n\
+             # TYPE hb_account_links_active gauge\nhb_account_links_active {}\n\
+             # TYPE hb_account_receipts_total counter\nhb_account_receipts_total {}\n\
+             # TYPE hb_account_outages_total counter\nhb_account_outages_total {}\n{by_path}",
             m.shares_accepted,
             m.shares_rejected,
             m.receipts_issued,
@@ -6130,6 +6487,9 @@ impl Engine {
             m.stale_blocks,
             self.standalone_fallback as u8,
             self.state.miners.len(),
+            self.accounts.active_count(),
+            m.account_receipts,
+            m.account_outages,
         ) + &self.relay_metrics()
     }
 }
@@ -6910,6 +7270,7 @@ impl Engine {
         let job = Job {
             job_id,
             path: Path::Upstream,
+            account: None,
             template_id: d.template_id,
             snapshot_seq: d.snapshot_seq,
             fed_bits: d.template.bits,
@@ -7363,6 +7724,7 @@ impl Engine {
         let job = Job {
             job_id,
             path: Path::Upstream,
+            account: None,
             template_id: d.template_id,
             snapshot_seq: d.snapshot_seq,
             fed_bits: d.template.bits,
@@ -7711,7 +8073,16 @@ impl Engine {
             "outage_solo_secs": u.outage_solo_secs,
             "nominal_hashrate": u.nominal_hashrate,
             "scheme": u.scheme,
-            "arrangements": [1],
+            "arrangements": in_force
+                .map(|v| v.terms.arrangements.clone())
+                .unwrap_or_else(|| if u.allow_miner_accounts { vec![1, 2] } else { vec![1] }),
+            "allow_miner_accounts": u.allow_miner_accounts,
+            "miner_accounts": u.allow_miner_accounts.then(|| json!({
+                "in_force": self.miner_accounts_in_force(),
+                "active": self.accounts.active_count(),
+                "max": u.max_miner_accounts,
+                "allowlist": !u.allowed_miner_accounts.is_empty(),
+            })),
             "fpps_method": hubledger::fpps::METHOD,
             "terms_seq": in_force.map(|v| v.terms.seq),
             "terms_pending": self.terms.last().filter(|v| v.effective_ms() > now).map(|v| json!({ "seq": v.terms.seq, "effective_from": v.terms.effective_from })),
@@ -7806,6 +8177,215 @@ impl Engine {
         Ok(
             json!({ "from_ms": from_ms, "to_ms": to_ms, "outages": rows.iter().map(outage_json).collect::<Vec<_>>() }),
         )
+    }
+
+    /// Conservative timestamp watermark for `GET /upstream/accounts/:miner/receipts`
+    /// (`N1`): captured while holding the engine lock (so every prior `submit_batch`
+    /// has already committed to SQLite WAL before `read_store` opens its snapshot),
+    /// minus `group_commit_ms` when file-backed so no staged-but-uncommitted receipt
+    /// can precede the signed `at` while missing from the reader page.
+    pub fn account_receipts_read_cut_ms(&self) -> u64 {
+        let coalesce_ms = if self.cfg.storage.db_path.is_some() {
+            self.cfg.storage.group_commit_ms
+        } else {
+            0
+        };
+        self.now().saturating_sub(coalesce_ms)
+    }
+
+    /// `GET /upstream/accounts/:miner/receipts?after=&limit=` (B#6, amendment 53),
+    /// read off the engine lock via the API's store reader (L3).
+    pub fn upstream_account_receipts_body(
+        store: &Store,
+        has_upstream: bool,
+        npub: &Key32,
+        after: u64,
+        limit: usize,
+    ) -> Result<Value, ApiError> {
+        let internal = |e: anyhow::Error| ApiError::Internal(format!("{e:#}"));
+        if !has_upstream && !store.has_any_account_data(npub).map_err(internal)? {
+            return Err(ApiError::NotFound(
+                "this hub has no upstream pool ([upstream])".into(),
+            ));
+        }
+        let (rows, next) = store
+            .account_receipts(npub, after, limit)
+            .map_err(internal)?;
+        Ok(json!({
+            "miner": npub,
+            "receipts": rows.iter().map(|r| json!({
+                "seq": r.seq,
+                "hex": hex::encode(r.receipt.to_bytes()),
+            })).collect::<Vec<_>>(),
+            "next": next,
+        }))
+    }
+
+    /// `GET /upstream/accounts/:miner/pool_shares?after=&limit=&from=&to=` (B#6, M1),
+    /// paged off the engine lock via the API's store reader.
+    pub fn upstream_account_pool_shares_body(
+        store: &Store,
+        has_upstream: bool,
+        npub: &Key32,
+        after: u64,
+        from_ms: u64,
+        to_ms: u64,
+        limit: usize,
+    ) -> Result<Value, ApiError> {
+        let internal = |e: anyhow::Error| ApiError::Internal(format!("{e:#}"));
+        if !has_upstream && !store.has_any_account_data(npub).map_err(internal)? {
+            return Err(ApiError::NotFound(
+                "this hub has no upstream pool ([upstream])".into(),
+            ));
+        }
+        let (rows, next) = store
+            .account_pool_shares_paged(npub, after, from_ms, to_ms, limit)
+            .map_err(internal)?;
+        Ok(json!({
+            "miner": npub,
+            "shares": rows.iter().map(|(seq, sh)| json!({
+                "seq": seq,
+                "share_hash": sh.share_hash,
+                "account_id": sh.account_id,
+                "pool": sh.pool,
+                "target": sh.target,
+                "verdict": sh.verdict.as_str(),
+                "code": sh.code,
+                "created_ms": sh.created_ms,
+                "updated_ms": sh.updated_ms,
+            })).collect::<Vec<_>>(),
+            "next": next,
+        }))
+    }
+
+    /// Live status map of currently loaded miner accounts (keyed by `account_id`,
+    /// never raw `pool_user`) for [`Self::upstream_account_summary_body`].
+    pub fn account_live_statuses(&self) -> HashMap<Key32, &'static str> {
+        self.accounts
+            .links
+            .values()
+            .map(|a| (a.account_id, a.state.as_str()))
+            .collect()
+    }
+
+    /// `GET /upstream/accounts/:miner?from=&to=` (B#6, amendment 53, M1): lightweight
+    /// per-day aggregates and outages read off the engine lock via the API's store
+    /// reader. Individual pool shares are served via paged
+    /// `GET /upstream/accounts/:miner/pool_shares`. Never exposes raw `pool_user`.
+    pub fn upstream_account_summary_body(
+        store: &Store,
+        has_upstream: bool,
+        live_statuses: &HashMap<Key32, &'static str>,
+        npub: &Key32,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Value, ApiError> {
+        let internal = |e: anyhow::Error| ApiError::Internal(format!("{e:#}"));
+        if !has_upstream && !store.has_any_account_data(npub).map_err(internal)? {
+            return Err(ApiError::NotFound(
+                "this hub has no upstream pool ([upstream])".into(),
+            ));
+        }
+        let accounts = store.miner_accounts(npub).map_err(internal)?;
+        let pool_by_acct: HashMap<Key32, String> = accounts
+            .iter()
+            .map(|a| (a.account_id, a.pool.clone()))
+            .collect();
+        let receipt_groups = store
+            .account_receipt_work_by_day(npub, from_ms, to_ms)
+            .map_err(internal)?;
+        let share_groups = store
+            .account_pool_share_summary_by_day(npub, from_ms, to_ms)
+            .map_err(internal)?;
+        let mut ids: Vec<Key32> = accounts.iter().map(|a| a.account_id).collect();
+        for (_, aid, _, _) in &receipt_groups {
+            if !ids.contains(aid) {
+                ids.push(*aid);
+            }
+        }
+        for (_, aid, _, _, _, _) in &share_groups {
+            if !ids.contains(aid) {
+                ids.push(*aid);
+            }
+        }
+        let outages = store
+            .account_outages_for_ids(&ids, from_ms, to_ms)
+            .map_err(internal)?;
+
+        #[derive(Default)]
+        struct DayAgg {
+            pool: String,
+            work: u128,
+            receipts: u64,
+            counts: [u64; 6],
+            accepted_pool_work: u128,
+            accepted_pool_shares: u64,
+        }
+        let mut by_day: BTreeMap<(u64, Key32), DayAgg> = BTreeMap::new();
+        for (day, aid, local_target, count) in receipt_groups {
+            let e = by_day.entry((day, aid)).or_default();
+            if e.pool.is_empty() {
+                e.pool = pool_by_acct.get(&aid).cloned().unwrap_or_default();
+            }
+            e.work = e.work.saturating_add(
+                u128::from(count).saturating_mul(u128::from(share_weight(local_target))),
+            );
+            e.receipts = e.receipts.saturating_add(count);
+        }
+        for (day, aid, pool, verdict, target, count) in share_groups {
+            let e = by_day.entry((day, aid)).or_default();
+            if e.pool.is_empty() {
+                e.pool = pool;
+            }
+            if let Some(i) = PoolVerdict::ALL.iter().position(|v| *v == verdict) {
+                e.counts[i] = e.counts[i].saturating_add(count);
+            }
+            if verdict == PoolVerdict::Accepted {
+                e.accepted_pool_shares = e.accepted_pool_shares.saturating_add(count);
+                e.accepted_pool_work = e.accepted_pool_work.saturating_add(
+                    u128::from(count).saturating_mul(u128::from(share_weight(target))),
+                );
+            }
+        }
+        let days_json: Vec<Value> = by_day
+            .into_iter()
+            .map(|((day, aid), agg)| {
+                let mut pool_shares = serde_json::Map::new();
+                for (i, v) in PoolVerdict::ALL.iter().enumerate() {
+                    pool_shares.insert(v.as_str().to_string(), json!(agg.counts[i]));
+                }
+                json!({
+                    "day": day,
+                    "label": sv2_upstream::day_label(day),
+                    "account_id": aid,
+                    "pool": agg.pool,
+                    "work": agg.work.to_string(),
+                    "receipts": agg.receipts,
+                    "pool_shares": pool_shares,
+                    "accepted_pool_work": agg.accepted_pool_work.to_string(),
+                    "accepted_pool_shares": agg.accepted_pool_shares,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "miner": npub,
+            "from_ms": from_ms,
+            "to_ms": to_ms,
+            "accounts": accounts.iter().map(|a| json!({
+                "account_id": a.account_id,
+                "pool": a.pool,
+                "status": live_statuses.get(&a.account_id).copied().unwrap_or("idle"),
+                "first_seen_ms": a.first_seen_ms,
+                "last_seen_ms": a.last_seen_ms,
+            })).collect::<Vec<_>>(),
+            "days": days_json,
+            "outages": outages.iter().map(|o| json!({
+                "account_id": o.account_id,
+                "start_ms": o.start_ms,
+                "end_ms": o.end_ms,
+                "reason": o.reason,
+            })).collect::<Vec<_>>(),
+        }))
     }
 
     /// `/upstream/statements` (TDR 06 §5.11): per UTC day, the pool shares
@@ -8126,6 +8706,7 @@ mod tests {
         let job = Job {
             job_id: 1,
             path: Path::Upstream,
+            account: None,
             template_id: 1,
             template: Template {
                 height: 10,

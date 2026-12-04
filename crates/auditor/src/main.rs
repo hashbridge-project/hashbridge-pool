@@ -31,6 +31,18 @@ struct Cli {
     /// overrides `[miner] split`.
     #[arg(long, global = true)]
     split: Option<String>,
+    /// Your own pool username for Arrangement 2 (`upstream=<pool_user>`, rules 10 & 11);
+    /// overrides `[miner] account`.
+    #[arg(long, global = true)]
+    account: Option<String>,
+    /// Path to JSON/TOML `{ "YYYY-MM-DD": <accepted_work> }` (UTC dates) pool
+    /// statement file for rule 11(b); overrides `[miner.account] pool_days_file`.
+    #[arg(long, global = true)]
+    pool_days_file: Option<String>,
+    /// Optional start time (`YYYY-MM-DD` UTC or Unix ms) scoping Arrangement 2
+    /// mismatch checks (`L1`); overrides `[miner] account_since_ms`.
+    #[arg(long, global = true)]
+    account_since: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -98,6 +110,30 @@ struct MinerCfg {
     /// upstream percent, 0 to 100, or `"auto"`. Set, the federation audit
     /// runs rule 10 against it.
     split: Option<hub_api::config::SplitSetting>,
+    /// Arrangement 2 (B#6) pool account: either a string (`account = "alice.s19"`)
+    /// or a `[miner.account]` table (`user = "alice.s19"`, `pool_days_file = "..."`).
+    account: Option<MinerAccountCfg>,
+    /// Optional pool statement file (UTC dates) for rule 11(b) when `account` is a string.
+    pool_days_file: Option<String>,
+    /// Optional Arrangement-2 start timestamp (Unix ms, `L1`) scoping arrangement
+    /// mismatch checks so switching between Arrangement 1 and 2 does not fail on
+    /// historical receipts.
+    account_since_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MinerAccountCfg {
+    User(String),
+    Table(MinerAccountTable),
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct MinerAccountTable {
+    user: Option<String>,
+    pool_days_file: Option<String>,
+    since_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -287,13 +323,61 @@ fn node_api(api: Option<String>) -> Result<Option<String>> {
     }
 }
 
-fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded> {
+fn parse_account_since(s: &str) -> Result<u64> {
+    if let Ok(ms) = s.trim().parse::<u64>() {
+        return Ok(ms);
+    }
+    let day = auditor::account::parse_date_day(s.trim()).with_context(|| {
+        format!("--account-since must be YYYY-MM-DD (UTC) or Unix ms, got {s:?}")
+    })?;
+    Ok(day.saturating_mul(auditor::split::DAY_MS))
+}
+
+fn load(
+    path: &str,
+    ledger: Option<&str>,
+    split: Option<&str>,
+    account: Option<&str>,
+    pool_days_file: Option<&str>,
+    account_since: Option<&str>,
+) -> Result<Loaded> {
     let f: FileCfg =
         toml::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?)?;
     let split = match split {
         Some(s) => Some(parse_split(&hub_api::config::SplitSetting::Name(s.into()))?),
         None => f.miner.split.as_ref().map(parse_split).transpose()?,
     };
+    let (cfg_account, cfg_pool_days, cfg_since_ms) = match &f.miner.account {
+        Some(MinerAccountCfg::User(u)) => (
+            Some(u.clone()),
+            f.miner.pool_days_file.clone(),
+            f.miner.account_since_ms,
+        ),
+        Some(MinerAccountCfg::Table(t)) => (
+            t.user.clone(),
+            t.pool_days_file.clone().or(f.miner.pool_days_file.clone()),
+            t.since_ms.or(f.miner.account_since_ms),
+        ),
+        None => (
+            None,
+            f.miner.pool_days_file.clone(),
+            f.miner.account_since_ms,
+        ),
+    };
+    let account_since_ms = match account_since {
+        Some(s) => Some(parse_account_since(s)?),
+        None => cfg_since_ms,
+    };
+    let account = account.map(str::to_string).or(cfg_account);
+    if let Some(ref u) = account {
+        if !hubledger::account::valid_pool_user(u) {
+            bail!("miner.account (or --account) {u:?} is not a valid pool_user");
+        }
+    }
+    let pool_days_file = pool_days_file
+        .map(str::to_string)
+        .or(cfg_pool_days)
+        .map(|p| std::path::PathBuf::from(expand(&p)));
     let ledger = match ledger.or(f.miner.path.as_deref()) {
         Some(p) => parse_path(p)?,
         None => Path::Federation,
@@ -410,6 +494,9 @@ fn load(path: &str, ledger: Option<&str>, split: Option<&str>) -> Result<Loaded>
             known_terms: read_terms(f.rules.terms_file.as_deref())?,
             federation_id: network.as_ref().map(|n| n.0.clone()),
             split,
+            account,
+            pool_days_file,
+            account_since_ms,
             max_unpaid_sats: f.rules.max_unpaid_sats,
             max_interval_days: f.rules.max_interval_days,
             max_settle_days: f.rules.max_settle_days,
@@ -542,6 +629,24 @@ fn print(r: &Report) {
             println!("  note: {n}");
         }
     }
+    if let Some(ac) = &r.account {
+        println!(
+            "account {} (rule 11): {} receipts checked, {} pool shares checked",
+            ac.account_id.map_or("-".to_string(), |a| a.short()),
+            ac.receipts_checked,
+            ac.pool_shares_checked
+        );
+        for d in &ac.days_checked {
+            println!(
+                "  {}  hub accepted {} ({} shares)  pool statement {}  {}",
+                auditor::day_label(d.day),
+                d.hub_accepted_work,
+                d.hub_accepted_shares,
+                d.pool_accepted_work,
+                if d.fails { "FAIL" } else { "ok" }
+            );
+        }
+    }
     for n in &r.notes {
         println!("note: {n}");
     }
@@ -610,7 +715,16 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let reload = || load(&cli.config, cli.path.as_deref(), cli.split.as_deref());
+    let reload = || {
+        load(
+            &cli.config,
+            cli.path.as_deref(),
+            cli.split.as_deref(),
+            cli.account.as_deref(),
+            cli.pool_days_file.as_deref(),
+            cli.account_since.as_deref(),
+        )
+    };
     let Loaded {
         mut cfg,
         mut src,

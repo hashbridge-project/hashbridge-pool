@@ -18,6 +18,10 @@ fn federation() -> Path {
     Path::Federation
 }
 
+fn one_u64() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinerRow {
     pub alias: Option<String>,
@@ -78,6 +82,49 @@ pub struct WorkerStats {
 pub struct StoredReceipt {
     pub seq: u64,
     pub receipt: Receipt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredAccountReceipt {
+    pub seq: u64,
+    pub receipt: hubledger::account::AccountReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinerAccountRow {
+    pub npub: Key32,
+    pub account_id: Key32,
+    pub pool: String,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPoolShareRow {
+    pub share_hash: Key32,
+    pub account_id: Key32,
+    pub npub: Key32,
+    pub job_id: u64,
+    pub pool_job_id: u32,
+    pub channel_id: u32,
+    pub target: u32,
+    pub seq: Option<u32>,
+    pub verdict: PoolVerdict,
+    pub code: Option<String>,
+    pub ack_seq: Option<u32>,
+    pub block: bool,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub pool: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountOutageRow {
+    pub id: i64,
+    pub account_id: Key32,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +440,8 @@ pub struct HubState {
     pub federation: PathLedger,
     pub upstream: PathLedger,
     pub next_receipt_seq: u64,
+    #[serde(default = "one_u64")]
+    pub next_account_receipt_seq: u64,
     pub miners: BTreeMap<Key32, MinerRow>,
     pub bindings: BTreeMap<Key32, BindingState>,
     pub aliases: BTreeMap<String, Key32>,
@@ -419,6 +468,7 @@ impl HubState {
             federation: PathLedger::new(ledger.clone()),
             upstream: PathLedger::new(ledger),
             next_receipt_seq: 1,
+            next_account_receipt_seq: 1,
             miners: BTreeMap::new(),
             bindings: BTreeMap::new(),
             aliases: BTreeMap::new(),

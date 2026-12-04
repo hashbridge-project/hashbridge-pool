@@ -210,6 +210,26 @@ outage a day (rule 10, `max_outage_secs_per_day`): a longer outage fails rule 10
 `GET /upstream/pools` lists the periods the hub mined for each pool, and the statements count
 pool shares per pool.
 
+**Miner-owned pool accounts (Arrangement 2, `allow_miner_accounts = true`).** Set
+`allow_miner_accounts = true` under `[upstream]` to let miners route their upstream split directly
+into their own account at the hub's **primary** pool (`upstream=<pool_user>` in their Stratum V1
+password or SV2 `?options`). Turning it on publishes a new kind-1383 terms version with
+`arrangements = [1, 2]` (effective immediately on version 1, or after 24 h on a running hub);
+miners can authorize `upstream=` once that version is in force. Each active account runs its own
+isolated session to the primary pool (never touching the hub's Arrangement 1 link or failing over
+to backups), charges zero hub fee, and creates zero hub custody or FPPS obligation. On a public
+hub, set `allowed_miner_accounts = ["alice", "bob.s19"]` (exact names or prefixes before the first
+`.`, up to 256) to bound upstream connection fan-out; leaving it empty logs a startup and
+`config-check` warning and caps each client IP / IPv6 `/64` at 4 live accounts (and 2 pending).
+Tune `max_miner_accounts` (default `16`, `1..=64`), `miner_account_idle_secs` (default `600`), and
+`miner_account_open_secs` (default `10`). Raw `pool_user` strings are never written to public
+endpoints, Prometheus labels, or info logs. When auditing Arrangement 2 with Rule 11(b), pass
+`--pool-days-file` (JSON or TOML) using **UTC** dates matching `created_ms / 86_400_000` (note
+that some pools report in local or server time). Supplying `{ "work": <u128>, "shares": <u64> }`
+per day is **recommended** over bare `<accepted_work_u128>` for the tightest variance bound (it
+anchors Rule 11(b)'s `5σ` variance and work-weighted target check directly to the pool's own
+share count instead of relying on hub-signed `pool_target` variance).
+
 ## The wallet
 
 Without `[wallet] descriptor_file` the hub pays through `bitcoind.wallet`, and the hub's funds are in

@@ -107,21 +107,34 @@ fn idx(p: Path) -> usize {
     p.byte() as usize
 }
 
-/// A worker's split from its password (ADR-006 §6). Options are separated by
-/// commas, semicolons or spaces, keys and values are case-insensitive:
+/// A worker's parsed routing options from its SV1 password or SV2 `?options`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub split: Split,
+    /// Arrangement 2 (`upstream=<pool_user>`): the miner's own account at the
+    /// hub's primary upstream pool, exact ASCII case preserved.
+    pub account: Option<String>,
+}
+
+/// A worker's split and optional pool account from its password (ADR-006 §6,
+/// TDR 06 step 7). Options are separated by commas, semicolons or spaces; keys
+/// and split/path values are case-insensitive, while `upstream=` preserves
+/// exact ASCII case:
 ///
 /// - `split=<0..100>` (the upstream percent), `split=auto`,
 ///   `path=federation` (= `split=0`) and `path=upstream` (= `split=100`);
 ///   options that name different splits conflict and are refused;
-/// - `upstream=<pool username>` (a miner's own pool account, arrangement 2)
-///   is refused until it is built;
+/// - `upstream=<pool_user>` (a miner's own pool account, arrangement 2),
+///   validated with [`hubledger::account::valid_pool_user`]; duplicate
+///   `upstream=` with different values conflicts, and combining `upstream=`
+///   with `split=0` / `path=federation` or on a `federation` port is refused;
 /// - anything else (`x`, `d=<difficulty>`, other words) is ignored.
 ///
 /// On a split port a password with no split takes the hub's `default`. A
 /// single-path port mines its path: it takes the options that agree with it
 /// (and `split=auto` on a federation port, where the hub decides) and refuses
 /// the rest.
-pub fn parse_password(password: &str, port: Serves, default: Split) -> Result<Split, String> {
+pub fn parse_password(password: &str, port: Serves, default: Split) -> Result<Route, String> {
     let not_here = |opt: &str| match port {
         Serves::One(Path::Upstream) => format!(
             "{opt}: the federation path is not available on this port; \
@@ -133,23 +146,41 @@ pub fn parse_password(password: &str, port: Serves, default: Split) -> Result<Sp
         ),
     };
     let mut chosen: Option<(Split, &str)> = None;
+    let mut account: Option<(String, &str)> = None;
     for opt in password.split([',', ';', ' ']) {
         let Some((k, v)) = opt.split_once('=') else {
             continue;
         };
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
-        let split = match (k.as_str(), v.as_str()) {
+        let k_low = k.trim().to_ascii_lowercase();
+        let raw_v = v.trim();
+        if k_low == "upstream" {
+            if port == Serves::One(Path::Federation) {
+                return Err(not_here(opt));
+            }
+            if !hubledger::account::valid_pool_user(raw_v) {
+                return Err(format!(
+                    "{opt}: upstream must be a valid pool username (1 to 64 of [A-Za-z0-9._-], \
+                     starting with a letter or digit, not a Bitcoin address)"
+                ));
+            }
+            match &account {
+                Some((prev, first)) if prev != raw_v => {
+                    return Err(format!(
+                        "{first} and {opt} conflict: give one upstream account"
+                    ));
+                }
+                Some(_) => {}
+                None => account = Some((raw_v.to_string(), opt)),
+            }
+            continue;
+        }
+        let v_low = raw_v.to_ascii_lowercase();
+        let split = match (k_low.as_str(), v_low.as_str()) {
             ("path", "federation") => Split::FEDERATION,
             ("path", "upstream") => Split::UPSTREAM,
             ("path", _) => return Err(format!("{opt}: path is federation or upstream")),
             ("split", v) => {
                 Split::parse(v).ok_or_else(|| format!("{opt}: split is auto or 0 to 100"))?
-            }
-            ("upstream", _) => {
-                return Err(match port {
-                    Serves::One(Path::Federation) => not_here(opt),
-                    _ => format!("{opt}: miner pool accounts are not available on this hub; use x"),
-                })
             }
             _ => continue,
         };
@@ -161,8 +192,8 @@ pub fn parse_password(password: &str, port: Serves, default: Split) -> Result<Sp
             None => chosen = Some((split, opt)),
         }
     }
-    match port {
-        Serves::Both => Ok(chosen.map_or(default, |c| c.0)),
+    let split = match port {
+        Serves::Both => chosen.map_or(default, |c| c.0),
         Serves::One(path) => {
             let fits = match (path, chosen) {
                 (_, None) => true,
@@ -170,14 +201,25 @@ pub fn parse_password(password: &str, port: Serves, default: Split) -> Result<Sp
                 (Path::Upstream, Some((s, _))) => s == Split::UPSTREAM,
             };
             match chosen {
-                Some((_, opt)) if !fits => Err(not_here(opt)),
-                _ => Ok(match path {
+                Some((_, opt)) if !fits => return Err(not_here(opt)),
+                _ => match path {
                     Path::Federation => Split::FEDERATION,
                     Path::Upstream => Split::UPSTREAM,
-                }),
+                },
             }
         }
+    };
+    if let Some((_, opt)) = &account {
+        if split == Split::FEDERATION {
+            return Err(format!(
+                "{opt}: nothing would go upstream with split=0; drop upstream= or give a nonzero split"
+            ));
+        }
     }
+    Ok(Route {
+        split,
+        account: account.map(|(a, _)| a),
+    })
 }
 
 /// The routing rule (TDR 06 §5.3). `work` is the worker's accepted work
@@ -297,6 +339,13 @@ impl Router {
     /// no worker yet.
     pub fn record(&mut self, path: Path, job: Arc<JobNotify>) {
         self.latest[idx(path)] = Some(job);
+    }
+
+    /// Drop any recorded job on `path` (used when an authorized session swaps
+    /// its upstream feed to a miner's own arrangement-2 pool account).
+    pub fn clear_path(&mut self, path: Path) {
+        self.latest[idx(path)] = None;
+        self.mined[idx(path)] = None;
     }
 
     fn allowed(&self, p: Path, bps: u16) -> bool {
@@ -439,34 +488,67 @@ mod tests {
         assert_eq!(Split::Auto.upstream_bps(60_000), ALL_BPS);
     }
 
-    /// TDR 06 §5.3: every option on a split port, the hub default for `x`.
+    /// TDR 06 §5.3 & step 7: every option on a split port, the hub default for `x`,
+    /// and `upstream=<pool_user>` with exact case and conflict enforcement.
     #[test]
     fn split_port_password_options() {
         let p = |pw: &str, default| parse_password(pw, Serves::Both, default);
+        let r = |split, acct: Option<&str>| Route {
+            split,
+            account: acct.map(str::to_string),
+        };
         let d = Split::Fixed(2500);
         for (pw, want) in [
-            ("", d),
-            ("x", d),
-            ("123", d),
-            ("d=1024", d),
-            ("x,d=1e3", d),
-            ("split=50", Split::Fixed(5000)),
-            ("SPLIT=50", Split::Fixed(5000)),
-            ("split=0", Split::FEDERATION),
-            ("split=100", Split::UPSTREAM),
-            ("split=auto", Split::Auto),
-            ("path=federation", Split::FEDERATION),
-            ("path=upstream", Split::UPSTREAM),
-            ("PATH=Upstream", Split::UPSTREAM),
+            ("", r(d, None)),
+            ("x", r(d, None)),
+            ("123", r(d, None)),
+            ("d=1024", r(d, None)),
+            ("x,d=1e3", r(d, None)),
+            ("split=50", r(Split::Fixed(5000), None)),
+            ("SPLIT=50", r(Split::Fixed(5000), None)),
+            ("split=0", r(Split::FEDERATION, None)),
+            ("split=100", r(Split::UPSTREAM, None)),
+            ("split=auto", r(Split::Auto, None)),
+            ("path=federation", r(Split::FEDERATION, None)),
+            ("path=upstream", r(Split::UPSTREAM, None)),
+            ("PATH=Upstream", r(Split::UPSTREAM, None)),
             // The same split twice is one split.
-            ("path=federation; split=0", Split::FEDERATION),
-            ("path=upstream split=100", Split::UPSTREAM),
-            ("split=70,d=512,split=70", Split::Fixed(7000)),
-            ("x,split=auto", Split::Auto),
+            ("path=federation; split=0", r(Split::FEDERATION, None)),
+            ("path=upstream split=100", r(Split::UPSTREAM, None)),
+            ("split=70,d=512,split=70", r(Split::Fixed(7000), None)),
+            ("x,split=auto", r(Split::Auto, None)),
+            // Arrangement 2 (`upstream=<pool_user>`), preserving exact ASCII case.
+            ("upstream=alice.s19", r(d, Some("alice.s19"))),
+            ("UPSTREAM=Alice.S19", r(d, Some("Alice.S19"))),
+            (
+                "split=40,upstream=alice.s19",
+                r(Split::Fixed(4000), Some("alice.s19")),
+            ),
+            (
+                "split=auto,upstream=Alice.S19",
+                r(Split::Auto, Some("Alice.S19")),
+            ),
+            (
+                "path=upstream,upstream=alice.s19",
+                r(Split::UPSTREAM, Some("alice.s19")),
+            ),
+            // Duplicate same upstream= is allowed.
+            (
+                "upstream=Alice.S19; upstream=Alice.S19",
+                r(d, Some("Alice.S19")),
+            ),
         ] {
             assert_eq!(p(pw, d), Ok(want), "{pw:?}");
         }
-        assert_eq!(p("x", Split::Auto), Ok(Split::Auto));
+        assert_eq!(p("x", Split::Auto), Ok(r(Split::Auto, None)));
+        assert_eq!(
+            p("upstream=alice.s19", Split::Auto),
+            Ok(r(Split::Auto, Some("alice.s19")))
+        );
+        // Default split=0 with bare upstream= refuses (nothing would go upstream).
+        assert!(p("upstream=alice.s19", Split::FEDERATION)
+            .unwrap_err()
+            .contains("nothing would go upstream"));
         for (bad, says) in [
             ("split=50,path=federation", "conflict"),
             ("path=upstream,path=federation", "conflict"),
@@ -477,8 +559,24 @@ mod tests {
             ("split=", "split is auto or 0 to 100"),
             ("split=-5", "split is auto or 0 to 100"),
             ("path=both", "path is federation or upstream"),
-            ("upstream=alice.rig", "miner pool accounts"),
-            ("split=50,upstream=alice.rig", "miner pool accounts"),
+            ("split=0,upstream=alice.s19", "nothing would go upstream"),
+            (
+                "path=federation,upstream=alice.s19",
+                "nothing would go upstream",
+            ),
+            ("upstream=alice.s19,upstream=bob.s19", "conflict"),
+            ("upstream=Alice.s19,upstream=alice.s19", "conflict"),
+            ("upstream=", "valid pool username"),
+            ("upstream=.alice", "valid pool username"),
+            ("upstream=sri/solo", "valid pool username"),
+            (
+                "upstream=bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+                "valid pool username",
+            ),
+            (
+                "upstream=bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq.s19",
+                "valid pool username",
+            ),
         ] {
             let e = p(bad, d).unwrap_err();
             assert!(e.contains(says), "{bad:?}: {e}");
@@ -489,6 +587,10 @@ mod tests {
     #[test]
     fn federation_port_password_options() {
         let port = Serves::One(Path::Federation);
+        let fed = Route {
+            split: Split::FEDERATION,
+            account: None,
+        };
         for ok in [
             "",
             "x",
@@ -504,7 +606,7 @@ mod tests {
             // The hub's default plays no part on a single-path port.
             assert_eq!(
                 parse_password(ok, port, Split::UPSTREAM),
-                Ok(Split::FEDERATION),
+                Ok(fed.clone()),
                 "{ok:?}"
             );
         }
@@ -527,21 +629,28 @@ mod tests {
         }
     }
 
-    /// TDR 06 step 1: an upstream port serves the upstream path alone.
+    /// TDR 06 step 1 & step 7: an upstream port serves the upstream path alone.
     #[test]
     fn upstream_port_password_options() {
         let port = Serves::One(Path::Upstream);
-        for ok in [
-            "",
-            "x",
-            "d=1024",
-            "path=upstream",
-            "split=100",
-            "PATH=upstream; split=100",
+        let r = |acct: Option<&str>| Route {
+            split: Split::UPSTREAM,
+            account: acct.map(str::to_string),
+        };
+        for (ok, want) in [
+            ("", r(None)),
+            ("x", r(None)),
+            ("d=1024", r(None)),
+            ("path=upstream", r(None)),
+            ("split=100", r(None)),
+            ("PATH=upstream; split=100", r(None)),
+            ("upstream=alice.s19", r(Some("alice.s19"))),
+            ("split=100,upstream=Alice.S19", r(Some("Alice.S19"))),
+            ("path=upstream,upstream=alice.s19", r(Some("alice.s19"))),
         ] {
             assert_eq!(
                 parse_password(ok, port, Split::FEDERATION),
-                Ok(Split::UPSTREAM),
+                Ok(want),
                 "{ok:?}"
             );
         }
@@ -550,7 +659,11 @@ mod tests {
             ("split=0", "federation path is not available"),
             ("split=50", "federation path is not available"),
             ("split=auto", "federation path is not available"),
-            ("upstream=alice.rig", "miner pool accounts"),
+            (
+                "split=50,upstream=alice.s19",
+                "federation path is not available",
+            ),
+            ("upstream=alice.s19,upstream=bob.s19", "conflict"),
             ("split=101", "split is auto or 0 to 100"),
             ("path=both", "path is federation or upstream"),
         ] {

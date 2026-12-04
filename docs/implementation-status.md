@@ -23,8 +23,9 @@ What is built, what is simulated, and what is not started, against the spec
 | Backup upstream pools: failover, failback, the vetted list, every port to the federation in an outage, rule 10's outage cap (TDR 06b, amendment 43) | `hub_api::{sv2_upstream,pools}`, `hubledger::outage`, `auditor::split` | `tests/sv2.rs` (failover, failback, every pool down, `fake_outage`), `tests/fpps.rs` (rules 8 and 9 across a failover), engine unit tests, `scripts/test-hub-up.sh` |
 | Payout bindings (kind 38380): validation, alias first-come, change delay (Phase 1.5) | `hub_api::engine::apply_binding` | `tests/hub.rs` |
 | Mode A distribution with dust carry-forward (§7) | `hub_api::engine::distribute` | devnet: due == received |
-| Auditor: rules 1–10 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U3) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `scripts/devnet-smoke.sh` |
-| Cheating-hub harness, twelve flags (Phase 1.8) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs` |
+| Auditor: rules 1–11 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U4, amendment 53) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `tests/accounts.rs`, `scripts/devnet-smoke.sh` |
+| Cheating-hub harness, thirteen flags (Phase 1.8, amendment 53) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs`, `skim_account` and `skew_split` (Arrangement 2) in `tests/accounts.rs` |
+| Arrangement 2 miner-owned pool accounts (`allow_miner_accounts`, TDR 06 step 7, amendment 53): isolated per-account SV2/SV1 links, `AccountReceipt`s, schema v14, `/upstream/accounts/:miner`, Rule 11 | `hubledger::account`, `hub_api::accounts`, `auditor::account` | `fixtures/v1/account-receipt.json` (Rust, `pyledger`, `web/hb.js`), `auditor::mock`, `tests/accounts.rs` |
 | SQLite storage (WAL): crash recovery, retention jobs, load test (Phase 1.10) | `hub_api::store` | `tests/storage.rs` (a hub killed without shutdown reloads exactly what it committed); `tests/load.rs` and `hb-loadtest` (results in `docs/operator.md`) |
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
 | Miner web UI: Workers, Earnings, Audit and Payouts, compiled into the hub; every response verified in the browser (Phase 1.13) | `web/`, `hub_api::api` (`/ui/`) | `web/hb.test.js` against the BIP-340 vector and `fixtures/v1` |
@@ -1808,6 +1809,89 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       Extended over federation/upstream/split alongside SV1 passing Rules 1–10, `btcagent`
       registration/deregistration, hostile frames/flags/channels, admission budgets, and
       `UpdateChannel` raise), and `fuzz/fuzz_targets/sv2_ingress.rs` (`fuzz/smoke.sh sv2_ingress`).
+
+53. **Arrangement 2: miner-owned upstream pool accounts (`allow_miner_accounts`, TDR 06 step 7, B#6)**
+    (amending TDR 06 §5.5 and amendments 17, 19, 20, 43, 50, and 52; SQLite schema v14).
+    - **Cryptographic core (`hubledger::account`, `fixtures/v1/account-receipt.json`, `tools/pyledger`, `web/hb.js`).**
+      New canonical signed `AccountReceipt` (209 bytes, BIP-340 Schnorr over
+      `TaggedHash("hubledger/account-receipt", hub_npub || miner_npub || share_hash || local_target_le32 || account_id || pool_target_le32 || sent_u8 || unix_ms_le64)`)
+      and deterministic `account_id = TaggedHash("hashbridge/pool-account", pool_name || 0x00 || pool_user)`,
+      so version-1 `Receipt` bytes and `Path` stay untouched. `valid_pool_user` enforces 1..=64 ASCII
+      `[A-Za-z0-9._-]`, leading alphanumeric, exact case preserved, and rejects Bitcoin addresses
+      (including `<address>.<worker>`). `Terms.arrangements` becomes `[1, 2]` when
+      `allow_miner_accounts = true` (`Terms::allows_miner_accounts()`), subject to the existing
+      24 h terms notice on an already-running hub.
+    - **Password & routing grammar (`hub_api::{split,stratum,sv2_ingress}`).**
+      `split::parse_password` returns `Route { split, account: Option<String> }` supporting
+      `upstream=<pool_user>` (exact ASCII case preserved; conflict table rejects duplicate differing
+      `upstream=`, `split=0`/`path=federation` + `upstream=`, and any `upstream=` on a `federation`
+      port). On SV1, multiple workers on one TCP connection must agree on both `split` and `account`;
+      on SV2 ingress (`?upstream=<pool_user>`), each channel may use its own account independently.
+      Accepted at authorize/open-channel only when `allow_miner_accounts = true`, in-force `Terms`
+      allow arrangement 2, and `allowed_miner_accounts` passes.
+    - **Config & DoS bounds (`hub_api::config`).** `[upstream]` lifts the `allow_miner_accounts = true`
+      restriction and adds `max_miner_accounts` (default `16`, `1..=64`), `allowed_miner_accounts`
+      (default `[]`, up to 256 exact users or prefixes before first `'.'`; logs a startup/`config-check`
+      warning when empty), `miner_account_idle_secs` (default `600`, `60..=86400`), and
+      `miner_account_open_secs` (default `10`, `1..=30`). Refused names are cached 10 min (max 64 FIFO);
+      pending links are capped at 2 per IP (IPv6 `/64`); capacity evicts the longest-idle 0-session link.
+    - **Isolated per-account upstream links (`hub_api::accounts`, amending TDR 06 §5.5).**
+      Rather than multiplexing channels onto the hub's connection, each active `pool_user` owns an
+      isolated session to the **primary** pool only (never backups, never writing `Engine.sv2`):
+      SV2 primary via `sv2_link::connect` declaring the hub's shared single-flight cached template
+      with no `HBR1` root (`root = None`); SV1 primary via `sv1_link::connect` with `AgentMode::Off`
+      and password `"x"`. Shares meeting `pool_target` queue to the account's outbox before local
+      accounting, then emit a signed `AccountReceipt` with zero ledger credit, no snapshot, no FPPS
+      obligation, and no hub fee. Account outages route sessions immediately to the federation (no
+      solo window) and record `account_outages`. Raw `pool_user` never appears in public endpoints,
+      metric labels (`hb_account_links_active`, `hb_account_receipts_total`, `hb_account_outages_total`),
+      or info-level logs.
+    - **SQLite schema v14 (`hub_api::store`) & private API (`hub_api::api`).**
+      Upgrades v13 in place adding `miner_accounts`, `account_receipts`, `account_pool_shares`
+      (separate from `pool_shares` so FPPS queries never see account shares; inserts batched into
+      the share group-commit transaction; leftover `pending`/`submitted` rows marked `unconfirmed`
+      / `hub-restart` at `Store::open`), and `account_outages`. Batched retention pruning cleans
+      all four account tables on a UTC day boundary aligned with `receipts_days_after_maturity`.
+      Adds NIP-98 protected `GET /upstream/accounts/:miner?from=&to=` (lightweight per-day
+      aggregates + outages), `GET /upstream/accounts/:miner/pool_shares?after=&limit=&from=&to=`,
+      and `GET /upstream/accounts/:miner/receipts?after=&limit=` (signing `at` backed off by
+      `group_commit_ms` under the engine lock before the WAL reader snapshot), all read off the
+      engine lock via `Store::open_reader`.
+    - **Auditor Rules 2, 10 & new Rule 11 (`auditor::account`, `auditor::split`).**
+      `[miner] account` (`--account`), `[miner.account] pool_days_file` (`--pool-days-file`, UTC
+      dates accepting `{ "work": <u128>, "shares": <u64> }` or bare `<u128>`), and optional
+      `[miner] account_since_ms` (`--account-since`):
+      Rule 2 deduplicates `AccountReceipt`s by `share_hash` (internally and against federation and
+      Arrangement 1 receipts), verifies sig/key-rotation/PoW/clock, and enforces two-sided
+      accepted-share parity; Rule 10 sums `AccountReceipt`s into `W_up`, uses ONLY `account_outages`
+      under the 6 h daily cap for Arrangement 2 miners (ignoring hub Arrangement 1 `upstream_outages`),
+      and runs arrangement mismatch checks on both federation and standalone upstream audits (accepting
+      historical primary pool names from `/upstream/terms`);
+      Rule 11 fails on `404`/`401`/`403` when `--account` is set, checks (a) bidirectional parity
+      between `AccountReceipt`s and paged `/pool_shares`, per-receipt sanity ceiling (`<= 4,096x`)
+      plus non-outage work-weighted daily `pool_target` ratio cap (`var_sum <= 64 * Σ w_local^2`),
+      verdict rate bound (`<= 5% + 5σ` both aggregate and per finished UTC day), and two-sided
+      `W_sent` vs `W_acct` consistency, and (b) two-sided integer `U256` pool-statement bounds
+      against both `hub_accepted_work` and receipted `W_acct(day)` (comparing the non-outage
+      work-weighted mean signed pool weight `var_sum / W_acct` within `[w_pool_actual/4, 4*w_pool_actual]`
+      and anchoring variance directly to `(work, shares)` when `"shares"` is provided, and rejecting
+      bare-work days where hub-signed `pool_target > 4x` inflates `5σ >= W_acct / 2`).
+    - **Hardened lifecycle & non-blocking ingress (`hub_api::accounts`, `sv2_ingress`, `stratum`).**
+      Per-entry generation `epoch: u64`, monotonic `session_seq`, sticky `watch<bool>` cancellation,
+      race-free `TemplateCache::get` (`watch` + timeout + cancel), narrow SV2 identity refusal
+      caching (transient `ChannelRefused` codes fall back to `Down`), immediate downstream
+      disconnect/`CloseChannel` + open refusal outage until guards drop on reconnect refusal,
+      per-IP active cap (`4`) when `allowed_miner_accounts` is empty, asynchronous non-blocking
+      SV2 ingress account channel opens (capped at 4 in flight per connection), per-account SV2
+      `nominal_hashrate` (observed account hashrate or single-worker Stratum initial target instead
+      of hub-wide `[upstream] nominal_hashrate`), and account job difficulty floor `pool_ceiling / 32`.
+    - **Tests.** `CheatFlags::skim_account` (diverting 1-in-4 pool shares to hub's primary outbox;
+      Rule 11 alone) and `CheatFlags::skew_split` on an `upstream=` miner (Rule 10 alone) plus
+      2-channel non-blocking SV2 proxy open in `crates/harness/tests/accounts.rs`; unit & mock
+      tests in `store.rs`, `accounts.rs`, and `auditor::mock` covering withheld-as-rejected,
+      unreachable `pool_target`, duplicate/recycled `share_hash`, single-source outages, standalone
+      upstream arrangement checks, pool renames, epoch isolation, `TemplateCache` concurrency, and
+      account retention pruning.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

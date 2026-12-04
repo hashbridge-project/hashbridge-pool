@@ -12,6 +12,7 @@
 //! [`ShareBatcher`] and engine validation/receipt/block-submission pipeline as
 //! Stratum V1 ([`crate::stratum`]).
 
+use crate::accounts::{self, AccountGuard, AccountSignal};
 use crate::config::{HubConfig, StratumCfg, Sv2AuthorityKey};
 use crate::engine::{Accepted, JobNotify, SubmitError, Username, VERSION_ROLLING_MASK};
 use crate::split::{self, Serves, Split, ALL_BPS};
@@ -27,6 +28,7 @@ use hubledger::target::{difficulty_from_target, normalize, target_from_difficult
 use hubledger::types::Path;
 use hubledger::Key32;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sv2_link::common_messages_sv2::{
@@ -59,6 +61,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard upper bound on channels per SV2 connection (also bounded by the
 /// listener-wide `max_sessions` and per-IP `max_sessions_per_ip` budgets).
 pub const MAX_CHANNELS_PER_CONN: usize = 256;
+/// Maximum asynchronous Arrangement-2 account channel opens in flight per SV2
+/// connection so one slow pool open never stalls sibling channels (`M7`).
+pub const MAX_INFLIGHT_ACCOUNT_OPENS: usize = 4;
 
 /// Disconnect after this many protocol violations (pre-setup messages,
 /// unknown channel IDs on `CloseChannel`/`UpdateChannel`, or unhandled message
@@ -162,6 +167,9 @@ pub(crate) trait EngineView {
     fn resolve_username(&self, user: &str) -> Result<Username, String>;
     fn split_bps(&self, split: Split) -> u16;
     fn upstream_routes_federation(&self) -> bool;
+    fn account_routes_federation(&self, _account_id: &Key32) -> bool {
+        false
+    }
     fn route_work(&self, workers: &[(Key32, String)]) -> [u128; 2];
     fn note_route(
         &self,
@@ -172,6 +180,19 @@ pub(crate) trait EngineView {
         path: Path,
         switched: bool,
     );
+    #[allow(clippy::too_many_arguments)]
+    fn note_route_with_account(
+        &self,
+        session_id: u32,
+        workers: &[(Key32, String)],
+        split: Split,
+        bps: u16,
+        path: Path,
+        switched: bool,
+        _account: Option<Key32>,
+    ) {
+        self.note_route(session_id, workers, split, bps, path, switched);
+    }
     fn end_route(&self, session_id: u32, workers: &[(Key32, String)]);
     fn register_downstream_session(&self, sid: u16) -> Option<Registration>;
     fn take_en1_slot(&self, needs_u16: bool) -> En1Slot {
@@ -200,6 +221,10 @@ impl EngineView for SharedEngine {
         self.lock().unwrap().upstream_routes_federation()
     }
 
+    fn account_routes_federation(&self, account_id: &Key32) -> bool {
+        self.lock().unwrap().account_routes_federation(account_id)
+    }
+
     fn route_work(&self, workers: &[(Key32, String)]) -> [u128; 2] {
         self.lock().unwrap().route_work(workers)
     }
@@ -216,6 +241,21 @@ impl EngineView for SharedEngine {
         self.lock()
             .unwrap()
             .note_route(session_id, workers, split, bps, path, switched);
+    }
+
+    fn note_route_with_account(
+        &self,
+        session_id: u32,
+        workers: &[(Key32, String)],
+        split: Split,
+        bps: u16,
+        path: Path,
+        switched: bool,
+        account: Option<Key32>,
+    ) {
+        self.lock()
+            .unwrap()
+            .note_route_with_account(session_id, workers, split, bps, path, switched, account);
     }
 
     fn end_route(&self, session_id: u32, workers: &[(Key32, String)]) {
@@ -302,6 +342,29 @@ struct Channel {
     /// idle vardiff halvings so a client cannot keep an idle connection alive
     /// forever via repeated difficulty raises.
     client_raised: bool,
+    /// Per-channel Arrangement 2 feed/status forwarder task (aborted on close).
+    account_forwarder: Option<AbortOnDrop>,
+}
+
+struct AccountOpenRequest {
+    request_id: u32,
+    kind: ChannelKind,
+    raw_identity: String,
+    nominal_hash_rate: f32,
+    max_target: Hash32,
+    min_extranonce_size: u16,
+    who: Username,
+    pool_user: String,
+}
+
+enum AccountEvent {
+    Opened {
+        req: Box<AccountOpenRequest>,
+        res: std::result::Result<Box<accounts::AccountAcquire>, String>,
+    },
+    Job(u32, Option<Arc<JobNotify>>),
+    Reroute(u32),
+    Refused(u32, String),
 }
 
 /// Pure SV2 connection state machine.
@@ -509,6 +572,86 @@ impl Conn {
         )
     }
 
+    /// Inspect an inbound message before [`Conn::on_message`]: if it is an
+    /// `Open*MiningChannel` requesting an Arrangement 2 `upstream=<pool_user>`,
+    /// validate all synchronous prerequisites and return `Some(Ok(req))` so the
+    /// async session loop can acquire the account link off-lock before opening
+    /// the channel. Returns `None` for all non-account messages.
+    fn precheck_account_open(
+        &mut self,
+        m: &AnyMessageOwned,
+        eng: &dyn EngineView,
+    ) -> Option<Result<AccountOpenRequest, Vec<Out>>> {
+        if self.closed || !self.setup_done {
+            return None;
+        }
+        let (kind, request_id, raw_identity, nominal_hash_rate, max_target, min_extranonce_size) =
+            match m {
+                AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannel(o)) => (
+                    ChannelKind::Standard,
+                    o.request_id,
+                    msg::text(&o.user_identity),
+                    o.nominal_hash_rate,
+                    msg::hash(&o.max_target),
+                    0u16,
+                ),
+                AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(o)) => (
+                    ChannelKind::Extended,
+                    o.request_id,
+                    msg::text(&o.user_identity),
+                    o.nominal_hash_rate,
+                    msg::hash(&o.max_target),
+                    o.min_extranonce_size,
+                ),
+                _ => return None,
+            };
+        let (user, opts) = parse_user_identity(&raw_identity).ok()?;
+        let route = split::parse_password(opts, self.serves, eng.default_split()).ok()?;
+        let pool_user = route.account?;
+
+        if !self.open_bucket.take(Instant::now()) {
+            return Some(Err(vec![open_error(request_id, "rate-limit-exceeded")]));
+        }
+        if kind == ChannelKind::Extended && min_extranonce_size as usize > EXTRANONCE2_SIZE {
+            return Some(Err(vec![open_error(
+                request_id,
+                "min-extranonce-size-too-large",
+            )]));
+        }
+        if !nominal_hash_rate.is_finite() || nominal_hash_rate < 0.0 {
+            return Some(Err(vec![open_error(
+                request_id,
+                "invalid-nominal-hashrate",
+            )]));
+        }
+        if U256::from_little_endian(&max_target).is_zero() {
+            return Some(Err(vec![open_error(request_id, "max-target-out-of-range")]));
+        }
+        if self.channels.len() >= self.max_channels {
+            return Some(Err(vec![open_error(
+                request_id,
+                "channel-capacity-exhausted",
+            )]));
+        }
+        if route.split == Split::Auto && self.serves == Serves::Both && !eng.auto_available() {
+            return Some(Err(vec![open_error(request_id, "invalid-user-identity")]));
+        }
+        let who = match eng.resolve_username(user) {
+            Ok(u) => u,
+            Err(_) => return Some(Err(vec![open_error(request_id, "invalid-user-identity")])),
+        };
+        Some(Ok(AccountOpenRequest {
+            request_id,
+            kind,
+            raw_identity,
+            nominal_hash_rate,
+            max_target,
+            min_extranonce_size,
+            who,
+            pool_user,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_channel(
         &mut self,
@@ -520,43 +663,111 @@ impl Conn {
         min_extranonce_size: u16,
         eng: &dyn EngineView,
     ) -> Vec<Out> {
-        if !self.open_bucket.take(Instant::now()) {
-            return vec![open_error(request_id, "rate-limit-exceeded")];
+        self.open_channel_inner(
+            kind,
+            request_id,
+            raw_identity,
+            nominal_hash_rate,
+            max_target,
+            min_extranonce_size,
+            eng,
+            true,
+            None,
+        )
+        .1
+    }
+
+    fn open_channel_with_account(
+        &mut self,
+        req: AccountOpenRequest,
+        eng: &dyn EngineView,
+        account_id: Key32,
+        guard: AccountGuard,
+        initial_job: Option<Arc<JobNotify>>,
+    ) -> (Option<u32>, Vec<Out>) {
+        self.open_channel_inner(
+            req.kind,
+            req.request_id,
+            &req.raw_identity,
+            req.nominal_hash_rate,
+            req.max_target,
+            req.min_extranonce_size,
+            eng,
+            false,
+            Some((req.pool_user, account_id, guard, initial_job)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_channel_inner(
+        &mut self,
+        kind: ChannelKind,
+        request_id: u32,
+        raw_identity: &str,
+        nominal_hash_rate: f32,
+        max_target: Hash32,
+        min_extranonce_size: u16,
+        eng: &dyn EngineView,
+        check_bucket: bool,
+        account_info: Option<(String, Key32, AccountGuard, Option<Arc<JobNotify>>)>,
+    ) -> (Option<u32>, Vec<Out>) {
+        if check_bucket && !self.open_bucket.take(Instant::now()) {
+            return (None, vec![open_error(request_id, "rate-limit-exceeded")]);
         }
         if kind == ChannelKind::Extended && min_extranonce_size as usize > EXTRANONCE2_SIZE {
-            return vec![open_error(request_id, "min-extranonce-size-too-large")];
+            return (
+                None,
+                vec![open_error(request_id, "min-extranonce-size-too-large")],
+            );
         }
         if !nominal_hash_rate.is_finite() || nominal_hash_rate < 0.0 {
-            return vec![open_error(request_id, "invalid-nominal-hashrate")];
+            return (
+                None,
+                vec![open_error(request_id, "invalid-nominal-hashrate")],
+            );
         }
         let max_target_u256 = U256::from_little_endian(&max_target);
         if max_target_u256.is_zero() {
-            return vec![open_error(request_id, "max-target-out-of-range")];
+            return (
+                None,
+                vec![open_error(request_id, "max-target-out-of-range")],
+            );
         }
         if self.channels.len() >= self.max_channels {
-            return vec![open_error(request_id, "channel-capacity-exhausted")];
+            return (
+                None,
+                vec![open_error(request_id, "channel-capacity-exhausted")],
+            );
         }
         let (user, opts) = match parse_user_identity(raw_identity) {
             Ok(x) => x,
-            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
+            Err(_) => return (None, vec![open_error(request_id, "invalid-user-identity")]),
         };
-        let split = match split::parse_password(opts, self.serves, eng.default_split()) {
-            Ok(s) => s,
-            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
+        let route = match split::parse_password(opts, self.serves, eng.default_split()) {
+            Ok(r) => r,
+            Err(_) => return (None, vec![open_error(request_id, "invalid-user-identity")]),
         };
+        if route.account.is_some() && account_info.is_none() {
+            return (None, vec![open_error(request_id, "invalid-user-identity")]);
+        }
+        let split = route.split;
         if split == Split::Auto && self.serves == Serves::Both && !eng.auto_available() {
-            return vec![open_error(request_id, "invalid-user-identity")];
+            return (None, vec![open_error(request_id, "invalid-user-identity")]);
         }
         let who = match eng.resolve_username(user) {
             Ok(u) => u,
-            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
+            Err(_) => return (None, vec![open_error(request_id, "invalid-user-identity")]),
         };
 
-        let needs_u16 = self.serves.has(Path::Upstream);
+        let is_account = account_info.is_some();
+        let needs_u16 = self.serves.has(Path::Upstream) && !is_account;
         let en1_slot = eng.take_en1_slot(needs_u16);
         if needs_u16 && en1_slot.sid().is_none() {
             drop(en1_slot);
-            return vec![open_error(request_id, "channel-capacity-exhausted")];
+            return (
+                None,
+                vec![open_error(request_id, "channel-capacity-exhausted")],
+            );
         }
         // Exempt each connection's first open channel from the shared
         // extra-channel budget because the connection itself occupies an
@@ -565,7 +776,10 @@ impl Conn {
             if let Some(a) = &self.slot {
                 if !a.add_channel() {
                     drop(en1_slot);
-                    return vec![open_error(request_id, "channel-capacity-exhausted")];
+                    return (
+                        None,
+                        vec![open_error(request_id, "channel-capacity-exhausted")],
+                    );
                 }
             }
         }
@@ -591,22 +805,31 @@ impl Conn {
         };
         session.apply_diff_hint(initial_want, &self.cfg);
 
-        for path in [Path::Federation, Path::Upstream] {
-            if let Some(job) = &self.latest[path.byte() as usize] {
-                session.router.record(path, job.clone());
-            }
+        if let Some(job) = &self.latest[Path::Federation.byte() as usize] {
+            session.router.record(Path::Federation, job.clone());
         }
-        if self.serves.has(Path::Upstream) {
-            if let Some(sid) = session.sid() {
-                session.registered = eng.register_downstream_session(sid);
+        if let Some((pool_user, account_id, guard, initial_acct_job)) = account_info {
+            session.account_user = Some(pool_user);
+            session.account_id = Some(account_id);
+            session.account_guard = Some(guard);
+            if let Some(job) = initial_acct_job {
+                session.router.record(Path::Upstream, job);
+            }
+        } else {
+            if let Some(job) = &self.latest[Path::Upstream.byte() as usize] {
+                session.router.record(Path::Upstream, job.clone());
+            }
+            if self.serves.has(Path::Upstream) {
+                if let Some(sid) = session.sid() {
+                    session.registered = eng.register_downstream_session(sid);
+                }
             }
         }
 
         let (bps, work) = route_channel(&mut session, &who, self.serves, eng);
         let initial_send = session.router.start(bps, work);
         if let Some(ref send) = initial_send {
-            let ceiling = session.job_ceiling(&send.job);
-            session.set_ceiling(ceiling, &self.cfg);
+            session.set_job_bounds(send, &self.cfg);
         }
 
         let initial_diff = session.diff;
@@ -650,7 +873,15 @@ impl Conn {
 
         if let Some(send) = initial_send {
             let workers = [(who.miner, who.worker.clone())];
-            eng.note_route(session.id(), &workers, split, session.bps, send.path, false);
+            eng.note_route_with_account(
+                session.id(),
+                &workers,
+                split,
+                session.bps,
+                send.path,
+                false,
+                session.account_id,
+            );
             let dec = session.notify_decision(&send.job, send.clean);
             for m in render_sv2_job(channel_id, kind, &session.en1, session.version_mask, &dec) {
                 out.push(Out::Send(m));
@@ -667,9 +898,10 @@ impl Conn {
                 ack: AckBatch::default(),
                 last_update: None,
                 client_raised: false,
+                account_forwarder: None,
             },
         );
-        out
+        (Some(channel_id), out)
     }
 
     fn on_submit_standard(&mut self, s: SubmitSharesStandardOwned) -> Vec<Out> {
@@ -976,6 +1208,11 @@ impl Conn {
             let Some(ch) = self.channels.get_mut(&cid) else {
                 continue;
             };
+            // Arrangement 2 channels follow their own account upstream feed,
+            // never the hub's Arrangement 1 upstream feed.
+            if path == Path::Upstream && ch.session.account_id.is_some() {
+                continue;
+            }
             let started = ch.session.router.current().is_some();
             let (bps, work) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
             let send = ch
@@ -989,13 +1226,14 @@ impl Conn {
             if send.switched || !started {
                 if let Some(split) = ch.session.split {
                     let workers = [(ch.who.miner, ch.who.worker.clone())];
-                    eng.note_route(
+                    eng.note_route_with_account(
                         ch.session.id(),
                         &workers,
                         split,
                         ch.session.bps,
                         send.path,
                         send.switched,
+                        ch.session.account_id,
                     );
                 }
             }
@@ -1010,6 +1248,137 @@ impl Conn {
                 out.push(Out::Send(m));
             }
         }
+        out
+    }
+
+    /// Per-channel Arrangement 2 upstream job update.
+    fn on_account_job(
+        &mut self,
+        channel_id: u32,
+        job: Option<Arc<JobNotify>>,
+        eng: &dyn EngineView,
+    ) -> Vec<Out> {
+        if self.closed {
+            return Vec::new();
+        }
+        let Some(job) = job else {
+            return self.on_account_reroute(channel_id, eng);
+        };
+        let Some(ch) = self.channels.get_mut(&channel_id) else {
+            return Vec::new();
+        };
+        let started = ch.session.router.current().is_some();
+        let (bps, work) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
+        let send = ch
+            .session
+            .router
+            .on_job(Path::Upstream, job, bps, work)
+            .or_else(|| ch.session.router.reroute(bps));
+        let Some(send) = send else {
+            return Vec::new();
+        };
+        if send.switched || !started {
+            if let Some(split) = ch.session.split {
+                let workers = [(ch.who.miner, ch.who.worker.clone())];
+                eng.note_route_with_account(
+                    ch.session.id(),
+                    &workers,
+                    split,
+                    ch.session.bps,
+                    send.path,
+                    send.switched,
+                    ch.session.account_id,
+                );
+            }
+        }
+        let dec = ch.session.job_decision(&send, &self.cfg);
+        render_sv2_job(
+            ch.channel_id,
+            ch.kind,
+            &ch.session.en1,
+            ch.session.version_mask,
+            &dec,
+        )
+        .into_iter()
+        .map(Out::Send)
+        .collect()
+    }
+
+    /// Per-channel Arrangement 2 status change (outage / recovery reroute).
+    fn on_account_reroute(&mut self, channel_id: u32, eng: &dyn EngineView) -> Vec<Out> {
+        if self.closed {
+            return Vec::new();
+        }
+        let Some(ch) = self.channels.get_mut(&channel_id) else {
+            return Vec::new();
+        };
+        let (bps, _) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
+        let Some(send) = ch.session.router.reroute(bps) else {
+            return Vec::new();
+        };
+        if let Some(split) = ch.session.split {
+            let workers = [(ch.who.miner, ch.who.worker.clone())];
+            eng.note_route_with_account(
+                ch.session.id(),
+                &workers,
+                split,
+                ch.session.bps,
+                send.path,
+                send.switched,
+                ch.session.account_id,
+            );
+        }
+        let dec = ch.session.job_decision(&send, &self.cfg);
+        render_sv2_job(
+            ch.channel_id,
+            ch.kind,
+            &ch.session.en1,
+            ch.session.version_mask,
+            &dec,
+        )
+        .into_iter()
+        .map(Out::Send)
+        .collect()
+    }
+
+    /// M3 + L7: the primary pool refused this channel's Arrangement-2 account
+    /// on reconnect; close only this channel immediately (keeping any sibling
+    /// channels on a multi-channel proxy alive) and notify the downstream device.
+    fn on_account_refused(
+        &mut self,
+        channel_id: u32,
+        code: &str,
+        eng: &dyn EngineView,
+    ) -> Vec<Out> {
+        if self.closed {
+            return Vec::new();
+        }
+        let Some(mut ch) = self.channels.remove(&channel_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(ack) = ch.ack.take(ch.channel_id) {
+            out.push(Out::Send(msg::mining(MiningOwned::SubmitSharesSuccess(
+                ack,
+            ))));
+        }
+        let workers = [(ch.who.miner, ch.who.worker.clone())];
+        eng.end_route(ch.session.id(), &workers);
+        if !self.channels.is_empty() {
+            if let Some(slot) = &self.slot {
+                slot.remove_channel();
+            }
+        }
+        drop(ch);
+        let reason = sanitize_sv2_error(&format!("upstream account refused by pool: {code}"));
+        let reason_code = msg::str0255(&reason)
+            .unwrap_or_else(|_| msg::str0255("account-refused").expect("static ASCII fits"));
+        out.push(Out::Send(msg::mining(MiningOwned::CloseChannel(
+            CloseChannelOwned {
+                channel_id,
+                reason_code,
+            },
+        ))));
         out
     }
 
@@ -1045,13 +1414,14 @@ impl Conn {
                 if let Some(send) = ch.session.router.reroute(bps) {
                     if let Some(split) = ch.session.split {
                         let workers = [(ch.who.miner, ch.who.worker.clone())];
-                        eng.note_route(
+                        eng.note_route_with_account(
                             ch.session.id(),
                             &workers,
                             split,
                             ch.session.bps,
                             send.path,
                             send.switched,
+                            ch.session.account_id,
                         );
                     }
                     let dec = ch.session.job_decision(&send, &self.cfg);
@@ -1137,10 +1507,13 @@ fn route_channel(
     serves: Serves,
     eng: &dyn EngineView,
 ) -> (u16, [u128; 2]) {
+    let routed = match session.account_id {
+        Some(aid) => eng.account_routes_federation(&aid),
+        None => eng.upstream_routes_federation(),
+    };
     match serves {
         Serves::One(Path::Federation) => return (session.bps, [0, 0]),
         Serves::One(Path::Upstream) => {
-            let routed = eng.upstream_routes_federation();
             return (if routed { 0 } else { session.bps }, [0, 0]);
         }
         Serves::Both => {}
@@ -1148,11 +1521,7 @@ fn route_channel(
     if let Some(split) = session.split {
         session.bps = eng.split_bps(split);
     }
-    let bps = if eng.upstream_routes_federation() {
-        0
-    } else {
-        session.bps
-    };
+    let bps = if routed { 0 } else { session.bps };
     if bps == 0 || bps >= ALL_BPS {
         return (bps, [0, 0]);
     }
@@ -1173,6 +1542,26 @@ fn diff_to_sv2_target(diff: f64) -> Hash32 {
 
 fn s255(s: &str) -> sv2_link::binary_sv2::Str0255Owned {
     msg::str0255(s).expect("static SV2 error code <= 255 bytes")
+}
+
+fn sanitize_sv2_error(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(255));
+    for c in s.chars() {
+        let ch = if c.is_ascii() && !c.is_ascii_control() {
+            c
+        } else {
+            ' '
+        };
+        if out.len() + ch.len_utf8() > 255 {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "invalid-user-identity".into()
+    } else {
+        out
+    }
 }
 
 fn open_error(request_id: u32, code: &str) -> Out {
@@ -1364,7 +1753,18 @@ pub async fn serve(
             authority.clone(),
         );
         tokio::spawn(async move {
-            if let Err(e) = handle(sock, admitted, engine, cfg, feeds, batcher, &authority).await {
+            if let Err(e) = handle(
+                sock,
+                addr.ip(),
+                admitted,
+                engine,
+                cfg,
+                feeds,
+                batcher,
+                &authority,
+            )
+            .await
+            {
                 tracing::debug!(%addr, "sv2 session ended: {e}");
             }
         });
@@ -1379,8 +1779,10 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     sock: TcpStream,
+    peer_ip: IpAddr,
     admitted: Admitted,
     engine: SharedEngine,
     cfg: StratumCfg,
@@ -1397,6 +1799,7 @@ async fn handle(
     let res = session_loop(
         reader,
         &mut writer,
+        peer_ip,
         &mut conn,
         &engine,
         &mut feeds,
@@ -1411,6 +1814,7 @@ async fn handle(
 async fn session_loop(
     mut reader: NoiseReader,
     writer: &mut NoiseWriter,
+    peer_ip: IpAddr,
     conn: &mut Conn,
     engine: &SharedEngine,
     feeds: &mut Feeds,
@@ -1441,6 +1845,9 @@ async fn session_loop(
     });
     let _abort_reader = AbortOnDrop(reader_task.abort_handle());
 
+    let (acct_tx, mut acct_rx) = mpsc::unbounded_channel::<AccountEvent>();
+    let mut inflight_opens: HashMap<u32, AbortOnDrop> = HashMap::new();
+
     let mut idle = tokio::time::interval(Duration::from_secs(5));
     idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1458,9 +1865,124 @@ async fn session_loop(
         let actions = tokio::select! {
             msg = in_rx.recv() => {
                 match msg {
-                    Some(Ok(m)) => conn.on_message(m, engine),
+                    Some(Ok(m)) => {
+                        match conn.precheck_account_open(&m, engine) {
+                            None => conn.on_message(m, engine),
+                            Some(Err(out)) => out,
+                            Some(Ok(req)) => {
+                                let req_id = req.request_id;
+                                if inflight_opens.contains_key(&req_id) {
+                                    vec![open_error(req_id, "duplicate-request-id")]
+                                } else if inflight_opens.len() >= MAX_INFLIGHT_ACCOUNT_OPENS {
+                                    vec![open_error(req_id, "too-many-pending-account-opens")]
+                                } else if conn.channels.len() + inflight_opens.len() >= conn.max_channels {
+                                    vec![open_error(req_id, "channel-capacity-exhausted")]
+                                } else {
+                                    // M7: run account acquisition asynchronously so sibling channels
+                                    // on this SV2 connection keep submitting shares and receiving
+                                    // jobs with zero stall.
+                                    let eng = engine.clone();
+                                    let tx = acct_tx.clone();
+                                    let h = tokio::spawn(async move {
+                                        let res = accounts::acquire_and_wait(
+                                            &eng,
+                                            peer_ip,
+                                            req.who.miner,
+                                            &req.pool_user,
+                                        )
+                                        .await
+                                        .map(Box::new);
+                                        let _ = tx.send(AccountEvent::Opened {
+                                            req: Box::new(req),
+                                            res,
+                                        });
+                                    });
+                                    inflight_opens.insert(req_id, AbortOnDrop(h.abort_handle()));
+                                    Vec::new()
+                                }
+                            }
+                        }
+                    }
                     Some(Err(sv2_link::Error::Closed)) | None => return Ok(()),
                     Some(Err(e)) => return Err(e),
+                }
+            }
+            Some(ev) = acct_rx.recv() => {
+                match ev {
+                    AccountEvent::Opened { req, res } => {
+                        let req = *req;
+                        inflight_opens.remove(&req.request_id);
+                        match res {
+                            Err(e) => vec![open_error(req.request_id, &sanitize_sv2_error(&e))],
+                            Ok(acq) => {
+                                let mut acq = *acq;
+                                let initial_job = acq.feed_rx.borrow_and_update().clone();
+                                let _ = acq.status_rx.borrow_and_update().clone();
+                                let (cid, out) = conn.open_channel_with_account(
+                                    req,
+                                    engine,
+                                    acq.account_id,
+                                    acq.guard,
+                                    initial_job,
+                                );
+                                if let Some(channel_id) = cid {
+                                    let mut feed = acq.feed_rx;
+                                    let mut status = acq.status_rx;
+                                    let tx = acct_tx.clone();
+                                    let h = tokio::spawn(async move {
+                                        loop {
+                                            tokio::select! {
+                                                r = feed.changed() => {
+                                                    if r.is_err() {
+                                                        // L7: forward closed feed immediately.
+                                                        let sig = status.borrow().clone();
+                                                        let ev = match sig {
+                                                            AccountSignal::Refused(code) => AccountEvent::Refused(channel_id, code),
+                                                            _ => AccountEvent::Reroute(channel_id),
+                                                        };
+                                                        let _ = tx.send(ev);
+                                                        break;
+                                                    }
+                                                    let job = feed.borrow().clone();
+                                                    if tx.send(AccountEvent::Job(channel_id, job)).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                r = status.changed() => {
+                                                    let sig = status.borrow().clone();
+                                                    match sig {
+                                                        AccountSignal::Refused(code) => {
+                                                            let _ = tx.send(AccountEvent::Refused(channel_id, code));
+                                                            break;
+                                                        }
+                                                        AccountSignal::Down | AccountSignal::Active => {
+                                                            if tx.send(AccountEvent::Reroute(channel_id)).is_err() {
+                                                                break;
+                                                            }
+                                                        }
+                                                        AccountSignal::Pending => {}
+                                                    }
+                                                    if r.is_err() {
+                                                        let _ = tx.send(AccountEvent::Reroute(channel_id));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if let Some(ch) = conn.channels.get_mut(&channel_id) {
+                                        ch.account_forwarder = Some(AbortOnDrop(h.abort_handle()));
+                                    } else {
+                                        h.abort();
+                                    }
+                                }
+                                out
+                            }
+                        }
+                    }
+                    AccountEvent::Job(cid, job) => conn.on_account_job(cid, job, engine),
+                    AccountEvent::Reroute(cid) => conn.on_account_reroute(cid, engine),
+                    AccountEvent::Refused(cid, code) => conn.on_account_refused(cid, &code, engine),
                 }
             }
             _ = evicted(&conn.slot) => {
@@ -1485,7 +2007,14 @@ async fn session_loop(
                 conn.flush_acks()
             }
             _ = idle.tick() => {
-                conn.on_idle_tick(engine)
+                if !inflight_opens.is_empty() {
+                    conn.heard = Instant::now();
+                }
+                if conn.channels.is_empty() && !inflight_opens.is_empty() {
+                    Vec::new()
+                } else {
+                    conn.on_idle_tick(engine)
+                }
             }
         };
 
@@ -2924,5 +3453,70 @@ mod tests {
             Out::Send(AnyMessageOwned::Mining(MiningOwned::SubmitSharesError(e)))
                 if msg::text(&e.error_code) == "version-rolling-not-allowed"
         ));
+    }
+
+    /// S1 regression: an SV2 account channel floors its difficulty at
+    /// `pool_ceiling / 32` when receiving an Arrangement 2 account `Upstream`
+    /// job and refuses `UpdateChannel` attempts to drop below that floor.
+    #[test]
+    fn account_channel_floors_target_at_pool_ceiling_div_32() {
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            path: "split".into(),
+            start_difficulty: 16.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            ..Default::default()
+        };
+        let eng = StubEngine::default();
+        let mut c = Conn::new(cfg, None);
+        c.on_message(setup_msg(MINING_FLAG_REQUIRES_VERSION_ROLLING), &eng);
+
+        // Open a standard channel and attach an Arrangement 2 account_id.
+        let open_out = c.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.rig?split=50"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        let cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected standard open success"),
+        };
+        c.channels.get_mut(&cid).unwrap().session.account_id = Some(Key32([0x77; 32]));
+
+        // Deliver an account upstream job with pool ceiling 32_768 -> floored to 1_024!
+        let mut acct_job = (*sample_job(10, 0x22)).clone();
+        acct_job.max_difficulty = Some(32_768.0);
+        let out = c.on_account_job(cid, Some(Arc::new(acct_job)), &eng);
+        assert!(
+            matches!(
+                &out[0],
+                Out::Send(AnyMessageOwned::Mining(MiningOwned::SetTarget(t)))
+                    if (difficulty_from_target(U256::from_little_endian(&msg::hash(&t.maximum_target))) - 1024.0).abs() < 1.0
+            ),
+            "expected SetTarget(~1024.0), got {:?}",
+            out.iter().map(out_kind).collect::<Vec<_>>()
+        );
+        assert_eq!(c.channels[&cid].session.diff, 1024.0);
+
+        // Downstream UpdateChannel requesting tiny nominal_hash_rate cannot drop below floor.
+        let upd_out = c.on_message(
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: cid,
+                nominal_hash_rate: 1.0,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            &eng,
+        );
+        assert!(upd_out.is_empty());
+        assert_eq!(c.channels[&cid].session.diff, 1024.0);
     }
 }
