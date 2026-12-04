@@ -3,9 +3,11 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use hb_miner::client::{self, MinerConfig, MinerStats};
-use hb_miner::{binding_event, BindingSpec};
+use hb_miner::ehash::{self as wallet, MintAmount, Session};
+use hb_miner::{binding_event_with_mode, BindingSpec};
 use hubledger::canon::Envelope;
 use hubledger::keys::parse_pubkey;
+use hubledger::nostr::PayoutMode;
 use hubledger::SigningKey;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +56,96 @@ enum Cmd {
         /// Bind for any hub (`d = any`) instead of this hub only.
         #[arg(long)]
         any_hub: bool,
+        /// Payout mode: `a` on chain (the default), or `b` in eHash tokens minted
+        /// against the settled balance (experimental; the hub must offer it).
+        #[arg(long, default_value = "a", value_parser = parse_mode)]
+        mode: PayoutMode,
+    },
+    /// Mint eHash (mode B) against your settled balance on the hub into a wallet file.
+    EhashMint {
+        #[arg(long)]
+        hub_api: String,
+        /// Your Nostr key (nsec or hex), as `init` saved it.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// The wallet file (JSON, mode 0600).
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Sats to mint (a pending mint this run finishes counts toward it).
+        #[arg(long, conflicts_with = "all", required_unless_present = "all")]
+        amount: Option<u64>,
+        /// Mint everything the hub says is mintable.
+        #[arg(long)]
+        all: bool,
+        /// The hub's key (npub or hex): pinned, and every signed answer must be by it.
+        #[arg(long)]
+        hub_npub: Option<String>,
+    },
+    /// Show the wallet's proofs, checked with the hub; with --key-file, the mintable balance too.
+    EhashBalance {
+        #[arg(long)]
+        wallet: PathBuf,
+        #[arg(long)]
+        hub_api: Option<String>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        hub_npub: Option<String>,
+        /// Do not contact the hub.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Take an amount out of the wallet as a cashuB token, printed on stdout.
+    EhashSend {
+        #[arg(long)]
+        wallet: PathBuf,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long)]
+        memo: Option<String>,
+        #[arg(long)]
+        hub_api: Option<String>,
+        #[arg(long)]
+        hub_npub: Option<String>,
+    },
+    /// Receive a cashuA/cashuB token from this wallet's hub, swapping it into fresh proofs.
+    EhashReceive {
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Needed for a wallet bound to no hub yet: a token's own URL is not followed.
+        #[arg(long)]
+        hub_api: Option<String>,
+        #[arg(long)]
+        hub_npub: Option<String>,
+        /// The token; `-` or nothing reads it from stdin (keeps it out of the process
+        /// list and shell history).
+        token: Option<String>,
+    },
+    /// Redeem eHash into an on-chain payment from the hub's next distribution.
+    EhashRedeem {
+        #[arg(long)]
+        wallet: PathBuf,
+        #[arg(long)]
+        address: String,
+        /// Sats to redeem (default: everything in the wallet).
+        #[arg(long)]
+        amount: Option<u64>,
+        #[arg(long)]
+        hub_api: Option<String>,
+        #[arg(long)]
+        hub_npub: Option<String>,
+    },
+    /// Finish interrupted mints, swaps and redemptions; set aside spent proofs; fetch redemption txids.
+    EhashRestore {
+        #[arg(long)]
+        wallet: PathBuf,
+        #[arg(long)]
+        hub_api: Option<String>,
+        /// Lets a mint the hub never received be sent again.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        hub_npub: Option<String>,
     },
     /// Mine with the CPU against a stratum endpoint (signet/regtest/devnet).
     Mine {
@@ -66,6 +158,42 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         threads: usize,
     },
+}
+
+fn parse_mode(s: &str) -> Result<PayoutMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "a" => Ok(PayoutMode::A),
+        "b" => Ok(PayoutMode::B),
+        _ => Err(format!("{s:?}: the payout mode is a or b")),
+    }
+}
+
+fn read_key(path: Option<PathBuf>) -> Result<SigningKey> {
+    wallet::read_key_file(&path.unwrap_or_else(default_key_file))
+}
+
+fn parse_hub_npub(s: Option<String>) -> Result<Option<hubledger::Key32>> {
+    s.map(|n| hubledger::keys::parse_pubkey(&n))
+        .transpose()
+        .context("--hub-npub must be an npub or 64 hex characters of a key")
+}
+
+/// A token from stdin, bounded as a token is.
+fn read_token_stdin() -> Result<String> {
+    let mut s = String::new();
+    let mut input =
+        std::io::Read::take(std::io::stdin(), hubledger::ehash::MAX_TOKEN_LEN as u64 + 2);
+    std::io::Read::read_to_string(&mut input, &mut s).context("reading the token from stdin")?;
+    let t = s.trim().to_string();
+    wallet::wipe_string(&mut s);
+    anyhow::ensure!(!t.is_empty(), "no token on stdin");
+    Ok(t)
+}
+
+fn print_notes(s: &mut Session) {
+    for n in s.notes.drain(..) {
+        eprintln!("{n}");
+    }
 }
 
 fn default_key_file() -> PathBuf {
@@ -86,12 +214,15 @@ fn load_or_create_key(import: Option<String>, path: &PathBuf) -> Result<(Signing
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, k.nsec())?;
+    // Created 0600 from the start: never readable by others, even for a moment.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    std::io::Write::write_all(&mut opts.open(path)?, k.nsec().as_bytes())?;
     Ok((k, true))
 }
 
@@ -108,6 +239,7 @@ fn init(
     public: bool,
     any_hub: bool,
     relay: Vec<String>,
+    mode: PayoutMode,
 ) -> Result<()> {
     let base = hub_api.trim_end_matches('/').to_string();
     // `/hub` is a few kilobytes; a hub that sends more is not read to the end.
@@ -137,7 +269,7 @@ fn init(
     let key_path = key_file.unwrap_or_else(default_key_file);
     let (key, new) = load_or_create_key(import, &key_path)?;
     let now = hubledger::util::now_ms() / 1000;
-    let ev = binding_event(
+    let ev = binding_event_with_mode(
         &key,
         &BindingSpec {
             hub: if any_hub { None } else { Some(hub) },
@@ -148,6 +280,7 @@ fn init(
             chain: &chain,
             public,
         },
+        mode,
         now,
     );
     let resp = ureq::post(&format!("{base}/binding")).send_json(serde_json::to_value(&ev)?);
@@ -190,6 +323,11 @@ fn init(
     );
     println!("Your npub: {}", key.npub());
     println!("Binding published to the hub (event {}).", &ev.id[..16]);
+    if mode == PayoutMode::B {
+        println!(
+            "Payout mode B: mint your settled balance as eHash with `hb-miner ehash-mint --all`; what you leave unminted is paid on chain after the hub's hold_days."
+        );
+    }
     if !relays.is_empty() {
         println!("Binding on {on_relays} of {} relays.", relays.len());
     }
@@ -347,6 +485,7 @@ fn main() -> Result<()> {
             public,
             any_hub,
             relay,
+            mode,
         } => init(
             hub_api,
             payout_address,
@@ -359,7 +498,154 @@ fn main() -> Result<()> {
             public,
             any_hub,
             relay,
+            mode,
         ),
+        Cmd::EhashMint {
+            hub_api,
+            key_file,
+            wallet: path,
+            amount,
+            all,
+            hub_npub,
+        } => {
+            let key = read_key(key_file)?;
+            let mut s = Session::open(&path, Some(&hub_api), parse_hub_npub(hub_npub)?)?;
+            let amount = match amount {
+                Some(n) if !all => MintAmount::Sats(n),
+                _ => MintAmount::All,
+            };
+            let r = wallet::mint(&mut s, &key, amount);
+            print_notes(&mut s);
+            let n = r?;
+            println!(
+                "Minted {n} sat. The wallet holds {} sat.",
+                s.wallet.balance()
+            );
+            Ok(())
+        }
+        Cmd::EhashBalance {
+            wallet: path,
+            hub_api,
+            key_file,
+            hub_npub,
+            offline,
+        } => {
+            let key = key_file.map(|k| read_key(Some(k))).transpose()?;
+            let mut s = Session::open(&path, hub_api.as_deref(), parse_hub_npub(hub_npub)?)?;
+            let r = wallet::balance(&mut s, key.as_ref(), !offline);
+            print_notes(&mut s);
+            let r = r?;
+            println!("Balance: {} sat", r.total);
+            for (id, (n, sats)) in &r.by_keyset {
+                println!("  keyset {id}: {n} proofs, {sats} sat");
+            }
+            if r.pending > 0 {
+                println!(
+                    "Pending: {} sat in unfinished requests (run ehash-restore)",
+                    r.pending
+                );
+            }
+            if let Some(st) = &r.states {
+                for (state, (n, sats)) in st {
+                    println!("  hub says {state}: {n} proofs, {sats} sat");
+                }
+            }
+            if let Some(m) = r.mintable_sats {
+                println!("Mintable on the hub: {m} sat");
+            }
+            Ok(())
+        }
+        Cmd::EhashSend {
+            wallet: path,
+            amount,
+            memo,
+            hub_api,
+            hub_npub,
+        } => {
+            let mut s = Session::open(&path, hub_api.as_deref(), parse_hub_npub(hub_npub)?)?;
+            let r = wallet::send(&mut s, amount, memo);
+            print_notes(&mut s);
+            let token = r?;
+            eprintln!(
+                "Sent {amount} sat; the wallet holds {} sat. The token:",
+                s.wallet.balance()
+            );
+            println!("{token}");
+            Ok(())
+        }
+        Cmd::EhashReceive {
+            wallet: path,
+            hub_api,
+            hub_npub,
+            token,
+        } => {
+            let mut given = token;
+            let token = wallet::SecretString(match given.as_deref() {
+                None | Some("-") => read_token_stdin()?,
+                Some(t) => t.to_string(),
+            });
+            if let Some(g) = given.as_mut() {
+                wallet::wipe_string(g);
+            }
+            let mut s = Session::open(&path, hub_api.as_deref(), parse_hub_npub(hub_npub)?)?;
+            let r = wallet::receive(&mut s, &token.0);
+            drop(token);
+            print_notes(&mut s);
+            let n = r?;
+            println!(
+                "Received {n} sat. The wallet holds {} sat.",
+                s.wallet.balance()
+            );
+            Ok(())
+        }
+        Cmd::EhashRedeem {
+            wallet: path,
+            address,
+            amount,
+            hub_api,
+            hub_npub,
+        } => {
+            let mut s = Session::open(&path, hub_api.as_deref(), parse_hub_npub(hub_npub)?)?;
+            let r = wallet::redeem(&mut s, &address, amount);
+            print_notes(&mut s);
+            let r = r?;
+            println!(
+                "Redemption {} queued: {} sat to {}, paid by the hub's next distribution.",
+                r.redeem_id, r.sats, r.address
+            );
+            println!("The hub's signed receipt is in {}.", path.display());
+            Ok(())
+        }
+        Cmd::EhashRestore {
+            wallet: path,
+            hub_api,
+            key_file,
+            hub_npub,
+        } => {
+            let key = key_file.map(|k| read_key(Some(k))).transpose()?;
+            let mut s = Session::open(&path, hub_api.as_deref(), parse_hub_npub(hub_npub)?)?;
+            let r = wallet::restore(&mut s, key.as_ref());
+            print_notes(&mut s);
+            let r = r?;
+            println!(
+                "Finished {} mints, {} swaps and {} redemptions ({} sat).",
+                r.mints_finished, r.swaps_finished, r.redeems_finished, r.recovered_sats
+            );
+            if r.archived_spent > 0 {
+                println!(
+                    "Moved {} sat of proofs the hub reports spent to spent_proofs.",
+                    r.archived_spent
+                );
+            }
+            if r.txids_found > 0 {
+                println!("{} redemptions are now paid on chain.", r.txids_found);
+            }
+            for l in &r.left {
+                println!("Left: {l}");
+            }
+            println!("The wallet holds {} sat.", s.wallet.balance());
+            Ok(())
+        }
         Cmd::Mine {
             url,
             user,
