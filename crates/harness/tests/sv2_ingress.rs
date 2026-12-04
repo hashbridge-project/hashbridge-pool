@@ -67,7 +67,20 @@ fn write_temp_sv2_key(tag: &str) -> (PathBuf, Sv2AuthorityKey) {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sv2-authority.key");
-    std::fs::write(&path, format!("{}\n", kp.encode_secret())).unwrap();
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path)
+            .unwrap()
+            .write_all(format!("{}\n", kp.encode_secret()).as_bytes())
+            .unwrap();
+    }
     (path, kp)
 }
 
@@ -336,9 +349,19 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
     let api_url = format!("http://{}", al.local_addr().unwrap());
     tokio::spawn(api::serve(engine.clone(), al));
 
-    // Verify GET /hub publishes stratum.sv2 without breaking existing stratum fields.
+    // Verify GET /hub publishes stratum.sv2 without advertising SV2 ports as SV1.
     let hubv = http_get_verified(&api_url, "/hub", hub_npub).await;
     assert_eq!(hubv.body["stratum"]["split"], sv1_split_addr);
+    assert!(
+        hubv.body["stratum"]["federation"].is_null(),
+        "SV2 federation port must not appear under SV1 stratum.federation: {}",
+        hubv.body["stratum"]
+    );
+    assert!(
+        hubv.body["stratum"]["upstream"].is_null(),
+        "SV2 upstream port must not appear under SV1 stratum.upstream: {}",
+        hubv.body["stratum"]
+    );
     let sv2_list = hubv.body["stratum"]["sv2"].as_array().unwrap();
     assert_eq!(sv2_list.len(), 3, "{}", hubv.body);
     for (entry, expected_addr, expected_path) in [
@@ -351,7 +374,8 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
         assert_eq!(entry["authority_pubkey"], authority_pk_str);
     }
 
-    // Verify kind-38382 announcement carries ["sv2", "<authority_pubkey>"].
+    // Verify kind-38382 announcement carries ["sv2", path, listen, pubkey] + ["sv2", pubkey]
+    // and never advertises SV2 ports under ["stratum", ...].
     let batch = engine.lock().unwrap().relay_batch("wss://test.example", 10);
     let announce = batch
         .events
@@ -363,7 +387,29 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
             .tags
             .iter()
             .any(|t| t.len() == 2 && t[0] == "sv2" && t[1] == authority_pk_str),
-        "missing sv2 tag in {:?}",
+        "missing sv2 pubkey tag in {:?}",
+        announce.tags
+    );
+    for (expected_path, expected_addr) in [
+        ("split", &sv2_split_addr),
+        ("federation", &sv2_fed_addr),
+        ("upstream", &sv2_up_addr),
+    ] {
+        assert!(
+            announce.tags.iter().any(|t| t.len() == 4
+                && t[0] == "sv2"
+                && t[1] == expected_path
+                && t[2] == *expected_addr
+                && t[3] == authority_pk_str),
+            "missing sv2 endpoint tag for {expected_path} in {:?}",
+            announce.tags
+        );
+    }
+    assert!(
+        !announce.tags.iter().any(|t| t.len() >= 2
+            && t[0] == "stratum"
+            && (t[1] == "federation" || t[1] == "upstream")),
+        "SV2 ports must not be advertised as SV1 stratum tags: {:?}",
         announce.tags
     );
 
@@ -788,6 +834,9 @@ async fn sv2_ingress_hostile_and_edge_cases() {
     cfg.identity.sv2_authority_key_file = Some(key_path.clone());
     let mut scfg = sv_port(sv2_addr.clone(), "sv2", "federation");
     scfg.max_workers_per_session = 4;
+    scfg.start_difficulty = DIFF * 4.0;
+    scfg.min_difficulty = DIFF;
+    scfg.max_difficulty = DIFF * 16.0;
     cfg.stratum = vec![scfg];
     cfg.split.default = SplitSetting::Percent(0);
     cfg.validate().unwrap();
@@ -826,12 +875,15 @@ async fn sv2_ingress_hostile_and_edge_cases() {
         "expected Handshake error, got {hs_err:?}"
     );
 
-    // 2. >64 KiB frame header rejected immediately before payload allocation / body.
-    {
+    // 2. Oversize frame headers (> 2 KiB downstream cap, and > 64 KiB) rejected
+    //    immediately before payload allocation / body.
+    for declared_len in [sv2_ingress::MAX_DOWNSTREAM_PAYLOAD + 1, 70_000] {
         let (mut r, mut w) = sv2_link::noise::connect(&sv2_addr, authority.public, timeout)
             .await
             .unwrap();
-        w.send_oversize_header_only(0x00, 70_000).await.unwrap();
+        w.send_oversize_header_only(0x00, declared_len)
+            .await
+            .unwrap();
         let closed = tokio::time::timeout(timeout, r.read_message())
             .await
             .expect("hub must close immediately without waiting for body");
@@ -840,7 +892,31 @@ async fn sv2_ingress_hostile_and_edge_cases() {
                 closed,
                 Err(sv2_link::Error::Closed | sv2_link::Error::Io(_))
             ),
-            "expected close after oversize header, got {closed:?}"
+            "expected close after oversize header ({declared_len}), got {closed:?}"
+        );
+    }
+
+    // 2b. Non-client-to-server message type (e.g. SetupConnectionSuccess) rejected
+    //     immediately in the reader before queueing.
+    {
+        let mut conn = MinerConn::connect(&sv2_addr, authority.public, 0, timeout)
+            .await
+            .unwrap();
+        conn.send(msg::common(
+            sv2_link::common_messages_sv2::SetupConnectionSuccess {
+                used_version: 2,
+                flags: 0,
+            },
+        ))
+        .await
+        .unwrap();
+        let closed = conn.recv(timeout).await;
+        assert!(
+            matches!(
+                closed,
+                Err(sv2_link::Error::Closed | sv2_link::Error::Io(_))
+            ),
+            "expected close on disallowed server-to-client message type, got {closed:?}"
         );
     }
 
@@ -949,11 +1025,11 @@ async fn sv2_ingress_hostile_and_edge_cases() {
             "got {err:?}"
         );
 
-        // UpdateChannel answered with SetTarget.
+        // UpdateChannel lowering difficulty emits SetTarget + fresh job immediately.
         conn.send(msg::mining(MiningOwned::UpdateChannel(
             UpdateChannelOwned {
                 channel_id: ch1.channel_id,
-                nominal_hash_rate: 1000.0,
+                nominal_hash_rate: 1.0,
                 maximum_target: msg::u256(&[0xff; 32]),
             },
         )))
@@ -1079,6 +1155,189 @@ async fn sv2_ingress_hostile_and_edge_cases() {
             "expected disconnect after 16 unhandled messages, got {closed:?}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(key_path.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sv2_ingress_channel_budget_and_update_channel_raise() {
+    let clock = Clock::default();
+    let chain = Arc::new(SimChain::with_clock(bits_for(1.0 / 64.0), 2, clock.clone()));
+    let (key_path, authority) = write_temp_sv2_key("budget");
+    let l_sv2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sv2_addr = l_sv2.local_addr().unwrap().to_string();
+
+    let mut cfg = hub_config(None, "normal", 1);
+    cfg.identity.sv2_authority_key_file = Some(key_path.clone());
+    let mut scfg = sv_port(sv2_addr.clone(), "sv2", "federation");
+    scfg.max_sessions = 3;
+    scfg.max_sessions_per_ip = 2;
+    scfg.max_workers_per_session = 4;
+    scfg.start_difficulty = DIFF;
+    scfg.min_difficulty = DIFF;
+    scfg.max_difficulty = DIFF * 8.0;
+    scfg.vardiff_target_secs = 15;
+    cfg.stratum = vec![scfg];
+    cfg.split.default = SplitSetting::Percent(0);
+    cfg.validate().unwrap();
+
+    let hub_key = cfg.hub_key().unwrap();
+    let engine = Arc::new(Mutex::new(
+        Engine::with_clock(cfg.clone(), hub_key, chain.clone(), None, None, clock).unwrap(),
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (_up_tx, up_rx) = tokio::sync::watch::channel(None);
+    tokio::spawn(stratum::run_driver(engine.clone(), tx.clone(), 100));
+    tokio::spawn(sv2_ingress::serve(
+        engine.clone(),
+        l_sv2,
+        cfg.stratum[0].clone(),
+        stratum::Feeds::for_listener(&cfg.stratum[0], &rx, &up_rx),
+        authority.clone(),
+    ));
+
+    wait_until(10, "federation job ready", || {
+        engine.lock().unwrap().current_job().is_some()
+    })
+    .await;
+
+    let timeout = Duration::from_secs(3);
+    let miner_script = p2wpkh_for(b"budget-miner");
+    let miner_id = address_miner_id(&miner_script);
+    let miner_addr = pool_sim::address_for(&miner_script);
+
+    // 1. Per-IP SV2 channel budget: max_sessions_per_ip = 2 across two connections from 127.0.0.1.
+    let mut c1 = MinerConn::connect(&sv2_addr, authority.public, 0, timeout)
+        .await
+        .unwrap();
+    let mut c2 = MinerConn::connect(&sv2_addr, authority.public, 0, timeout)
+        .await
+        .unwrap();
+    let ch1 = c1
+        .open_standard(1, &format!("{miner_addr}.c1"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap();
+    let ch2 = c1
+        .open_standard(2, &format!("{miner_addr}.c2"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap();
+    // 3rd channel from 127.0.0.1 on c2 refused by per-IP channel budget (cap 2).
+    let err = c2
+        .open_standard(3, &format!("{miner_addr}.c3"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, sv2_link::Error::ChannelRefused(ref code) if code == "channel-capacity-exhausted"),
+        "expected per-IP channel budget refusal, got {err:?}"
+    );
+    // Closing ch2 frees a slot so c2 can now open a channel.
+    c1.send(msg::mining(MiningOwned::CloseChannel(CloseChannelOwned {
+        channel_id: ch2.channel_id,
+        reason_code: msg::str0255("done").unwrap(),
+    })))
+    .await
+    .unwrap();
+    // Small yield for server to process CloseChannel, then c2 succeeds.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ch3 = c2
+        .open_standard(4, &format!("{miner_addr}.c3"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap();
+    drop(c2);
+
+    // 2. UpdateChannel raise: raise ch1 from DIFF to DIFF * 4, advance tip to create a new
+    //    header space, verify SetTarget(raised) + NewMiningJob arrive together, grind & submit
+    //    a share on that job, and verify receipt local_target credits at DIFF * 4!
+    let raised_diff = DIFF * 4.0;
+    let raised_hr = (raised_diff * 4_294_967_296.0 / 15.0) as f32;
+    c1.send(msg::mining(MiningOwned::UpdateChannel(
+        UpdateChannelOwned {
+            channel_id: ch1.channel_id,
+            nominal_hash_rate: raised_hr,
+            maximum_target: msg::u256(&[0xff; 32]),
+        },
+    )))
+    .await
+    .unwrap();
+    // Advance tip so the hub issues a new-space job carrying SetTarget(raised) + NewMiningJob.
+    chain.advance(1);
+    let mut raised_target: Option<[u8; 32]> = None;
+    let mut raised_job = None;
+    let mut raised_prev = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match c1.recv(Duration::from_secs(2)).await.unwrap() {
+            AnyMessageOwned::Mining(MiningOwned::SetTarget(t))
+                if t.channel_id == ch1.channel_id =>
+            {
+                raised_target = Some(msg::hash(&t.maximum_target));
+            }
+            AnyMessageOwned::Mining(MiningOwned::NewMiningJob(j))
+                if j.channel_id == ch1.channel_id && raised_target.is_some() =>
+            {
+                raised_job = Some(j);
+            }
+            AnyMessageOwned::Mining(MiningOwned::SetNewPrevHash(p))
+                if p.channel_id == ch1.channel_id && raised_job.is_some() =>
+            {
+                raised_prev = Some(p);
+                break;
+            }
+            _ => continue,
+        }
+    }
+    let tgt = raised_target.expect("expected SetTarget for raised difficulty on new space");
+    let job = raised_job.expect("expected NewMiningJob after SetTarget");
+    let prev = raised_prev.expect("expected SetNewPrevHash for new tip");
+    let (nonce, version) = sv2_link::miner::grind_standard(
+        &msg::hash(&job.merkle_root),
+        &msg::hash(&prev.prev_hash),
+        job.version,
+        prev.nbits,
+        prev.min_ntime,
+        &tgt,
+        1,
+        0,
+    )
+    .expect("grind share at raised target");
+    c1.send(msg::mining(MiningOwned::SubmitSharesStandard(
+        SubmitSharesStandardOwned {
+            channel_id: ch1.channel_id,
+            sequence_number: 1,
+            job_id: job.job_id,
+            nonce,
+            ntime: prev.min_ntime,
+            version,
+        },
+    )))
+    .await
+    .unwrap();
+    // Wait for SubmitSharesSuccess.
+    loop {
+        match c1.recv(timeout).await.unwrap() {
+            AnyMessageOwned::Mining(MiningOwned::SubmitSharesSuccess(ok))
+                if ok.channel_id == ch1.channel_id =>
+            {
+                assert_eq!(ok.new_submits_accepted_count, 1);
+                break;
+            }
+            AnyMessageOwned::Mining(MiningOwned::SubmitSharesError(e)) => {
+                panic!("unexpected share error: {}", msg::text(&e.error_code));
+            }
+            _ => continue,
+        }
+    }
+    // Verify receipt weight matches raised_diff (4 * DIFF), not initial DIFF!
+    let expected_weight = share_weight(hubledger::target::to_compact(
+        hubledger::target::target_from_difficulty(raised_diff),
+    )) as u128;
+    let (work, n) = work_by_path(&engine, &miner_id);
+    assert_eq!(n, 1);
+    assert_eq!(
+        work[Path::Federation.byte() as usize],
+        expected_weight,
+        "share after UpdateChannel raise must be credited at raised difficulty"
+    );
 
     let _ = std::fs::remove_dir_all(key_path.parent().unwrap());
 }

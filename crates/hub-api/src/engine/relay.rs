@@ -175,8 +175,18 @@ impl Engine {
                 }
             }
         }
-        if self.cfg.stratum.iter().any(|s| s.protocol == "sv2") {
-            if let Some(pk) = &self.sv2_authority_pubkey {
+        if let Some(pk) = &self.sv2_authority_pubkey {
+            let mut has_sv2 = false;
+            for s in self.cfg.stratum.iter().filter(|s| s.protocol == "sv2") {
+                has_sv2 = true;
+                tags.push(vec![
+                    "sv2".into(),
+                    s.path.clone(),
+                    s.listen.clone(),
+                    pk.clone(),
+                ]);
+            }
+            if has_sv2 {
                 tags.push(tag("sv2", pk.clone()));
             }
         }

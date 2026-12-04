@@ -398,4 +398,97 @@ mod tests {
             sr.buf.capacity()
         );
     }
+
+    #[tokio::test]
+    async fn downstream_filter_allows_client_messages_and_rejects_server_and_extensions() {
+        use common_messages_sv2::{Protocol, SetupConnectionOwned};
+        use mining_sv2::{
+            CloseChannelOwned, OpenExtendedMiningChannelOwned, OpenStandardMiningChannelOwned,
+            SubmitSharesExtendedOwned, SubmitSharesStandardOwned, UpdateChannelOwned,
+        };
+        use parsers_sv2::MiningOwned;
+
+        let ((_, mut cw), (mut sr, _)) = pair().await;
+        let allowed = [
+            msg::common(SetupConnectionOwned {
+                protocol: Protocol::MiningProtocol,
+                min_version: 2,
+                max_version: 2,
+                flags: 0,
+                endpoint_host: msg::str0255("127.0.0.1").unwrap(),
+                endpoint_port: 3336,
+                vendor: msg::str0255("v").unwrap(),
+                hardware_version: msg::str0255("h").unwrap(),
+                firmware: msg::str0255("f").unwrap(),
+                device_id: msg::str0255("d").unwrap(),
+            }),
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: msg::str0255("alice").unwrap(),
+                    nominal_hash_rate: 1.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            msg::mining(MiningOwned::OpenExtendedMiningChannel(
+                OpenExtendedMiningChannelOwned {
+                    request_id: 2,
+                    user_identity: msg::str0255("alice").unwrap(),
+                    nominal_hash_rate: 1.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                    min_extranonce_size: 4,
+                },
+            )),
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: 1,
+                nominal_hash_rate: 1.0,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            msg::mining(MiningOwned::CloseChannel(CloseChannelOwned {
+                channel_id: 1,
+                reason_code: msg::str0255("done").unwrap(),
+            })),
+            msg::mining(MiningOwned::SubmitSharesStandard(
+                SubmitSharesStandardOwned {
+                    channel_id: 1,
+                    sequence_number: 1,
+                    job_id: 1,
+                    nonce: 0,
+                    ntime: 0,
+                    version: 0x2000_0000,
+                },
+            )),
+            msg::mining(MiningOwned::SubmitSharesExtended(
+                SubmitSharesExtendedOwned {
+                    channel_id: 1,
+                    sequence_number: 2,
+                    job_id: 1,
+                    nonce: 0,
+                    ntime: 0,
+                    version: 0x2000_0000,
+                    extranonce: msg::b032(vec![0, 0, 0, 1]).unwrap(),
+                },
+            )),
+        ];
+        for m in allowed {
+            cw.send(m).await.unwrap();
+            let f = sr.read_frame_bounded(2_048).await.unwrap();
+            msg::parse_downstream_mining_frame(f).expect("allowed client message");
+        }
+
+        // Server-to-client message rejected.
+        cw.send(msg::common(SetupConnectionSuccess {
+            used_version: 2,
+            flags: 0,
+        }))
+        .await
+        .unwrap();
+        let f = sr.read_frame_bounded(2_048).await.unwrap();
+        assert!(msg::parse_downstream_mining_frame(f).is_err());
+
+        // Non-zero extension type (0x0002, Job Declaration) rejected.
+        let ext_raw = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let ext_frame = SerializedFrame::from_bytes(ext_raw).unwrap();
+        assert!(msg::parse_downstream_mining_frame(ext_frame).is_err());
+    }
 }

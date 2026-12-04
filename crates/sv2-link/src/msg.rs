@@ -25,6 +25,9 @@ pub const MINING_FLAG_REQUIRES_STANDARD_JOBS: u32 = 0b001;
 pub const MINING_FLAG_REQUIRES_WORK_SELECTION: u32 = 0b010;
 pub const MINING_FLAG_REQUIRES_VERSION_ROLLING: u32 = 0b100;
 
+/// Mining protocol `SetupConnectionSuccess.flags` bits.
+pub const MINING_SUCCESS_FLAG_REQUIRES_FIXED_VERSION: u32 = 0b001;
+
 /// `SetupConnection.flags`, Mining protocol: REQUIRES_WORK_SELECTION (bit 1)
 /// and REQUIRES_VERSION_ROLLING (bit 2), as SRI's JDC.
 pub const MINING_FLAGS: u32 =
@@ -36,6 +39,38 @@ pub const JDS_FLAGS_FULL_TEMPLATE: u32 = 0b1;
 /// Parses an inbound frame (no TLV extensions negotiated).
 pub fn parse_frame(mut f: SerializedFrame) -> Result<AnyMessageOwned> {
     let h = f.header();
+    let m = AnyMessage::try_from((h, f.payload())).map_err(|e| Error::Parse(e.to_string()))?;
+    Ok(m.into_owned())
+}
+
+/// Parses an inbound frame from an untrusted downstream mining client.
+/// Rejects non-zero extension types and any message type outside the
+/// client-to-server Common/Mining subset before deserializing the payload.
+pub fn parse_downstream_mining_frame(mut f: SerializedFrame) -> Result<AnyMessageOwned> {
+    let h = f.header();
+    // Bit 15 of `ext_type()` is the SV2 `channel_msg` flag; bits 0..14 carry
+    // the extension type (0 = core Common + Mining protocols).
+    let ext = h.ext_type() & 0x7fff;
+    if ext != 0 {
+        return Err(Error::Protocol(format!(
+            "unsupported SV2 extension type 0x{ext:04x}"
+        )));
+    }
+    let msg_type = h.msg_type();
+    if !matches!(
+        msg_type,
+        common_messages_sv2::MESSAGE_TYPE_SETUP_CONNECTION
+            | mining_sv2::MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL
+            | mining_sv2::MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL
+            | mining_sv2::MESSAGE_TYPE_UPDATE_CHANNEL
+            | mining_sv2::MESSAGE_TYPE_CLOSE_CHANNEL
+            | mining_sv2::MESSAGE_TYPE_SUBMIT_SHARES_STANDARD
+            | mining_sv2::MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED
+    ) {
+        return Err(Error::Protocol(format!(
+            "disallowed downstream SV2 message type 0x{msg_type:02x}"
+        )));
+    }
     let m = AnyMessage::try_from((h, f.payload())).map_err(|e| Error::Parse(e.to_string()))?;
     Ok(m.into_owned())
 }

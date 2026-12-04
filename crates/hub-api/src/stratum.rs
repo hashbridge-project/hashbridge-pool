@@ -565,8 +565,12 @@ impl Every {
 pub(crate) struct Admission {
     max: usize,
     per_ip: usize,
-    /// The pool of workers past each connection's first; 0 = no cap.
+    /// The pool of workers past each connection's first (SV1); 0 = no cap.
     max_extra_workers: usize,
+    /// Dedicated total active channel cap across an SV2 listener; 0 = no cap.
+    max_channels: usize,
+    /// Dedicated per-IP (IPv6 /64) active channel cap across an SV2 listener; 0 = no cap.
+    max_channels_per_ip: usize,
     open: Mutex<Open>,
 }
 
@@ -574,11 +578,13 @@ pub(crate) struct Admission {
 struct Open {
     slots: HashMap<u64, Slot>,
     per_ip: HashMap<IpAddr, usize>,
+    channels_per_ip: HashMap<IpAddr, usize>,
     /// Connections with no accepted share, by when they opened.
     idle: BTreeSet<(Instant, u64)>,
     /// The others, by their last accepted share.
     working: BTreeSet<(Instant, u64)>,
     extra_workers: usize,
+    total_channels: usize,
     next: u64,
 }
 
@@ -589,6 +595,7 @@ struct Slot {
     shared: bool,
     close: Arc<Notify>,
     extra_workers: usize,
+    channels: usize,
 }
 
 impl Open {
@@ -612,6 +619,15 @@ impl Open {
             }
         }
         self.extra_workers = self.extra_workers.saturating_sub(s.extra_workers);
+        if s.channels > 0 {
+            self.total_channels = self.total_channels.saturating_sub(s.channels);
+            if let Some(n) = self.channels_per_ip.get_mut(&s.ip) {
+                *n = n.saturating_sub(s.channels);
+                if *n == 0 {
+                    self.channels_per_ip.remove(&s.ip);
+                }
+            }
+        }
         Some(s)
     }
 }
@@ -630,6 +646,25 @@ impl Admission {
             max,
             per_ip: cfg.max_sessions_per_ip as usize,
             max_extra_workers: max.saturating_mul(EXTRA_WORKERS_PER_SESSION),
+            max_channels: 0,
+            max_channels_per_ip: 0,
+            open: Mutex::new(Open::default()),
+        })
+    }
+
+    /// Admission control for an SV2 listener: each open channel holds a full
+    /// [`Session`] and [`En1Slot`], so channels charge a dedicated per-listener
+    /// budget (`max_sessions`) and per-IP / IPv6 `/64` budget (`max_sessions_per_ip`)
+    /// rather than SV1's 4x extra-worker pool.
+    pub(crate) fn new_sv2(cfg: &StratumCfg) -> Arc<Self> {
+        let max = cfg.max_sessions as usize;
+        let per_ip = cfg.max_sessions_per_ip as usize;
+        Arc::new(Admission {
+            max,
+            per_ip,
+            max_extra_workers: 0,
+            max_channels: max,
+            max_channels_per_ip: per_ip,
             open: Mutex::new(Open::default()),
         })
     }
@@ -666,6 +701,7 @@ impl Admission {
                 shared: false,
                 close: close.clone(),
                 extra_workers: 0,
+                channels: 0,
             },
         );
         o.idle.insert((now, id));
@@ -718,13 +754,46 @@ impl Admitted {
         true
     }
 
-    /// Return one extra worker/channel slot to the listener's pool when closed.
-    pub(crate) fn remove_worker(&self) {
+    /// Reserve one active SV2 channel against the listener's total and per-IP
+    /// (IPv6 `/64`) channel budgets; returns `false` when either cap is full.
+    pub(crate) fn add_channel(&self) -> bool {
+        let max = self.admission.max_channels;
+        let per_ip = self.admission.max_channels_per_ip;
         let mut o = self.admission.lock();
+        if max > 0 && o.total_channels >= max {
+            return false;
+        }
+        let Some(ip) = o.slots.get(&self.id).map(|s| s.ip) else {
+            return false;
+        };
+        if per_ip > 0 && o.channels_per_ip.get(&ip).copied().unwrap_or(0) >= per_ip {
+            return false;
+        }
+        let Some(s) = o.slots.get_mut(&self.id) else {
+            return false;
+        };
+        s.channels += 1;
+        o.total_channels += 1;
+        *o.channels_per_ip.entry(ip).or_default() += 1;
+        true
+    }
+
+    /// Return one active SV2 channel slot to the listener and per-IP budgets.
+    pub(crate) fn remove_channel(&self) {
+        let mut o = self.admission.lock();
+        let Some(ip) = o.slots.get(&self.id).map(|s| s.ip) else {
+            return;
+        };
         if let Some(s) = o.slots.get_mut(&self.id) {
-            if s.extra_workers > 0 {
-                s.extra_workers -= 1;
-                o.extra_workers = o.extra_workers.saturating_sub(1);
+            if s.channels > 0 {
+                s.channels -= 1;
+                o.total_channels = o.total_channels.saturating_sub(1);
+                if let Some(n) = o.channels_per_ip.get_mut(&ip) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        o.channels_per_ip.remove(&ip);
+                    }
+                }
             }
         }
     }
@@ -842,6 +911,19 @@ impl En1Slot {
         p.overflow = p.overflow.wrapping_add(1);
         En1Slot {
             en1: 0x0001_0000 + n % (u32::MAX - 0x0001_0000),
+            slot: None,
+        }
+    }
+
+    /// The recycled 16-bit session id, or `None` if the process-wide pool overflowed.
+    pub(crate) fn sid(&self) -> Option<u16> {
+        self.slot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow_for_test() -> Self {
+        Self {
+            en1: 0x0001_0000,
             slot: None,
         }
     }
@@ -1177,6 +1259,11 @@ impl Session {
         self.window_shares = 0;
         self.window_work = 0.0;
         self.window_start = Instant::now();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_share_for_test(&mut self, t: Instant) {
+        self.last_share = t;
     }
 
     /// Returns a new difficulty when vardiff wants to change it.
@@ -1766,6 +1853,16 @@ fn authorize(
     engine: &SharedEngine,
     cfg: &StratumCfg,
 ) -> Vec<String> {
+    // An upstream-capable port requires a recycled 16-bit En1Slot (`0x0001..=0xFFFE`):
+    // an overflow extranonce1 (`0x0001xxxx`) cannot register with an SV1 `btcagent`
+    // pool and would have its upstream shares dropped while the hub owes FPPS.
+    if s.serves.has(Path::Upstream) && s.sid().is_none() {
+        return vec![err(
+            id,
+            24,
+            "upstream session capacity exhausted: try again later",
+        )];
+    }
     let user = params.first().and_then(|u| u.as_str()).unwrap_or("");
     let password = params.get(1).and_then(|p| p.as_str()).unwrap_or("");
     let (default, auto_offered) = {
@@ -2590,5 +2687,93 @@ mod tests {
             "normal share skipped coalescing window: {:?}",
             t2.elapsed()
         );
+    }
+
+    #[test]
+    fn sv1_authorize_refuses_overflow_en1_on_upstream_and_split_ports() {
+        use crate::chain::{ChainBackend, Template};
+        use crate::config::HubConfig;
+        use crate::engine::Engine;
+        use hubledger::btc::TxOut;
+        use hubledger::hash::Hash32;
+        use std::sync::{Arc, Mutex};
+
+        struct DummyChain;
+        impl ChainBackend for DummyChain {
+            fn template(&self) -> anyhow::Result<Template> {
+                anyhow::bail!("unused")
+            }
+            fn tip(&self) -> anyhow::Result<(u32, Hash32)> {
+                Ok((1, [0u8; 32]))
+            }
+            fn submit_block(&self, _: &[u8]) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+            fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<(Hash32, Vec<u8>)> {
+                anyhow::bail!("unused")
+            }
+            fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>> {
+                Ok(None)
+            }
+        }
+
+        let hub_cfg = HubConfig::from_toml(
+            r#"
+            [identity]
+            hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
+            payout_script = "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+            [[stratum]]
+            listen = "127.0.0.1:3333"
+            path = "split"
+            [split]
+            default = 50
+            "#,
+        )
+        .unwrap();
+        let key = hub_cfg.hub_key().unwrap();
+        let engine = Arc::new(Mutex::new(
+            Engine::new(hub_cfg, key, Arc::new(DummyChain), None, None).unwrap(),
+        ));
+        let addr = hubledger::btc::script_to_address(
+            &hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap(),
+            "regtest",
+        )
+        .unwrap();
+        let params = vec![
+            serde_json::json!(format!("{addr}.rig1")),
+            serde_json::json!("x"),
+        ];
+
+        // Overflow En1Slot (0x0001_0000, sid() == None) is refused on upstream and split ports.
+        for path in ["upstream", "split"] {
+            let cfg = StratumCfg {
+                path: path.into(),
+                ..StratumCfg::default()
+            };
+            let mut s = Session::new(0x0001_0000, &cfg);
+            assert!(s.sid().is_none());
+            let out = super::authorize(&serde_json::json!(1), &params, &mut s, &engine, &cfg);
+            let resp: Value = serde_json::from_str(&out[0]).unwrap();
+            assert!(
+                resp["error"].is_array()
+                    && resp["error"][1]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("capacity exhausted"),
+                "{path} must refuse overflow En1Slot: {resp}"
+            );
+            assert!(s.workers.is_empty());
+            assert!(s.registered.is_none());
+        }
+
+        // Federation-only port still accepts overflow En1Slot.
+        let fed_cfg = StratumCfg {
+            path: "federation".into(),
+            ..StratumCfg::default()
+        };
+        let mut s = Session::new(0x0001_0000, &fed_cfg);
+        let out = super::authorize(&serde_json::json!(1), &params, &mut s, &engine, &fed_cfg);
+        let resp: Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(resp["result"], serde_json::json!(true), "{resp}");
     }
 }

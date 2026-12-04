@@ -338,14 +338,16 @@ fn write_secret(path: &std::path::Path, secret: &str) -> Result<()> {
 
 async fn run(cfg: HubConfig) -> Result<()> {
     let key = cfg.hub_key()?;
+    let sv2_authority = cfg.sv2_authority_key()?;
     let chain = Arc::new(BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?);
     tracing::info!(npub = %key.npub(), chain = %cfg.network.chain, "starting hub");
-    let engine = Arc::new(Mutex::new(Engine::new(
+    let engine = Arc::new(Mutex::new(Engine::new_with_sv2_pubkey(
         cfg.clone(),
         key,
         chain,
         None,
         None,
+        sv2_authority.as_ref().map(|k| k.encode_pubkey()),
     )?));
 
     if cfg.wallet.descriptor_file.is_some() {
@@ -442,7 +444,6 @@ async fn run(cfg: HubConfig) -> Result<()> {
     }
     // Each connection is a file descriptor: the listeners' caps are held to
     // what the process may open, less what the hub needs besides.
-    let sv2_authority = cfg.sv2_authority_key()?;
     let ports = stratum::fit_to_open_files(&cfg.stratum);
     for s in &ports {
         let l = tokio::net::TcpListener::bind(&s.listen).await?;

@@ -878,6 +878,27 @@ impl Engine {
         )
     }
 
+    /// [`Engine::new`] using an already-loaded SV2 authority public key so callers
+    /// that also serve SV2 listeners do not read and parse the secret key file twice.
+    pub fn new_with_sv2_pubkey(
+        cfg: HubConfig,
+        key: SigningKey,
+        chain: Arc<dyn ChainBackend>,
+        sidecar: Option<Arc<dyn SidecarLink>>,
+        federation_params: Option<Msg>,
+        sv2_authority_pubkey: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::with_clock_and_sv2_pubkey(
+            cfg,
+            key,
+            chain,
+            sidecar,
+            federation_params,
+            Clock::default(),
+            sv2_authority_pubkey,
+        )
+    }
+
     /// [`Engine::new`] on `clock`.
     pub fn with_clock(
         cfg: HubConfig,
@@ -889,6 +910,27 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
         let sv2_authority_pubkey = cfg.sv2_authority_key()?.map(|k| k.encode_pubkey());
+        Self::with_clock_and_sv2_pubkey(
+            cfg,
+            key,
+            chain,
+            sidecar,
+            federation_params,
+            clock,
+            sv2_authority_pubkey,
+        )
+    }
+
+    fn with_clock_and_sv2_pubkey(
+        cfg: HubConfig,
+        key: SigningKey,
+        chain: Arc<dyn ChainBackend>,
+        sidecar: Option<Arc<dyn SidecarLink>>,
+        federation_params: Option<Msg>,
+        clock: Clock,
+        sv2_authority_pubkey: Option<String>,
+    ) -> anyhow::Result<Self> {
+        cfg.validate()?;
         let payout_script = cfg.payout_script()?;
         let mut store = Store::open(
             cfg.storage.db_path.as_deref(),
@@ -5305,7 +5347,6 @@ impl Engine {
                 .stratum
                 .iter()
                 .find(|s| s.path == path && s.protocol == "sv1")
-                .or_else(|| self.cfg.stratum.iter().find(|s| s.path == path))
                 .map(|s| s.listen.clone())
         };
         let sv2: Vec<Value> = self
@@ -5372,7 +5413,7 @@ impl Engine {
                 "split": listen("split"),
                 "sv2": sv2,
             },
-            "split": listen("split").map(|_| self.split_hub_body()),
+            "split": self.cfg.stratum.iter().any(|s| s.path == "split").then(|| self.split_hub_body()),
             "paths": paths,
             "upstream": upstream,
             "upstream_pool": self.cfg.upstream.as_ref().map(|u| u.pool.clone()),

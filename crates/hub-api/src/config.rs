@@ -36,31 +36,39 @@ impl Drop for Sv2AuthorityKey {
 impl Sv2AuthorityKey {
     /// Derive the x-only public key from a 32-byte secret key and verify the
     /// pair with `noise_sv2::Responder`.
-    pub fn from_secret_bytes(secret: [u8; 32]) -> Result<Self> {
-        let sk = hubledger::SigningKey::from_secret_bytes(&secret)
-            .map_err(|e| anyhow::anyhow!("invalid SV2 authority secret key: {e}"))?;
-        let public = sk.pubkey().0;
-        sv2_link::noise_sv2::Responder::from_authority_kp(
-            &public,
-            &secret,
-            std::time::Duration::from_secs(3600),
-        )
-        .map_err(|e| anyhow::anyhow!("invalid SV2 authority keypair: {e:?}"))?;
-        Ok(Self { public, secret })
+    pub fn from_secret_bytes(mut secret: [u8; 32]) -> Result<Self> {
+        let res = (|| -> Result<Self> {
+            let sk = hubledger::SigningKey::from_secret_bytes(&secret)
+                .map_err(|e| anyhow::anyhow!("invalid SV2 authority secret key: {e}"))?;
+            let public = sk.pubkey().0;
+            sv2_link::noise_sv2::Responder::from_authority_kp(
+                &public,
+                &secret,
+                std::time::Duration::from_secs(3600),
+            )
+            .map_err(|e| anyhow::anyhow!("invalid SV2 authority keypair: {e:?}"))?;
+            Ok(Self { public, secret })
+        })();
+        secret.zeroize();
+        res
     }
 
     /// Parse an SRI base58check authority secret key.
     pub fn parse(s: &str) -> Result<Self> {
-        let secret = sv2_link::parse_authority_secret(s)
+        let mut secret = sv2_link::parse_authority_secret(s)
             .map_err(|e| anyhow::anyhow!("invalid SV2 authority secret key: {e}"))?;
-        Self::from_secret_bytes(secret)
+        let res = Self::from_secret_bytes(secret);
+        secret.zeroize();
+        res
     }
 
     /// Generate a fresh random SV2 authority keypair.
     pub fn generate() -> Self {
         let sk = hubledger::SigningKey::generate();
-        let secret = sk.secret_bytes();
-        Self::from_secret_bytes(secret).expect("fresh secp256k1 keypair is valid")
+        let mut secret = sk.secret_bytes();
+        let kp = Self::from_secret_bytes(secret).expect("fresh secp256k1 keypair is valid");
+        secret.zeroize();
+        kp
     }
 
     pub fn secret_bytes(&self) -> &[u8; 32] {
@@ -1436,9 +1444,26 @@ impl HubConfig {
         let Some(path) = &self.identity.sv2_authority_key_file else {
             return Ok(None);
         };
-        let raw = std::fs::read_to_string(path).with_context(|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .with_context(|| {
+                    format!("reading identity.sv2_authority_key_file {}", path.display())
+                })?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                bail!(
+                    "identity.sv2_authority_key_file {} is readable by others (mode {:o}): chmod 600 it",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        let raw = zeroize::Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
             format!("reading identity.sv2_authority_key_file {}", path.display())
-        })?;
+        })?);
         let kp = Sv2AuthorityKey::parse(&raw).with_context(|| {
             format!("parsing identity.sv2_authority_key_file {}", path.display())
         })?;
@@ -2151,6 +2176,31 @@ mod tests {
         ))
         .unwrap_err();
         assert!(format!("{e:#}").contains("sv1 or sv2"), "{e:#}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("hb-sv2-key-perms-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("authority.key");
+            std::fs::write(&path, format!("{}\n", fresh.encode_secret())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let mut cfg = HubConfig::from_toml(&format!(
+                "{base}sv2_authority_key_file = {path:?}\n\
+                 [[stratum]]\nlisten = \"0.0.0.0:3336\"\nprotocol = \"sv2\"\n"
+            ))
+            .unwrap();
+            let err = cfg.sv2_authority_key().unwrap_err();
+            assert!(format!("{err:#}").contains("chmod 600"), "{err:#}");
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = cfg.sv2_authority_key().unwrap().unwrap();
+            assert_eq!(loaded.public, fresh.public);
+            cfg.identity.sv2_authority_key_file = None;
+            assert!(cfg.sv2_authority_key().unwrap().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

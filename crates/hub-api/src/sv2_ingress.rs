@@ -2,7 +2,7 @@
 //!
 //! A connection is a Noise NX responder stream (ephemeral static key per
 //! connection certified by the hub's `[identity] sv2_authority_key_file` for
-//! 3,600 s, 10 s handshake timeout, 64 KiB inbound frame cap checked before
+//! 3,600 s, 10 s handshake timeout, 2 KiB inbound frame cap checked before
 //! allocating payload buffers) driving a pure protocol state machine
 //! ([`Conn::on_message`]) over [`EngineView`].
 //!
@@ -42,9 +42,9 @@ use sv2_link::mining_sv2::{
 };
 use sv2_link::msg::{
     self, MINING_FLAG_REQUIRES_STANDARD_JOBS, MINING_FLAG_REQUIRES_VERSION_ROLLING,
-    PROTOCOL_VERSION,
+    MINING_SUCCESS_FLAG_REQUIRES_FIXED_VERSION, PROTOCOL_VERSION,
 };
-use sv2_link::noise::{self, NoiseReader, NoiseWriter, MAX_INBOUND_PAYLOAD};
+use sv2_link::noise::{self, NoiseReader, NoiseWriter};
 use sv2_link::noise_sv2::Responder;
 use sv2_link::parsers_sv2::{AnyMessageOwned, CommonMessagesOwned, MiningOwned};
 use tokio::net::{TcpListener, TcpStream};
@@ -56,10 +56,11 @@ const CERT_VALIDITY: Duration = Duration::from_secs(3_600);
 /// Maximum time allowed for the Noise NX handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Hard upper bound on channels per SV2 connection (blueprint §3.2).
-pub const MAX_CHANNELS_PER_CONN: usize = 1_024;
+/// Hard upper bound on channels per SV2 connection (also bounded by the
+/// listener-wide `max_sessions` and per-IP `max_sessions_per_ip` budgets).
+pub const MAX_CHANNELS_PER_CONN: usize = 256;
 
-/// Disconnect after this many unhandled or unexpected messages.
+/// Disconnect after this many unhandled, rejected, or rate-limited control messages.
 pub const MAX_UNHANDLED: u32 = 16;
 
 /// Flush `SubmitSharesSuccess` immediately once this many shares are batched.
@@ -78,8 +79,45 @@ const MAX_OPTIONS_LEN: usize = 128;
 const ALLOWED_MINING_FLAGS: u32 =
     MINING_FLAG_REQUIRES_STANDARD_JOBS | MINING_FLAG_REQUIRES_VERSION_ROLLING;
 
-/// Bounded queue between the dedicated Noise reader task and the session loop.
-const READER_CHAN_CAP: usize = 64;
+/// Maximum plaintext payload bytes accepted from a downstream mining client.
+/// All valid client-to-server Common/Mining messages fit well under 2 KiB
+/// (`SetupConnection` max ~1.3 KiB; `Open*`/`Submit*`/`Update`/`Close` < 300 B).
+pub const MAX_DOWNSTREAM_PAYLOAD: usize = 2_048;
+
+/// Bounded queue between the dedicated Noise reader task and the session loop
+/// (`16 * 2 KiB = 32 KiB` max buffered inbound bytes per connection).
+const READER_CHAN_CAP: usize = 16;
+
+/// Per-connection token bucket governing `Open*MiningChannel`, `CloseChannel`,
+/// and `UpdateChannel` combined.
+const CONTROL_BURST: f64 = 16.0;
+const CONTROL_REFILL_PER_SEC: f64 = 2.0;
+
+struct TokenBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: CONTROL_BURST,
+            last: now,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * CONTROL_REFILL_PER_SEC).min(CONTROL_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Parse SV2 `user_identity = <address | npub | alias>[.<worker>][?<options>]`.
 ///
@@ -130,6 +168,9 @@ pub(crate) trait EngineView {
     );
     fn end_route(&self, session_id: u32, workers: &[(Key32, String)]);
     fn register_downstream_session(&self, sid: u16) -> Option<Registration>;
+    fn take_en1_slot(&self) -> En1Slot {
+        En1Slot::take()
+    }
 }
 
 impl EngineView for SharedEngine {
@@ -246,7 +287,7 @@ struct Channel {
     kind: ChannelKind,
     who: Username,
     session: Session,
-    took_extra_worker: bool,
+    took_channel: bool,
     ack: AckBatch,
 }
 
@@ -257,6 +298,7 @@ pub(crate) struct Conn {
     max_channels: usize,
     setup_done: bool,
     setup_flags: u32,
+    fixed_version: bool,
     closed: bool,
     unhandled: u32,
     next_channel_id: u32,
@@ -264,6 +306,7 @@ pub(crate) struct Conn {
     latest: [Option<Arc<JobNotify>>; 2],
     opened: Instant,
     heard: Instant,
+    control_bucket: TokenBucket,
     slot: Option<Admitted>,
 }
 
@@ -282,6 +325,7 @@ impl Conn {
             max_channels,
             setup_done: false,
             setup_flags: 0,
+            fixed_version: false,
             closed: false,
             unhandled: 0,
             next_channel_id: 1,
@@ -289,6 +333,7 @@ impl Conn {
             latest: [None, None],
             opened: now,
             heard: now,
+            control_bucket: TokenBucket::new(now),
             slot,
         }
     }
@@ -322,6 +367,35 @@ impl Conn {
             return vec![Out::Close("too many unhandled SV2 messages")];
         }
         Vec::new()
+    }
+
+    fn reject_open(&mut self, request_id: u32, code: &str) -> Vec<Out> {
+        let mut out = vec![open_error(request_id, code)];
+        out.extend(self.note_unhandled());
+        out
+    }
+
+    fn reject_update(&mut self, channel_id: u32, code: &str) -> Vec<Out> {
+        let mut out = vec![update_error(channel_id, code)];
+        out.extend(self.note_unhandled());
+        out
+    }
+
+    /// True when every currently-known job on paths served by this listener
+    /// supports the full BIP-320 general-purpose version-rolling mask.
+    fn full_version_rolling_available(&self) -> bool {
+        for path in [Path::Federation, Path::Upstream] {
+            if !self.serves.has(path) {
+                continue;
+            }
+            if let Some(job) = &self.latest[path.byte() as usize] {
+                let mask = job.version_mask.unwrap_or(VERSION_ROLLING_MASK);
+                if (mask & VERSION_ROLLING_MASK) != VERSION_ROLLING_MASK {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Process one inbound SV2 message. Returns no actions once closed.
@@ -377,11 +451,25 @@ impl Conn {
         if bad_flags != 0 {
             return refuse(self, bad_flags, "unsupported-feature-flags");
         }
+        let full_vr = self.full_version_rolling_available();
+        if (s.flags & MINING_FLAG_REQUIRES_VERSION_ROLLING) != 0 && !full_vr {
+            return refuse(
+                self,
+                MINING_FLAG_REQUIRES_VERSION_ROLLING,
+                "unsupported-feature-flags",
+            );
+        }
         self.setup_done = true;
         self.setup_flags = s.flags;
+        self.fixed_version = !full_vr;
+        let success_flags = if self.fixed_version {
+            MINING_SUCCESS_FLAG_REQUIRES_FIXED_VERSION
+        } else {
+            0
+        };
         vec![Out::Send(msg::common(SetupConnectionSuccess {
             used_version: PROTOCOL_VERSION,
-            flags: 0,
+            flags: success_flags,
         }))]
     }
 
@@ -408,9 +496,6 @@ impl Conn {
         o: OpenExtendedMiningChannelOwned,
         eng: &dyn EngineView,
     ) -> Vec<Out> {
-        if o.min_extranonce_size as usize > EXTRANONCE2_SIZE {
-            return vec![open_error(o.request_id, "min-extranonce-size-too-large")];
-        }
         let ident = msg::text(&o.user_identity);
         let max_target = msg::hash(&o.max_target);
         self.open_channel(
@@ -432,47 +517,64 @@ impl Conn {
         raw_identity: &str,
         nominal_hash_rate: f32,
         max_target: Hash32,
-        _min_extranonce_size: u16,
+        min_extranonce_size: u16,
         eng: &dyn EngineView,
     ) -> Vec<Out> {
+        if !self.control_bucket.take(Instant::now()) {
+            return self.reject_open(request_id, "rate-limit-exceeded");
+        }
+        if kind == ChannelKind::Extended && min_extranonce_size as usize > EXTRANONCE2_SIZE {
+            return self.reject_open(request_id, "min-extranonce-size-too-large");
+        }
         if !nominal_hash_rate.is_finite() || nominal_hash_rate < 0.0 {
-            return vec![open_error(request_id, "invalid-nominal-hashrate")];
+            return self.reject_open(request_id, "invalid-nominal-hashrate");
         }
         let max_target_u256 = U256::from_little_endian(&max_target);
         if max_target_u256.is_zero() {
-            return vec![open_error(request_id, "max-target-out-of-range")];
+            return self.reject_open(request_id, "max-target-out-of-range");
         }
         if self.channels.len() >= self.max_channels {
-            return vec![open_error(request_id, "channel-capacity-exhausted")];
+            return self.reject_open(request_id, "channel-capacity-exhausted");
         }
         let (user, opts) = match parse_user_identity(raw_identity) {
             Ok(x) => x,
-            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
+            Err(_) => return self.reject_open(request_id, "invalid-user-identity"),
         };
         let split = match split::parse_password(opts, self.serves, eng.default_split()) {
             Ok(s) => s,
-            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
+            Err(_) => return self.reject_open(request_id, "invalid-user-identity"),
         };
         if split == Split::Auto && self.serves == Serves::Both && !eng.auto_available() {
-            return vec![open_error(request_id, "invalid-user-identity")];
+            return self.reject_open(request_id, "invalid-user-identity");
         }
         let who = match eng.resolve_username(user) {
             Ok(u) => u,
-            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
-        };
-        let took_extra_worker = if !self.channels.is_empty() {
-            if self.slot.as_ref().is_some_and(|a| !a.add_worker()) {
-                return vec![open_error(request_id, "channel-capacity-exhausted")];
-            }
-            self.slot.is_some()
-        } else {
-            false
+            Err(_) => return self.reject_open(request_id, "invalid-user-identity"),
         };
 
-        let en1_slot = En1Slot::take();
+        let en1_slot = eng.take_en1_slot();
+        if self.serves.has(Path::Upstream) && en1_slot.sid().is_none() {
+            drop(en1_slot);
+            return self.reject_open(request_id, "channel-capacity-exhausted");
+        }
+        let took_channel = match &self.slot {
+            Some(a) => {
+                if !a.add_channel() {
+                    drop(en1_slot);
+                    return self.reject_open(request_id, "channel-capacity-exhausted");
+                }
+                true
+            }
+            None => false,
+        };
+
         let mut session = Session::new(en1_slot.en1, &self.cfg);
         session.en1_slot = Some(en1_slot);
-        session.version_mask = VERSION_ROLLING_MASK;
+        session.version_mask = if self.fixed_version {
+            0
+        } else {
+            VERSION_ROLLING_MASK
+        };
         session.split = Some(split);
         session.bps = eng.split_bps(split);
 
@@ -548,7 +650,7 @@ impl Conn {
             let workers = [(who.miner, who.worker.clone())];
             eng.note_route(session.id(), &workers, split, session.bps, send.path, false);
             let dec = session.notify_decision(&send.job, send.clean);
-            for m in render_sv2_job(channel_id, kind, &session.en1, &dec) {
+            for m in render_sv2_job(channel_id, kind, &session.en1, session.version_mask, &dec) {
                 out.push(Out::Send(m));
             }
         }
@@ -560,7 +662,7 @@ impl Conn {
                 kind,
                 who,
                 session,
-                took_extra_worker,
+                took_channel,
                 ack: AckBatch::default(),
             },
         );
@@ -630,11 +732,21 @@ impl Conn {
 
         let credited = ch.session.credit_sv2(job_id);
         let sent_notify = ch.session.sent_notify_sv2(job_id);
-        let mask = sent_notify.map_or(ch.session.version_mask, |(_, m)| m);
+        let raw_mask = sent_notify.map_or(ch.session.version_mask, |(_, m)| m);
+        // Extended jobs signal version rolling via a single boolean (`version_rolling_allowed`),
+        // which is only set when the full BIP-320 mask is available; enforce mask = 0 otherwise
+        // so server and client agree.
+        let mask = if ch.kind == ChannelKind::Extended
+            && (raw_mask & VERSION_ROLLING_MASK) != VERSION_ROLLING_MASK
+        {
+            0
+        } else {
+            raw_mask
+        };
 
-        if let Some((n, m)) = sent_notify {
+        if let Some((n, _)) = sent_notify {
             if let Ok(job_version) = u32::from_str_radix(&n.version, 16) {
-                if (version & !m) != (job_version & !m) {
+                if (version & !mask) != (job_version & !mask) {
                     let mut out = Vec::with_capacity(2);
                     if let Some(ack) = ch.ack.take(channel_id) {
                         out.push(Out::Send(msg::mining(MiningOwned::SubmitSharesSuccess(
@@ -651,7 +763,7 @@ impl Conn {
             }
         }
 
-        let urgent = sent_notify.is_some_and(|(n, m)| {
+        let urgent = sent_notify.is_some_and(|(n, _)| {
             is_urgent_share_at(
                 n,
                 ch.session.job_ceiling(n),
@@ -660,7 +772,7 @@ impl Conn {
                 ntime,
                 nonce,
                 Some(version),
-                m,
+                mask,
             )
         });
         let sends_of = match credited {
@@ -723,7 +835,13 @@ impl Conn {
                     }
                 }
                 if let Some(dec) = ch.session.record_accepted_share(credited_diff, &self.cfg) {
-                    for m in render_sv2_job(channel_id, ch.kind, &ch.session.en1, &dec) {
+                    for m in render_sv2_job(
+                        channel_id,
+                        ch.kind,
+                        &ch.session.en1,
+                        ch.session.version_mask,
+                        &dec,
+                    ) {
                         out.push(Out::Send(m));
                     }
                 }
@@ -747,16 +865,20 @@ impl Conn {
     }
 
     fn on_update_channel(&mut self, u: UpdateChannelOwned) -> Vec<Out> {
-        let Some(ch) = self.channels.get_mut(&u.channel_id) else {
-            return vec![update_error(u.channel_id, "invalid-channel-id")];
-        };
+        if !self.control_bucket.take(Instant::now()) {
+            return self.reject_update(u.channel_id, "rate-limit-exceeded");
+        }
         if !u.nominal_hash_rate.is_finite() || u.nominal_hash_rate < 0.0 {
-            return vec![update_error(u.channel_id, "invalid-nominal-hashrate")];
+            return self.reject_update(u.channel_id, "invalid-nominal-hashrate");
         }
         let max_target_u256 = U256::from_little_endian(&msg::hash(&u.maximum_target));
         if max_target_u256.is_zero() {
-            return vec![update_error(u.channel_id, "max-target-out-of-range")];
+            return self.reject_update(u.channel_id, "max-target-out-of-range");
         }
+        let Some(ch) = self.channels.get_mut(&u.channel_id) else {
+            return self.reject_update(u.channel_id, "invalid-channel-id");
+        };
+        let prev_diff = ch.session.diff;
         let max_target_diff = difficulty_from_target(max_target_u256);
         ch.session.client_min_diff = if max_target_diff.is_finite() && max_target_diff > 0.0 {
             max_target_diff
@@ -769,24 +891,33 @@ impl Conn {
             ch.session.diff
         };
         let new_diff = ch.session.apply_diff_hint(want, &self.cfg);
+        if new_diff.to_bits() == prev_diff.to_bits() {
+            // Clamped target unchanged: no-op.
+            return Vec::new();
+        }
         if let Some(dec) = ch.session.renotify_decision() {
             // Difficulty fell below the current space: emit SetTarget + fresh job immediately.
-            return render_sv2_job(ch.channel_id, ch.kind, &ch.session.en1, &dec)
-                .into_iter()
-                .map(Out::Send)
-                .collect();
+            return render_sv2_job(
+                ch.channel_id,
+                ch.kind,
+                &ch.session.en1,
+                ch.session.version_mask,
+                &dec,
+            )
+            .into_iter()
+            .map(Out::Send)
+            .collect();
         }
-        // Difficulty rose or stayed unchanged: answer UpdateChannel with SetTarget.
-        ch.session.announced = Some(new_diff);
-        vec![Out::Send(msg::mining(MiningOwned::SetTarget(
-            SetTargetOwned {
-                channel_id: ch.channel_id,
-                maximum_target: msg::u256(&diff_to_sv2_target(new_diff)),
-            },
-        )))]
+        // Difficulty rose (or no job sent yet): leave `announced` unchanged and hold the
+        // raise until the next job in a new header space carries SetTarget(higher) + the
+        // new job atomically so shares on the new job are credited at `new_diff`.
+        Vec::new()
     }
 
     fn on_close_channel(&mut self, c: CloseChannelOwned, eng: &dyn EngineView) -> Vec<Out> {
+        if !self.control_bucket.take(Instant::now()) {
+            return self.note_unhandled();
+        }
         let Some(mut ch) = self.channels.remove(&c.channel_id) else {
             return self.note_unhandled();
         };
@@ -798,9 +929,9 @@ impl Conn {
         }
         let workers = [(ch.who.miner, ch.who.worker.clone())];
         eng.end_route(ch.session.id(), &workers);
-        if ch.took_extra_worker {
+        if ch.took_channel {
             if let Some(slot) = &self.slot {
-                slot.remove_worker();
+                slot.remove_channel();
             }
         }
         // Dropping `ch` drops `ch.session.registered` before `ch.session.en1_slot`.
@@ -853,7 +984,13 @@ impl Conn {
                 }
             }
             let dec = ch.session.job_decision(&send, &self.cfg);
-            for m in render_sv2_job(ch.channel_id, ch.kind, &ch.session.en1, &dec) {
+            for m in render_sv2_job(
+                ch.channel_id,
+                ch.kind,
+                &ch.session.en1,
+                ch.session.version_mask,
+                &dec,
+            ) {
                 out.push(Out::Send(m));
             }
         }
@@ -902,7 +1039,13 @@ impl Conn {
                         );
                     }
                     let dec = ch.session.job_decision(&send, &self.cfg);
-                    for m in render_sv2_job(ch.channel_id, ch.kind, &ch.session.en1, &dec) {
+                    for m in render_sv2_job(
+                        ch.channel_id,
+                        ch.kind,
+                        &ch.session.en1,
+                        ch.session.version_mask,
+                        &dec,
+                    ) {
                         out.push(Out::Send(m));
                     }
                     moved = true;
@@ -910,12 +1053,17 @@ impl Conn {
             }
             if !moved && ch.session.vardiff(&self.cfg, true).is_some() {
                 if let Some(dec) = ch.session.renotify_decision() {
-                    for m in render_sv2_job(ch.channel_id, ch.kind, &ch.session.en1, &dec) {
+                    for m in render_sv2_job(
+                        ch.channel_id,
+                        ch.kind,
+                        &ch.session.en1,
+                        ch.session.version_mask,
+                        &dec,
+                    ) {
                         out.push(Out::Send(m));
                     }
-                    let now = Instant::now();
-                    ch.session.heard = now;
-                    self.heard = now;
+                    // Do not refresh `self.heard` on server-initiated idle vardiff halvings:
+                    // only accepted shares extend the connection idle timeout.
                 }
             }
         }
@@ -956,6 +1104,11 @@ impl Conn {
         for (_, ch) in self.channels.drain() {
             let workers = [(ch.who.miner, ch.who.worker.clone())];
             eng.end_route(ch.session.id(), &workers);
+            if ch.took_channel {
+                if let Some(slot) = &self.slot {
+                    slot.remove_channel();
+                }
+            }
             drop(ch);
         }
     }
@@ -1051,6 +1204,7 @@ fn render_sv2_job(
     channel_id: u32,
     kind: ChannelKind,
     en1: &[u8; 4],
+    session_version_mask: u32,
     dec: &NotifyDecision,
 ) -> Vec<AnyMessageOwned> {
     let mut out = Vec::with_capacity(3);
@@ -1104,7 +1258,10 @@ fn render_sv2_job(
             })));
         }
         ChannelKind::Extended => {
-            let version_rolling_allowed = dec.job.version_mask.unwrap_or(VERSION_ROLLING_MASK) != 0;
+            let effective_mask =
+                session_version_mask & dec.job.version_mask.unwrap_or(VERSION_ROLLING_MASK);
+            let version_rolling_allowed =
+                (effective_mask & VERSION_ROLLING_MASK) == VERSION_ROLLING_MASK;
             let (Ok(merkle_path), Ok(prefix), Ok(suffix)) = (
                 msg::seq0255_u256(&branch),
                 msg::b064k(coinb1),
@@ -1149,7 +1306,7 @@ pub async fn serve(
     feeds: Feeds,
     authority: Sv2AuthorityKey,
 ) -> std::io::Result<()> {
-    let admission = Admission::new(&cfg);
+    let admission = Admission::new_sv2(&cfg);
     let batcher = get_or_spawn_batcher(&engine);
     let authority = Arc::new(authority);
     let (mut accept_warned, mut full_warned) = (Every::new(10), Every::new(60));
@@ -1248,13 +1405,17 @@ async fn session_loop(
         }
     }
 
-    // `NoiseReader::read_message_bounded` is not cancel-safe: isolate it in
-    // its own task feeding a bounded channel.
+    // `NoiseReader::read_frame_bounded` is not cancel-safe: isolate it in
+    // its own task feeding a bounded channel. Reject oversize frames (> 2 KiB)
+    // and non-client-to-server message types / extensions before queueing.
     let (in_tx, mut in_rx) =
         mpsc::channel::<Result<AnyMessageOwned, sv2_link::Error>>(READER_CHAN_CAP);
     let reader_task = tokio::spawn(async move {
         loop {
-            let res = reader.read_message_bounded(MAX_INBOUND_PAYLOAD).await;
+            let res = match reader.read_frame_bounded(MAX_DOWNSTREAM_PAYLOAD).await {
+                Ok(f) => msg::parse_downstream_mining_frame(f),
+                Err(e) => Err(e),
+            };
             let done = res.is_err();
             if in_tx.send(res).await.is_err() || done {
                 break;
@@ -1370,6 +1531,7 @@ mod tests {
         default: Split,
         auto_ok: bool,
         auto_bps: u16,
+        overflow_en1: bool,
     }
 
     impl Default for StubEngine {
@@ -1378,6 +1540,7 @@ mod tests {
                 default: Split::Fixed(5_000),
                 auto_ok: true,
                 auto_bps: 7_500,
+                overflow_en1: false,
             }
         }
     }
@@ -1417,6 +1580,13 @@ mod tests {
         fn end_route(&self, _: u32, _: &[(Key32, String)]) {}
         fn register_downstream_session(&self, _sid: u16) -> Option<Registration> {
             None
+        }
+        fn take_en1_slot(&self) -> En1Slot {
+            if self.overflow_en1 {
+                En1Slot::overflow_for_test()
+            } else {
+                En1Slot::take()
+            }
         }
     }
 
@@ -1657,5 +1827,583 @@ mod tests {
                 assert!(c.is_closed());
             }
         }
+    }
+
+    #[test]
+    fn en1_overflow_refused_on_upstream_and_split_ports() {
+        let eng = StubEngine {
+            overflow_en1: true,
+            ..Default::default()
+        };
+        for path in ["upstream", "split"] {
+            let cfg = StratumCfg {
+                protocol: "sv2".into(),
+                path: path.into(),
+                start_difficulty: 1.0 / 65536.0,
+                min_difficulty: 1.0 / 65536.0,
+                ..StratumCfg::default()
+            };
+            let mut c = Conn::new(cfg, None);
+            c.record_initial_job(Path::Upstream, sample_job(1, 0x11));
+            c.on_message(setup_msg(0), &eng);
+
+            let out = c.on_message(
+                msg::mining(MiningOwned::OpenStandardMiningChannel(
+                    OpenStandardMiningChannelOwned {
+                        request_id: 1,
+                        user_identity: s255("alice.rig1"),
+                        nominal_hash_rate: 0.0,
+                        max_target: msg::u256(&[0xff; 32]),
+                    },
+                )),
+                &eng,
+            );
+            assert!(
+                matches!(
+                    &out[0],
+                    Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                        if e.request_id == 1 && msg::text(&e.error_code) == "channel-capacity-exhausted"
+                ),
+                "{path} standard open must be refused on En1Slot overflow"
+            );
+
+            let out = c.on_message(
+                msg::mining(MiningOwned::OpenExtendedMiningChannel(
+                    OpenExtendedMiningChannelOwned {
+                        request_id: 2,
+                        user_identity: s255("alice.rig2"),
+                        nominal_hash_rate: 0.0,
+                        max_target: msg::u256(&[0xff; 32]),
+                        min_extranonce_size: 4,
+                    },
+                )),
+                &eng,
+            );
+            assert!(
+                matches!(
+                    &out[0],
+                    Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                        if e.request_id == 2 && msg::text(&e.error_code) == "channel-capacity-exhausted"
+                ),
+                "{path} extended open must be refused on En1Slot overflow"
+            );
+            assert!(c.channels.is_empty());
+        }
+
+        // Federation-only port does not depend on 16-bit btcagent session IDs.
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            path: "federation".into(),
+            start_difficulty: 1.0 / 65536.0,
+            min_difficulty: 1.0 / 65536.0,
+            ..StratumCfg::default()
+        };
+        let mut c = Conn::new(cfg, None);
+        c.record_initial_job(Path::Federation, sample_job(1, 0x11));
+        c.on_message(setup_msg(0), &eng);
+        let out = c.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 3,
+                    user_identity: s255("alice.fed"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        assert!(matches!(
+            &out[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn sv2_admission_enforces_listener_and_per_ip_channel_budgets() {
+        use std::net::IpAddr;
+        let eng = StubEngine::default();
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            max_sessions: 4,
+            max_sessions_per_ip: 2,
+            max_workers_per_session: 10,
+            start_difficulty: 1.0 / 65536.0,
+            min_difficulty: 1.0 / 65536.0,
+            ..StratumCfg::default()
+        };
+        let admission = Admission::new_sv2(&cfg);
+        let mk_conn = |ip: &str| {
+            let (slot, _) = admission.admit(ip.parse::<IpAddr>().unwrap()).unwrap();
+            let mut c = Conn::new(cfg.clone(), Some(slot));
+            c.record_initial_job(Path::Federation, sample_job(1, 0x11));
+            c.on_message(setup_msg(0), &eng);
+            c
+        };
+        let open_std = |c: &mut Conn, req_id: u32| {
+            c.on_message(
+                msg::mining(MiningOwned::OpenStandardMiningChannel(
+                    OpenStandardMiningChannelOwned {
+                        request_id: req_id,
+                        user_identity: s255("alice.rig"),
+                        nominal_hash_rate: 0.0,
+                        max_target: msg::u256(&[0xff; 32]),
+                    },
+                )),
+                &eng,
+            )
+        };
+
+        // IPv4 10.0.0.1: conn1 opens 2 channels; conn2 from same IP hits per-IP cap = 2.
+        let mut c1 = mk_conn("10.0.0.1");
+        let mut c2 = mk_conn("10.0.0.1");
+        assert!(matches!(
+            open_std(&mut c1, 1)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+        assert!(matches!(
+            open_std(&mut c1, 2)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+        assert!(matches!(
+            &open_std(&mut c2, 3)[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                if msg::text(&e.error_code) == "channel-capacity-exhausted"
+        ));
+
+        // IPv6 /64 grouping: 2001:db8::1 and 2001:db8::2 share per-IP cap = 2.
+        let mut v6a = mk_conn("2001:db8::1");
+        let mut v6b = mk_conn("2001:db8::2");
+        assert!(matches!(
+            open_std(&mut v6a, 4)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+        assert!(matches!(
+            open_std(&mut v6b, 5)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+        // Listener total is now 4 == max_sessions; another IPv6 in same /64 also fails.
+        assert!(matches!(
+            &open_std(&mut v6b, 6)[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                if msg::text(&e.error_code) == "channel-capacity-exhausted"
+        ));
+
+        // Closing one channel on c1 frees both the per-IP slot and listener slot.
+        c1.on_message(
+            msg::mining(MiningOwned::CloseChannel(CloseChannelOwned {
+                channel_id: 1,
+                reason_code: s255("done"),
+            })),
+            &eng,
+        );
+        assert!(matches!(
+            open_std(&mut c2, 7)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+
+        // Listener total is 4 again; closing c1 entirely frees its remaining channel.
+        c1.close_all(&eng);
+        drop(c1);
+        let mut c3 = mk_conn("10.0.0.2");
+        assert!(matches!(
+            open_std(&mut c3, 8)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn update_channel_raise_waits_for_new_space_and_credits_at_raised_diff() {
+        let eng = StubEngine::default();
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            start_difficulty: 16.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            vardiff_target_secs: 15,
+            ..StratumCfg::default()
+        };
+        let mut c = Conn::new(cfg, None);
+        c.record_initial_job(Path::Federation, sample_job(1, 0x11));
+        c.on_message(setup_msg(0), &eng);
+
+        let open_out = c.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.rig"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        let cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected open success"),
+        };
+        let job1_id = match &open_out[1] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewMiningJob(j))) => j.job_id,
+            _ => panic!("expected initial job"),
+        };
+        assert_eq!(
+            c.channels[&cid].session.credit_sv2(job1_id),
+            Some((1, 16.0))
+        );
+
+        // Unchanged difficulty -> no-op (nothing sent).
+        let same_hr = (16.0 * 4_294_967_296.0 / 15.0) as f32;
+        let out = c.on_message(
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: cid,
+                nominal_hash_rate: same_hr,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            &eng,
+        );
+        assert!(out.is_empty(), "unchanged UpdateChannel must be a no-op");
+
+        // Raise difficulty to ~256: must NOT emit a bare SetTarget on space 1.
+        let high_hr = (256.0 * 4_294_967_296.0 / 15.0) as f32;
+        let out = c.on_message(
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: cid,
+                nominal_hash_rate: high_hr,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            &eng,
+        );
+        assert!(
+            out.is_empty(),
+            "upward UpdateChannel must wait for next new-space job"
+        );
+        assert_eq!(
+            c.channels[&cid].session.credit_sv2(job1_id),
+            Some((1, 16.0))
+        );
+
+        // Next job in a new header space (space 2) carries SetTarget(raised) + NewMiningJob
+        // atomically and credits shares on job 2 at the raised difficulty (~256).
+        let feed_out = c.on_feed(Path::Federation, Some(sample_job(2, 0x11)), &eng);
+        assert!(matches!(
+            &feed_out[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::SetTarget(t)))
+                if t.channel_id == cid
+        ));
+        let job2_id = match &feed_out[1] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewMiningJob(j))) => j.job_id,
+            other => panic!(
+                "expected NewMiningJob after SetTarget, got {}",
+                out_kind(other)
+            ),
+        };
+        let (_, credited2) = c.channels[&cid].session.credit_sv2(job2_id).unwrap();
+        assert!(
+            (credited2 - 256.0).abs() < 1.0,
+            "job 2 must credit at raised difficulty (~256), got {credited2}"
+        );
+
+        // Lowering difficulty below current space (256 -> 4) emits SetTarget + fresh job immediately.
+        let low_hr = (4.0 * 4_294_967_296.0 / 15.0) as f32;
+        let low_out = c.on_message(
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: cid,
+                nominal_hash_rate: low_hr,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            &eng,
+        );
+        assert!(matches!(
+            &low_out[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::SetTarget(_)))
+        ));
+        let job2_low_id = match &low_out[1] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewMiningJob(j))) => j.job_id,
+            other => panic!("expected renotified job, got {}", out_kind(other)),
+        };
+        let (_, credited_low) = c.channels[&cid].session.credit_sv2(job2_low_id).unwrap();
+        assert!(
+            (credited_low - 4.0).abs() < 0.1,
+            "lowered job must credit at ~4, got {credited_low}"
+        );
+    }
+
+    fn out_kind(o: &Out) -> &'static str {
+        match o {
+            Out::Send(m) => msg::name(m),
+            Out::SubmitShare(_) => "SubmitShare",
+            Out::Close(_) => "Close",
+        }
+    }
+
+    #[test]
+    fn control_churn_rate_limited_and_disconnects() {
+        let eng = StubEngine::default();
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            start_difficulty: 16.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            ..StratumCfg::default()
+        };
+        let mut c = Conn::new(cfg, None);
+        c.record_initial_job(Path::Federation, sample_job(1, 0x11));
+        c.on_message(setup_msg(0), &eng);
+
+        // Consume 1 token opening a channel.
+        let open_out = c.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.rig"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        let cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected open success"),
+        };
+
+        // Drain the remaining 15 burst tokens with valid UpdateChannel calls.
+        for _ in 0..15 {
+            let out = c.on_message(
+                msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                    channel_id: cid,
+                    nominal_hash_rate: 0.0,
+                    maximum_target: msg::u256(&[0xff; 32]),
+                })),
+                &eng,
+            );
+            assert!(out.is_empty());
+            assert!(!c.is_closed());
+        }
+
+        // Next MAX_UNHANDLED calls hit the rate limit and disconnect on the 16th violation.
+        for i in 1..=MAX_UNHANDLED {
+            let out = c.on_message(
+                msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                    channel_id: cid,
+                    nominal_hash_rate: 0.0,
+                    maximum_target: msg::u256(&[0xff; 32]),
+                })),
+                &eng,
+            );
+            assert!(
+                matches!(
+                    &out[0],
+                    Out::Send(AnyMessageOwned::Mining(MiningOwned::UpdateChannelError(e)))
+                        if msg::text(&e.error_code) == "rate-limit-exceeded"
+                ),
+                "step {i}: expected rate-limit-exceeded"
+            );
+            if i < MAX_UNHANDLED {
+                assert!(!c.is_closed(), "step {i}");
+            } else {
+                assert!(c.is_closed(), "must close on {MAX_UNHANDLED}th violation");
+                assert!(matches!(out.last(), Some(Out::Close(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_vardiff_halving_does_not_refresh_heard() {
+        let eng = StubEngine::default();
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            start_difficulty: 1024.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            vardiff_target_secs: 1,
+            idle_timeout_secs: 10,
+            ..StratumCfg::default()
+        };
+        let mut c = Conn::new(cfg, None);
+        c.record_initial_job(Path::Federation, sample_job(1, 0x11));
+        c.on_message(setup_msg(0), &eng);
+        let open_out = c.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.rig"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        let cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected open success"),
+        };
+
+        let heard_before = Instant::now() - Duration::from_secs(6);
+        c.heard = heard_before;
+        // Backdate last_share past 4 * vardiff_target_secs so idle vardiff halves difficulty.
+        let ch = c.channels.get_mut(&cid).unwrap();
+        ch.session.heard = heard_before;
+        ch.session
+            .set_last_share_for_test(Instant::now() - Duration::from_secs(10));
+        let out = c.on_idle_tick(&eng);
+        assert!(
+            matches!(
+                &out[0],
+                Out::Send(AnyMessageOwned::Mining(MiningOwned::SetTarget(_)))
+            ),
+            "expected idle vardiff halving to emit SetTarget"
+        );
+        assert_eq!(
+            c.heard, heard_before,
+            "idle vardiff halving must NOT refresh Conn::heard"
+        );
+        assert!(!c.is_closed());
+
+        // Once c.heard passes idle_timeout_secs, the connection closes cleanly.
+        c.heard = Instant::now() - Duration::from_secs(15);
+        let out = c.on_idle_tick(&eng);
+        assert!(c.is_closed());
+        assert!(matches!(
+            out.as_slice(),
+            [Out::Close("no share accepted in time")]
+        ));
+    }
+
+    #[test]
+    fn version_rolling_negotiation_and_narrow_mask() {
+        let eng = StubEngine::default();
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            path: "upstream".into(),
+            start_difficulty: 1.0 / 65536.0,
+            min_difficulty: 1.0 / 65536.0,
+            ..StratumCfg::default()
+        };
+
+        // Upstream SV1 pool with zero/narrow version_mask refuses REQUIRES_VERSION_ROLLING.
+        let mut narrow_job = (*sample_job(1, 0x22)).clone();
+        narrow_job.version_mask = Some(0x00ff_e000);
+        let narrow_job = Arc::new(narrow_job);
+
+        let mut c = Conn::new(cfg.clone(), None);
+        c.record_initial_job(Path::Upstream, narrow_job.clone());
+        let out = c.on_message(setup_msg(MINING_FLAG_REQUIRES_VERSION_ROLLING), &eng);
+        assert!(c.is_closed());
+        assert!(matches!(
+            &out[0],
+            Out::Send(AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionError(e)))
+                if e.flags == MINING_FLAG_REQUIRES_VERSION_ROLLING
+                    && msg::text(&e.error_code) == "unsupported-feature-flags"
+        ));
+
+        // Without REQUIRES_VERSION_ROLLING, SetupConnection succeeds with REQUIRES_FIXED_VERSION
+        // and Extended jobs advertise version_rolling_allowed = false.
+        let mut c = Conn::new(cfg.clone(), None);
+        c.record_initial_job(Path::Upstream, narrow_job.clone());
+        let out = c.on_message(setup_msg(0), &eng);
+        assert!(!c.is_closed());
+        assert!(matches!(
+            &out[0],
+            Out::Send(AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionSuccess(ok)))
+                if ok.flags == MINING_SUCCESS_FLAG_REQUIRES_FIXED_VERSION
+        ));
+        let open_out = c.on_message(
+            msg::mining(MiningOwned::OpenExtendedMiningChannel(
+                OpenExtendedMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.ext"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                    min_extranonce_size: 4,
+                },
+            )),
+            &eng,
+        );
+        assert!(matches!(
+            &open_out[1],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(j)))
+                if !j.version_rolling_allowed
+        ));
+
+        // Mid-connection narrow-mask job on an Extended channel also sets
+        // version_rolling_allowed = false and rejects rolled version bits.
+        let mut c = Conn::new(cfg, None);
+        c.record_initial_job(Path::Upstream, sample_job(1, 0x11));
+        c.on_message(setup_msg(MINING_FLAG_REQUIRES_VERSION_ROLLING), &eng);
+        let open_out = c.on_message(
+            msg::mining(MiningOwned::OpenExtendedMiningChannel(
+                OpenExtendedMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.ext"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                    min_extranonce_size: 4,
+                },
+            )),
+            &eng,
+        );
+        let cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected extended open success"),
+        };
+        assert!(matches!(
+            &open_out[1],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(j)))
+                if j.version_rolling_allowed
+        ));
+        let mut mid_narrow = (*sample_job(2, 0x11)).clone();
+        mid_narrow.version_mask = Some(0x00ff_e000);
+        let feed_out = c.on_feed(Path::Upstream, Some(Arc::new(mid_narrow)), &eng);
+        let narrow_job_id = match &feed_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewExtendedMiningJob(j))) => {
+                assert!(
+                    !j.version_rolling_allowed,
+                    "narrower-than-BIP320 mask must advertise version_rolling_allowed = false"
+                );
+                j.job_id
+            }
+            other => panic!("expected NewExtendedMiningJob, got {}", out_kind(other)),
+        };
+        let sub_out = c.on_message(
+            msg::mining(MiningOwned::SubmitSharesExtended(
+                SubmitSharesExtendedOwned {
+                    channel_id: cid,
+                    sequence_number: 1,
+                    job_id: narrow_job_id,
+                    nonce: 0,
+                    ntime: 1_760_000_002,
+                    version: 0x2000_2000,
+                    extranonce: msg::b032(vec![0, 0, 0, 1]).unwrap(),
+                },
+            )),
+            &eng,
+        );
+        assert!(matches!(
+            &sub_out[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::SubmitSharesError(e)))
+                if msg::text(&e.error_code) == "version-rolling-not-allowed"
+        ));
     }
 }
