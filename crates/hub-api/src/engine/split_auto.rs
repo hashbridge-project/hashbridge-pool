@@ -718,6 +718,7 @@ mod tests {
             clean: true,
             node: None,
             sv2: None,
+            sv1: None,
         };
         let p = SubmitParams {
             extranonce1: vec![0; 4],

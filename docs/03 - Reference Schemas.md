@@ -29,16 +29,17 @@ seeds = []                           # O  libp2p multiaddrs (excluded from feder
 
 *(Draft keys `network_magic`, `share_version`, `project_address`, `activation_threshold_pct`, and `activation_window_shares` are not part of the schema and are rejected.)*
 
-### 2. `pools/<chain>.toml` — vetted upstream SV2 pool list (`hub_api::pools::PoolEntry`)
+### 2. `pools/<chain>.toml` — vetted upstream pool list (`hub_api::pools::PoolEntry`)
 
-Compiled into `hb-hub` and `auditor` for `mainnet`, `signet`, and `testnet4` (all currently ship empty until pools pass `pools/README.md` verification; regtest has none). A configured pool is labelled **`vetted`** when its `pool`, `jds`, and `authority_pubkey` match one entry; otherwise **`custom`** (with a `near_miss` warning if one endpoint matches). Labels inform only and never gate connections.
+Compiled into `hb-hub` and `auditor` for `mainnet`, `signet`, and `testnet4` (all currently ship empty until pools pass `pools/README.md` verification; regtest has none). A configured SV2 pool is labelled **`vetted`** when its `pool`, `jds`, and `authority_pubkey` match one SV2 entry; an SV1 pool (Amendment 50) when its `pool` matches an SV1 entry's `mining_url`; otherwise **`custom`** (with a `near_miss` warning if an endpoint matches an entry of either protocol). Labels inform only and never gate connections.
 
 ```toml
 [[pool]]
 name = "examplepool"                 # unique in file
+protocol = "sv2"                     # optional: "sv2" (default) or "sv1"
 mining_url = "pool.example:3333"     # host:port
-jds_url = "pool.example:3334"        # host:port
-authority_pubkey = "9auq..."         # base58check v1 SV2 authority pubkey
+jds_url = "pool.example:3334"        # host:port; SV2 only (an "sv1" entry must omit it)
+authority_pubkey = "9auq..."         # base58check v1 SV2 authority pubkey; SV2 only
 scheme = "fpps"                      # only "fpps" is accepted
 pool_fee_bps = 250                   # 0..=10000
 verified = "2026-12-01"              # YYYY-MM-DD
@@ -96,18 +97,21 @@ auto_floor_bps = 1000                # P  hb-auto-1 minimum federation fraction 
 auto_share_interval_secs = 10        # P  sharechain target spacing for hb-auto-1
 
 [upstream]                           # optional; requires a "split" or "upstream" [[stratum]] port
-name = "primary"                     # P  optional (defaults to host of `pool`; 1-64 [A-Za-z0-9._-])
-pool = "pool.example:3333"           # P  SV2 mining endpoint (host:port)
-jds = "pool.example:3334"            # P  SV2 Job Declarator Server (host:port)
-authority_pubkey = "9auq..."         # P  base58check v1 SV2 authority key
-user_identity = "hub-account"        # P  hub's pool account (1-255 bytes; "sri/..." refused)
-mode = "full_template"               # O  must be "full_template" ("coinbase_only" refused)
+name = "primary"                     # P  optional (defaults to host of `pool`, which must then be 1-64 [A-Za-z0-9._-]: set it for an IPv6 literal)
+protocol = "sv2"                     # P  "sv2" (default) or "sv1" (published as PoolTerms.protocol only when "sv1")
+pool = "pool.example:3333"           # P  mining endpoint (host:port), SV2 or Stratum V1
+jds = "pool.example:3334"            # P  SV2 Job Declarator Server (host:port); refused on "sv1"
+authority_pubkey = "9auq..."         # P  base58check v1 SV2 authority key; refused on "sv1"
+user_identity = "hub-account"        # P  hub's pool account (1-255 bytes, no control chars; "sri/..." refused on sv2)
+agent = "auto"                       # O  sv1 only: "auto" (probe btcagent 0x7F mode, else plain SV1), "btcagent", "off"
+password = "x"                       # -  sv1 only: mining.authorize password (<= 255 bytes); secret, never serialized, served or published
+mode = "full_template"               # O  optional: "full_template" (sv2 default) or "pool_template" (sv1 default); each refused on the other protocol; "coinbase_only" refused
 nominal_hashrate = 0.0               # O  initial channel hashrate hint in h/s (0 = start at min_difficulty)
 outage_solo_secs = 600               # P  solo fallback window before every port routes to federation
 failover_secs = 60                   # O  1..=86400; trouble duration before moving to next pool
 failback_secs = 300                  # O  0..=604800; passing probe window before returning to primary (0 = stay)
 token_pool = 2                       # O  1..=16 allocated mining-job tokens
-commit_root = true                   # P  include OP_RETURN "HBR1" || upstream_root in upstream coinbase
+commit_root = true                   # P  include OP_RETURN "HBR1" || upstream_root in upstream coinbase (SV2 only; /hub shows false on an sv1 primary)
 connect_timeout_secs = 10            # O  >= 1
 reply_timeout_secs = 10              # O  >= 1
 declare_timeout_secs = 10            # O  >= 1
@@ -120,12 +124,15 @@ payout_address = "bc1q..."           # P  optional; defaults to hub payout scrip
 settle_days = 1                      # P  0..=7 days after UTC day close to settle FPPS
 allow_miner_accounts = false         # P  must be false (arrangement 2 not built)
 
-[[upstream.backup]]                  # optional, up to 8 backups tried in order
+[[upstream.backup]]                  # optional, up to 8 backups tried in order (each sv2 or sv1)
 name = "backup-1"                    # P  unique across primary + backups
+protocol = "sv2"                     # P  "sv2" (default) or "sv1"
 pool = "backup.example:3333"         # P  unique across primary + backups
-jds = "backup.example:3334"          # P  host:port
-authority_pubkey = "9auq..."         # P  base58check v1
-user_identity = "hub-account-2"      # P  1-255 bytes; "sri/..." refused
+jds = "backup.example:3334"          # P  host:port (sv2 only)
+authority_pubkey = "9auq..."         # P  base58check v1 (sv2 only)
+user_identity = "hub-account-2"      # P  1-255 bytes; "sri/..." refused on sv2
+agent = "auto"                       # O  sv1 only: "auto" | "btcagent" | "off"
+password = "x"                       # -  sv1 only; secret
 scheme = "fpps"                      # P  default "fpps"
 pool_fee_bps = 150                   # P  default 0
 
@@ -884,7 +891,7 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 
 | Endpoint | Body (inside signed `Envelope`, unless noted) |
 | --- | --- |
-| `GET /hub` | `{ npub, pubkey, chain, mode: "federated"\|"standalone", federation_id, params_hash, genesis_share_hash, api_version, software_version, fee_bps, donation_bps, project_script, project_address, donation_owed_sats, payout_mode: "A", payout_script, distribution: { interval_days, min_sats, dust_sats }, coinbase_maturity, hub_share_days, wallet: "bdk"\|"bitcoind", payout_change_delay_blocks, template_source: "gbt", template_policy, stratum: { federation, upstream, split }, split: { default, auto: { available, method, share_interval_s, target_blocks_per_month, floor_bps, terms_seq, today: { day, status, f_bps, upstream_bps } } } \| null, paths: ["federation", ...], upstream: { pool, jds, authority_pubkey, user_identity, mode, commit_root, outage_solo_secs, nominal_hashrate, scheme, arrangements, fpps_method, terms_seq, terms_pending, pool_fee_bps, settle_days, payout_address, settled_through, link, jobs, channel, outage, active_pool, pools: [{ name, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], listen } \| null, upstream_pool, relays, public_base_url, seeds, mint_url: null, receipts_retention_days, alpha_fp, rescale_log2_threshold }` |
+| `GET /hub` | `{ npub, pubkey, chain, mode: "federated"\|"standalone", federation_id, params_hash, genesis_share_hash, api_version, software_version, fee_bps, donation_bps, project_script, project_address, donation_owed_sats, payout_mode: "A", payout_script, distribution: { interval_days, min_sats, dust_sats }, coinbase_maturity, hub_share_days, wallet: "bdk"\|"bitcoind", payout_change_delay_blocks, template_source: "gbt", template_policy, stratum: { federation, upstream, split }, split: { default, auto: { available, method, share_interval_s, target_blocks_per_month, floor_bps, terms_seq, today: { day, status, f_bps, upstream_bps } } } \| null, paths: ["federation", ...], upstream: { pool, jds, authority_pubkey, user_identity, protocol: "sv2"\|"sv1" (the active pool's), agent: "btcagent"\|"sv1"\|null, mode: "full_template"\|"pool_template", commit_root, outage_solo_secs, nominal_hashrate, scheme, arrangements, fpps_method, terms_seq, terms_pending, pool_fee_bps, settle_days, payout_address, settled_through, link: "up"\|"down", jobs: "sv2"\|"sv1"\|"solo"\|"none", channel, outage, active_pool, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], listen } \| null, upstream_pool, relays, public_base_url, seeds, mint_url: null, receipts_retention_days, alpha_fp, rescale_log2_threshold }` |
 | `GET /key/rotations` | `{ rotations: [{ rotation: Event, confirmation: Event }] }` (oldest first) |
 | `GET /network` | `{ params: NetworkParams, federation_id }` (404 if `[network] params_file` unset) |
 | `GET /miner/{miner}?path=` | *(NIP-98 if private)* `{ npub, alias, binding: { event_id, script, addr, donation_bps, effective_block, pending } \| null, warning, ledgers: { federation: { stored_score, real_score, share_of_hub_ppm, snapshot_seq, scale_gen }, upstream: {...} \| null }, workers: [{ name, path, split, split_upstream_bps, switches, online, last_share_ms, hashrate_5m, hashrate_1h, hashrate_24h, hashrate_is_estimate, accepted, stale, rejected, best_share_diff, work_today: { federation, upstream }, by_path: { federation, upstream } }], balance: { pending_sats, by_path: { federation, upstream }, by_block: [{ block_hash, path, sats, matured }] }, payouts: [{ txid, vout, sats, confirmed_height }], receipts_path, receipts_recent: [ReceiptJson], audit: { last_run_ms, rules } }` |
@@ -902,7 +909,7 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 | `GET /upstream/days/{miner}?from=&to=` | *(NIP-98 if private)* `{ miner, method: "hb-fpps-1", first_day, settled_through, from_ms, to_ms, days: [{ day, label, rate: DayRate, obligations: [{ terms_seq, work, receipts, snapshot_seq, donation_bps, value_sats, gross_sats, donation_sats, hub_fee_sats, net_sats, settled_ms }], entries: [{ kind, sats, snapshot_seq, created_ms }], credited_sats }] }` |
 | `GET /upstream/statements?from=&to=` | `{ pool, user_identity, method, terms_seq, payout_address, settled_through, from_ms, to_ms, days: [{ day, pool_shares, pools, rejected_by_code, dropped_by_reason, accepted_work, outages, periods, settled, rate, obligation, pool_value_sats, payments, payments_sats, cumulative: { obligation_sats, pool_value_sats, payments_sats, carried_sats } }] }` |
 | `GET /upstream/outages?from=&to=` | `{ from_ms, to_ms, outages: [{ start_ms, end_ms, routed_ms, reason }] }` |
-| `GET /upstream/pools?from=&to=` | `{ from_ms, to_ms, active, pools: [{ name, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], periods: [{ pool, start_ms, end_ms, end_reason }] }` |
+| `GET /upstream/pools?from=&to=` | `{ from_ms, to_ms, active, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], periods: [{ pool, start_ms, end_ms, end_reason }] }` (never a password) |
 | `GET /split/auto?from=&to=` | `{ method: "hb-auto-1", params: AutoParams, today: { day, status, f_bps, upstream_bps }, from_ms, to_ms, days: [{ day, label, from_day, terms_seq, params, range: { lo, hi }, shares, left_out, first, last, mean_q64, expected_milli, f_bps, upstream_bps, computed_ms }] }` (404 if auto unavailable) |
 | `POST /binding` | Request: signed kind-`38380` `Event` JSON (≤ 4 KiB). Body `{ accepted: true, event_id }` |
 | `POST /ehash/blind`, `GET /ehash/{miner}` | Returns `501 mode_disabled` (Mode B not implemented) |

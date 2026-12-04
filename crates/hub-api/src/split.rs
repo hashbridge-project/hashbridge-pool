@@ -607,6 +607,8 @@ mod tests {
             clean,
             max_difficulty: None,
             space: id,
+            version_mask: None,
+            session_ceilings: None,
         })
     }
 

@@ -74,6 +74,9 @@ pub fn backup_cfg(sim: &Sim, name: &str, user_identity: &str) -> PoolCfg {
         jds: sim.jds_addr.to_string(),
         authority_pubkey: sv2_link::encode_authority_pubkey(&sim.authority_pubkey),
         user_identity: user_identity.into(),
+        protocol: "sv2".into(),
+        agent: "auto".into(),
+        password: "x".into(),
         scheme: "fpps".into(),
         pool_fee_bps: 0,
     }

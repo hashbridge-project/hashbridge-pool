@@ -234,8 +234,11 @@ impl SplitCfg {
     }
 }
 
-/// `[upstream]`: the hub's SV2 link to its upstream pools, a Job Declaration
-/// client in full-template mode (TDR 06 §5.2, §5.10; TDR 06a). Arrangement 1:
+/// `[upstream]`: the hub's link to its upstream pools: an SV2 Job Declaration
+/// client in full-template mode (TDR 06 §5.2, §5.10; TDR 06a), or with
+/// `protocol = "sv1"` a Stratum V1 client mining the pool's own template
+/// (`pool_template`, `btcpool`'s `btcagent` `0x7F` binary submissions when the
+/// pool offers them, amendment 50). Arrangement 1:
 /// one extended channel under the hub's own account, paid FPPS. The primary
 /// pool's keys are here, its backups in `[[upstream.backup]]`, tried in order
 /// when the active pool stops taking jobs (TDR 06b). The pools and the terms
@@ -243,25 +246,39 @@ impl SplitCfg {
 /// as the hub's upstream terms (TDR 06 §5.6, kind 1383); what miners are owed
 /// reads the primary's fee whichever pool the hub is on. Arrangement 2 is
 /// refused until it is built.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct UpstreamCfg {
     /// The primary pool's name in the terms and logs. Default: the host of
     /// `pool`, what the terms carried before names existed.
     pub name: Option<String>,
-    /// The pool's SV2 mining endpoint, `host:port`.
+    /// The pool's mining endpoint, `host:port` (SV2, or Stratum V1 with
+    /// `protocol = "sv1"`).
     pub pool: String,
-    /// The pool's Job Declarator Server, `host:port`.
+    /// The pool's Job Declarator Server, `host:port`; SV2 only.
     pub jds: String,
     /// The pool's SV2 authority public key (base58check, version 1): both
-    /// connections' Noise certificates must verify under it.
+    /// connections' Noise certificates must verify under it. SV2 only.
     pub authority_pubkey: String,
     /// The hub's account at the pool (`OpenExtendedMiningChannel.user_identity`
-    /// and the tokens' `user_identifier`).
+    /// and the tokens' `user_identifier`; with SV1, `mining.authorize`'s
+    /// username, an account or `account.worker`).
     pub user_identity: String,
-    /// `full_template`, the only mode SRI's JDS takes (TDR 06a §0);
+    /// The primary pool's protocol: `sv2` (the default) or `sv1`. Published
+    /// in the terms (`PoolTerms.protocol`, only when `sv1`).
+    pub protocol: String,
+    /// SV1 only, operational: `auto` (probe `btcpool`'s `btcagent` mode and
+    /// fall back to plain Stratum V1), `btcagent` (require it) or `off`.
+    pub agent: String,
+    /// SV1 only: `mining.authorize`'s password. An operational secret: never
+    /// serialized, printed, published or served.
+    #[serde(skip_serializing)]
+    pub password: String,
+    /// `full_template` (SV2: the hub declares its own template, the only
+    /// mode SRI's JDS takes, TDR 06a §0) or `pool_template` (SV1: the pool's
+    /// `mining.notify` jobs). Omitted: the primary's protocol's.
     /// `coinbase_only` is refused until a pool needs it.
-    pub mode: String,
+    pub mode: Option<String>,
     /// The channel's nominal hashrate in h/s, from which the pool sets its
     /// first target. 0: the pool starts at the easiest target the hub takes
     /// (the lowest `min_difficulty` of its upstream ports), then vardiff.
@@ -324,7 +341,10 @@ impl Default for UpstreamCfg {
             jds: String::new(),
             authority_pubkey: String::new(),
             user_identity: String::new(),
-            mode: "full_template".into(),
+            protocol: default_protocol(),
+            agent: default_agent(),
+            password: default_sv1_password(),
+            mode: None,
             nominal_hashrate: 0.0,
             outage_solo_secs: 600,
             failover_secs: 60,
@@ -354,22 +374,82 @@ fn default_scheme() -> String {
     "fpps".into()
 }
 
+fn default_protocol() -> String {
+    "sv2".into()
+}
+
+fn default_agent() -> String {
+    "auto".into()
+}
+
+fn default_sv1_password() -> String {
+    "x".into()
+}
+
+impl std::fmt::Debug for UpstreamCfg {
+    /// `password` is an operational secret: redacted.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamCfg")
+            .field("name", &self.name)
+            .field("pool", &self.pool)
+            .field("jds", &self.jds)
+            .field("authority_pubkey", &self.authority_pubkey)
+            .field("user_identity", &self.user_identity)
+            .field("protocol", &self.protocol)
+            .field("agent", &self.agent)
+            .field("password", &"<redacted>")
+            .field("mode", &self.mode)
+            .field("nominal_hashrate", &self.nominal_hashrate)
+            .field("outage_solo_secs", &self.outage_solo_secs)
+            .field("failover_secs", &self.failover_secs)
+            .field("failback_secs", &self.failback_secs)
+            .field("backup", &self.backup)
+            .field("token_pool", &self.token_pool)
+            .field("commit_root", &self.commit_root)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("reply_timeout_secs", &self.reply_timeout_secs)
+            .field("declare_timeout_secs", &self.declare_timeout_secs)
+            .field("custom_job_timeout_secs", &self.custom_job_timeout_secs)
+            .field("share_ack_timeout_secs", &self.share_ack_timeout_secs)
+            .field("retry_secs", &self.retry_secs)
+            .field("scheme", &self.scheme)
+            .field("pool_fee_bps", &self.pool_fee_bps)
+            .field("payout_address", &self.payout_address)
+            .field("settle_days", &self.settle_days)
+            .field("allow_miner_accounts", &self.allow_miner_accounts)
+            .finish()
+    }
+}
+
 /// One upstream pool: a `[[upstream.backup]]` table, or the primary's keys of
 /// `[upstream]` ([`UpstreamCfg::pools`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoolCfg {
     /// Unique among the hub's pools: the terms, logs, metrics and records
     /// name the pool by it.
     pub name: String,
-    /// The pool's SV2 mining endpoint, `host:port`.
+    /// The pool's mining endpoint, `host:port` (SV2, or SV1 with
+    /// `protocol = "sv1"`).
     pub pool: String,
-    /// Its Job Declarator Server, `host:port`.
+    /// Its Job Declarator Server, `host:port`; SV2 only.
+    #[serde(default)]
     pub jds: String,
-    /// Its SV2 authority public key (base58check, version 1).
+    /// Its SV2 authority public key (base58check, version 1); SV2 only.
+    #[serde(default)]
     pub authority_pubkey: String,
     /// The hub's account at this pool.
     pub user_identity: String,
+    /// `sv2` (the default) or `sv1`.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    /// SV1 only, operational (not a term): `auto`, `btcagent` or `off`.
+    #[serde(default = "default_agent")]
+    pub agent: String,
+    /// SV1 only: `mining.authorize`'s password. An operational secret: never
+    /// serialized, printed, published or served.
+    #[serde(default = "default_sv1_password", skip_serializing)]
+    pub password: String,
     /// `fpps`, the only scheme built.
     #[serde(default = "default_scheme")]
     pub scheme: String,
@@ -379,25 +459,90 @@ pub struct PoolCfg {
     pub pool_fee_bps: u16,
 }
 
+impl std::fmt::Debug for PoolCfg {
+    /// `password` is an operational secret: redacted.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolCfg")
+            .field("name", &self.name)
+            .field("pool", &self.pool)
+            .field("jds", &self.jds)
+            .field("authority_pubkey", &self.authority_pubkey)
+            .field("user_identity", &self.user_identity)
+            .field("protocol", &self.protocol)
+            .field("agent", &self.agent)
+            .field("password", &"<redacted>")
+            .field("scheme", &self.scheme)
+            .field("pool_fee_bps", &self.pool_fee_bps)
+            .finish()
+    }
+}
+
+fn host_port(addr: &str) -> bool {
+    matches!(addr.rsplit_once(':'), Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
 impl PoolCfg {
     /// The checks every pool takes; `key` names it in errors (`upstream`,
-    /// `upstream.backup[0]`).
+    /// `upstream.backup[0]`). An error never quotes the password.
     pub fn validate(&self, key: &str) -> Result<()> {
-        for (k, addr) in [("pool", &self.pool), ("jds", &self.jds)] {
-            match addr.rsplit_once(':') {
-                Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0) => {}
-                _ => bail!("{key}.{k} must be host:port, not {addr:?}"),
-            }
+        if !host_port(&self.pool) {
+            bail!("{key}.pool must be host:port, not {:?}", self.pool);
         }
-        sv2_link::parse_authority_pubkey(&self.authority_pubkey)
-            .map_err(|e| anyhow::anyhow!("{key}.authority_pubkey: {e}"))?;
+        if self.protocol == "sv2" && !host_port(&self.jds) {
+            bail!("{key}.jds must be host:port, not {:?}", self.jds);
+        }
         let id = self.user_identity.trim();
-        if id.is_empty() || id.len() > 255 || id != self.user_identity {
+        if id.is_empty()
+            || id.len() > 255
+            || id != self.user_identity
+            || id.bytes().any(|b| b.is_ascii_control())
+        {
             bail!("{key}.user_identity must be the hub's pool account, 1 to 255 bytes");
         }
-        // SRI reads `sri/...` identities as payout instructions (TDR 06a §4.2).
-        if id.starts_with("sri/") {
-            bail!("{key}.user_identity must not use SRI's sri/... payout syntax");
+        match self.protocol.as_str() {
+            "sv2" => {
+                sv2_link::parse_authority_pubkey(&self.authority_pubkey)
+                    .map_err(|e| anyhow::anyhow!("{key}.authority_pubkey: {e}"))?;
+                // SRI reads `sri/...` identities as payout instructions (TDR 06a §4.2).
+                if id.starts_with("sri/") {
+                    bail!("{key}.user_identity must not use SRI's sri/... payout syntax");
+                }
+                if self.agent != "auto" {
+                    bail!(
+                        "{key}.agent is for protocol = \"sv1\" pools (btcpool's btcagent mode); \
+                         an SV2 pool takes none"
+                    );
+                }
+                if self.password != "x" {
+                    bail!(
+                        "{key}.password is for protocol = \"sv1\" pools (mining.authorize); an \
+                         SV2 pool authenticates by its authority key and user_identity"
+                    );
+                }
+            }
+            "sv1" => {
+                if !self.jds.is_empty() || !self.authority_pubkey.is_empty() {
+                    bail!(
+                        "{key} is protocol = \"sv1\": it has no job declarator, so jds and \
+                         authority_pubkey must not be set"
+                    );
+                }
+                if !["auto", "btcagent", "off"].contains(&self.agent.as_str()) {
+                    bail!("{key}.agent must be auto, btcagent or off");
+                }
+                if self.password.len() > 255 || self.password.bytes().any(|b| b.is_ascii_control())
+                {
+                    bail!("{key}.password must be at most 255 bytes, with no control characters");
+                }
+            }
+            p => {
+                let shown = if p.len() <= 16 && p.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    format!(" {p:?}")
+                } else {
+                    String::new()
+                };
+                bail!("{key}.protocol must be sv2 or sv1, not{shown}");
+            }
         }
         match self.scheme.as_str() {
             "fpps" => {}
@@ -437,12 +582,25 @@ impl UpstreamCfg {
             jds: self.jds.clone(),
             authority_pubkey: self.authority_pubkey.clone(),
             user_identity: self.user_identity.clone(),
+            protocol: self.protocol.clone(),
+            agent: self.agent.clone(),
+            password: self.password.clone(),
             scheme: self.scheme.clone(),
             pool_fee_bps: self.pool_fee_bps,
         };
         std::iter::once(primary)
             .chain(self.backup.iter().cloned())
             .collect()
+    }
+
+    /// The effective `mode`: as set, else the primary's protocol's
+    /// (`full_template` for SV2, `pool_template` for SV1).
+    pub fn mode(&self) -> &str {
+        match (&self.mode, self.protocol.as_str()) {
+            (Some(m), _) => m,
+            (None, "sv1") => "pool_template",
+            (None, _) => "full_template",
+        }
     }
 
     /// Why not every pool is tried before miners move to the federation,
@@ -476,6 +634,14 @@ impl UpstreamCfg {
                 0 => "upstream".to_string(),
                 _ => format!("upstream.backup[{}]", i - 1),
             };
+            if i == 0 && !valid_pool_name(&p.name) {
+                bail!(
+                    "upstream.name: the primary is named after upstream.pool's host, {:?}, which \
+                     is not 1 to 64 letters, digits, '.', '_' or '-' (an IPv6 literal or a long \
+                     host name): set upstream.name",
+                    p.name
+                );
+            }
             if i > 0 && !valid_pool_name(&p.name) {
                 bail!(
                     "{key}.name must be 1 to 64 letters, digits, '.', '_' or '-', not {:?}",
@@ -499,13 +665,25 @@ impl UpstreamCfg {
         if self.failback_secs > 7 * 86_400 {
             bail!("upstream.failback_secs must be 0 to 604800");
         }
-        match self.mode.as_str() {
-            "full_template" => {}
-            "coinbase_only" => bail!(
+        let sv1 = self.protocol == "sv1";
+        match (self.mode.as_deref(), sv1) {
+            (None, _) | (Some("full_template"), false) | (Some("pool_template"), true) => {}
+            (Some("coinbase_only"), _) => bail!(
                 "upstream.mode = \"coinbase_only\" is not built: SRI's JDS refuses it \
                  (TDR 06a §0); use full_template"
             ),
-            m => bail!("upstream.mode must be full_template, not {m:?}"),
+            (Some("full_template"), true) => bail!(
+                "upstream.mode = \"full_template\" needs an SV2 pool's job declarator: a \
+                 protocol = \"sv1\" primary mines the pool's own jobs (pool_template)"
+            ),
+            (Some("pool_template"), false) => bail!(
+                "upstream.mode = \"pool_template\" is for a protocol = \"sv1\" primary; an \
+                 SV2 primary declares its own templates (full_template)"
+            ),
+            (Some(m), _) => bail!(
+                "upstream.mode must be full_template (sv2) or pool_template (sv1), not {:?}",
+                m.chars().take(32).collect::<String>()
+            ),
         }
         if !self.nominal_hashrate.is_finite() || self.nominal_hashrate < 0.0 {
             bail!("upstream.nominal_hashrate must be a hashrate in h/s, 0 or more");
@@ -1264,12 +1442,7 @@ mod tests {
         let c = parse("split", &[]).unwrap();
         let u = c.upstream.as_ref().unwrap();
         assert_eq!(
-            (
-                u.mode.as_str(),
-                u.outage_solo_secs,
-                u.token_pool,
-                u.commit_root
-            ),
+            (u.mode(), u.outage_solo_secs, u.token_pool, u.commit_root),
             ("full_template", 600, 2, true)
         );
         assert_eq!(
@@ -1357,6 +1530,88 @@ mod tests {
     }
 
     /// A backup pool's table, `[[upstream.backup]]`.
+    /// Amendment 50: `protocol = "sv1"` pools (primary or backup) take no JDS or
+    /// authority key, mine `pool_template`, take `agent` and a password that
+    /// never prints; SV2 pools refuse SV1's keys, and an IPv6-literal primary
+    /// must be named.
+    #[test]
+    fn sv1_upstream_settings() {
+        let sv1 = [
+            "pool = \"stratum.example:3333\"",
+            "user_identity = \"acct.hub1\"",
+            "protocol = \"sv1\"",
+            "password = \"secret-not-leaked\"",
+        ];
+        let c = with_upstream("split", &sv1).unwrap();
+        let u = c.upstream.as_ref().unwrap();
+        assert_eq!((u.mode(), u.agent.as_str()), ("pool_template", "auto"));
+        assert_eq!(u.pools()[0].protocol, "sv1");
+        assert_eq!(u.pools()[0].password, "secret-not-leaked");
+        for shown in [
+            format!("{u:?}"),
+            format!("{:?}", u.pools()[0]),
+            toml::to_string_pretty(&c.redacted()).unwrap(),
+            serde_json::to_string(u).unwrap(),
+        ] {
+            assert!(!shown.contains("secret-not-leaked"), "{shown}");
+        }
+        assert_eq!(
+            with_upstream("split", &POOL)
+                .unwrap()
+                .upstream
+                .unwrap()
+                .mode(),
+            "full_template"
+        );
+        let mut lines = sv1.to_vec();
+        lines.push("mode = \"pool_template\"");
+        lines.push("agent = \"btcagent\"");
+        with_upstream("split", &lines).unwrap();
+        let sv1_backup = "[[upstream.backup]]\nname = \"v1\"\npool = \"v1.example:3333\"\n\
+                          user_identity = \"acct\"\nprotocol = \"sv1\"\nagent = \"off\"";
+        let mut lines = POOL.to_vec();
+        lines.push(sv1_backup);
+        let u = with_upstream("split", &lines).unwrap().upstream.unwrap();
+        assert_eq!(
+            (u.pools()[1].protocol.as_str(), u.pools()[1].agent.as_str()),
+            ("sv1", "off")
+        );
+        for (extra, says) in [
+            (vec!["mode = \"full_template\""], "pool_template"),
+            (vec!["jds = \"stratum.example:3334\""], "jds and"),
+            (vec!["agent = \"maybe\""], "auto, btcagent or off"),
+            (vec!["password = \"a\\nb\""], "control characters"),
+            (vec!["protocol = \"sv3\""], "sv2 or sv1"),
+        ] {
+            let k = extra[0].split(' ').next().unwrap();
+            let mut lines: Vec<&str> = sv1.iter().copied().filter(|l| !l.starts_with(k)).collect();
+            lines.extend(extra);
+            let e = format!("{:#}", with_upstream("split", &lines).unwrap_err());
+            assert!(e.contains(says), "{lines:?}: {e}");
+            assert!(!e.contains("secret-not-leaked"), "{e}");
+        }
+        for (extra, says) in [
+            ("mode = \"pool_template\"", "pool_template"),
+            ("agent = \"btcagent\"", "upstream.agent"),
+            ("password = \"pw\"", "upstream.password"),
+        ] {
+            let mut lines = POOL.to_vec();
+            lines.push(extra);
+            let e = format!("{:#}", with_upstream("split", &lines).unwrap_err());
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        let v6 = [
+            "pool = \"[::1]:3333\"",
+            "user_identity = \"acct\"",
+            "protocol = \"sv1\"",
+        ];
+        let e = format!("{:#}", with_upstream("split", &v6).unwrap_err());
+        assert!(e.contains("set upstream.name"), "{e}");
+        let mut lines = v6.to_vec();
+        lines.push("name = \"local\"");
+        with_upstream("split", &lines).unwrap();
+    }
+
     fn backup(name: &str, host: &str) -> String {
         format!(
             "[[upstream.backup]]\nname = \"{name}\"\npool = \"{host}:3333\"\njds = \"{host}:3334\"\n\

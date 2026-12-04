@@ -73,6 +73,7 @@ pub mod bindings;
 pub mod fpps;
 pub mod relay;
 pub mod split_auto;
+pub mod sv1;
 
 pub use relay::{RelayBatch, RelayCursor};
 
@@ -188,6 +189,54 @@ pub struct Job {
     /// Set when the job is a custom job the upstream pool took (TDR 06
     /// §5.2); `None` on the upstream path means a solo job paying the hub.
     pub sv2: Option<Sv2Job>,
+    /// Set when the job is a Stratum V1 pool's own job (amendment 50).
+    pub sv1: Option<Sv1Job>,
+}
+
+/// A Stratum V1 pool's job (`mining.notify`, amendment 50): what a share on
+/// it needs to go to the pool. The pool built its coinbase and holds its
+/// transactions, so the hub never submits its blocks.
+#[derive(Debug, Clone)]
+pub struct Sv1Job {
+    /// The upstream session that issued it; shares go only to that session.
+    pub session: u64,
+    /// The pool's name (for `pool_shares`).
+    pub pool: String,
+    pub pool_job_id: String,
+    /// `pool_shares.pool_job_id`: the `btcagent` short job id, else the
+    /// first four bytes of the SHA-256 of the pool's job id.
+    pub pool_job_num: u32,
+    pub short_job_id: Option<u8>,
+    /// Zero bytes after the miners' 8 extranonce bytes (pool `extranonce2_size` − 8).
+    pub en2_pad_len: usize,
+    pub job_ntime: u32,
+    pub job_version: u32,
+    /// The pool's version-rolling mask when it sent the job.
+    pub version_mask: u32,
+    /// The pool's target for the job: a share meeting it goes to the pool,
+    /// and none is credited above its difficulty.
+    pub pool_target: U256,
+    pub pool_bits: u32,
+    /// `btcagent` per-session targets (`0x05` `MINING_SET_DIFF`), by session id.
+    pub session_targets: Arc<HashMap<u16, (U256, u32)>>,
+}
+
+impl Sv1Job {
+    /// The pool target for a share from the downstream session with
+    /// extranonce1 `en1`, compact, and the session id (`pool_shares.channel_id`):
+    /// its `btcagent` session's, else the job's.
+    pub fn target_for(&self, en1: &[u8]) -> (U256, u32, u32) {
+        if en1.len() == 4 && en1[0] == 0 && en1[1] == 0 {
+            let sid = u16::from_be_bytes([en1[2], en1[3]]);
+            let (t, bits) = self
+                .session_targets
+                .get(&sid)
+                .copied()
+                .unwrap_or((self.pool_target, self.pool_bits));
+            return (t, bits, u32::from(sid));
+        }
+        (self.pool_target, self.pool_bits, 0)
+    }
 }
 
 /// An upstream job set the pool took (`SetCustomMiningJob.Success`): what a
@@ -291,6 +340,13 @@ pub struct JobNotify {
     /// The job's header space ([`header_space`]): two jobs with the same one
     /// are one job to a miner, whatever their ids.
     pub space: u64,
+    /// The version bits a miner may roll on this job: `None` is
+    /// [`VERSION_ROLLING_MASK`]; an SV1 pool's job carries the pool's mask,
+    /// which a session announces (`mining.set_version_mask`) when it differs.
+    pub version_mask: Option<u32>,
+    /// `btcagent` per-session ceilings, by session id (an SV1 pool's
+    /// `0x05` `MINING_SET_DIFF`); a session not listed takes `max_difficulty`.
+    pub session_ceilings: Option<Arc<HashMap<u16, f64>>>,
 }
 
 /// What fixes a share's header apart from what a miner rolls (extranonce2,
@@ -1175,6 +1231,8 @@ impl Engine {
             clean: job.clean,
             max_difficulty: None,
             space: header_space(job),
+            version_mask: None,
+            session_ceilings: None,
         }
     }
 
@@ -1482,6 +1540,7 @@ impl Engine {
             clean,
             node: None,
             sv2: None,
+            sv1: None,
         };
         if self.last_tip != Some(job.template.prev_hash) {
             self.tip_wake.notify_one();
@@ -1532,6 +1591,7 @@ impl Engine {
             clean,
             node: None,
             sv2: None,
+            sv1: None,
         };
         self.upstream_tip = Some(job.template.prev_hash);
         let notify = Self::notify_for(&job);
@@ -1711,6 +1771,7 @@ impl Engine {
                 extranonce1: extranonce1.to_vec(),
             }),
             sv2: None,
+            sv1: None,
         };
         self.standalone_fallback = false;
         self.fallback_over();
@@ -2499,6 +2560,9 @@ impl Engine {
         if let Some(s) = &job.sv2 {
             hi = hi.min(s.min_ntime.saturating_add(7200));
         }
+        if let Some(s) = &job.sv1 {
+            hi = hi.min(s.job_ntime.saturating_add(7200));
+        }
         (job.template.mintime, hi)
     }
 
@@ -2633,9 +2697,9 @@ impl Engine {
         // for an upstream custom job (TDR 06 §5.2): a session held at its
         // port's floor mines above a lower ceiling. Above the pool's, such
         // shares are counted for a re-target (`upstream_retarget_due`).
-        let credited = match (&job.node, &job.sv2) {
-            (Some(_), _) => credited.max(from_compact(job.fed_bits)),
-            (None, Some(s)) => {
+        let credited = match (&job.node, &job.sv2, &job.sv1) {
+            (Some(_), _, _) => credited.max(from_compact(job.fed_bits)),
+            (None, Some(s), _) => {
                 let pool = from_compact(s.pool_bits);
                 if credited < pool {
                     let now = self.now();
@@ -2646,7 +2710,21 @@ impl Engine {
                 }
                 credited.max(pool)
             }
-            (None, None) => credited,
+            // An SV1 pool's job: at most its (or the session's `btcagent`)
+            // pool difficulty. On plain SV1, shares above it ask the pool for
+            // a higher difficulty (`mining.suggest_difficulty`).
+            (None, None, Some(s)) => {
+                let (pool, _, _) = s.target_for(&p.extranonce1);
+                if credited < pool && self.sv2.sv1.as_ref().is_some_and(|l| !l.agent) {
+                    let now = self.now();
+                    self.upstream_prune_capped(now);
+                    self.sv2
+                        .capped
+                        .push_back((now, difficulty_from_target(credited)));
+                }
+                credited.max(pool)
+            }
+            (None, None, None) => credited,
         };
         let credited_compact = to_compact(credited);
         let meets_bitcoin = meets(&hash, from_compact(job.template.bits));
@@ -2661,6 +2739,11 @@ impl Engine {
             self.metrics.blocks_found += 1;
             self.metrics.path_blocks[Path::Federation.byte() as usize] += 1;
             tracing::info!(hash = %btc::display_hex(&hash), height = job.template.height, "block-level share forwarded to the node");
+        } else if meets_bitcoin && job.sv1.is_some() {
+            // An SV1 pool's job: the pool has the transactions and the
+            // witnesses, and submits the block when the share reaches it.
+            self.metrics.blocks_found += 1;
+            tracing::info!(hash = %btc::display_hex(&hash), height = job.template.height, "block-level share forwarded to the upstream SV1 pool");
         } else if meets_bitcoin {
             let segwit = job.template.witness_commitment.is_some();
             let block = btc::block_bytes(&header, &coinbase, segwit, &job.template.txs);
@@ -2685,7 +2768,8 @@ impl Engine {
             }
             block_result = Some(res);
         }
-        if job.path == Path::Upstream && matches!(block_result, Some(None)) {
+        let sv1_block = meets_bitcoin && job.sv1.is_some();
+        if job.path == Path::Upstream && (matches!(block_result, Some(None)) || sv1_block) {
             self.upstream_block(&job, share_hash);
         }
         // A block-level share on a federation job can reach the chain whatever
@@ -2702,8 +2786,8 @@ impl Engine {
         // So is one on a custom job a newer one's `min_ntime` staled at the
         // pool. A block the hub's node took is no stale share.
         if job.path == Path::Upstream
-            && !matches!(block_result, Some(None))
-            && (self.upstream_stale(&job) || self.sv2_superseded(&job))
+            && !(matches!(block_result, Some(None)) || sv1_block)
+            && (self.upstream_stale(&job) || self.sv2_superseded(&job) || self.sv1_superseded(&job))
         {
             self.metrics.upstream_stale_shares += 1;
             return Err(SubmitError::Stale);
@@ -2728,6 +2812,30 @@ impl Engine {
             }
             if meets(&hash, s.pool_target) {
                 self.queue_pool_share(&job, s, share_hash, share, meets_bitcoin);
+            }
+        }
+        // On an SV1 pool's job the share goes to the pool before local
+        // accounting, a block-level one included: the pool submits it.
+        if let Some(s) = &job.sv1 {
+            let (target, bits, channel_id) = s.target_for(&p.extranonce1);
+            if meets(&hash, target) {
+                let mut miner_en1 = [0u8; 4];
+                let mut miner_en2 = [0u8; 4];
+                miner_en1.copy_from_slice(&p.extranonce1);
+                miner_en2.copy_from_slice(&p.extranonce2);
+                let share = sv1_link::Sv1Share {
+                    pool_job_id: s.pool_job_id.clone(),
+                    short_job_id: s.short_job_id,
+                    job_ntime: s.job_ntime,
+                    job_version: s.job_version,
+                    miner_en1,
+                    miner_en2,
+                    en2_pad_len: s.en2_pad_len,
+                    ntime: p.ntime,
+                    nonce: p.nonce,
+                    version: p.version,
+                };
+                self.queue_sv1_share(&job, s, share_hash, share, meets_bitcoin, bits, channel_id);
             }
         }
 
@@ -3021,6 +3129,12 @@ impl Engine {
             // kept for the root it commits; its `pool_shares` row says it
             // was a block.
             tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, pool_job = s.pool_job_id, "block found on an upstream custom job");
+            return;
+        }
+        if let Some(s) = &job.sv1 {
+            // The SV1 pool's block: the pool submits it and its coinbase pays
+            // the pool; its `pool_shares` row says it was a block.
+            tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, pool_job = %s.pool_job_id, "block found on an upstream SV1 pool job");
             return;
         }
         tracing::info!(block = %block_hash.short(), height = job.template.height, snapshot = job.snapshot_seq, "block found on a solo upstream job");
@@ -5807,7 +5921,8 @@ impl Engine {
             "last_hub_share_ms": self.last_hub_share_ms,
             "uptime_ms": now.saturating_sub(self.started_ms),
             "upstream": self.cfg.upstream.as_ref().map(|_| json!({
-                "link": if self.sv2.channel.is_some() { "up" } else { "down" },
+                "link": if self.upstream_session_up() { "up" } else { "down" },
+                "protocol": self.upstream_active_pool().1.protocol,
                 "outage": self.sv2.outage.as_ref().map(|o| json!({ "since_ms": o.start_ms, "reason": o.reason, "routed_ms": o.routed_ms })),
             })),
             // A distribution due and not signed: the wallet cannot fund it, or waits for its
@@ -6038,12 +6153,17 @@ impl Engine {
         Ok(self.sv2.session)
     }
 
+    /// Whether an upstream session is up: an SV2 channel or an SV1 session.
+    pub fn upstream_session_up(&self) -> bool {
+        self.sv2.channel.is_some() || self.sv2.sv1.is_some()
+    }
+
     /// The session ended (or never started): the job set in flight died
     /// with it, shares it never sent are dropped, sent ones without a verdict
     /// are unconfirmed, and the upstream path is in an outage until a custom
-    /// job is active again.
+    /// job (or an SV1 pool's job) is active again.
     pub fn upstream_link_down(&mut self, why: &str) {
-        let was_up = self.sv2.channel.take().is_some();
+        let was_up = self.sv2.channel.take().is_some() | self.sv2.sv1.take().is_some();
         self.sv2.declaring = None;
         self.sv2.standby_in_flight = false;
         self.sv2.probe.failback_gen = self.sv2.probe.failback_gen.wrapping_add(1);
@@ -6129,7 +6249,7 @@ impl Engine {
         self.sv2.switching = None;
         let next = match self.sv2.next_active.take() {
             Some(n) => Some(n),
-            None if self.sv2.channel.is_none() => self.upstream_failover_due().map(|n| (n, false)),
+            None if !self.upstream_session_up() => self.upstream_failover_due().map(|n| (n, false)),
             None => None,
         };
         if let Some((next, back)) = next.filter(|(n, _)| *n != self.sv2.active) {
@@ -6281,16 +6401,12 @@ impl Engine {
 
     /// Whether a make-before-break standby primary failback should start while
     /// the backup session keeps mining uninterrupted.
-    pub fn upstream_failback_due(
-        &mut self,
-    ) -> Option<(
-        String,
-        sv2_link::client::ClientConfig,
-        Arc<dyn ChainBackend>,
-    )> {
+    /// The primary's protocol says how ([`sv2_upstream::FailbackPlan`]),
+    /// whichever protocol the backup speaks.
+    pub fn upstream_failback_due(&mut self) -> Option<(String, sv2_upstream::FailbackPlan)> {
         if self.storage_error.is_some()
             || self.sv2.standby_in_flight
-            || self.sv2.channel.is_none()
+            || !self.upstream_session_up()
             || self.sv2.switching.is_some()
             || !self.upstream_failback_ready()
         {
@@ -6298,15 +6414,26 @@ impl Engine {
         }
         let u = self.cfg.upstream.as_ref()?;
         let pool = self.upstream_pools().into_iter().next()?;
-        let cfg = match sv2_upstream::client_config(u, &pool, self.upstream_max_target()) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(pool = %pool.name, "upstream failback config invalid: {e:#}");
-                return None;
+        let plan = if pool.protocol == "sv1" {
+            sv2_upstream::FailbackPlan::Sv1 {
+                cfg: crate::sv1_upstream::client_config(u, &pool),
+                job_timeout: crate::sv1_upstream::job_timeout(u),
+                chain: self.chain.clone(),
+            }
+        } else {
+            match sv2_upstream::client_config(u, &pool, self.upstream_max_target()) {
+                Ok(cfg) => sv2_upstream::FailbackPlan::Sv2 {
+                    cfg,
+                    chain: self.chain.clone(),
+                },
+                Err(e) => {
+                    tracing::error!(pool = %pool.name, "upstream failback config invalid: {e:#}");
+                    return None;
+                }
             }
         };
         self.sv2.standby_in_flight = true;
-        Some((pool.name, cfg, self.chain.clone()))
+        Some((pool.name, plan))
     }
 
     /// Freeze an upstream snapshot and build the primary's first committed
@@ -6321,7 +6448,7 @@ impl Engine {
             anyhow::bail!("hub stopped: {e}");
         }
         anyhow::ensure!(
-            self.sv2.active != 0 && self.sv2.channel.is_some(),
+            self.sv2.active != 0 && self.upstream_session_up(),
             "backup session is no longer active"
         );
         anyhow::ensure!(
@@ -6377,7 +6504,7 @@ impl Engine {
             anyhow::bail!("hub stopped: {e}");
         }
         anyhow::ensure!(
-            self.sv2.active != 0 && self.sv2.channel.is_some(),
+            self.sv2.active != 0 && self.upstream_session_up(),
             "backup session is no longer active"
         );
         if info.extranonce_size < MINER_EXTRANONCE {
@@ -6410,7 +6537,8 @@ impl Engine {
         let backup_out = std::mem::take(&mut self.sv2.outbox);
         let mut out_tags = Vec::new();
         for o in &backup_out {
-            if let Outgoing::Share { tag, .. } = o {
+            // The backup may be an SV1 pool (amendment 50).
+            if let Outgoing::Share { tag, .. } | Outgoing::Sv1Share { tag, .. } = o {
                 out_tags.push(*tag);
             }
         }
@@ -6445,6 +6573,8 @@ impl Engine {
 
         self.sv2.session += 1;
         let new_session = self.sv2.session;
+        // The backup may have been an SV1 pool (amendment 50).
+        self.sv2.sv1 = None;
         self.sv2.channel = Some(info.clone());
         self.sv2.declaring = None;
         self.sv2.declared_tip = Some(d.template.prev_hash);
@@ -6490,6 +6620,7 @@ impl Engine {
                 fixed: d.set.fixed,
                 min_ntime: d.set.request.min_ntime,
             }),
+            sv1: None,
         };
         self.upstream_tip = Some(job.template.prev_hash);
         let notify = JobNotify {
@@ -6502,6 +6633,13 @@ impl Engine {
         self.upstream_took_job_at(now);
         self.persist();
         Ok((new_session, notify, backup_out, out_tags))
+    }
+
+    /// Shares a session could not take (its command queue full): dropped.
+    pub fn upstream_drop_shares(&mut self, tags: &[u64], code: &str) {
+        for &tag in tags {
+            self.pool_share_final(tag, PoolVerdict::Dropped, Some(code.into()), None);
+        }
     }
 
     /// Finalize backup outbox shares drained during make-before-break cutover.
@@ -6863,6 +7001,7 @@ impl Engine {
                 fixed: d.set.fixed,
                 min_ntime: d.set.request.min_ntime,
             }),
+            sv1: None,
         };
         tracing::debug!(
             job_id,
@@ -7163,25 +7302,29 @@ impl Engine {
             return json!({ "pool": null, "jobs": "solo" });
         };
         let ch = self.sv2.channel.as_ref();
+        let current = self.current_job_on(Path::Upstream);
         let jobs = if self.sv2.outage.is_some() {
             "solo"
-        } else if self
-            .current_job_on(Path::Upstream)
-            .is_some_and(|j| j.sv2.is_some())
-        {
+        } else if current.is_some_and(|j| j.sv2.is_some()) {
             "sv2"
+        } else if current.is_some_and(|j| j.sv1.is_some()) {
+            "sv1"
         } else {
             "none"
         };
         let now = self.now();
         let in_force = hubledger::fpps::in_force(&self.terms, now);
+        let active = self.upstream_active_pool().1;
+        // Public config only: never the SV1 password (amendment 50).
         json!({
             "pool": u.pool,
             "jds": u.jds,
             "authority_pubkey": u.authority_pubkey,
             "user_identity": u.user_identity,
-            "mode": u.mode,
-            "commit_root": u.commit_root,
+            "protocol": active.protocol,
+            "agent": self.sv2.sv1.as_ref().map(|l| l.agent_str()),
+            "mode": u.mode(),
+            "commit_root": u.commit_root && active.protocol == "sv2",
             "outage_solo_secs": u.outage_solo_secs,
             "nominal_hashrate": u.nominal_hashrate,
             "scheme": u.scheme,
@@ -7193,7 +7336,7 @@ impl Engine {
             "settle_days": in_force.map(|v| v.terms.settle_days),
             "payout_address": in_force.map(|v| v.terms.payout_address.clone()),
             "settled_through": self.fpps.last_settled.map(sv2_upstream::day_label),
-            "link": if ch.is_some() { "up" } else { "down" },
+            "link": if self.upstream_session_up() { "up" } else { "down" },
             "jobs": jobs,
             "channel": ch.map(|c| json!({
                 "channel_id": c.channel_id,
@@ -7218,7 +7361,8 @@ impl Engine {
         self.upstream_pools()
             .iter()
             .map(|p| {
-                let label = list.label(&p.pool, &p.jds, &p.authority_pubkey);
+                let label =
+                    list.label_with_protocol(&p.protocol, &p.pool, &p.jds, &p.authority_pubkey);
                 let (verified, near_miss) = match &label {
                     crate::pools::PoolLabel::Vetted { verified, .. } => {
                         (Some(verified.clone()), None)
@@ -7227,6 +7371,7 @@ impl Engine {
                 };
                 json!({
                     "name": p.name,
+                    "protocol": p.protocol,
                     "pool": p.pool,
                     "jds": p.jds,
                     "authority_pubkey": p.authority_pubkey,
@@ -7418,7 +7563,7 @@ impl Engine {
              # TYPE hb_upstream_solutions_total counter\n\
              hb_upstream_solutions_total{{result=\"pushed\"}} {}\n\
              hb_upstream_solutions_total{{result=\"not_pushed\"}} {}\n",
-            self.sv2.channel.is_some() as u8,
+            self.upstream_session_up() as u8,
             m.upstream_outages,
             m.upstream_failovers,
             m.upstream_failbacks,
@@ -7621,6 +7766,7 @@ mod tests {
             clean: true,
             node: None,
             sv2: None,
+            sv1: None,
         };
         let space = header_space(&job);
         let same = |f: &dyn Fn(&mut Job)| {
@@ -7685,6 +7831,9 @@ mod tests {
                 jds: format!("b{i}.example:3334"),
                 authority_pubkey: u.authority_pubkey.clone(),
                 user_identity: "hub1".into(),
+                protocol: "sv2".into(),
+                agent: "auto".into(),
+                password: "x".into(),
                 scheme: "fpps".into(),
                 pool_fee_bps: 0,
             });

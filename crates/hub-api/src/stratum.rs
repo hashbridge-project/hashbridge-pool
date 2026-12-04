@@ -41,7 +41,6 @@ use hubledger::Key32;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -515,7 +514,9 @@ pub async fn serve(
             );
         }
         let _ = sock.set_nodelay(true);
-        let mut s = Session::new(next_extranonce1(), &cfg);
+        let en1 = En1Slot::take();
+        let mut s = Session::new(en1.en1, &cfg);
+        s.en1_slot = Some(en1);
         s.slot = Some(admitted);
         let (engine, cfg, feeds, batcher) =
             (engine.clone(), cfg.clone(), feeds.clone(), batcher.clone());
@@ -752,16 +753,98 @@ fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The 16-bit extranonce1 slots, `0x0001..=0xFFFE` (amendment 50).
+const FIRST_SLOT: u16 = 0x0001;
+const LAST_SLOT: u16 = 0xFFFE;
+
+/// Process-wide extranonce1 slots: which are taken, where the next search
+/// starts, and the fallback counter for when every slot is.
+struct SlotPool {
+    used: Vec<u64>,
+    cursor: u16,
+    overflow: u32,
+}
+
+impl SlotPool {
+    fn taken(&self, s: u16) -> bool {
+        self.used[s as usize / 64] & (1 << (s % 64)) != 0
+    }
+
+    fn set(&mut self, s: u16, on: bool) {
+        let bit = 1u64 << (s % 64);
+        if on {
+            self.used[s as usize / 64] |= bit;
+        } else {
+            self.used[s as usize / 64] &= !bit;
+        }
+    }
+}
+
+fn slots() -> &'static Mutex<SlotPool> {
+    static SLOTS: OnceLock<Mutex<SlotPool>> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        // Start where a restarted hub is unlikely to have been: a miner
+        // given its old extranonce1 on an unchanged pool job would mine
+        // shares it already sent.
+        let start = (hubledger::util::now_ms() as u32).wrapping_mul(2_654_435_761);
+        Mutex::new(SlotPool {
+            used: vec![0; 1024],
+            cursor: FIRST_SLOT + (start % u32::from(LAST_SLOT)) as u16,
+            overflow: 0,
+        })
+    })
+}
+
 /// A session's extranonce1, unique across every listener of the process. A
 /// job can be served on several ports (a split port shares both feeds with
 /// the single-path ports), and two sessions with one extranonce1 would mine
 /// the same coinbases: each other's shares would come back duplicates.
-fn next_extranonce1() -> u32 {
-    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
-    NEXT.get_or_init(|| {
-        AtomicU32::new((hubledger::util::now_ms() as u32).wrapping_mul(2_654_435_761))
-    })
-    .fetch_add(1, Ordering::Relaxed)
+///
+/// It is `[0, 0, hi, lo]` for a recycled 16-bit slot while fewer than 65,534
+/// sessions are open (freed when the session ends): an SV1 pool's
+/// `btcagent` mode names a downstream session by those 16 bits, and a
+/// standard SV1 pool's 8-byte extranonce2 takes all four, so no session ever
+/// needs `mining.set_extranonce`. Past that, a counter from `0x0001_0000`.
+struct En1Slot {
+    en1: u32,
+    slot: Option<u16>,
+}
+
+impl En1Slot {
+    fn take() -> Self {
+        let mut p = slots().lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = p.cursor;
+        for _ in 0..LAST_SLOT {
+            if !p.taken(s) {
+                p.set(s, true);
+                // Round robin: a freed id is not handed out again at once, so a
+                // pool's late answer for an old session finds no new one.
+                p.cursor = if s >= LAST_SLOT { FIRST_SLOT } else { s + 1 };
+                return En1Slot {
+                    en1: u32::from(s),
+                    slot: Some(s),
+                };
+            }
+            s = if s >= LAST_SLOT { FIRST_SLOT } else { s + 1 };
+        }
+        let n = p.overflow;
+        p.overflow = p.overflow.wrapping_add(1);
+        En1Slot {
+            en1: 0x0001_0000 + n % (u32::MAX - 0x0001_0000),
+            slot: None,
+        }
+    }
+}
+
+impl Drop for En1Slot {
+    fn drop(&mut self) {
+        if let Some(s) = self.slot {
+            slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set(s, false);
+        }
+    }
 }
 
 /// A job id as a session sent it: the engine's job, its header space, and the
@@ -773,17 +856,38 @@ struct SentJob {
     space: u64,
     diff: f64,
     notify: Arc<JobNotify>,
+    /// The version-rolling mask the session announced for it: the
+    /// negotiated mask under the job's (an SV1 pool's may be narrower).
+    mask: u32,
     /// How often it went out under this id, and when last: a miner may start
     /// a job over when it is sent again.
     times: u32,
     last: Instant,
 }
 
-/// True when the submitted share's header PoW meets either the job's Bitcoin block target
-/// (`nbits`) or its sharechain / SV2 pool target ceiling (`max_difficulty`), computed off
-/// the engine lock so candidate blocks and hub/pool shares skip the group-commit timer.
+/// [`is_urgent_share_at`] at the job's own ceiling.
+#[cfg(test)]
 fn is_urgent_share(
     notify: &JobNotify,
+    en1: &[u8],
+    en2: &[u8],
+    ntime: u32,
+    nonce: u32,
+    vbits: Option<u32>,
+    version_mask: u32,
+) -> bool {
+    let ceiling = notify.max_difficulty;
+    is_urgent_share_at(notify, ceiling, en1, en2, ntime, nonce, vbits, version_mask)
+}
+
+/// True when the submitted share's header PoW meets either the job's Bitcoin block target
+/// (`nbits`) or the session's ceiling on it (sharechain / SV2 or SV1 pool target, a
+/// `btcagent` session's own), computed off the engine lock so candidate blocks and
+/// hub/pool shares skip the group-commit timer.
+#[allow(clippy::too_many_arguments)]
+fn is_urgent_share_at(
+    notify: &JobNotify,
+    ceiling: Option<f64>,
     en1: &[u8],
     en2: &[u8],
     ntime: u32,
@@ -851,7 +955,7 @@ fn is_urgent_share(
     }
     .hash();
     let mut urgent_target = from_compact(bits);
-    if let Some(max_d) = notify.max_difficulty.filter(|d| d.is_finite() && *d > 0.0) {
+    if let Some(max_d) = ceiling.filter(|d| d.is_finite() && *d > 0.0) {
         let ceil = target_from_difficulty(max_d);
         if ceil > urgent_target {
             urgent_target = ceil;
@@ -876,7 +980,15 @@ struct Session {
     spaces: HashMap<u64, f64>,
     /// The last suffix of an id of its own ([`Session::notify`]).
     alias: u16,
+    /// The version-rolling mask negotiated by `mining.configure` (0: none).
     version_mask: u32,
+    /// The mask the miner was last told: the negotiated one, or a job's
+    /// narrower one (`mining.set_version_mask`).
+    announced_mask: u32,
+    /// The session's extranonce1 slot, freed when it ends.
+    en1_slot: Option<En1Slot>,
+    /// The `btcagent` session id the engine registered for the session.
+    registered: Option<u16>,
     subscribed: bool,
     window_shares: u32,
     /// The window's shares' work, at the difficulty each was credited at:
@@ -912,6 +1024,9 @@ impl Session {
             spaces: HashMap::new(),
             alias: 0,
             version_mask: 0,
+            announced_mask: 0,
+            en1_slot: None,
+            registered: None,
             subscribed: false,
             window_shares: 0,
             window_work: 0.0,
@@ -929,6 +1044,27 @@ impl Session {
 
     fn id(&self) -> u32 {
         u32::from_be_bytes(self.en1)
+    }
+
+    /// The session's `btcagent` session id: its extranonce1's low 16 bits,
+    /// when it is a recycled slot.
+    fn sid(&self) -> Option<u16> {
+        (self.en1[0] == 0 && self.en1[1] == 0)
+            .then(|| u16::from_be_bytes([self.en1[2], self.en1[3]]))
+            .filter(|&id| (FIRST_SLOT..=LAST_SLOT).contains(&id))
+    }
+
+    /// The session's ceiling on `job`: its `btcagent` session's pool
+    /// difficulty when the pool set one, else the job's.
+    fn job_ceiling(&self, job: &JobNotify) -> Option<f64> {
+        self.sid()
+            .and_then(|id| job.session_ceilings.as_ref()?.get(&id).copied())
+            .or(job.max_difficulty)
+    }
+
+    /// The version-rolling mask of `job` for this session.
+    fn job_mask(&self, job: &JobNotify) -> u32 {
+        self.version_mask & job.version_mask.unwrap_or(VERSION_ROLLING_MASK)
     }
 
     fn clamp(&self, d: f64, cfg: &StratumCfg) -> f64 {
@@ -1024,7 +1160,18 @@ impl Session {
             None => self.diff,
         };
         self.spaces.insert(job.space, d);
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(3);
+        // A job whose pool rolls fewer version bits than were negotiated:
+        // the miner is told before the job (BIP 310 `mining.set_version_mask`).
+        let mask = self.job_mask(job);
+        if self.version_mask != 0 && mask != self.announced_mask {
+            self.announced_mask = mask;
+            out.push(line(json!({
+                "id": null,
+                "method": "mining.set_version_mask",
+                "params": [format!("{mask:08x}")],
+            })));
+        }
         if self.announced.map(f64::to_bits) != Some(d.to_bits()) {
             out.push(self.announce(d));
         }
@@ -1055,12 +1202,14 @@ impl Session {
             self.alias = self.alias.wrapping_add(1);
             id = format!("{}{:04x}", job.job_id, self.alias);
         }
+        let mask = self.job_mask(job);
         self.sent.push_back(SentJob {
             id: id.clone(),
             job: engine_job,
             space: job.space,
             diff,
             notify: job.clone(),
+            mask,
             times: 1,
             last: Instant::now(),
         });
@@ -1096,13 +1245,14 @@ impl Session {
         Some((j.job, *self.spaces.get(&j.space)?))
     }
 
-    /// The `JobNotify` associated with a sent job id, for off-lock urgent PoW checks.
-    fn sent_notify(&self, id: &str) -> Option<&JobNotify> {
+    /// The `JobNotify` associated with a sent job id and the version mask
+    /// announced with it, for off-lock urgent PoW checks.
+    fn sent_notify(&self, id: &str) -> Option<(&JobNotify, u32)> {
         self.sent
             .iter()
             .rev()
             .find(|j| j.id == id)
-            .map(|j| j.notify.as_ref())
+            .map(|j| (j.notify.as_ref(), j.mask))
     }
 
     /// After vardiff moved the session's difficulty. A fall goes out at once,
@@ -1170,7 +1320,8 @@ impl Session {
     /// The lines that send a job: the job's path's ceiling may lower the
     /// session difficulty first (`mining.set_difficulty` before the notify).
     fn job_lines(&mut self, send: &split::Send, cfg: &StratumCfg) -> Vec<String> {
-        self.set_ceiling(send.job.max_difficulty, cfg);
+        let ceiling = self.job_ceiling(&send.job);
+        self.set_ceiling(ceiling, cfg);
         self.notify(&send.job, send.clean)
     }
 
@@ -1277,6 +1428,12 @@ async fn handle(
     if !s.workers.is_empty() {
         engine.lock().unwrap().end_route(s.id(), &s.worker_ids());
     }
+    // Unregistered at the pool before the slot is freed (when `s` drops):
+    // a new session given the same id registers after this.
+    if let Some(sid) = s.registered.take() {
+        engine.lock().unwrap().downstream_session_closed(sid);
+    }
+    drop(s);
     res
 }
 
@@ -1414,6 +1571,7 @@ async fn handle_request(
                         .and_then(hex_u32)
                         .unwrap_or(VERSION_ROLLING_MASK);
                     s.version_mask = requested & VERSION_ROLLING_MASK;
+                    s.announced_mask = s.version_mask;
                     result["version-rolling"] = json!(true);
                     result["version-rolling.mask"] = json!(format!("{:08x}", s.version_mask));
                 } else {
@@ -1499,7 +1657,16 @@ fn authorize(
         )];
     }
     let worker = vec![(u.miner, u.worker.clone())];
+    let first = s.workers.is_empty();
     s.workers.insert(user.to_string(), u);
+    // The session's first worker: an SV1 pool's `btcagent` mode registers
+    // it under its session id alone, never the miner's name or address.
+    if first && s.serves.has(Path::Upstream) {
+        if let Some(sid) = s.sid() {
+            engine.lock().unwrap().downstream_session_opened(sid);
+            s.registered = Some(sid);
+        }
+    }
     s.split = Some(split);
     s.bps = engine.lock().unwrap().split_bps(split);
     let mut out = vec![ok(id, json!(true))];
@@ -1515,7 +1682,8 @@ fn authorize(
             let (bps, work) = s.route(engine);
             match s.router.start(bps, work) {
                 Some(send) => {
-                    s.set_ceiling(send.job.max_difficulty, cfg);
+                    let ceiling = s.job_ceiling(&send.job);
+                    s.set_ceiling(ceiling, cfg);
                     out.extend(s.notify(&send.job, send.clean));
                     s.report_route(engine, &worker, false);
                 }
@@ -1555,9 +1723,12 @@ async fn submit(
     // difficulty of its header space: a job it never sent (another path's,
     // on a port that does not serve it) is not found.
     let credited = s.credit(job_id);
-    let urgent = s
-        .sent_notify(job_id)
-        .is_some_and(|n| is_urgent_share(n, &s.en1, &en2, ntime, nonce, vbits, s.version_mask));
+    // The mask announced with the job the share names: a pool's may be
+    // narrower than the negotiated one.
+    let mask = s.sent_notify(job_id).map_or(s.version_mask, |(_, m)| m);
+    let urgent = s.sent_notify(job_id).is_some_and(|(n, m)| {
+        is_urgent_share_at(n, s.job_ceiling(n), &s.en1, &en2, ntime, nonce, vbits, m)
+    });
     let sends_of = match credited {
         Some((job, _)) => s.sends_of(job),
         None => format!("not among the {} ids it keeps", s.sent.len()),
@@ -1575,7 +1746,7 @@ async fn submit(
         ntime,
         nonce,
         vbits,
-        version_mask: s.version_mask,
+        version_mask: mask,
         urgent,
         reply: dummy_tx,
     };
@@ -1688,6 +1859,8 @@ mod tests {
             clean: true,
             max_difficulty,
             space,
+            version_mask: None,
+            session_ceilings: None,
         })
     }
 
@@ -2101,6 +2274,8 @@ mod tests {
             clean: true,
             max_difficulty: None,
             space: 1,
+            version_mask: None,
+            session_ceilings: None,
         };
         let en1 = [1u8, 2, 3, 4];
         let en2 = [5u8, 6, 7, 8];

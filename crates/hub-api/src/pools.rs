@@ -1,8 +1,9 @@
-//! The vetted pool list (TDR 06b §4.2): `pools/<chain>.toml`, the SV2 pools
-//! the HashBridge project has run a hub against, compiled into the release so
-//! that its list is exactly as trustworthy as its binaries. A hub's pool is
+//! The vetted pool list (TDR 06b §4.2): `pools/<chain>.toml`, the pools the
+//! HashBridge project has run a hub against, compiled into the release so
+//! that its list is exactly as trustworthy as its binaries. An SV2 pool is
 //! *vetted* when its mining endpoint, JDS endpoint and authority key all equal
-//! one entry's, otherwise *custom*. The label informs operators, miners and
+//! one SV2 entry's; an SV1 pool (`protocol = "sv1"`, amendment 50) when its
+//! mining endpoint equals an SV1 entry's; otherwise it is *custom*. The label informs operators, miners and
 //! auditors; it never gates a pool. `pools/README.md` says what vetting means.
 
 use serde::{Deserialize, Serialize};
@@ -13,9 +14,15 @@ use serde::{Deserialize, Serialize};
 pub struct PoolEntry {
     /// Unique in the file.
     pub name: String,
+    /// `sv2` (the default) or `sv1`.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
     pub mining_url: String,
+    /// SV2 only.
+    #[serde(default)]
     pub jds_url: String,
-    /// Base58check, as `[upstream] authority_pubkey` takes it.
+    /// Base58check, as `[upstream] authority_pubkey` takes it. SV2 only.
+    #[serde(default)]
     pub authority_pubkey: String,
     pub scheme: String,
     /// The fee the pool published when it was verified.
@@ -28,6 +35,10 @@ pub struct PoolEntry {
     pub signup: String,
     #[serde(default)]
     pub notes: String,
+}
+
+fn default_protocol() -> String {
+    "sv2".into()
 }
 
 #[derive(Deserialize)]
@@ -72,13 +83,30 @@ impl PoolList {
             if p.name.is_empty() || !names.insert(p.name.as_str()) {
                 return Err(at("the name is empty or not unique"));
             }
-            for (key, addr) in [("mining_url", &p.mining_url), ("jds_url", &p.jds_url)] {
-                if !host_port(addr) {
-                    return Err(at(&format!("{key} must be host:port, not {addr:?}")));
-                }
+            if !host_port(&p.mining_url) {
+                return Err(at(&format!(
+                    "mining_url must be host:port, not {:?}",
+                    p.mining_url
+                )));
             }
-            sv2_link::parse_authority_pubkey(&p.authority_pubkey)
-                .map_err(|e| at(&format!("authority_pubkey: {e}")))?;
+            match p.protocol.as_str() {
+                "sv2" => {
+                    if !host_port(&p.jds_url) {
+                        return Err(at(&format!(
+                            "jds_url must be host:port, not {:?}",
+                            p.jds_url
+                        )));
+                    }
+                    sv2_link::parse_authority_pubkey(&p.authority_pubkey)
+                        .map_err(|e| at(&format!("authority_pubkey: {e}")))?;
+                }
+                "sv1" => {
+                    if !p.jds_url.is_empty() || !p.authority_pubkey.is_empty() {
+                        return Err(at("an sv1 pool has no jds_url or authority_pubkey"));
+                    }
+                }
+                _ => return Err(at("protocol must be sv2 or sv1")),
+            }
             if p.scheme != "fpps" {
                 return Err(at("scheme must be fpps"));
             }
@@ -105,17 +133,48 @@ impl PoolList {
         PoolList::parse(text).unwrap_or_default()
     }
 
-    /// The label of the pool at `pool` and `jds` with `authority_pubkey`.
+    /// The label of the SV2 pool at `pool` and `jds` with `authority_pubkey`.
     pub fn label(&self, pool: &str, jds: &str, authority_pubkey: &str) -> PoolLabel {
+        self.label_with_protocol("sv2", pool, jds, authority_pubkey)
+    }
+
+    /// The label of a pool speaking `protocol` (`sv2` or `sv1`). An SV1
+    /// pool is vetted by its mining endpoint alone (it has no job declarator
+    /// or authority key); an SV2 entry at that endpoint is a near miss, as is
+    /// an SV1 entry at an SV2 pool's.
+    pub fn label_with_protocol(
+        &self,
+        protocol: &str,
+        pool: &str,
+        jds: &str,
+        authority_pubkey: &str,
+    ) -> PoolLabel {
+        if protocol == "sv1" {
+            if let Some(e) = self
+                .entries
+                .iter()
+                .find(|e| e.protocol == "sv1" && e.mining_url == pool)
+            {
+                return PoolLabel::Vetted {
+                    entry: e.name.clone(),
+                    verified: e.verified.clone(),
+                };
+            }
+            return PoolLabel::Custom {
+                near_miss: self
+                    .entries
+                    .iter()
+                    .find(|e| e.mining_url == pool)
+                    .map(|e| e.name.clone()),
+            };
+        }
         let key = sv2_link::parse_authority_pubkey(authority_pubkey).ok();
         let same_key = |e: &PoolEntry| {
             key.is_some() && sv2_link::parse_authority_pubkey(&e.authority_pubkey).ok() == key
         };
-        if let Some(e) = self
-            .entries
-            .iter()
-            .find(|e| e.mining_url == pool && e.jds_url == jds && same_key(e))
-        {
+        if let Some(e) = self.entries.iter().find(|e| {
+            e.protocol == "sv2" && e.mining_url == pool && e.jds_url == jds && same_key(e)
+        }) {
             return PoolLabel::Vetted {
                 entry: e.name.clone(),
                 verified: e.verified.clone(),
@@ -125,7 +184,7 @@ impl PoolList {
             near_miss: self
                 .entries
                 .iter()
-                .find(|e| e.mining_url == pool || e.jds_url == jds)
+                .find(|e| e.mining_url == pool || (!jds.is_empty() && e.jds_url == jds))
                 .map(|e| e.name.clone()),
         }
     }
@@ -234,6 +293,59 @@ mod tests {
         assert_eq!(describe(&l.label("c:1", "c:2", &key(0))), "custom");
         assert!(describe(&l.label("a.example:3333", "x:1", &key(0)))
             .starts_with("custom (near miss: a"));
+    }
+
+    fn sv1_entry(name: &str, host: &str) -> String {
+        format!(
+            "[[pool]]\nname = \"{name}\"\nprotocol = \"sv1\"\nmining_url = \"{host}:3333\"\n\
+             scheme = \"fpps\"\npool_fee_bps = 250\nverified = \"2026-12-01\"\n\
+             verified_with = \"0.2.0\"\n"
+        )
+    }
+
+    /// Amendment 50: an SV1 entry is vetted by its mining endpoint alone; an
+    /// SV2 entry at an SV1 pool's endpoint (or the reverse) is a near miss.
+    #[test]
+    fn sv1_entries_label_by_endpoint() {
+        let l = PoolList::parse(&format!(
+            "{}\n{}",
+            sv1_entry("v1", "v1.example"),
+            entry("a", "a.example", 0)
+        ))
+        .unwrap();
+        assert_eq!(l.entries[0].protocol, "sv1");
+        assert_eq!(l.entries[1].protocol, "sv2");
+        assert_eq!(
+            l.label_with_protocol("sv1", "v1.example:3333", "", ""),
+            PoolLabel::Vetted {
+                entry: "v1".into(),
+                verified: "2026-12-01".into()
+            }
+        );
+        assert_eq!(
+            l.label_with_protocol("sv1", "a.example:3333", "", ""),
+            PoolLabel::Custom {
+                near_miss: Some("a".into())
+            }
+        );
+        assert_eq!(
+            l.label_with_protocol("sv1", "x.example:3333", "", ""),
+            PoolLabel::Custom { near_miss: None }
+        );
+        // An SV2 pool at the SV1 entry's endpoint is not vetted by it.
+        assert_eq!(
+            l.label("v1.example:3333", "v1.example:3334", &key(0)),
+            PoolLabel::Custom {
+                near_miss: Some("v1".into())
+            }
+        );
+        let bad = sv1_entry("v1", "v1.example").replace(
+            "protocol = \"sv1\"",
+            "protocol = \"sv1\"\njds_url = \"v1.example:3334\"",
+        );
+        assert!(PoolList::parse(&bad).is_err());
+        let bad = sv1_entry("v1", "v1.example").replace("\"sv1\"", "\"sv3\"");
+        assert!(PoolList::parse(&bad).is_err());
     }
 
     #[test]

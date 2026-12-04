@@ -274,6 +274,61 @@ pub enum Outgoing {
         tag: u64,
         share: Share,
     },
+    /// A share for a Stratum V1 pool (amendment 50); `tag` keys its row.
+    Sv1Share { tag: u64, share: sv1_link::Sv1Share },
+    /// A downstream session's `btcagent` worker (`0x01`), named by its
+    /// session id alone: never a miner's address, npub or worker name.
+    RegisterWorker {
+        session_id: u16,
+        worker_name: String,
+    },
+    /// The session ended (`0x04`).
+    UnregisterWorker { session_id: u16 },
+}
+
+/// A Stratum V1 session's state while one is up (amendment 50).
+#[derive(Debug, Clone)]
+pub struct Sv1Link {
+    /// `btcpool`'s `btcagent` (`0x7F` binary) mode, else plain Stratum V1.
+    pub agent: bool,
+    /// The pool's difficulty (`mining.set_difficulty`).
+    pub difficulty: f64,
+    /// `btcagent` per-session difficulties (`0x05` `MINING_SET_DIFF`).
+    pub session_diffs: std::collections::HashMap<u16, f64>,
+    pub version_mask: u32,
+    pub extranonce2_size: usize,
+    /// When the session came up.
+    pub up: Instant,
+    /// The newest job's BIP-34 height; 0 before the first.
+    pub job_height: u32,
+    /// When the session last issued a job.
+    pub last_job: Option<Instant>,
+    /// Since when the hub's tip has been at or past the pool's job height.
+    pub behind_since: Option<Instant>,
+}
+
+impl Sv1Link {
+    /// The `/hub` `agent` value.
+    pub fn agent_str(&self) -> &'static str {
+        if self.agent {
+            "btcagent"
+        } else {
+            "sv1"
+        }
+    }
+}
+
+/// How a make-before-break failback reaches the primary: by its protocol.
+pub enum FailbackPlan {
+    Sv2 {
+        cfg: ClientConfig,
+        chain: Arc<dyn ChainBackend>,
+    },
+    Sv1 {
+        cfg: sv1_link::ClientConfig,
+        job_timeout: Duration,
+        chain: Arc<dyn ChainBackend>,
+    },
 }
 
 /// A job set declared and not yet active: everything the engine needs to
@@ -296,8 +351,13 @@ pub struct Declaring {
 pub struct LinkState {
     /// Counts sessions; jobs and queued shares name theirs.
     pub session: u64,
-    /// The pool's channel while a session is up.
+    /// The pool's channel while an SV2 session is up.
     pub channel: Option<ChannelInfo>,
+    /// The session's state while a Stratum V1 session is up (amendment 50).
+    pub sv1: Option<Sv1Link>,
+    /// Downstream sessions with an authorized worker, by `btcagent` session
+    /// id, registered at an SV1 pool whenever a session is up.
+    pub downstream: std::collections::BTreeSet<u16>,
     /// At most one job set in flight.
     pub declaring: Option<Declaring>,
     /// The tip of the newest job set built.
@@ -473,7 +533,7 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
     };
     let list = crate::pools::PoolList::builtin(&chain);
     for (i, p) in up.pools().iter().enumerate() {
-        let label = list.label(&p.pool, &p.jds, &p.authority_pubkey);
+        let label = list.label_with_protocol(&p.protocol, &p.pool, &p.jds, &p.authority_pubkey);
         let role = if i == 0 { "primary" } else { "backup" };
         tracing::info!(pool = %p.name, endpoint = %p.pool, "upstream {role} pool: {}", crate::pools::describe(&label));
         if let crate::pools::PoolLabel::Custom { near_miss: Some(_) } = label {
@@ -488,71 +548,93 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
     }
     let mut backoff = 1u64;
     let mut last = None;
-    let mut handover: Option<(
-        sv2_link::Sv2Handle,
-        tokio::sync::mpsc::UnboundedReceiver<Event>,
-        u64,
-        String,
-    )> = None;
+    let mut handover: Option<(Link, u64, String)> = None;
     loop {
         let (started, pool_addr, res) = match handover.take() {
-            Some((h, events, session_id, pool_addr)) => {
+            Some((link, session_id, pool_addr)) => {
                 let started = Instant::now();
-                let res = session(&engine, &jobs, h, events, session_id, poll_ms).await;
+                let res = match link {
+                    Link::Sv2(h, events) => {
+                        session(&engine, &jobs, h, events, session_id, poll_ms).await
+                    }
+                    Link::Sv1(h, events) => {
+                        crate::sv1_upstream::session(&engine, &jobs, h, events, session_id, poll_ms)
+                            .await
+                    }
+                };
                 (started, pool_addr, res)
             }
             None => {
-                let (i, cfg) = match on_engine(&engine, |e| {
+                let next = on_engine(&engine, |e| {
                     let i = e.upstream_next_pool();
                     let (_, pool) = e.upstream_active_pool();
-                    let cfg = e
-                        .cfg
-                        .upstream
-                        .as_ref()
-                        .map(|u| client_config(u, &pool, e.upstream_max_target()));
-                    (i, cfg)
+                    let target = e.upstream_max_target();
+                    (i, pool, e.cfg.upstream.clone(), target)
                 })
-                .await
-                {
-                    Ok((i, Some(Ok(c)))) => (i, c),
-                    Ok((_, Some(Err(e)))) => {
-                        tracing::error!("upstream SV2 link not started: {e:#}");
-                        return;
-                    }
-                    Ok((_, None)) | Err(_) => return,
+                .await;
+                let (i, pool, u, max_target) = match next {
+                    Ok((i, pool, Some(u), t)) => (i, pool, u, t),
+                    Ok((_, _, None, _)) | Err(_) => return,
                 };
-                if last != Some(i) {
-                    backoff = 1;
-                    tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
-                }
-                last = Some(i);
-                let pool_addr = cfg.pool_addr.clone();
                 let started = Instant::now();
-                let res = match connect_session(&engine, &cfg).await {
-                    Ok((h, events, session_id)) => {
-                        session(&engine, &jobs, h, events, session_id, poll_ms).await
+                if pool.protocol == "sv1" {
+                    // Amendment 50: a Stratum V1 pool, mining its own jobs.
+                    let cfg = crate::sv1_upstream::client_config(&u, &pool);
+                    if last != Some(i) {
+                        backoff = 1;
+                        tracing::info!(pool = %cfg.endpoint, user = %cfg.user_identity, agent = %pool.agent, "upstream SV1 link starting (pool_template)");
                     }
-                    Err(e) => Err(e),
-                };
-                (started, pool_addr, res)
+                    last = Some(i);
+                    let pool_addr = cfg.endpoint.clone();
+                    let res = match crate::sv1_upstream::connect_session(&engine, cfg).await {
+                        Ok((h, events, session_id)) => {
+                            crate::sv1_upstream::session(
+                                &engine, &jobs, h, events, session_id, poll_ms,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    (started, pool_addr, res)
+                } else {
+                    let cfg = match client_config(&u, &pool, max_target) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::error!("upstream SV2 link not started: {e:#}");
+                            return;
+                        }
+                    };
+                    if last != Some(i) {
+                        backoff = 1;
+                        tracing::info!(pool = %cfg.pool_addr, jds = %cfg.jds_addr, user = %cfg.user_identity, "upstream SV2 link starting (full-template job declaration)");
+                    }
+                    last = Some(i);
+                    let pool_addr = cfg.pool_addr.clone();
+                    let res = match connect_session(&engine, &cfg).await {
+                        Ok((h, events, session_id)) => {
+                            session(&engine, &jobs, h, events, session_id, poll_ms).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    (started, pool_addr, res)
+                }
             }
         };
         let why = match res {
             Ok(SessionEnd::Handover {
-                h,
-                events,
+                link,
                 session: new_session,
                 pool_addr: primary_addr,
             }) => {
                 backoff = 1;
                 last = Some(0);
-                handover = Some((h, events, new_session, primary_addr));
+                handover = Some((link, new_session, primary_addr));
                 continue;
             }
             Ok(SessionEnd::Down(why)) => why,
             Err(e) => format!("{e:#}"),
         };
-        tracing::warn!(pool = %pool_addr, "upstream SV2 link ended: {why}");
+        tracing::warn!(pool = %pool_addr, "upstream link ended: {why}");
         let _ = on_engine(&engine, move |e| e.upstream_link_down(&why)).await;
         if started.elapsed() > Duration::from_secs(60) {
             backoff = 1;
@@ -721,27 +803,42 @@ async fn probe_loop(engine: SharedEngine) {
         let due = on_engine(&engine, |e| {
             let pool = e.upstream_probe_due()?;
             let u = e.cfg.upstream.as_ref()?;
-            Some((
-                pool.name.clone(),
-                client_config(u, &pool, e.upstream_max_target()),
-                e.chain_backend(),
-            ))
+            // The primary's protocol, whatever the backup speaks.
+            let plan = if pool.protocol == "sv1" {
+                Ok(FailbackPlan::Sv1 {
+                    cfg: crate::sv1_upstream::client_config(u, &pool),
+                    job_timeout: crate::sv1_upstream::job_timeout(u),
+                    chain: e.chain_backend(),
+                })
+            } else {
+                client_config(u, &pool, e.upstream_max_target()).map(|cfg| FailbackPlan::Sv2 {
+                    cfg,
+                    chain: e.chain_backend(),
+                })
+            };
+            Some((pool.name.clone(), plan))
         })
         .await;
-        let (name, cfg, chain) = match due {
+        let (name, plan) = match due {
             Ok(Some(d)) => d,
             Ok(None) => continue,
             Err(_) => return,
         };
-        let ok = match cfg {
-            Ok(cfg) => match probe_primary(cfg, chain).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::debug!(pool = %name, "upstream probe of the primary failed: {e:#}");
-                    false
-                }
-            },
-            Err(_) => false,
+        let res = match plan {
+            Ok(FailbackPlan::Sv2 { cfg, chain }) => probe_primary(cfg, chain).await,
+            Ok(FailbackPlan::Sv1 {
+                cfg,
+                job_timeout,
+                chain,
+            }) => crate::sv1_upstream::probe_primary(cfg, job_timeout, chain).await,
+            Err(e) => Err(e),
+        };
+        let ok = match res {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(pool = %name, "upstream probe of the primary failed: {e:#}");
+                false
+            }
         };
         tracing::debug!(pool = %name, ok, "upstream probe of the primary");
         if on_engine(&engine, move |e| e.upstream_probe_result(ok))
@@ -753,17 +850,151 @@ async fn probe_loop(engine: SharedEngine) {
     }
 }
 
-enum SessionEnd {
+/// A live session's connection, by protocol.
+pub(crate) enum Link {
+    Sv2(
+        sv2_link::Sv2Handle,
+        tokio::sync::mpsc::UnboundedReceiver<Event>,
+    ),
+    Sv1(
+        sv1_link::Sv1Handle,
+        tokio::sync::mpsc::Receiver<sv1_link::Event>,
+    ),
+}
+
+pub(crate) enum SessionEnd {
     Down(String),
+    /// A make-before-break failback: the primary's link, already live.
     Handover {
-        h: sv2_link::Sv2Handle,
-        events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+        link: Link,
         session: u64,
         pool_addr: String,
     },
 }
 
-struct StandbyReady {
+/// A standby primary ready to cut over to, by its protocol.
+pub(crate) enum Standby {
+    Sv2(Box<StandbyReady>),
+    Sv1(Box<crate::sv1_upstream::Sv1StandbyReady>),
+}
+
+pub(crate) type StandbyTask = AbortOnDrop<std::result::Result<Standby, String>>;
+
+/// Start a make-before-break failback to the primary per `plan`.
+pub(crate) fn spawn_standby(
+    engine: SharedEngine,
+    plan: FailbackPlan,
+) -> tokio::task::JoinHandle<std::result::Result<Standby, String>> {
+    match plan {
+        FailbackPlan::Sv2 { cfg, chain } => tokio::spawn(async move {
+            run_standby(engine, cfg, chain)
+                .await
+                .map(|r| Standby::Sv2(Box::new(r)))
+        }),
+        FailbackPlan::Sv1 {
+            cfg,
+            job_timeout,
+            chain,
+        } => tokio::spawn(async move {
+            crate::sv1_upstream::run_standby(cfg, job_timeout, chain)
+                .await
+                .map(|r| Standby::Sv1(Box::new(r)))
+        }),
+    }
+}
+
+/// A standby failback task ended: cut over to the primary (whichever
+/// protocol either pool speaks), publish its job, send the backup's queued
+/// shares on the backup's link (`send_backup`) and close it
+/// (`close_backup`). `Some` hands the primary's link to the run loop;
+/// `None` keeps the backup session (the failback failed and backs off).
+pub(crate) async fn finish_standby(
+    engine: &SharedEngine,
+    jobs: &watch::Sender<Option<Arc<JobNotify>>>,
+    res: std::result::Result<std::result::Result<Standby, String>, tokio::task::JoinError>,
+    send_backup: impl FnOnce(Vec<Outgoing>) -> bool,
+    close_backup: impl FnOnce(),
+) -> Result<Option<SessionEnd>> {
+    let ready = match res {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(why)) => {
+            on_engine(engine, move |e| e.upstream_failback_failed(&why)).await?;
+            return Ok(None);
+        }
+        Err(join_err) => {
+            let why = format!("standby task panicked: {join_err}");
+            on_engine(engine, move |e| e.upstream_failback_failed(&why)).await?;
+            return Ok(None);
+        }
+    };
+    let (cut, link, pool_addr) = match ready {
+        Standby::Sv2(ready) => {
+            let StandbyReady {
+                h,
+                events,
+                pool_addr,
+                info,
+                declaring,
+                sv2_job,
+                pool_job_id,
+                target,
+                missing_tx_rounds,
+            } = *ready;
+            let cut = on_engine(engine, move |e| {
+                e.upstream_failback_cutover(
+                    info,
+                    declaring,
+                    sv2_job,
+                    pool_job_id,
+                    target,
+                    missing_tx_rounds,
+                )
+            })
+            .await?;
+            (cut, Link::Sv2(h, events), pool_addr)
+        }
+        Standby::Sv1(ready) => {
+            let crate::sv1_upstream::Sv1StandbyReady {
+                h,
+                events,
+                pool_addr,
+                info,
+                job,
+            } = *ready;
+            let cut =
+                on_engine(engine, move |e| e.upstream_sv1_failback_cutover(info, job)).await?;
+            (cut, Link::Sv1(h, events), pool_addr)
+        }
+    };
+    match cut {
+        Ok((new_session, notify, backup_out, out_tags)) => {
+            crate::stratum::publish_newer(jobs, notify);
+            let sent = backup_out.is_empty() || send_backup(backup_out);
+            if !out_tags.is_empty() {
+                on_engine(engine, move |e| {
+                    e.upstream_finish_backup_out(&out_tags, sent)
+                })
+                .await?;
+            }
+            close_backup();
+            Ok(Some(SessionEnd::Handover {
+                link,
+                session: new_session,
+                pool_addr,
+            }))
+        }
+        Err(e) => {
+            tracing::warn!("upstream failback cutover skipped: {e:#}");
+            match link {
+                Link::Sv2(h, _) => h.close(),
+                Link::Sv1(h, _) => h.close(),
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) struct StandbyReady {
     h: sv2_link::Sv2Handle,
     events: tokio::sync::mpsc::UnboundedReceiver<Event>,
     pool_addr: String,
@@ -775,7 +1006,7 @@ struct StandbyReady {
     missing_tx_rounds: u32,
 }
 
-struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) Option<tokio::task::JoinHandle<T>>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -924,7 +1155,7 @@ async fn session(
     // A new tip seen by another pipeline wakes the declaration at once; the
     // tick stays as the fallback (and finds tips no job has carried yet).
     let tip_wake = on_engine(engine, |e| e.tip_wake.clone()).await?;
-    let mut standby: AbortOnDrop<std::result::Result<StandbyReady, String>> = AbortOnDrop(None);
+    let mut standby: StandbyTask = AbortOnDrop(None);
     loop {
         tokio::select! {
             ev = events.recv() => {
@@ -944,70 +1175,18 @@ async fn session(
                 }
             } => {
                 standby.0 = None;
-                match res {
-                    Ok(Ok(ready)) => {
-                        let StandbyReady {
-                            h: primary_h,
-                            events: primary_events,
-                            pool_addr,
-                            info: primary_info,
-                            declaring,
-                            sv2_job,
-                            pool_job_id,
-                            target,
-                            missing_tx_rounds,
-                        } = ready;
-                        let cut = on_engine(engine, move |e| {
-                            e.upstream_failback_cutover(
-                                primary_info,
-                                declaring,
-                                sv2_job,
-                                pool_job_id,
-                                target,
-                                missing_tx_rounds,
-                            )
-                        })
-                        .await?;
-                        match cut {
-                            Ok((new_session, notify, backup_out, out_tags)) => {
-                                crate::stratum::publish_newer(jobs, notify);
-                                let sent = if backup_out.is_empty() {
-                                    true
-                                } else {
-                                    send_out(&h, backup_out)
-                                };
-                                if !sent && !out_tags.is_empty() {
-                                    let _ = on_engine(engine, move |e| {
-                                        e.upstream_finish_backup_out(&out_tags, false);
-                                    })
-                                    .await;
-                                } else if !out_tags.is_empty() {
-                                    let _ = on_engine(engine, move |e| {
-                                        e.upstream_finish_backup_out(&out_tags, true);
-                                    })
-                                    .await;
-                                }
-                                h.close();
-                                return Ok(SessionEnd::Handover {
-                                    h: primary_h,
-                                    events: primary_events,
-                                    session: new_session,
-                                    pool_addr,
-                                });
-                            }
-                            Err(e) => {
-                                tracing::warn!("upstream failback cutover skipped: {e:#}");
-                                primary_h.close();
-                            }
-                        }
-                    }
-                    Ok(Err(why)) => {
-                        let _ = on_engine(engine, move |e| e.upstream_failback_failed(&why)).await;
-                    }
-                    Err(join_err) => {
-                        let why = format!("standby task panicked: {join_err}");
-                        let _ = on_engine(engine, move |e| e.upstream_failback_failed(&why)).await;
-                    }
+                let backup = h.clone();
+                let close = h.clone();
+                if let Some(end) = finish_standby(
+                    engine,
+                    jobs,
+                    res,
+                    move |out| send_out(&backup, out),
+                    move || close.close(),
+                )
+                .await?
+                {
+                    return Ok(end);
                 }
             }
             _ = async { tokio::select! { _ = declare_tick.tick() => {}, _ = tip_wake.notified() => {} } } => {
@@ -1045,12 +1224,8 @@ async fn session(
                 if let Some(why) = switch {
                     return Ok(SessionEnd::Down(why));
                 }
-                if let Some((_name, primary_cfg, chain)) = failback {
-                    standby.0 = Some(tokio::spawn(run_standby(
-                        engine.clone(),
-                        primary_cfg,
-                        chain,
-                    )));
+                if let Some((_name, plan)) = failback {
+                    standby.0 = Some(spawn_standby(engine.clone(), plan));
                 }
                 if let Some((hashrate, max_target)) = retarget {
                     if h.update_channel(hashrate, max_target).is_err() {
@@ -1085,6 +1260,10 @@ fn send_out(h: &sv2_link::Sv2Handle, out: Vec<Outgoing>) -> bool {
             tag,
             share,
         } => h.submit_share(sv2_job, share, tag).is_ok(),
+        // An SV1 session's: never queued while an SV2 session is up.
+        Outgoing::Sv1Share { .. }
+        | Outgoing::RegisterWorker { .. }
+        | Outgoing::UnregisterWorker { .. } => true,
     })
 }
 

@@ -14,6 +14,9 @@ path = "src/main.rs"
 hubledger.workspace = true
 fed-sidecar.workspace = true
 sv2-link.workspace = true
+# The Stratum V1 / btcagent upstream client (amendment 50); its mock pool
+# (feature `sim`) only in the harness.
+sv1-link.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -72,6 +72,9 @@ pub struct SimConfig {
     /// If true on `BtcPoolAgent`, silently ignore `agent.get_capabilities`
     /// (never reply), testing `Auto` timeout + reconnect with `STANDARD_USER_AGENT`.
     pub silent_ignore_capabilities: bool,
+    /// The BIP-34 height in the coinbase of jobs built from the template
+    /// (`None`: `100 + short job id`). A hub harness sets it to follow a chain.
+    pub initial_height: Option<u32>,
 }
 
 impl SimConfig {
@@ -110,6 +113,7 @@ impl SimConfig {
             silent_ignore_configure: false,
             disable_capabilities: false,
             silent_ignore_capabilities: false,
+            initial_height: None,
         }
     }
 }
@@ -202,7 +206,8 @@ impl SharedState {
         self.next_job_seq = self.next_job_seq.wrapping_add(1);
         let job_id = short.to_string();
         let en_total = self.cfg.extranonce1.len() + self.en2_size();
-        let (coinb1, coinb2) = build_mock_coinbase(100 + short as u32, en_total);
+        let height = self.cfg.initial_height.unwrap_or(100 + short as u32);
+        let (coinb1, coinb2) = build_mock_coinbase(height, en_total);
         let job = SimJob {
             job_id: job_id.clone(),
             prev_hash,
@@ -375,6 +380,44 @@ impl MockSv1Pool {
         let id = job.job_id.clone();
         let _ = self.ctl.send(ControlMsg::PushJob(job));
         id
+    }
+
+    /// Set the template later jobs (and each new connection's first job)
+    /// are built from: a harness following a chain calls it on each tip.
+    pub fn set_template(
+        &self,
+        prev_hash: Hash32,
+        version: u32,
+        nbits: u32,
+        ntime: u32,
+        height: Option<u32>,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        st.cfg.initial_prev_hash = prev_hash;
+        st.cfg.initial_version = version;
+        st.cfg.initial_nbits = nbits;
+        st.cfg.initial_ntime = ntime;
+        st.cfg.initial_height = height;
+    }
+
+    /// Push a job built from the current template to every connection.
+    pub fn push_template_job(&self, clean_jobs: bool) -> String {
+        let (prev, version, nbits, ntime, branch) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.cfg.initial_prev_hash,
+                st.cfg.initial_version,
+                st.cfg.initial_nbits,
+                st.cfg.initial_ntime,
+                st.cfg.merkle_branch.clone(),
+            )
+        };
+        self.push_job(prev, version, nbits, ntime, branch, clean_jobs)
+    }
+
+    /// Accept (or refuse) `mining.authorize` from now on.
+    pub fn set_allow_authorize(&self, allow: bool) {
+        self.state.lock().unwrap().cfg.allow_authorize = allow;
     }
 
     pub fn set_difficulty(&self, diff: f64) {

@@ -419,3 +419,68 @@ run_join l_bad_dns "$T/pools" --no-start --host h.example --dns-seed 'x|w/tmp/pw
 [ "$RC" != 0 ] || fail "join.sh accepted injection --dns-seed"
 said "invalid --dns-seed"
 echo "ok l: scripts/join.sh preflight, URL params, --seed-api, and forwarding"
+
+# (m) Amendment 50: a vetted Stratum V1 pool by flag, with a vetted SV2 backup. The SV1
+# pool's table says protocol = "sv1" and has no jds or authority_pubkey; the SV2 one is
+# written as before; hb-hub takes both. Then the wizard's v: a custom Stratum V1 pool.
+mkdir -p "$T/pools-sv1"
+cat > "$T/pools-sv1/signet.toml" <<EOF
+# Test pools, one of them Stratum V1.
+
+[[pool]]
+name = "vetV1"
+protocol = "sv1"   # btcpool-style FPPS
+mining_url = "v1.example:3333"
+scheme = "fpps"
+pool_fee_bps = 200
+verified = "2026-12-02"
+verified_with = "0.2.0"
+
+[[pool]]
+name = "vetA"
+mining_url = "a.example:3334"
+jds_url = "a.example:3335"
+authority_pubkey = "$KEY_A"
+scheme = "fpps"
+pool_fee_bps = 250
+verified = "2026-12-01"
+verified_with = "0.2.0"
+EOF
+run m "$T/pools-sv1" "${BASE[@]}" --standalone --pool vetV1=acct.worker1 --pool vetA=acct1
+written
+has '[upstream]' 'name = "vetV1"' 'pool = "v1.example:3333"' 'protocol = "sv1"' \
+  'user_identity = "acct.worker1"' 'pool_fee_bps = 200' \
+  'pool = "a.example:3334"' 'jds = "a.example:3335"' "authority_pubkey = \"$KEY_A\""
+count 1 'protocol = "sv1"'
+count 1 '[[upstream.backup]]'
+backup_named 1 'name = "vetA"'
+count 1 'jds = "a.example:3335"'
+! grep -q '^password' "$D/config/hub.toml" || fail "hub.toml has a password"
+check
+checked '^# upstream pool 0 vetV1: '
+checked '^# upstream pool 1 vetA: '
+# An SV1 entry with a JDS is not as pools/README.md says.
+mkdir -p "$T/pools-bad"
+sed 's/^protocol = "sv1".*/protocol = "sv1"\njds_url = "v1.example:3334"/' "$T/pools-sv1/signet.toml" > "$T/pools-bad/signet.toml"
+run m_bad "$T/pools-bad" "${BASE[@]}" --standalone --pool vetV1=acct1
+[ "$RC" != 0 ] || fail "hub-up.sh took an sv1 pool with a jds_url"
+said 'is not as pools/README.md says'
+ANSWERS=(
+  '' '' s                                                 # chain, host, mode
+  v myv1 myv1.example:3333 120                            # a custom Stratum V1 pool
+  hubacct                                                 # its account
+  1 ''                                                    # a backup: vetV1, the same account
+  ''                                                      # no more backups
+  "${REST[@]}" w                                          # write only
+)
+run m_wizard "$T/pools-sv1" --wizard "${BASE[@]}" < <(printf '%s\n' "${ANSWERS[@]}")
+written
+said '1) vetV1: fee 200 bps, verified 2026-12-02, Stratum V1'
+has 'name = "myv1"' 'pool = "myv1.example:3333"' 'pool_fee_bps = 120' 'name = "vetV1"'
+count 2 'protocol = "sv1"'
+count 2 'user_identity = "hubacct"'
+lacks 'jds = ""' 'authority_pubkey = ""'
+check
+checked '^# upstream pool 0 myv1: '
+checked '^# upstream pool 1 vetV1: '
+echo "ok m: Stratum V1 pools, vetted by flag and custom in the wizard"

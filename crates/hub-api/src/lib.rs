@@ -1,7 +1,8 @@
 //! The HashBridge hub (spec §4): share engine with signed receipts and ledger
 //! snapshots, Stratum V1 ingress, the signed HTTP API (spec §9 / Reference
-//! schemas), a link to the federation sidecar, the SV2 link to an upstream
-//! pool (`sv2_upstream`), and the mode A distribution.
+//! schemas), a link to the federation sidecar, the link to an upstream pool
+//! (SV2 in `sv2_upstream`, which supervises every pool, and Stratum V1 in
+//! `sv1_upstream`), and the mode A distribution.
 
 pub mod api;
 pub mod bitcoind;
@@ -19,6 +20,7 @@ pub mod split;
 pub mod state;
 pub mod store;
 pub mod stratum;
+pub mod sv1_upstream;
 pub mod sv2_upstream;
 pub mod wallet;
 pub mod walletcrypt;

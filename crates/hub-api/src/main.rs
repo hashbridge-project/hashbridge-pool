@@ -146,7 +146,12 @@ async fn main() -> Result<()> {
                     println!(
                         "# upstream pool {i} {}: {}",
                         p.name,
-                        hub_api::pools::describe(&list.label(&p.pool, &p.jds, &p.authority_pubkey))
+                        hub_api::pools::describe(&list.label_with_protocol(
+                            &p.protocol,
+                            &p.pool,
+                            &p.jds,
+                            &p.authority_pubkey
+                        ))
                     );
                 }
                 if let Some(w) = u.failover_warning() {

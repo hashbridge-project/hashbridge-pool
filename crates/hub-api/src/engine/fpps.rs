@@ -117,7 +117,10 @@ impl Engine {
                     user_identity: p.user_identity,
                     scheme: p.scheme,
                     pool_fee_bps: p.pool_fee_bps,
-                    protocol: None,
+                    // Only SV1 pools name their protocol: an SV2 hub's
+                    // terms keep their bytes, and an upgrade publishes no
+                    // new version (amendment 50).
+                    protocol: (p.protocol == "sv1").then(|| "sv1".to_string()),
                 })
                 .collect(),
             arrangements: vec![1],
@@ -1259,6 +1262,9 @@ mod tests {
             jds: format!("{name}.example:3334"),
             authority_pubkey: "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72".into(),
             user_identity: "hub1".into(),
+            protocol: "sv2".into(),
+            agent: "auto".into(),
+            password: "x".into(),
             scheme: "fpps".into(),
             pool_fee_bps: 400,
         }
@@ -1674,6 +1680,7 @@ mod tests {
                     fixed: vec![],
                     min_ntime: 0,
                 }),
+                sv1: None,
             }
         };
         e.upstream_tip = Some(a);

@@ -1609,8 +1609,9 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       envelopes on `/hub` and `/split/auto` while labeling plain `/health` honestly as unauthenticated
       runtime health.
 
-50. **Stratum V1 + `btcagent` (`0x7F` `ExMessage`) upstream client library and `PoolTerms.protocol`
-    pinning (Slice 1)** (amending amendment 19; additive kind-1383 field, no schema version).
+50. **Stratum V1 + `btcagent` (`0x7F` `ExMessage`) upstream pools: client library, `PoolTerms.protocol`
+    pinning (Slice 1), and hub/auditor/installer integration (Slice 2)** (amending amendments 19, 43
+    and 48; additive kind-1383 field and config keys, no schema version).
     - **`PoolTerms.protocol` (`hubledger::fpps`, `fixtures/v1/upstream-fpps.json`, `tools/pyledger`,
       `web/hb.js`).** `PoolTerms` adds an optional trailing field
       `#[serde(default, skip_serializing_if = "Option::is_none")] pub protocol: Option<String>`
@@ -1641,7 +1642,68 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       queues (`4096`), pending share maps (`32_768`, never overwriting occupied `u16` `ExMessage`
       slots), ignored RPC id queues (`128`), and socket writes (`30 s`) are strictly bounded.
       `fuzz/fuzz_targets/sv1_wire.rs` fuzzes `exmsg`, interleaved `wire` chunking, and `coinbase`
-      invariants. Hub/auditor/installer integration follows in Slice 2.
+      invariants.
+    - **Config (Slice 2, `hub_api::config`).** `[upstream]` and each `[[upstream.backup]]` take
+      `protocol = "sv2"` (default) or `"sv1"`, `agent = "auto" | "btcagent" | "off"` (SV1 only,
+      operational, not a term) and `password` (SV1 only, default `"x"`, at most 255 bytes, no control
+      characters): an operational secret, `skip_serializing`, redacted by `UpstreamCfg`'s and
+      `PoolCfg`'s `Debug`, never in `/hub`, `/upstream/pools`, `/upstream/terms`, `/health`, the
+      terms, an error or a log. An SV1 pool takes no `jds` or `authority_pubkey` (refused if set); an
+      SV2 pool refuses `agent` other than `auto` and a password other than `"x"`, and keeps its
+      `sri/...` check. `[upstream] mode` is optional: `full_template` for an SV2 primary,
+      `pool_template` for an SV1 one; each is refused on the other protocol, `coinbase_only` as before.
+      The primary's name is checked like a backup's: an IPv6-literal or long `pool` host needs
+      `upstream.name`. `Engine::config_terms` publishes `protocol: "sv1"` only for SV1 pools, so an
+      SV2 hub's terms publish no new version on upgrade.
+    - **Vetted lists (`hub_api::pools`, `auditor::upstream::pools_seen`).** `PoolEntry` takes
+      `protocol` (default `sv2`); an `sv1` entry has no `jds_url` or `authority_pubkey`.
+      `PoolList::label_with_protocol`: an SV1 pool is vetted by an SV1 entry's `mining_url` alone, and an
+      SV2 entry at its endpoint is a near miss; SV2 matching is unchanged but only against SV2 entries.
+    - **Downstream sessions (`hub_api::stratum`).** Extranonce1 is a recycled process-wide 16-bit slot,
+      `[0, 0, hi, lo]` for `0x0001..=0xFFFE` (round robin, freed when the session ends; a counter from
+      `0x0001_0000` only when all 65,534 are open), so `btcagent` session ids and standard SV1's 8-byte
+      extranonce2 both take a hub's sessions without `mining.set_extranonce`. `JobNotify` carries
+      `version_mask` (an SV1 pool's) and `session_ceilings` (`btcagent` `0x05` per-session
+      difficulties); a session announces `mining.set_version_mask` when a job's effective mask
+      (negotiated ∩ job's) differs from the last it announced, checks each share's version bits against
+      the mask sent with its job, and takes its own session ceiling where the pool set one. A session's
+      first authorized worker registers it (`Engine::downstream_session_opened`, `0x01` as
+      `w-<id>` only: never an address, npub or worker name), and its end unregisters it (`0x04`)
+      before its slot is freed.
+    - **Engine (`engine/sv1.rs`).** `Job.sv1: Option<Sv1Job>` (session, pool, pool job id and number,
+      short id, padding, job ntime/version/mask, pool target, per-session targets). Each SV1
+      `mining.notify` freezes an upstream snapshot before its job is issued; a job behind the hub's
+      own tip (BIP-34 height at or below it) is not issued. A share is credited at most at its pool
+      (or `btcagent` session) difficulty, goes to the pool before local accounting when it meets that
+      target (`pool_shares`: `pool_job_id` = short id or a SHA-256 prefix, `channel_id` = session id),
+      and a block-level one is the pool's to submit (never `submitblock`: the pool holds the
+      transactions). A share is stale when its session ended or a newer clean job of the session
+      superseded it, except a block-level one. A raised pool difficulty (global or per session) binds
+      the session's live jobs at once; plain-SV1 shares above the pool's difficulty ask for a higher one
+      (`mining.suggest_difficulty`).
+    - **Supervisor (`sv2_upstream::run`, `sv1_upstream`).** Each pool session runs by its protocol;
+      failover, outages, solo then federation routing, pool periods and probes are shared. An SV1
+      session ends (an outage, then `failover_secs` to the next pool) when it issues no job within
+      `declare_timeout_secs + custom_job_timeout_secs` (20 s by default) of coming up, or its pool's
+      jobs stay behind the hub's tip that long (a wedged pool). The primary is probed in its own
+      protocol (an SV1 probe waits for a job not behind the hub's tip), and make-before-break failback
+      cuts over to an SV1 or SV2 primary from a backup of either protocol, draining the backup's
+      queued shares on the backup's own link, with no outage gap.
+    - **API.** `/hub` `upstream` adds `protocol` and `agent` (`"btcagent"` | `"sv1"` while an SV1
+      session is up, else `null`), `jobs` adds `"sv1"`, `link` is up for either protocol,
+      `commit_root` is false on an SV1 primary, and each pool (also in `/upstream/pools`) names its
+      `protocol`; `/health` `upstream` adds `protocol`.
+    - **Installer and tests.** `scripts/hub-up.sh` reads `protocol = "sv1"` entries (`--pool`, the
+      wizard's list, and `v` for a custom SV1 pool) and writes `protocol = "sv1"` with no `jds` or
+      `authority_pubkey`; SV2 tables are written as before (`scripts/test-hub-up.sh` case m).
+      `crates/harness/tests/sv1.rs` (`harness::sv1_sim`, the mock pool following the chain): a
+      `btcagent` pool found by `auto` with registration privacy, a version- and ntime-rolled `0x13`
+      share, a reconnect, a `0x05` difficulty, a block-level share, the password never served, and
+      rules 1 to 10 over a UTC midnight; `auto` falling back to plain SV1 on an error, a silent
+      pool and a dropped connection (`extranonce2_size` 8 and 12) and a narrower pool mask;
+      a wedged SV1 primary failing over and back with no gap, both pools down routing every port to
+      the federation, and SV2 → SV1 backup → SV2; `fpps_short`, `late_terms` and `skew_split`
+      caught by rules 9, 8 and 10.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

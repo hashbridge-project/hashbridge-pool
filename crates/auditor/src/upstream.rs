@@ -240,7 +240,12 @@ pub fn pools_seen(terms: &hf::Terms, list: &hub_api::pools::PoolList) -> Vec<Poo
         .pools
         .iter()
         .map(|p| {
-            let label = list.label(&p.mining_url, &p.jds_url, &p.authority_pubkey);
+            let label = list.label_with_protocol(
+                p.protocol_str(),
+                &p.mining_url,
+                &p.jds_url,
+                &p.authority_pubkey,
+            );
             PoolSeen {
                 name: p.name.clone(),
                 mining_url: p.mining_url.clone(),
@@ -764,5 +769,34 @@ mod tests {
             [("a", "vetted (a, verified 2026-12-01)"), ("mine", "custom")]
         );
         assert_eq!(seen[0].verified.as_deref(), Some("2026-12-01"));
+
+        // Amendment 50: an SV1 pool in the terms is labelled by its mining
+        // endpoint against the list's SV1 entries; at an SV2 entry's endpoint
+        // it is a near miss, never vetted.
+        let sv1 = |name: &str, host: &str| hf::PoolTerms {
+            jds_url: String::new(),
+            authority_pubkey: String::new(),
+            protocol: Some("sv1".into()),
+            ..pool(name, host)
+        };
+        let list = hub_api::pools::PoolList::parse(&format!(
+            "[[pool]]\nname = \"a\"\nmining_url = \"a.example:3333\"\njds_url = \"a.example:3334\"\n\
+             authority_pubkey = \"{key}\"\nscheme = \"fpps\"\npool_fee_bps = 0\n\
+             verified = \"2026-12-01\"\nverified_with = \"0.2.0\"\n\
+             [[pool]]\nname = \"v1\"\nprotocol = \"sv1\"\nmining_url = \"v1.example:3333\"\n\
+             scheme = \"fpps\"\npool_fee_bps = 0\nverified = \"2026-12-02\"\nverified_with = \"0.2.0\"\n"
+        ))
+        .unwrap();
+        let terms = hf::Terms {
+            pools: vec![sv1("v1", "v1.example"), sv1("a", "a.example")],
+            ..terms
+        };
+        let seen = pools_seen(&terms, &list);
+        assert_eq!(seen[0].label, "vetted (v1, verified 2026-12-02)");
+        assert!(
+            seen[1].label.starts_with("custom (near miss: a"),
+            "{}",
+            seen[1].label
+        );
     }
 }

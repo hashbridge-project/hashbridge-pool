@@ -152,7 +152,7 @@ the public federation status view at `http://<host>:8080/ui/#/federation` (no lo
 
 ### Upstream pool
 
-To mine a share of work for a Stratum V2 pool as well, add `[upstream]` and a `split`
+To mine a share of work for a Stratum V2 or V1 pool as well, add `[upstream]` and a `split`
 port to `config/hub.toml`, as `examples/hub.toml` describes, and restart the hub. It
 then publishes terms (kind 1383) and owes its miners FPPS on what the pool pays
 (TDR 06). Changing terms takes effect 24 h after publishing, so plan ahead.
@@ -182,6 +182,19 @@ and a day on the primary resets it. With `failback_secs = 0` the hub does not go
 its own: it stays on a backup until that pool fails too (failover then goes on to the next
 pool, round to the primary) or you restart it. `UpstreamOnBackup` fires while the hub mines
 for a backup.
+
+**Stratum V1 pools.** A pool that speaks Stratum V1 rather than SV2 (a `btcpool`-style FPPS pool,
+or any SV1 pool) takes `protocol = "sv1"` in `[upstream]` or a `[[upstream.backup]]`, with `pool`
+and `user_identity` (your account, often `account.worker`), no `jds` or `authority_pubkey`, and
+`password` if the pool wants one other than `x`. The hub mines the pool's own jobs
+(`mode = "pool_template"`), probing `btcpool`'s `btcagent` binary mode first (`agent = "auto"`;
+`"btcagent"` requires it, `"off"` never tries it). Your miners need nothing different: each
+connection is registered at a `btcagent` pool as `w-<session id>`, never by their address or name.
+The password is kept out of logs, `config-check`, the API and the terms; the terms publish
+`protocol = "sv1"`. SV1 and SV2 pools mix freely as primary and backups. An SV1 pool that sends no
+job, or only jobs behind your node's tip, for `declare_timeout_secs + custom_job_timeout_secs` (20 s)
+is in trouble like an SV2 pool that refuses jobs. `scripts/hub-up.sh` takes vetted SV1 entries by
+`--pool`, and in the wizard `v` enters one by hand.
 
 **When no pool takes jobs** for `outage_solo_secs` (600) from the outage's start, every port,
 upstream-only ones too, mines the federation until a pool takes jobs again, so nothing more
