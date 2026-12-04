@@ -40,6 +40,8 @@ pub enum Error {
     /// A decryption error consumes the cipher state: the connection is dead.
     #[error("codec: {0}")]
     Codec(String),
+    #[error("frame too large: {len} bytes (max {max})")]
+    FrameTooLarge { len: usize, max: usize },
     #[error("cannot parse message: {0}")]
     Parse(String),
     #[error("cannot encode message: {0}")]

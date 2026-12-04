@@ -71,6 +71,12 @@ enum Cmd {
         #[arg(long)]
         passphrase_env: Option<String>,
     },
+    /// Write a fresh Stratum V2 Noise authority secret key file (mode 0600 on Unix)
+    /// and print its base58check version-1 `authority_pubkey` to stdout.
+    Sv2Key {
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
     /// Run the hub (default).
     Run,
     /// Validate the config and print it resolved, its passwords and tokens blanked.
@@ -131,6 +137,9 @@ async fn main() -> Result<()> {
             println!("Signed {} into {}", input.display(), out.display());
             return Ok(());
         }
+        Some(Cmd::Sv2Key { out }) => {
+            return sv2_key(out);
+        }
         _ => {}
     }
     let cfg = HubConfig::from_toml(&std::fs::read_to_string(&cli.config)?)?;
@@ -140,6 +149,9 @@ async fn main() -> Result<()> {
             println!("{}", toml::to_string_pretty(&cfg.redacted())?);
             println!("# hub npub: {}", key.npub());
             println!("# payout script: {}", hex::encode(cfg.payout_script()?));
+            if let Some(sv2_kp) = cfg.sv2_authority_key()? {
+                println!("# sv2 authority pubkey: {}", sv2_kp.encode_pubkey());
+            }
             if let Some(u) = &cfg.upstream {
                 let list = hub_api::pools::PoolList::builtin(&cfg.network.chain);
                 for (i, p) in u.pools().iter().enumerate() {
@@ -164,7 +176,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RotateKey { new_key_file } => rotate_key(&cfg, &new_key_file),
-        Cmd::NewWallet { .. } | Cmd::EncryptWallet { .. } | Cmd::SignPsbt { .. } => {
+        Cmd::NewWallet { .. }
+        | Cmd::EncryptWallet { .. }
+        | Cmd::SignPsbt { .. }
+        | Cmd::Sv2Key { .. } => {
             unreachable!("handled above")
         }
         Cmd::Run => run(cfg).await,
@@ -297,6 +312,17 @@ fn encrypt_wallet(
     Ok(())
 }
 
+fn sv2_key(out: &std::path::Path) -> Result<()> {
+    if out.exists() {
+        anyhow::bail!("{} exists", out.display());
+    }
+    let kp = hub_api::config::Sv2AuthorityKey::generate();
+    let secret = zeroize::Zeroizing::new(format!("{}\n", kp.encode_secret()));
+    write_secret(out, &secret)?;
+    println!("{}", kp.encode_pubkey());
+    Ok(())
+}
+
 fn write_secret(path: &std::path::Path, secret: &str) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -416,12 +442,32 @@ async fn run(cfg: HubConfig) -> Result<()> {
     }
     // Each connection is a file descriptor: the listeners' caps are held to
     // what the process may open, less what the hub needs besides.
+    let sv2_authority = cfg.sv2_authority_key()?;
     let ports = stratum::fit_to_open_files(&cfg.stratum);
     for s in &ports {
         let l = tokio::net::TcpListener::bind(&s.listen).await?;
-        tracing::info!(listen = %s.listen, path = %s.path, max_sessions = s.max_sessions, "stratum listening");
+        tracing::info!(
+            listen = %s.listen,
+            protocol = %s.protocol,
+            path = %s.path,
+            max_sessions = s.max_sessions,
+            "stratum listening"
+        );
         let feeds = stratum::Feeds::for_listener(s, &rx, &up_rx);
-        tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), feeds));
+        if s.protocol == "sv2" {
+            let kp = sv2_authority
+                .clone()
+                .context("identity.sv2_authority_key_file required for protocol = \"sv2\"")?;
+            tokio::spawn(hub_api::sv2_ingress::serve(
+                engine.clone(),
+                l,
+                s.clone(),
+                feeds,
+                kp,
+            ));
+        } else {
+            tokio::spawn(stratum::serve(engine.clone(), l, s.clone(), feeds));
+        }
     }
     for url in &cfg.identity.relays {
         let (engine, url) = (engine.clone(), url.clone());

@@ -21,6 +21,7 @@ pub mod state;
 pub mod store;
 pub mod stratum;
 pub mod sv1_upstream;
+pub mod sv2_ingress;
 pub mod sv2_upstream;
 pub mod wallet;
 pub mod walletcrypt;

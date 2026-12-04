@@ -15,15 +15,26 @@ use crate::msg;
 use codec_sv2::{
     Decoded, Decrypted, Handshake, HandshakeMessage, InitiatorSent, MessageFrame, NoiseDecoder,
     NoiseEncoder, SerializedFrame, Transport, TransportDecryptState, TransportEncryptState,
+    ENCRYPTED_SV2_FRAME_HEADER_SIZE, SV2_FRAME_PLAINTEXT_CHUNK_SIZE,
 };
 use noise_sv2::{
-    Initiator, Responder, ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE,
+    Initiator, Responder, AEAD_MAC_LEN, ELLSWIFT_ENCODING_SIZE,
+    INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE,
 };
 use parsers_sv2::AnyMessageOwned;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+
+/// Maximum plaintext payload bytes accepted on an untrusted inbound SV2
+/// connection (just under 64 KiB). Set to one byte below
+/// [`SV2_FRAME_PLAINTEXT_CHUNK_SIZE`] (65,519) so its encrypted payload length
+/// (65,534 bytes) is strictly below `SV2_FRAME_CHUNK_SIZE` (65,535): any frame
+/// declaring a larger payload asks for `65,535` bytes right after the 22-byte
+/// encrypted header is decrypted and is rejected before allocating or reading
+/// any payload bytes.
+pub const MAX_INBOUND_PAYLOAD: usize = SV2_FRAME_PLAINTEXT_CHUNK_SIZE - 1;
 
 /// The decrypting half of an established connection.
 pub struct NoiseReader {
@@ -177,11 +188,37 @@ async fn receive_handshake<R: codec_sv2::ExpectsHandshakeMessage>(
 }
 
 impl NoiseReader {
-    /// One whole frame. Not cancellation-safe.
+    /// One whole frame, unbounded. Not cancellation-safe.
     pub async fn read_frame(&mut self) -> Result<SerializedFrame> {
+        self.read_frame_bounded(usize::MAX).await
+    }
+
+    /// One whole frame whose plaintext payload is at most `max_payload_bytes`,
+    /// checked against the decrypted header before allocating or reading the
+    /// payload buffer. Not cancellation-safe.
+    pub async fn read_frame_bounded(
+        &mut self,
+        max_payload_bytes: usize,
+    ) -> Result<SerializedFrame> {
+        let max_enc_frame = if max_payload_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            let chunks = max_payload_bytes.div_ceil(SV2_FRAME_PLAINTEXT_CHUNK_SIZE);
+            max_payload_bytes
+                .saturating_add(chunks.saturating_mul(AEAD_MAC_LEN))
+                .saturating_add(ENCRYPTED_SV2_FRAME_HEADER_SIZE)
+        };
+        let mut frame_enc_bytes: usize = 0;
         loop {
             // At most one chunk; 0 means the bytes are already buffered.
             let want = self.dec.writable_len();
+            if frame_enc_bytes.saturating_add(want) > max_enc_frame {
+                self.st = None;
+                return Err(Error::FrameTooLarge {
+                    len: frame_enc_bytes.saturating_add(want),
+                    max: max_enc_frame,
+                });
+            }
             if self.buf.len() != want {
                 self.buf.resize(want, 0);
                 self.got = 0;
@@ -193,6 +230,7 @@ impl NoiseReader {
                 }
                 self.got += n;
             }
+            frame_enc_bytes = frame_enc_bytes.saturating_add(want);
             self.dec.writable().copy_from_slice(&self.buf);
             self.got = 0;
             // A decryption error consumes the state: the connection is dead.
@@ -200,11 +238,27 @@ impl NoiseReader {
                 Error::Codec("decryption failed earlier on this connection".into())
             })?;
             match self.dec.next_transport_frame(st).map_err(codec_err)? {
-                Decrypted::Frame(f, st) => {
+                Decrypted::Frame(mut f, st) => {
                     self.st = Some(st);
+                    let plen = f.payload().len();
+                    if plen > max_payload_bytes {
+                        self.st = None;
+                        return Err(Error::FrameTooLarge {
+                            len: plen,
+                            max: max_payload_bytes,
+                        });
+                    }
                     return Ok(f);
                 }
-                Decrypted::Incomplete(_, st) => self.st = Some(st),
+                Decrypted::Incomplete(next_want, st) => {
+                    if frame_enc_bytes.saturating_add(next_want) > max_enc_frame {
+                        return Err(Error::FrameTooLarge {
+                            len: frame_enc_bytes.saturating_add(next_want),
+                            max: max_enc_frame,
+                        });
+                    }
+                    self.st = Some(st);
+                }
             }
         }
     }
@@ -212,6 +266,16 @@ impl NoiseReader {
     /// One whole frame, parsed. Not cancellation-safe.
     pub async fn read_message(&mut self) -> Result<AnyMessageOwned> {
         let f = self.read_frame().await?;
+        msg::parse_frame(f)
+    }
+
+    /// One whole frame whose plaintext payload is at most `max_payload_bytes`,
+    /// parsed. Not cancellation-safe.
+    pub async fn read_message_bounded(
+        &mut self,
+        max_payload_bytes: usize,
+    ) -> Result<AnyMessageOwned> {
+        let f = self.read_frame_bounded(max_payload_bytes).await?;
         msg::parse_frame(f)
     }
 }
@@ -228,7 +292,110 @@ impl NoiseWriter {
         Ok(())
     }
 
+    /// Send only the 22-byte encrypted SV2 frame header claiming a payload of
+    /// `declared_payload_len` bytes, without sending the payload bytes. For
+    /// testing that a bounded responder rejects oversize headers immediately
+    /// before allocating or waiting for payload bytes.
+    #[cfg(any(test, feature = "sim"))]
+    pub async fn send_oversize_header_only(
+        &mut self,
+        msg_type: u8,
+        declared_payload_len: usize,
+    ) -> Result<()> {
+        let len_u32: u32 = declared_payload_len
+            .try_into()
+            .map_err(|_| Error::Encode("payload length exceeds u32".into()))?;
+        if len_u32 >= (1 << 24) {
+            return Err(Error::Encode(
+                "payload length exceeds 24-bit SV2 header".into(),
+            ));
+        }
+        let len_bytes = len_u32.to_le_bytes();
+        let mut raw = vec![0u8; framing_sv2::SV2_FRAME_HEADER_SIZE + declared_payload_len];
+        raw[0] = 0;
+        raw[1] = 0;
+        raw[2] = msg_type;
+        raw[3] = len_bytes[0];
+        raw[4] = len_bytes[1];
+        raw[5] = len_bytes[2];
+        let frame = SerializedFrame::from_bytes(raw)
+            .map_err(|e| Error::Encode(format!("raw frame: {e:?}")))?;
+        let encrypted = self
+            .enc
+            .encode_transport(frame, &mut self.st)
+            .map_err(codec_err)?;
+        let enc: &[u8] = encrypted.as_ref();
+        self.w
+            .write_all(&enc[..ENCRYPTED_SV2_FRAME_HEADER_SIZE])
+            .await?;
+        Ok(())
+    }
+
     pub async fn shutdown(&mut self) {
         let _ = self.w.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key;
+    use common_messages_sv2::SetupConnectionSuccess;
+    use tokio::net::TcpListener;
+
+    async fn pair() -> ((NoiseReader, NoiseWriter), (NoiseReader, NoiseWriter)) {
+        let public = key::parse_authority_pubkey(key::SRI_EXAMPLE_AUTHORITY.0).unwrap();
+        let secret = key::parse_authority_secret(key::SRI_EXAMPLE_AUTHORITY.1).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (sock, _) = l.accept().await.unwrap();
+            let resp =
+                Responder::from_authority_kp(&public, &secret, Duration::from_secs(3600)).unwrap();
+            accept(sock, resp, None, Duration::from_secs(5))
+                .await
+                .unwrap()
+        });
+        let client = connect(&addr, public, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let server = server.await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn bounded_reader_accepts_normal_and_rejects_oversize_header_immediately() {
+        let ((_, mut cw), (mut sr, _)) = pair().await;
+        // Normal frame passes.
+        cw.send(msg::common(SetupConnectionSuccess {
+            used_version: msg::PROTOCOL_VERSION,
+            flags: 0,
+        }))
+        .await
+        .unwrap();
+        let m = sr.read_message_bounded(MAX_INBOUND_PAYLOAD).await.unwrap();
+        assert!(matches!(
+            m,
+            AnyMessageOwned::Common(parsers_sv2::CommonMessagesOwned::SetupConnectionSuccess(_))
+        ));
+        assert!(sr.buf.capacity() <= 64, "normal read buffer stays tiny");
+
+        // Hostile header claiming 70,000 bytes (only the 22-byte header is sent;
+        // zero payload bytes are sent) must be rejected immediately without
+        // allocating a payload buffer or timing out.
+        cw.send_oversize_header_only(0x00, 70_000).await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            sr.read_frame_bounded(MAX_INBOUND_PAYLOAD),
+        )
+        .await
+        .expect("must not wait for payload bytes")
+        .unwrap_err();
+        assert!(matches!(err, Error::FrameTooLarge { .. }), "{err:?}");
+        assert!(
+            sr.buf.capacity() <= 64,
+            "oversize header must not allocate payload buffer (cap={})",
+            sr.buf.capacity()
+        );
     }
 }

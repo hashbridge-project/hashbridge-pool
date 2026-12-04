@@ -182,6 +182,7 @@ impl Devnet {
                 identity: IdentityCfg {
                     hub_nsec_file: None,
                     hub_nsec: Some(hex::encode(key.secret_bytes())),
+                    sv2_authority_key_file: None,
                     payout_address: None,
                     payout_script: Some(hex::encode(&payout_script)),
                     payout_change_delay_blocks: 5,

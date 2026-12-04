@@ -9,7 +9,7 @@ use crate::coinbase::Hash32;
 use crate::error::{dbg, Error, Result};
 use binary_sv2::{
     B016MOwned, B0255Owned, B032Owned, B064KOwned, Seq0255Owned, Seq064KOwned, Str0255Owned,
-    U256Owned,
+    Sv2OptionOwned, U256Owned,
 };
 use codec_sv2::SerializedFrame;
 use parsers_sv2::{
@@ -20,9 +20,15 @@ use parsers_sv2::{
 /// SV2 protocol version (the only one).
 pub const PROTOCOL_VERSION: u16 = 2;
 
+/// Mining protocol `SetupConnection.flags` bits.
+pub const MINING_FLAG_REQUIRES_STANDARD_JOBS: u32 = 0b001;
+pub const MINING_FLAG_REQUIRES_WORK_SELECTION: u32 = 0b010;
+pub const MINING_FLAG_REQUIRES_VERSION_ROLLING: u32 = 0b100;
+
 /// `SetupConnection.flags`, Mining protocol: REQUIRES_WORK_SELECTION (bit 1)
 /// and REQUIRES_VERSION_ROLLING (bit 2), as SRI's JDC.
-pub const MINING_FLAGS: u32 = 0b110;
+pub const MINING_FLAGS: u32 =
+    MINING_FLAG_REQUIRES_WORK_SELECTION | MINING_FLAG_REQUIRES_VERSION_ROLLING;
 /// `SetupConnection.flags`, Job Declaration protocol: DECLARE_TX_DATA (bit 0),
 /// i.e. full-template mode. SRI's JDS refuses a connection without it.
 pub const JDS_FLAGS_FULL_TEMPLATE: u32 = 0b1;
@@ -73,6 +79,10 @@ pub fn b016m(v: Vec<u8>) -> Result<B016MOwned> {
 
 pub fn u256(h: &Hash32) -> U256Owned {
     U256Owned::from(*h)
+}
+
+pub fn sv2_option_u32(v: Option<u32>) -> Sv2OptionOwned<u32> {
+    Sv2OptionOwned::new(v)
 }
 
 pub fn seq064k_u256(v: &[Hash32]) -> Result<Seq064KOwned<U256Owned>> {

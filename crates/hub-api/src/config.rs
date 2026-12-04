@@ -7,6 +7,76 @@ use crate::split::{Serves, Split, ALL_BPS};
 use anyhow::{bail, Context, Result};
 use hubledger::scoring::DEFAULT_ALPHA_FP;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use zeroize::Zeroize;
+
+/// Loaded SV2 Noise authority key pair: 32-byte x-only public key and
+/// 32-byte secret key (zeroized on drop, redacted in `Debug`).
+#[derive(Clone)]
+pub struct Sv2AuthorityKey {
+    pub public: [u8; 32],
+    secret: [u8; 32],
+}
+
+impl std::fmt::Debug for Sv2AuthorityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sv2AuthorityKey")
+            .field("public", &self.encode_pubkey())
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for Sv2AuthorityKey {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl Sv2AuthorityKey {
+    /// Derive the x-only public key from a 32-byte secret key and verify the
+    /// pair with `noise_sv2::Responder`.
+    pub fn from_secret_bytes(secret: [u8; 32]) -> Result<Self> {
+        let sk = hubledger::SigningKey::from_secret_bytes(&secret)
+            .map_err(|e| anyhow::anyhow!("invalid SV2 authority secret key: {e}"))?;
+        let public = sk.pubkey().0;
+        sv2_link::noise_sv2::Responder::from_authority_kp(
+            &public,
+            &secret,
+            std::time::Duration::from_secs(3600),
+        )
+        .map_err(|e| anyhow::anyhow!("invalid SV2 authority keypair: {e:?}"))?;
+        Ok(Self { public, secret })
+    }
+
+    /// Parse an SRI base58check authority secret key.
+    pub fn parse(s: &str) -> Result<Self> {
+        let secret = sv2_link::parse_authority_secret(s)
+            .map_err(|e| anyhow::anyhow!("invalid SV2 authority secret key: {e}"))?;
+        Self::from_secret_bytes(secret)
+    }
+
+    /// Generate a fresh random SV2 authority keypair.
+    pub fn generate() -> Self {
+        let sk = hubledger::SigningKey::generate();
+        let secret = sk.secret_bytes();
+        Self::from_secret_bytes(secret).expect("fresh secp256k1 keypair is valid")
+    }
+
+    pub fn secret_bytes(&self) -> &[u8; 32] {
+        &self.secret
+    }
+
+    /// Base58check version-1 `authority_pubkey`.
+    pub fn encode_pubkey(&self) -> String {
+        sv2_link::encode_authority_pubkey(&self.public)
+    }
+
+    /// Base58check 32-byte `authority_secret_key` (SRI format).
+    pub fn encode_secret(&self) -> String {
+        sv2_link::encode_authority_secret(&self.secret)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +164,11 @@ pub struct IdentityCfg {
     pub hub_nsec_file: Option<String>,
     /// Inline key, for devnets only.
     pub hub_nsec: Option<String>,
+    /// File holding the hub's Stratum V2 Noise authority secret key (SRI
+    /// base58check, created by `hb-hub sv2-key --out <FILE>`). Required
+    /// whenever any `[[stratum]]` listener sets `protocol = "sv2"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sv2_authority_key_file: Option<PathBuf>,
     /// Hub payout destination: a segwit address, or `payout_script` as hex.
     pub payout_address: Option<String>,
     pub payout_script: Option<String>,
@@ -114,6 +189,8 @@ pub struct IdentityCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct StratumCfg {
     pub listen: String,
+    /// `sv1` (default) or `sv2`: one protocol per port.
+    pub protocol: String,
     /// federation | upstream | split: the paths this port serves. A
     /// `federation` or `upstream` port mines its one path (TDR 06 step 1); a
     /// `split` port serves both and routes each worker by the split its
@@ -121,7 +198,11 @@ pub struct StratumCfg {
     /// the upstream path runs the upstream pipeline: solo jobs paying the
     /// hub, credited to the upstream ledger, until the SV2 link (step 3).
     pub path: String,
-    pub version_rolling: bool,
+    /// SV1 only: enable BIP-310 version rolling (default `true` when omitted
+    /// on an SV1 port). Refused on `protocol = "sv2"` ports, where SV2
+    /// negotiates version rolling in `SetupConnection`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_rolling: Option<bool>,
     pub vardiff_target_secs: u64,
     pub start_difficulty: f64,
     pub min_difficulty: f64,
@@ -154,8 +235,9 @@ impl Default for StratumCfg {
     fn default() -> Self {
         Self {
             listen: "0.0.0.0:3333".into(),
+            protocol: "sv1".into(),
             path: "federation".into(),
-            version_rolling: true,
+            version_rolling: None,
             vardiff_target_secs: 15,
             start_difficulty: 1024.0,
             min_difficulty: 1.0 / 65536.0,
@@ -167,6 +249,13 @@ impl Default for StratumCfg {
             authorize_timeout_secs: 60,
             idle_timeout_secs: 600,
         }
+    }
+}
+
+impl StratumCfg {
+    /// Whether BIP-310 version rolling is enabled on an SV1 listener (default `true`).
+    pub fn version_rolling_enabled(&self) -> bool {
+        self.version_rolling.unwrap_or(true)
     }
 }
 
@@ -1094,6 +1183,20 @@ impl HubConfig {
             bail!("at least one [[stratum]] listener is required");
         }
         for s in &self.stratum {
+            match s.protocol.as_str() {
+                "sv1" => {}
+                "sv2" => {
+                    if s.version_rolling.is_some() {
+                        bail!(
+                            "stratum.version_rolling is for protocol = \"sv1\" ports; SV2 \
+                             negotiates version rolling in SetupConnection"
+                        );
+                    }
+                }
+                other => {
+                    bail!("stratum.protocol must be sv1 or sv2, not {other:?}");
+                }
+            }
             if Serves::parse(&s.path).is_none() {
                 bail!(
                     "unknown stratum path {}: federation, upstream or split",
@@ -1108,6 +1211,18 @@ impl HubConfig {
                     "vardiff_target_secs is 0: the seconds between a worker's shares, at least 1"
                 );
             }
+        }
+        if self.stratum.iter().any(|s| s.protocol == "sv2")
+            && self
+                .identity
+                .sv2_authority_key_file
+                .as_ref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            bail!(
+                "a [[stratum]] port with protocol = \"sv2\" requires \
+                 identity.sv2_authority_key_file (create one with `hb-hub sv2-key --out <FILE>`)"
+            );
         }
         if self.wallet.descriptor_file.is_some() != self.wallet.state_file.is_some() {
             bail!("wallet.descriptor_file and wallet.state_file go together");
@@ -1313,6 +1428,21 @@ impl HubConfig {
             _ => bail!("set exactly one of identity.hub_nsec_file or identity.hub_nsec"),
         };
         Ok(hubledger::SigningKey::parse(&raw)?)
+    }
+
+    /// Load the hub's SV2 Noise authority keypair from
+    /// `identity.sv2_authority_key_file`, when configured.
+    pub fn sv2_authority_key(&self) -> Result<Option<Sv2AuthorityKey>> {
+        let Some(path) = &self.identity.sv2_authority_key_file else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(path).with_context(|| {
+            format!("reading identity.sv2_authority_key_file {}", path.display())
+        })?;
+        let kp = Sv2AuthorityKey::parse(&raw).with_context(|| {
+            format!("parsing identity.sv2_authority_key_file {}", path.display())
+        })?;
+        Ok(Some(kp))
     }
 }
 
@@ -1960,6 +2090,67 @@ mod tests {
             ..u
         };
         assert!(none_dearer.backup_fee_warnings().is_empty());
+    }
+
+    #[test]
+    fn sv2_ingress_config_and_authority_key() {
+        // SRI example pair round-trips through Sv2AuthorityKey (secp256k1 0.29 <-> 0.28).
+        let kp = Sv2AuthorityKey::parse(sv2_link::key::SRI_EXAMPLE_AUTHORITY.1).unwrap();
+        assert_eq!(kp.encode_pubkey(), sv2_link::key::SRI_EXAMPLE_AUTHORITY.0);
+        assert_eq!(kp.encode_secret(), sv2_link::key::SRI_EXAMPLE_AUTHORITY.1);
+        assert!(
+            !format!("{kp:?}").contains(sv2_link::key::SRI_EXAMPLE_AUTHORITY.1),
+            "Debug must redact secret"
+        );
+        let fresh = Sv2AuthorityKey::generate();
+        let parsed = Sv2AuthorityKey::parse(&fresh.encode_secret()).unwrap();
+        assert_eq!(parsed.public, fresh.public);
+        assert!(Sv2AuthorityKey::parse("not-a-valid-key").is_err());
+
+        let base = "[identity]\n\
+             hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
+             payout_script = \"00\"\n";
+
+        // Missing sv2_authority_key_file is refused.
+        let e = HubConfig::from_toml(&format!(
+            "{base}[[stratum]]\nlisten = \"0.0.0.0:3336\"\nprotocol = \"sv2\"\n"
+        ))
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("sv2_authority_key_file"), "{e:#}");
+
+        // Valid SV2 port with authority key file and omitted version_rolling passes.
+        let c = HubConfig::from_toml(&format!(
+            "{base}sv2_authority_key_file = \"sv2-authority.key\"\n\
+             [[stratum]]\nlisten = \"0.0.0.0:3333\"\n\
+             [[stratum]]\nlisten = \"0.0.0.0:3336\"\nprotocol = \"sv2\"\npath = \"split\"\n\
+             [split]\ndefault = 50\n"
+        ))
+        .unwrap();
+        assert_eq!(c.stratum[0].protocol, "sv1");
+        assert!(c.stratum[0].version_rolling_enabled());
+        assert_eq!(c.stratum[1].protocol, "sv2");
+        assert_eq!(
+            c.identity.sv2_authority_key_file.as_deref(),
+            Some(std::path::Path::new("sv2-authority.key"))
+        );
+
+        // Explicit version_rolling on SV2 (true or false) is refused.
+        for vr in ["false", "true"] {
+            let e = HubConfig::from_toml(&format!(
+                "{base}sv2_authority_key_file = \"sv2-authority.key\"\n\
+                 [[stratum]]\nlisten = \"0.0.0.0:3336\"\nprotocol = \"sv2\"\n\
+                 version_rolling = {vr}\n"
+            ))
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("version_rolling"), "{vr}: {e:#}");
+        }
+
+        // Unknown protocol is refused.
+        let e = HubConfig::from_toml(&format!(
+            "{base}[[stratum]]\nlisten = \"0.0.0.0:3336\"\nprotocol = \"sv3\"\n"
+        ))
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("sv1 or sv2"), "{e:#}");
     }
 }
 

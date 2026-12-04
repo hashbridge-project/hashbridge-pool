@@ -30,10 +30,18 @@ pub mod client;
 pub mod coinbase;
 pub mod error;
 pub mod key;
+#[cfg(feature = "sim")]
+pub mod miner;
 pub mod msg;
 pub mod noise;
 #[cfg(feature = "sim")]
 pub mod sim;
+
+pub use binary_sv2;
+pub use common_messages_sv2;
+pub use mining_sv2;
+pub use noise_sv2;
+pub use parsers_sv2;
 
 pub use client::{
     connect, ChannelInfo, ClientConfig, Event, JobId, JobRequest, JobStage, Share, Sv2Handle,
@@ -41,4 +49,7 @@ pub use client::{
 };
 pub use coinbase::{Hash32, Sv2Coinbase, TxOut};
 pub use error::{Conn, Error};
-pub use key::{encode_authority_pubkey, parse_authority_pubkey, parse_authority_secret};
+pub use key::{
+    encode_authority_pubkey, encode_authority_secret, parse_authority_pubkey,
+    parse_authority_secret,
+};

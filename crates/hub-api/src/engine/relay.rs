@@ -175,6 +175,11 @@ impl Engine {
                 }
             }
         }
+        if self.cfg.stratum.iter().any(|s| s.protocol == "sv2") {
+            if let Some(pk) = &self.sv2_authority_pubkey {
+                tags.push(tag("sv2", pk.clone()));
+            }
+        }
         for r in &self.cfg.identity.relays {
             tags.push(tag("relay", r.clone()));
         }

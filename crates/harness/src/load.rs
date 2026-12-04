@@ -285,6 +285,7 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
         identity: IdentityCfg {
             hub_nsec_file: None,
             hub_nsec: Some(hex::encode(key.secret_bytes())),
+            sv2_authority_key_file: None,
             payout_address: None,
             payout_script: Some(hex::encode(crate::devnet::p2wpkh_for(b"load-hub"))),
             payout_change_delay_blocks: 5,

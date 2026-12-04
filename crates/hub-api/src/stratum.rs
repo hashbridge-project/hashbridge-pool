@@ -55,7 +55,7 @@ const MAX_LINE: usize = 16 * 1024;
 
 /// How long a write may wait for the client to read: one that stops reading
 /// would hold its session and the jobs queued for it.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The job ids a session remembers sending, newest last: a share must name
 /// one. The engine keeps eight jobs per path, and a job sent again at a
@@ -79,32 +79,32 @@ pub(crate) struct ShareBatcher {
     tx: mpsc::Sender<PendingSubmit>,
 }
 
-struct PendingSubmit {
-    who: Username,
-    named_job_id: String,
+pub(crate) struct PendingSubmit {
+    pub(crate) who: Username,
+    pub(crate) named_job_id: String,
     /// `Some((engine_job_id, diff))` if the session remembers sending `named_job_id`.
-    credited: Option<(u64, f64)>,
+    pub(crate) credited: Option<(u64, f64)>,
     /// Diagnostic description of ids sent for this job, or why it was not found.
-    sends_of: String,
+    pub(crate) sends_of: String,
     /// The session's current job id, for unfound-job diagnostics if the engine evicted it.
-    current_job_id: Option<String>,
+    pub(crate) current_job_id: Option<String>,
     /// The session's current path, for rejection accounting when the job is unknown.
-    current_path: Path,
-    extranonce1: Vec<u8>,
-    extranonce2: Vec<u8>,
-    ntime: u32,
-    nonce: u32,
-    vbits: Option<u32>,
-    version_mask: u32,
+    pub(crate) current_path: Path,
+    pub(crate) extranonce1: Vec<u8>,
+    pub(crate) extranonce2: Vec<u8>,
+    pub(crate) ntime: u32,
+    pub(crate) nonce: u32,
+    pub(crate) vbits: Option<u32>,
+    pub(crate) version_mask: u32,
     /// True when the share's header PoW meets the job's Bitcoin block target (`nbits`)
     /// or its sharechain / SV2 pool ceiling (`max_difficulty`): bypasses the group-commit
     /// coalescing timer so block and hub/pool share forwarding adds 0 ms delay.
-    urgent: bool,
-    reply: oneshot::Sender<Result<Accepted, SubmitError>>,
+    pub(crate) urgent: bool,
+    pub(crate) reply: oneshot::Sender<Result<Accepted, SubmitError>>,
 }
 
 impl ShareBatcher {
-    async fn submit(&self, req: PendingSubmit) -> Result<Accepted, SubmitError> {
+    pub(crate) async fn submit(&self, req: PendingSubmit) -> Result<Accepted, SubmitError> {
         let (tx, rx) = oneshot::channel();
         let req = PendingSubmit { reply: tx, ..req };
         if self.tx.send(req).await.is_err() {
@@ -117,7 +117,7 @@ impl ShareBatcher {
 
 /// Return the shared group-commit batcher for `engine`, spawning its background task once
 /// with a `Weak` engine handle so dropping `engine` closes the batcher cleanly.
-fn get_or_spawn_batcher(engine: &SharedEngine) -> ShareBatcher {
+pub(crate) fn get_or_spawn_batcher(engine: &SharedEngine) -> ShareBatcher {
     let mut g = engine.lock().unwrap();
     if let Some(b) = g.share_batcher() {
         return b;
@@ -298,7 +298,7 @@ impl Feeds {
         }
     }
 
-    fn get(&self, path: Path) -> Option<&JobFeed> {
+    pub(crate) fn get(&self, path: Path) -> Option<&JobFeed> {
         match path {
             Path::Federation => self.federation.as_ref(),
             Path::Upstream => self.upstream.as_ref(),
@@ -307,7 +307,7 @@ impl Feeds {
 }
 
 /// A feed's next change; never, for a feed the port does not serve.
-async fn changed(feed: &mut Option<JobFeed>) -> Result<(), watch::error::RecvError> {
+pub(crate) async fn changed(feed: &mut Option<JobFeed>) -> Result<(), watch::error::RecvError> {
     match feed {
         Some(f) => f.changed().await,
         None => std::future::pending().await,
@@ -529,20 +529,20 @@ pub async fn serve(
 }
 
 /// True at most once per period: a warning a flood would repeat.
-struct Every {
+pub(crate) struct Every {
     period: Duration,
     last: Option<Instant>,
 }
 
 impl Every {
-    fn new(secs: u64) -> Self {
+    pub(crate) fn new(secs: u64) -> Self {
         Every {
             period: Duration::from_secs(secs),
             last: None,
         }
     }
 
-    fn due(&mut self) -> bool {
+    pub(crate) fn due(&mut self) -> bool {
         if self.last.is_some_and(|t| t.elapsed() < self.period) {
             return false;
         }
@@ -562,7 +562,7 @@ impl Every {
 /// and to keep a place, a connection has to have shares accepted as often as
 /// the miners do. A per-address cap is no default: behind rootless Docker's
 /// port forwarding, or a proxy, every miner has one address.
-struct Admission {
+pub(crate) struct Admission {
     max: usize,
     per_ip: usize,
     /// The pool of workers past each connection's first; 0 = no cap.
@@ -617,14 +617,14 @@ impl Open {
 }
 
 /// An admitted connection's place; dropping it frees the place.
-struct Admitted {
+pub(crate) struct Admitted {
     admission: Arc<Admission>,
     id: u64,
     close: Arc<Notify>,
 }
 
 impl Admission {
-    fn new(cfg: &StratumCfg) -> Arc<Self> {
+    pub(crate) fn new(cfg: &StratumCfg) -> Arc<Self> {
         let max = cfg.max_sessions as usize;
         Arc::new(Admission {
             max,
@@ -641,7 +641,7 @@ impl Admission {
     /// A place for a connection from `ip`, unless its address is at
     /// `max_sessions_per_ip`; and whether another connection was closed to
     /// make room.
-    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<(Admitted, bool)> {
+    pub(crate) fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<(Admitted, bool)> {
         let ip = client_key(ip);
         let mut o = self.lock();
         if self.per_ip > 0 && o.per_ip.get(&ip).copied().unwrap_or(0) >= self.per_ip {
@@ -686,7 +686,7 @@ impl Admission {
 
 impl Admitted {
     /// An accepted share: the connection ranks by it from now.
-    fn shared(&self) {
+    pub(crate) fn shared(&self) {
         let mut o = self.admission.lock();
         let Some(since) = o.slots.get(&self.id).map(|s| s.since) else {
             return;
@@ -704,7 +704,7 @@ impl Admitted {
 
     /// Take a worker past the connection's first from the listener's pool;
     /// false when it is empty.
-    fn add_worker(&self) -> bool {
+    pub(crate) fn add_worker(&self) -> bool {
         let max = self.admission.max_extra_workers;
         let mut o = self.admission.lock();
         if max > 0 && o.extra_workers >= max {
@@ -718,8 +718,19 @@ impl Admitted {
         true
     }
 
+    /// Return one extra worker/channel slot to the listener's pool when closed.
+    pub(crate) fn remove_worker(&self) {
+        let mut o = self.admission.lock();
+        if let Some(s) = o.slots.get_mut(&self.id) {
+            if s.extra_workers > 0 {
+                s.extra_workers -= 1;
+                o.extra_workers = o.extra_workers.saturating_sub(1);
+            }
+        }
+    }
+
     /// Done when the listener closes the connection to make room.
-    async fn evicted(&self) {
+    pub(crate) async fn evicted(&self) {
         self.close.notified().await
     }
 }
@@ -731,7 +742,7 @@ impl Drop for Admitted {
 }
 
 /// [`Admitted::evicted`], or never for a session with no place.
-async fn evicted(slot: &Option<Admitted>) {
+pub(crate) async fn evicted(slot: &Option<Admitted>) {
     match slot {
         Some(a) => a.evicted().await,
         None => std::future::pending().await,
@@ -805,13 +816,13 @@ fn slots() -> &'static Mutex<SlotPool> {
 /// `btcagent` mode names a downstream session by those 16 bits, and a
 /// standard SV1 pool's 8-byte extranonce2 takes all four, so no session ever
 /// needs `mining.set_extranonce`. Past that, a counter from `0x0001_0000`.
-struct En1Slot {
-    en1: u32,
+pub(crate) struct En1Slot {
+    pub(crate) en1: u32,
     slot: Option<u16>,
 }
 
 impl En1Slot {
-    fn take() -> Self {
+    pub(crate) fn take() -> Self {
         let mut p = slots().lock().unwrap_or_else(|e| e.into_inner());
         let mut s = p.cursor;
         for _ in 0..LAST_SLOT {
@@ -838,9 +849,15 @@ impl En1Slot {
 
 /// A session's registration at an SV1 pool (`Engine::downstream_session_opened`),
 /// ended when it drops.
-struct Registration {
+pub(crate) struct Registration {
     engine: SharedEngine,
     sid: u16,
+}
+
+impl Registration {
+    pub(crate) fn new(engine: SharedEngine, sid: u16) -> Self {
+        Self { engine, sid }
+    }
 }
 
 impl Drop for Registration {
@@ -868,6 +885,7 @@ impl Drop for En1Slot {
 #[derive(Debug, Clone, PartialEq)]
 struct SentJob {
     id: String,
+    sv2_id: u32,
     job: u64,
     space: u64,
     diff: f64,
@@ -879,6 +897,20 @@ struct SentJob {
     /// a job over when it is sent again.
     times: u32,
     last: Instant,
+}
+
+/// Protocol-neutral decision produced by [`Session::notify_decision`]: SV1
+/// renders JSON lines and SV2 renders `SetTarget` / `New*MiningJob` /
+/// `SetNewPrevHash` from the same decision.
+#[derive(Debug, Clone)]
+pub(crate) struct NotifyDecision {
+    pub(crate) version_mask_changed: Option<u32>,
+    pub(crate) diff_changed: Option<f64>,
+    pub(crate) sent_id: String,
+    pub(crate) sv2_job_id: u32,
+    pub(crate) job: Arc<JobNotify>,
+    pub(crate) clean: bool,
+    pub(crate) new_tip: bool,
 }
 
 /// [`is_urgent_share_at`] at the job's own ceiling.
@@ -901,7 +933,7 @@ fn is_urgent_share(
 /// `btcagent` session's own), computed off the engine lock so candidate blocks and
 /// hub/pool shares skip the group-commit timer.
 #[allow(clippy::too_many_arguments)]
-fn is_urgent_share_at(
+pub(crate) fn is_urgent_share_at(
     notify: &JobNotify,
     ceiling: Option<f64>,
     en1: &[u8],
@@ -980,24 +1012,29 @@ fn is_urgent_share_at(
     meets(&hash, urgent_target)
 }
 
-struct Session {
-    en1: [u8; EXTRANONCE1_SIZE],
+pub(crate) struct Session {
+    pub(crate) en1: [u8; EXTRANONCE1_SIZE],
     /// By username, as it resolved.
     workers: HashMap<String, Username>,
     /// Vardiff's difficulty: a header space the session has not sent goes
     /// out at it.
-    diff: f64,
-    /// The difficulty last announced with `mining.set_difficulty`.
-    announced: Option<f64>,
+    pub(crate) diff: f64,
+    /// The difficulty last announced with `mining.set_difficulty` / `SetTarget`.
+    pub(crate) announced: Option<f64>,
     /// The job ids it sent, newest last ([`SENT_KEPT`]).
     sent: VecDeque<SentJob>,
+    /// Monotonic per-session SV2 job id counter (skips 0).
+    next_sv2_id: u32,
+    /// The last `prevhash` sent to the miner, so SV2 knows when to send
+    /// `SetNewPrevHash` vs an active same-tip job.
+    last_prevhash: Option<String>,
     /// The difficulty of each header space its remembered ids name, which
     /// every share in the space is credited at. Lowered, never raised.
     spaces: HashMap<u64, f64>,
     /// The last suffix of an id of its own ([`Session::notify`]).
     alias: u16,
     /// The version-rolling mask negotiated by `mining.configure` (0: none).
-    version_mask: u32,
+    pub(crate) version_mask: u32,
     /// The mask the miner was last told: the negotiated one, or a job's
     /// narrower one (`mining.set_version_mask`).
     announced_mask: u32,
@@ -1006,9 +1043,9 @@ struct Session {
     /// it drops first: however the session ends (a panic, an aborted task),
     /// the pool reads the unregistration before a new session's registration
     /// of the same id.
-    registered: Option<Registration>,
+    pub(crate) registered: Option<Registration>,
     /// The session's extranonce1 slot, freed when it ends.
-    en1_slot: Option<En1Slot>,
+    pub(crate) en1_slot: Option<En1Slot>,
     subscribed: bool,
     window_shares: u32,
     /// The window's shares' work, at the difficulty each was credited at:
@@ -1018,22 +1055,24 @@ struct Session {
     last_share: Instant,
     /// What keeps the connection open: when it opened, its last accepted
     /// share, or vardiff lowering a quiet one's difficulty.
-    heard: Instant,
+    pub(crate) heard: Instant,
     /// Its place on its listener (none in unit tests).
     slot: Option<Admitted>,
     /// The current job's `max_difficulty`.
     ceiling: Option<f64>,
-    serves: Serves,
+    /// Optional per-channel minimum difficulty from SV2 `max_target`.
+    pub(crate) client_min_diff: f64,
+    pub(crate) serves: Serves,
     /// The connection's split, from its first worker's password: one job
     /// stream per connection, so every worker on it shares it.
-    split: Option<Split>,
+    pub(crate) split: Option<Split>,
     /// The split's upstream fraction, in basis points.
-    bps: u16,
-    router: Router,
+    pub(crate) bps: u16,
+    pub(crate) router: Router,
 }
 
 impl Session {
-    fn new(en1: u32, cfg: &StratumCfg) -> Self {
+    pub(crate) fn new(en1: u32, cfg: &StratumCfg) -> Self {
         let serves = HubConfig::serves(cfg);
         Self {
             en1: en1.to_be_bytes(),
@@ -1041,6 +1080,8 @@ impl Session {
             diff: cfg.start_difficulty.max(cfg.min_difficulty),
             announced: None,
             sent: VecDeque::new(),
+            next_sv2_id: 1,
+            last_prevhash: None,
             spaces: HashMap::new(),
             alias: 0,
             version_mask: 0,
@@ -1055,6 +1096,7 @@ impl Session {
             heard: Instant::now(),
             slot: None,
             ceiling: None,
+            client_min_diff: 0.0,
             serves,
             split: None,
             bps: 0,
@@ -1062,13 +1104,13 @@ impl Session {
         }
     }
 
-    fn id(&self) -> u32 {
+    pub(crate) fn id(&self) -> u32 {
         u32::from_be_bytes(self.en1)
     }
 
     /// The session's `btcagent` session id: its extranonce1's low 16 bits,
     /// when it is a recycled slot.
-    fn sid(&self) -> Option<u16> {
+    pub(crate) fn sid(&self) -> Option<u16> {
         (self.en1[0] == 0 && self.en1[1] == 0)
             .then(|| u16::from_be_bytes([self.en1[2], self.en1[3]]))
             .filter(|&id| (FIRST_SLOT..=LAST_SLOT).contains(&id))
@@ -1076,18 +1118,20 @@ impl Session {
 
     /// The session's ceiling on `job`: its `btcagent` session's pool
     /// difficulty when the pool set one, else the job's.
-    fn job_ceiling(&self, job: &JobNotify) -> Option<f64> {
+    pub(crate) fn job_ceiling(&self, job: &JobNotify) -> Option<f64> {
         self.sid()
             .and_then(|id| job.session_ceilings.as_ref()?.get(&id).copied())
             .or(job.max_difficulty)
     }
 
     /// The version-rolling mask of `job` for this session.
-    fn job_mask(&self, job: &JobNotify) -> u32 {
+    pub(crate) fn job_mask(&self, job: &JobNotify) -> u32 {
         self.version_mask & job.version_mask.unwrap_or(VERSION_ROLLING_MASK)
     }
 
-    fn clamp(&self, d: f64, cfg: &StratumCfg) -> f64 {
+    pub(crate) fn clamp(&self, d: f64, cfg: &StratumCfg) -> f64 {
+        let floor = cfg.min_difficulty.max(self.client_min_diff);
+        let d = d.max(floor);
         let d = if cfg.max_difficulty > 0.0 {
             d.min(cfg.max_difficulty)
         } else {
@@ -1107,7 +1151,7 @@ impl Session {
 
     /// Take a new job's ceiling; returns the lowered difficulty when the
     /// session's is above it.
-    fn set_ceiling(&mut self, ceiling: Option<f64>, cfg: &StratumCfg) -> Option<f64> {
+    pub(crate) fn set_ceiling(&mut self, ceiling: Option<f64>, cfg: &StratumCfg) -> Option<f64> {
         self.ceiling = ceiling;
         let d = self.clamp(self.diff, cfg);
         if d < self.diff {
@@ -1118,6 +1162,17 @@ impl Session {
         None
     }
 
+    /// Apply a client difficulty hint (e.g. from SV2 `Open*Channel` or
+    /// `UpdateChannel`), returning the clamped difficulty now in force.
+    pub(crate) fn apply_diff_hint(&mut self, want: f64, cfg: &StratumCfg) -> f64 {
+        let d = self.clamp(want, cfg);
+        if d.to_bits() != self.diff.to_bits() {
+            self.diff = d;
+            self.new_window();
+        }
+        self.diff
+    }
+
     fn new_window(&mut self) {
         self.window_shares = 0;
         self.window_work = 0.0;
@@ -1125,7 +1180,7 @@ impl Session {
     }
 
     /// Returns a new difficulty when vardiff wants to change it.
-    fn vardiff(&mut self, cfg: &StratumCfg, idle_check: bool) -> Option<f64> {
+    pub(crate) fn vardiff(&mut self, cfg: &StratumCfg, idle_check: bool) -> Option<f64> {
         let target = cfg.vardiff_target_secs.max(1) as f64;
         let elapsed = self.window_start.elapsed().as_secs_f64();
         let new = if idle_check {
@@ -1166,38 +1221,50 @@ impl Session {
         set.into_iter().map(|(m, w)| (*m, w.clone())).collect()
     }
 
-    /// The lines that send `job`: a `mining.notify` at the difficulty of its
-    /// header space, announced first when the miner was last told another. A
-    /// space the session has not sent goes out at the session's difficulty;
+    /// Protocol-neutral decision for sending `job` (shared by SV1 and SV2).
+    /// A space the session has not sent goes out at the session's difficulty;
     /// one it has keeps its own, lowered to the session's but never raised: a
     /// miner holding shares it mined at the lower one would have them
-    /// credited at the higher. The miner sees the engine's job id, unless the
-    /// session sent that id at another difficulty: then an id of its own, the
-    /// engine's with a suffix, so that the miner takes the new one at once.
-    fn notify(&mut self, job: &Arc<JobNotify>, clean: bool) -> Vec<String> {
+    /// credited at the higher.
+    pub(crate) fn notify_decision(&mut self, job: &Arc<JobNotify>, clean: bool) -> NotifyDecision {
         let d = match self.spaces.get(&job.space) {
             Some(&d) => d.min(self.diff),
             None => self.diff,
         };
         self.spaces.insert(job.space, d);
-        let mut out = Vec::with_capacity(3);
-        // A job whose pool rolls fewer version bits than were negotiated:
-        // the miner is told before the job (BIP 310 `mining.set_version_mask`).
         let mask = self.job_mask(job);
-        if self.version_mask != 0 && mask != self.announced_mask {
+        let version_mask_changed = if self.version_mask != 0 && mask != self.announced_mask {
             self.announced_mask = mask;
-            out.push(line(json!({
-                "id": null,
-                "method": "mining.set_version_mask",
-                "params": [format!("{mask:08x}")],
-            })));
+            Some(mask)
+        } else {
+            None
+        };
+        let diff_changed = if self.announced.map(f64::to_bits) != Some(d.to_bits()) {
+            self.announced = Some(d);
+            Some(d)
+        } else {
+            None
+        };
+        let (sent_id, sv2_job_id) = self.sent_id_and_sv2(job, d);
+        let new_tip = self.last_prevhash.as_deref() != Some(job.prevhash.as_str());
+        if new_tip {
+            self.last_prevhash = Some(job.prevhash.clone());
         }
-        if self.announced.map(f64::to_bits) != Some(d.to_bits()) {
-            out.push(self.announce(d));
+        NotifyDecision {
+            version_mask_changed,
+            diff_changed,
+            sent_id,
+            sv2_job_id,
+            job: job.clone(),
+            clean,
+            new_tip,
         }
-        let id = self.sent_id(job, d);
-        out.push(notify_line(job, &id, clean));
-        out
+    }
+
+    /// The SV1 lines that send `job` (rendered from [`Self::notify_decision`]).
+    fn notify(&mut self, job: &Arc<JobNotify>, clean: bool) -> Vec<String> {
+        let dec = self.notify_decision(job, clean);
+        render_sv1_notify(&dec)
     }
 
     fn announce(&mut self, d: f64) -> String {
@@ -1205,7 +1272,16 @@ impl Session {
         diff_line(d)
     }
 
-    fn sent_id(&mut self, job: &Arc<JobNotify>, diff: f64) -> String {
+    fn alloc_sv2_id(&mut self) -> u32 {
+        let id = self.next_sv2_id;
+        self.next_sv2_id = self.next_sv2_id.wrapping_add(1);
+        if self.next_sv2_id == 0 {
+            self.next_sv2_id = 1;
+        }
+        id
+    }
+
+    fn sent_id_and_sv2(&mut self, job: &Arc<JobNotify>, diff: f64) -> (String, u32) {
         let engine_job = u64::from_str_radix(&job.job_id, 16).unwrap_or(u64::MAX);
         let mask = self.job_mask(job);
         let same = |j: &SentJob| {
@@ -1217,17 +1293,20 @@ impl Session {
             j.times += 1;
             j.last = Instant::now();
             let id = j.id.clone();
+            let sv2_id = j.sv2_id;
             self.sent.push_back(j);
-            return id;
+            return (id, sv2_id);
         }
         let mut id = job.job_id.clone();
         while self.sent.iter().any(|j| j.id == id) {
             self.alias = self.alias.wrapping_add(1);
             id = format!("{}{:04x}", job.job_id, self.alias);
         }
+        let sv2_id = self.alloc_sv2_id();
         let mask = self.job_mask(job);
         self.sent.push_back(SentJob {
             id: id.clone(),
+            sv2_id,
             job: engine_job,
             space: job.space,
             diff,
@@ -1242,13 +1321,13 @@ impl Session {
                 self.spaces.remove(&old.space);
             }
         }
-        id
+        (id, sv2_id)
     }
 
     /// Every id the session sent engine job `job` under, oldest first, each
     /// with its difficulty, how often it went out and how long ago last:
     /// `2a@1024x1/41.2s 2a0001@256x2/3.0s`.
-    fn sends_of(&self, job: u64) -> String {
+    pub(crate) fn sends_of(&self, job: u64) -> String {
         let ids: Vec<String> = self
             .sent
             .iter()
@@ -1261,10 +1340,21 @@ impl Session {
         ids.join(" ")
     }
 
+    /// Number of remembered sent job ids.
+    pub(crate) fn sent_len(&self) -> usize {
+        self.sent.len()
+    }
+
     /// The engine's job a share names and the difficulty it is credited at:
     /// its header space's, whichever of the space's ids it names.
     fn credit(&self, id: &str) -> Option<(u64, f64)> {
         let j = self.sent.iter().rev().find(|j| j.id == id)?;
+        Some((j.job, *self.spaces.get(&j.space)?))
+    }
+
+    /// SV2 counterpart to [`Self::credit`], keyed by numeric `sv2_id`.
+    pub(crate) fn credit_sv2(&self, sv2_id: u32) -> Option<(u64, f64)> {
+        let j = self.sent.iter().rev().find(|j| j.sv2_id == sv2_id)?;
         Some((j.job, *self.spaces.get(&j.space)?))
     }
 
@@ -1278,17 +1368,58 @@ impl Session {
             .map(|j| (j.notify.as_ref(), j.mask))
     }
 
+    /// SV2 counterpart to [`Self::sent_notify`], keyed by numeric `sv2_id`.
+    pub(crate) fn sent_notify_sv2(&self, sv2_id: u32) -> Option<(&JobNotify, u32)> {
+        self.sent
+            .iter()
+            .rev()
+            .find(|j| j.sv2_id == sv2_id)
+            .map(|j| (j.notify.as_ref(), j.mask))
+    }
+
     /// After vardiff moved the session's difficulty. A fall goes out at once,
     /// with the current job again, and takes the job's header space down
     /// with it. A rise waits for the next job of another space.
-    fn renotify(&mut self) -> Vec<String> {
-        let Some(job) = self.router.sent().cloned() else {
-            return vec![];
-        };
+    pub(crate) fn renotify_decision(&mut self) -> Option<NotifyDecision> {
+        let job = self.router.sent().cloned()?;
         if self.spaces.get(&job.space).is_none_or(|&d| d <= self.diff) {
-            return vec![];
+            return None;
         }
-        self.notify(&job, false)
+        Some(self.notify_decision(&job, false))
+    }
+
+    fn renotify(&mut self) -> Vec<String> {
+        match self.renotify_decision() {
+            Some(dec) => render_sv1_notify(&dec),
+            None => vec![],
+        }
+    }
+
+    /// Record an accepted share for vardiff and idle tracking, returning a
+    /// [`NotifyDecision`] if vardiff lowered the current header space's
+    /// difficulty.
+    pub(crate) fn record_accepted_share(
+        &mut self,
+        diff: f64,
+        cfg: &StratumCfg,
+    ) -> Option<NotifyDecision> {
+        self.window_shares += 1;
+        self.window_work += diff;
+        self.last_share = Instant::now();
+        self.heard = self.last_share;
+        if self.vardiff(cfg, false).is_some() {
+            self.renotify_decision()
+        } else {
+            None
+        }
+    }
+
+    /// Protocol-neutral decision for sending a routed job after updating its
+    /// path ceiling.
+    pub(crate) fn job_decision(&mut self, send: &split::Send, cfg: &StratumCfg) -> NotifyDecision {
+        let ceiling = self.job_ceiling(&send.job);
+        self.set_ceiling(ceiling, cfg);
+        self.notify_decision(&send.job, send.clean)
     }
 
     /// Why the session closes now, if it does: no worker authorized
@@ -1407,6 +1538,23 @@ impl Session {
         self.report_route(engine, &self.worker_ids(), send.switched);
         self.job_lines(&send, cfg)
     }
+}
+
+/// Render a [`NotifyDecision`] as SV1 JSON-RPC lines.
+fn render_sv1_notify(dec: &NotifyDecision) -> Vec<String> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(mask) = dec.version_mask_changed {
+        out.push(line(json!({
+            "id": null,
+            "method": "mining.set_version_mask",
+            "params": [format!("{mask:08x}")],
+        })));
+    }
+    if let Some(d) = dec.diff_changed {
+        out.push(diff_line(d));
+    }
+    out.push(notify_line(&dec.job, &dec.sent_id, dec.clean));
+    out
 }
 
 fn line(v: Value) -> String {
@@ -1584,7 +1732,7 @@ async fn handle_request(
                 .and_then(|e| e.as_array())
                 .is_some_and(|a| a.iter().any(|x| x == "version-rolling"));
             if wants_vr {
-                if cfg.version_rolling {
+                if cfg.version_rolling_enabled() {
                     let requested = params
                         .get(1)
                         .and_then(|o| o.get("version-rolling.mask"))

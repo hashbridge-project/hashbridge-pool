@@ -31,7 +31,7 @@ pub fn encode_authority_pubkey(key: &[u8; 32]) -> String {
     bs58::encode(raw).with_check().into_string()
 }
 
-/// An SRI `authority_secret_key` → 32 secret bytes (used by the mock pool).
+/// An SRI `authority_secret_key` → 32 secret bytes (used by the mock pool and SV2 ingress).
 pub fn parse_authority_secret(s: &str) -> Result<[u8; 32]> {
     let raw = bs58::decode(s.trim())
         .with_check(None)
@@ -40,6 +40,11 @@ pub fn parse_authority_secret(s: &str) -> Result<[u8; 32]> {
     raw.as_slice()
         .try_into()
         .map_err(|_| Error::AuthorityKey(format!("want 32 secret bytes, got {}", raw.len())))
+}
+
+/// The text form of a 32-byte authority secret key (SRI base58check, no version prefix).
+pub fn encode_authority_secret(key: &[u8; 32]) -> String {
+    bs58::encode(key).with_check().into_string()
 }
 
 /// The authority key pair in every SRI example config (public, secret). A
@@ -75,6 +80,7 @@ mod tests {
     fn sri_example_pair_matches() {
         let public = parse_authority_pubkey(SRI_EXAMPLE_AUTHORITY.0).unwrap();
         let secret = parse_authority_secret(SRI_EXAMPLE_AUTHORITY.1).unwrap();
+        assert_eq!(encode_authority_secret(&secret), SRI_EXAMPLE_AUTHORITY.1);
         assert!(hex(&public).starts_with("24ee3c3804a1aaa4"));
         assert!(hex(&public).ends_with("092b6ce7"));
         noise_sv2::Responder::from_authority_kp(

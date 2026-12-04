@@ -749,6 +749,8 @@ pub struct Engine {
     tip_seen: TipSeen,
     /// Shared Stratum group-commit batcher handle (lazily spawned on first `stratum::serve`).
     share_batcher: Option<crate::stratum::ShareBatcher>,
+    /// Base58check version-1 SV2 Noise authority public key, when configured.
+    pub(crate) sv2_authority_pubkey: Option<String>,
 }
 
 /// The chain tip as the engine last read it: its height (the last one read, if the
@@ -886,6 +888,7 @@ impl Engine {
         clock: Clock,
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
+        let sv2_authority_pubkey = cfg.sv2_authority_key()?.map(|k| k.encode_pubkey());
         let payout_script = cfg.payout_script()?;
         let mut store = Store::open(
             cfg.storage.db_path.as_deref(),
@@ -1032,6 +1035,7 @@ impl Engine {
             bind: Default::default(),
             tip_seen,
             share_batcher: None,
+            sv2_authority_pubkey,
             cfg,
         };
         engine.load_upstream_accounting()?;
@@ -5300,9 +5304,28 @@ impl Engine {
             self.cfg
                 .stratum
                 .iter()
-                .find(|s| s.path == path)
+                .find(|s| s.path == path && s.protocol == "sv1")
+                .or_else(|| self.cfg.stratum.iter().find(|s| s.path == path))
                 .map(|s| s.listen.clone())
         };
+        let sv2: Vec<Value> = self
+            .sv2_authority_pubkey
+            .as_ref()
+            .map(|authority_pubkey| {
+                self.cfg
+                    .stratum
+                    .iter()
+                    .filter(|s| s.protocol == "sv2")
+                    .map(|s| {
+                        json!({
+                            "listen": s.listen,
+                            "path": s.path,
+                            "authority_pubkey": authority_pubkey,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut paths = vec!["federation"];
         if self.upstream_served() {
             paths.push("upstream");
@@ -5343,7 +5366,12 @@ impl Engine {
             "payout_change_delay_blocks": self.cfg.identity.payout_change_delay_blocks,
             "template_source": "gbt",
             "template_policy": { "node": "core", "options": {} },
-            "stratum": { "federation": listen("federation"), "upstream": listen("upstream"), "split": listen("split") },
+            "stratum": {
+                "federation": listen("federation"),
+                "upstream": listen("upstream"),
+                "split": listen("split"),
+                "sv2": sv2,
+            },
             "split": listen("split").map(|_| self.split_hub_body()),
             "paths": paths,
             "upstream": upstream,
