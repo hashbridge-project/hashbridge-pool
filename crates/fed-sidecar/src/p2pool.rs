@@ -196,6 +196,10 @@ impl ShareIndex {
 pub enum AttributionError {
     #[error("share {} is not indexed", .0.short())]
     Missing(Key32),
+    #[error("coinbase output values overflow u64")]
+    CoinbaseOverflow,
+    #[error("coinbase pays {coinbase} sats in total, but window payees account for {window} sats")]
+    UnaccountedSats { coinbase: u64, window: u64 },
     #[error("payee {script}: coinbase pays {found:?}, the rebuilt window {expected}")]
     Mismatch {
         script: String,
@@ -474,9 +478,10 @@ pub fn attribute_no_share(
 /// `coinbase` to the hub's shares in its window.
 ///
 /// Every window payee's output must equal what the payout rule gives it from
-/// the payees' total, or the rebuilt window is not the one the node paid and
-/// nothing is attributed. Outputs to other scripts (cuts, commitments) are not
-/// checked.
+/// the payees' total, and the coinbase may not pay any non-zero amount outside
+/// the window (such as a finder's donation or fee cut) or split a window payee
+/// across multiple outputs, or attribution fails. Zero-value `OP_RETURN`
+/// commitments (witness commitment, `HBR1`) remain allowed.
 pub fn attribute(
     index: &ShareIndex,
     paying: &NodeShare,
@@ -496,18 +501,61 @@ pub fn attribute(
         // Two outputs to one payee: not a P2Poolv2 split.
         v.next().map_or(Some(first), |_| None)
     };
-    // Folded scripts have no output, so this is still the whole amount paid.
+    let coinbase_total = coinbase
+        .iter()
+        .try_fold(0u64, |a, o| a.checked_add(o.value))
+        .ok_or(AttributionError::CoinbaseOverflow)?;
+    // Every candidate payee and every share's fallback is a key in `weights.total`
+    // (including a fallback whose pre-fold remainder is 0 when a list sums to 2^32,
+    // which can still receive folded dust or >max_outputs weight). Folded scripts
+    // have no output, so on a valid coinbase with no finder cuts or duplicate
+    // payee outputs this equals the entire coinbase value.
     let mut remaining = 0u64;
-    for (script, w) in &weights.total {
-        if *w > 0 {
-            remaining = remaining.saturating_add(paid_to(script).unwrap_or(0));
-        }
+    for script in weights.total.keys() {
+        remaining = remaining
+            .checked_add(paid_to(script).unwrap_or(0))
+            .ok_or(AttributionError::CoinbaseOverflow)?;
+    }
+    if remaining != coinbase_total {
+        return Err(AttributionError::UnaccountedSats {
+            coinbase: coinbase_total,
+            window: remaining,
+        });
     }
     let hub_sats = coinbase
         .iter()
         .filter(|o| o.script == hub_script)
         .map(|o| o.value)
         .sum();
+    if win.is_empty() {
+        return Ok(Attribution {
+            hub_sats,
+            parts: vec![],
+            listed_paid: BTreeMap::new(),
+        });
+    }
+    let limits = Limits::for_chain(chain);
+    let (expected, folded) = payee::pay_with_fold(weights, remaining, None, None, chain, &limits)?;
+    let mut expected_total = 0u64;
+    for o in &expected.outputs {
+        expected_total = expected_total
+            .checked_add(o.value)
+            .ok_or(AttributionError::CoinbaseOverflow)?;
+        let found = paid_to(&o.script);
+        if found != Some(o.value) {
+            return Err(AttributionError::Mismatch {
+                script: hex::encode(&o.script),
+                expected: o.value,
+                found,
+            });
+        }
+    }
+    if expected_total != coinbase_total {
+        return Err(AttributionError::UnaccountedSats {
+            coinbase: coinbase_total,
+            window: expected_total,
+        });
+    }
 
     // The hub's shares and uncles: whole weight and list.
     let mut items: BTreeMap<Key32, (u128, &[Payee])> = BTreeMap::new();
@@ -540,18 +588,6 @@ pub fn attribute(
         } else {
             Err(AttributionError::NotInWindow)
         };
-    }
-    let limits = Limits::for_chain(chain);
-    let (expected, folded) = payee::pay_with_fold(weights, remaining, None, None, chain, &limits)?;
-    for o in &expected.outputs {
-        let found = paid_to(&o.script);
-        if found != Some(o.value) {
-            return Err(AttributionError::Mismatch {
-                script: hex::encode(&o.script),
-                expected: o.value,
-                found,
-            });
-        }
     }
 
     // What the coinbase paid through the hub.
@@ -1205,5 +1241,334 @@ mod tests {
         assert_eq!(split_by_weight(10, &[1, 1, 1]), vec![3, 3, 4]);
         assert_eq!(split_by_weight(7, &[0, 0]), vec![0, 7]);
         assert_eq!(split_by_weight(0, &[]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_coinbase_with_a_non_window_cut_output_is_refused() {
+        let hub = 7u8;
+        let (idx, v) = chain(&[1, hub, 2, hub]);
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[3].hash,
+            height: 4,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block"),
+            time: 0,
+        };
+        let mut cb = coinbase_on(&idx, &v[3], p);
+        let window_total: u64 = cb.iter().map(|o| o.value).sum();
+        cb.push(TxOut {
+            value: 50_000,
+            script: script(99),
+        });
+        let err = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap_err();
+        assert_eq!(
+            err,
+            AttributionError::UnaccountedSats {
+                coinbase: window_total + 50_000,
+                window: window_total,
+            }
+        );
+        // Even when the queried hub has no shares in the window (`items.is_empty()`),
+        // the check runs first so `attribute_by_tip` also rejects the coinbase.
+        let err_other = attribute(&idx, &paying, &cb, &script(55), CHAIN, p).unwrap_err();
+        assert_eq!(
+            err_other,
+            AttributionError::UnaccountedSats {
+                coinbase: window_total + 50_000,
+                window: window_total,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_value_op_return_commitments_attribute_cleanly() {
+        let hub = 7u8;
+        let (idx, v) = chain(&[1, hub, 2, hub]);
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[3].hash,
+            height: 4,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block"),
+            time: 0,
+        };
+        let mut cb = coinbase_on(&idx, &v[3], p);
+        let hub_out = cb.iter().find(|o| o.script == script(hub)).unwrap().value;
+        // Witness commitment + HBR1 commitment, both value 0.
+        let mut witness = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+        witness.extend_from_slice(&[0x11; 32]);
+        cb.push(TxOut {
+            value: 0,
+            script: witness,
+        });
+        cb.push(TxOut {
+            value: 0,
+            script: hubledger::btc::commitment_script(&[0x22; 32]),
+        });
+        let a = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap();
+        assert_eq!(a.hub_sats, hub_out);
+        assert_eq!(a.parts.iter().map(|x| x.1).sum::<u64>(), hub_out);
+        assert_eq!(a.parts.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_outputs_to_same_window_payee_are_refused() {
+        let hub = 7u8;
+        let (idx, v) = chain(&[1, hub, 2, hub]);
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[3].hash,
+            height: 4,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block"),
+            time: 0,
+        };
+        let mut cb = coinbase_on(&idx, &v[3], p);
+        let total: u64 = cb.iter().map(|o| o.value).sum();
+        let hub_out = cb.iter_mut().find(|o| o.script == script(hub)).unwrap();
+        let half = hub_out.value / 2;
+        let rest = hub_out.value - half;
+        let hub_val = hub_out.value;
+        hub_out.value = half;
+        cb.push(TxOut {
+            value: rest,
+            script: script(hub),
+        });
+        let err = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap_err();
+        assert_eq!(
+            err,
+            AttributionError::UnaccountedSats {
+                coinbase: total,
+                window: total - hub_val,
+            }
+        );
+    }
+
+    #[test]
+    fn coinbase_value_overflow_is_refused() {
+        let hub = 7u8;
+        let (idx, v) = chain(&[1, hub]);
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        let paying = NodeShare {
+            hash: key("paying"),
+            prev: v[1].hash,
+            height: 2,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block"),
+            time: 0,
+        };
+        let cb = vec![
+            TxOut {
+                value: u64::MAX,
+                script: script(1),
+            },
+            TxOut {
+                value: 1,
+                script: script(hub),
+            },
+        ];
+        assert_eq!(
+            attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap_err(),
+            AttributionError::CoinbaseOverflow
+        );
+    }
+
+    /// HIGH-1 regression (dust fold): a share whose payee list sums to `2^32`
+    /// with even weight leaves `rest == 0` on its fallback in pre-fold
+    /// `weights.total`. When a listed payee folds below `dust_sats` into that
+    /// zero-pre-fold-weight fallback, the node-valid coinbase must attribute `Ok`.
+    #[test]
+    fn dust_fold_into_zero_prefold_weight_fallback_attributes_ok() {
+        let (hub, x, y) = (7u8, 10u8, 11u8);
+        let (mut idx, mut v) = chain(&[y, hub]);
+        v[1].payees = vec![
+            Payee {
+                script: script(x),
+                part: 1 << 31,
+            },
+            Payee {
+                script: script(y),
+                part: 1 << 31,
+            },
+        ];
+        idx.insert(v[1].clone());
+        let paying = NodeShare {
+            hash: key("paying-dust-zero-fb"),
+            prev: v[1].hash,
+            height: 2,
+            bits: BITS,
+            payee: script(9),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("block-dust-zero-fb"),
+            time: 0,
+        };
+        let p = WindowParams {
+            maturity_skip: 100,
+            window_shares: 100,
+        };
+        // Verify pre-fold weight on `script(hub)` is indeed 0.
+        let in_win = window_of(&idx, &paying, CHAIN, p).unwrap();
+        let mut pre = Weights::default();
+        for s in &in_win {
+            s.credit(&mut pre);
+        }
+        assert_eq!(pre.total.get(&script(hub)), Some(&0));
+
+        let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        let limits = Limits::for_chain(CHAIN);
+        // Total 2_000 sats: X gets 500 < dust_sats (546) and folds into hub.
+        let cb = payee::compute(&win, 2_000, None, None, CHAIN, &limits)
+            .unwrap()
+            .outputs;
+        assert!(cb.iter().all(|o| o.script != script(x)));
+        let hub_out = cb.iter().find(|o| o.script == script(hub)).unwrap().value;
+        assert_eq!(hub_out, 500);
+
+        let a = attribute(&idx, &paying, &cb, &script(hub), CHAIN, p).unwrap();
+        assert_eq!(a.hub_sats, 500);
+        assert_eq!(a.parts.len(), 1);
+        assert_eq!(a.listed_paid[&v[1].btc_hash], vec![script(y)]);
+    }
+
+    /// HIGH-1 regression (`max_outputs` fold): same `2^32`-sum list with even
+    /// weight (`rest == 0` on fallback), where folding is triggered by
+    /// `max_outputs` while every pre-fold output is well above `dust_sats`.
+    #[test]
+    fn max_outputs_fold_into_zero_prefold_weight_fallback_attributes_ok() {
+        let unique_script = |n: u32| -> Vec<u8> {
+            let mut s = vec![0x00, 0x14];
+            let h = hubledger::sha256(&n.to_le_bytes());
+            s.extend_from_slice(&h[..20]);
+            s
+        };
+        let limits = Limits::for_chain(CHAIN);
+        let hub_script = unique_script(0);
+        let mut x_script = unique_script(10_001);
+        let mut y_script = unique_script(10_002);
+        if x_script > y_script {
+            std::mem::swap(&mut x_script, &mut y_script);
+        }
+
+        // 499 distinct other fallbacks + 1 hub share listing X and Y (501 > 500).
+        let other_count = limits.max_outputs - 1;
+        let mut idx = ShareIndex::default();
+        let mut prev = Key32::default();
+        for h in 0..other_count {
+            let s = NodeShare {
+                hash: key(&format!("max-out-share {h}")),
+                prev,
+                height: h as u32,
+                bits: BITS,
+                payee: unique_script((h + 1) as u32),
+                payees: vec![],
+                uncles: vec![],
+                btc_hash: key(&format!("max-out-btc {h}")),
+                time: 0,
+            };
+            prev = s.hash;
+            idx.insert(s);
+        }
+        let hub_share = NodeShare {
+            hash: key("max-out-hub-share"),
+            prev,
+            height: other_count as u32,
+            bits: BITS,
+            payee: hub_script.clone(),
+            payees: vec![
+                Payee {
+                    script: x_script.clone(),
+                    part: 1 << 31,
+                },
+                Payee {
+                    script: y_script.clone(),
+                    part: 1 << 31,
+                },
+            ],
+            uncles: vec![],
+            btc_hash: key("max-out-hub-btc"),
+            time: 0,
+        };
+        prev = hub_share.hash;
+        let hub_btc_hash = hub_share.btc_hash;
+        idx.insert(hub_share);
+        let paying = NodeShare {
+            hash: key("max-out-paying"),
+            prev,
+            height: (other_count + 1) as u32,
+            bits: BITS,
+            payee: unique_script(99_999),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key("max-out-block"),
+            time: 0,
+        };
+        let p = WindowParams {
+            maturity_skip: 1_000,
+            window_shares: 1_000,
+        };
+        let in_win = window_of(&idx, &paying, CHAIN, p).unwrap();
+        let mut pre = Weights::default();
+        for s in &in_win {
+            s.credit(&mut pre);
+        }
+        assert_eq!(pre.total.get(&hub_script), Some(&0));
+
+        let total = 50_000_000_000u64;
+        let pre_out = payout::pay(&pre.total, total, None, None, CHAIN).unwrap();
+        assert_eq!(pre_out.outputs.len(), limits.max_outputs + 1);
+        assert!(
+            pre_out.outputs.iter().all(|o| o.value >= limits.dust_sats),
+            "folding must be triggered by max_outputs, not dust"
+        );
+
+        let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        let cb = payee::compute(&win, total, None, None, CHAIN, &limits)
+            .unwrap()
+            .outputs;
+        let hub_out = cb.iter().find(|o| o.script == hub_script).unwrap().value;
+        assert!(hub_out >= limits.dust_sats);
+        assert!(cb.iter().all(|o| o.script != x_script) || cb.iter().all(|o| o.script != y_script));
+
+        let a = attribute(&idx, &paying, &cb, &hub_script, CHAIN, p).unwrap();
+        assert_eq!(a.hub_sats, hub_out);
+        assert_eq!(a.parts.len(), 1);
+        assert_eq!(a.parts[0].0, hub_btc_hash);
     }
 }

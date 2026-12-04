@@ -32,6 +32,29 @@ pub fn serve_status(routes: Vec<(String, u16, Vec<u8>)>) -> String {
                 continue;
             }
             let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                match r.read_line(&mut h) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let t = h.trim();
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if content_len > 0 {
+                use std::io::Read;
+                let mut discard = vec![0u8; content_len.min(1 << 20)];
+                let _ = r.read_exact(&mut discard);
+            }
             let (status, body) = routes
                 .iter()
                 .find(|(p, _, _)| *p == path)

@@ -91,6 +91,7 @@ use hubledger::keyrot::{self, HubKeys};
 use hubledger::merkle::{self, ProofStep};
 use hubledger::nostr::{kinds, tag, Event};
 use hubledger::scoring::{apply_rescale, credit_for};
+use hubledger::split_auto::U512;
 use hubledger::target::{from_compact, meets, share_weight, U256};
 use hubledger::types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader};
 use hubledger::util::Clock;
@@ -1199,6 +1200,30 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         cx.report.blocks_before_retention = src.blocks_before_retention();
         for (block, sats) in &unexplained {
             tracing::warn!(block = %block.short(), sats, "a block pays the hub, and nothing here explains its coinbase");
+        }
+        for (block, height, why) in src.malformed_blocks() {
+            cx.fail(
+                6,
+                None,
+                format!(
+                    "block {} at height {height} failed window attribution: {why}",
+                    block.hex()
+                ),
+            );
+            emit_evidence(
+                cfg,
+                &mut cx,
+                6,
+                0,
+                Some(block),
+                json!({
+                    "block": block.hex(),
+                    "height": height,
+                    "error": why,
+                    "note": "hub's federated block coinbase violates the sharechain window payout rule",
+                }),
+                src,
+            );
         }
     }
 
@@ -2516,27 +2541,49 @@ fn compare_relay_headers(
     }
 }
 
-/// Rule 7 (ADR-006 F2). Within one scale generation, `D` only falls, so the
-/// weight credited between snapshots `a < b` is at least
-/// `(total_b - total_a) · d_b / 2^64`. A hub-share proves `share_weight` of its
-/// share chain target, so the hub-shares committing snapshots in `[a, b)`
-/// should number about that weight over their mean weight. Hub-shares the
-/// sharechain does not show count too (in a burst, many fall past median time
-/// or are orphaned): the hub lists all its hub-shares, and one counts when its
-/// proof holds, it commits the root of the snapshot it names, and its hash
-/// meets the easiest share chain target among the span's hub-shares, so it is
-/// real work for this hub. The rule fails when they number fewer than
-/// `0.9 λ - 5 √λ`, far out in the tail for an honest hub; a bound at or below
-/// zero is not enough work to judge.
+/// Per-snapshot on-chain hub-share statistics for Rule 7.
+struct SnapProven {
+    count: u64,
+    work: u128,
+    easiest_target: U256,
+    min_weight: u64,
+    max_weight: u64,
+}
+
+/// Target and credited weight for off-chain hub-shares within one consecutive
+/// pair `[q_lo, q_hi)` of on-chain committed snapshots.
+#[derive(Debug, Clone, Copy)]
+struct OffChainBracket {
+    q_lo: u32,
+    q_hi: u32,
+    /// Required target (`max` of the bracket's endpoints) and conservative
+    /// credited weight (`min` of the bracket's endpoints) applied uniformly
+    /// across `q_lo <= seq < q_hi`.
+    target: U256,
+    weight: u64,
+}
+
+fn bracket_for(brackets: &[OffChainBracket], seq: u32) -> Option<(U256, u64)> {
+    let idx = brackets
+        .partition_point(|br| br.q_lo <= seq)
+        .checked_sub(1)?;
+    let br = &brackets[idx];
+    (seq < br.q_hi).then_some((br.target, br.weight))
+}
+
+/// Rule 7 (ADR-006 F2, Amendment 55). Within one scale generation, `D` only
+/// falls, so for each consecutive pair of committed snapshots `(q_k, q_{k+1})`
+/// the weight credited between them is bounded from below by
+/// `(total_{k+1} - total_k) · d_{k+1} / 2^64` and from above by
+/// `(total_{k+1} - total_k) · d_k / 2^64`. Summing pair by pair keeps both
+/// bounds tight across multiple decay windows.
 ///
-/// It also fails when they number more than `1.1 λ' + 5 √λ' + 2` (TDR 06
-/// §5.8): a hub that receipts federation work as upstream credits too little
-/// federation work for its hub-shares. `λ'` bounds the credited weight from
-/// above, pair by pair of consecutive committed snapshots at the earlier one's
-/// `D` (no credit between them was at a higher `D`), so the decay within a
-/// span cannot make an honest hub's count look high; the `+ 2` is for
-/// hub-shares found on the span's last jobs and credited after its closing
-/// snapshot.
+/// Proven work is judged directly in weight space using exact `U512` integer
+/// arithmetic with compound-Poisson variance (`Var(W) <= Σ w_pair_max_k · dW_k`),
+/// `2%` systematic margin, and `5.5σ` tail (`0.98 lo - 5.5 √var_lo` below,
+/// `1.02 hi + 5.5 √var_hi + 2 w_span_max` above). Off-chain hub-shares count
+/// only against their local bracket's easiest target and minimum weight so a
+/// difficulty swing cannot be exploited for PoW amplification.
 ///
 /// The snapshots of a fallback the hub declares were taken while it mined
 /// standalone, its node gone: the work credited on them had no share chain to
@@ -2567,8 +2614,7 @@ fn work_conserved(
             return;
         }
     }
-    // seq -> (count, work, easiest target)
-    let mut proven: BTreeMap<u32, (u64, u128, U256)> = BTreeMap::new();
+    let mut proven: BTreeMap<u32, SnapProven> = BTreeMap::new();
     let on_chain: std::collections::HashSet<Key32> = hub_shares
         .iter()
         .filter(|s| !s.is_block)
@@ -2578,10 +2624,24 @@ fn work_conserved(
         let Some(bits) = src.share_bits(&s.share_hash) else {
             continue;
         };
-        let e = proven.entry(s.snapshot_seq).or_default();
-        e.0 += 1;
-        e.1 = e.1.saturating_add(u128::from(share_weight(bits)));
-        e.2 = e.2.max(from_compact(bits));
+        let w = share_weight(bits);
+        let t = from_compact(bits);
+        proven
+            .entry(s.snapshot_seq)
+            .and_modify(|e| {
+                e.count += 1;
+                e.work = e.work.saturating_add(u128::from(w));
+                e.easiest_target = e.easiest_target.max(t);
+                e.min_weight = e.min_weight.min(w);
+                e.max_weight = e.max_weight.max(w);
+            })
+            .or_insert(SnapProven {
+                count: 1,
+                work: u128::from(w),
+                easiest_target: t,
+                min_weight: w,
+                max_weight: w,
+            });
     }
     // Spans of committed snapshots within one scale generation.
     let mut seqs: Vec<u32> = proven
@@ -2600,40 +2660,80 @@ fn work_conserved(
         {
             end += 1;
         }
-        let (a, b) = (&snaps[&seqs[start]].header, &snaps[&seqs[end]].header);
-        let (count, work, easiest) =
-            seqs[start..end]
-                .iter()
-                .fold((0u64, 0u128, U256::zero()), |acc, q| {
-                    (
-                        acc.0 + proven[q].0,
-                        acc.1.saturating_add(proven[q].1),
-                        acc.2.max(proven[q].2),
-                    )
-                });
-        let headers: Vec<&SnapshotHeader> =
-            seqs[start..=end].iter().map(|q| &snaps[q].header).collect();
+        let span = &seqs[start..=end];
         start = end + 1;
-        if count == 0 {
+        if span.len() < 2 {
             continue;
         }
-        let refused = off_chain_proven(
+        let (a, b) = (&snaps[&span[0]].header, &snaps[span.last().unwrap()].header);
+        let (count_on, work_on) = span[..span.len() - 1].iter().fold((0u64, 0u128), |acc, q| {
+            let p = &proven[q];
+            (acc.0 + p.count, acc.1.saturating_add(p.work))
+        });
+        if count_on == 0 {
+            continue;
+        }
+        let mut lo_u256 = U256::zero();
+        let mut hi_u256 = U256::zero();
+        let mut var_lo = U512::zero();
+        let mut var_hi = U512::zero();
+        let mut brackets = Vec::with_capacity(span.len() - 1);
+        for pair in span.windows(2) {
+            let (q0, q1) = (pair[0], pair[1]);
+            let (h0, h1) = (&snaps[&q0].header, &snaps[&q1].header);
+            let delta = U256::from(h1.total_stored.saturating_sub(h0.total_stored));
+            let d_lo = (delta * U256::from(h1.d_at_snapshot)) >> 64;
+            let d_hi = (delta * U256::from(h0.d_at_snapshot)) >> 64;
+            lo_u256 = lo_u256.saturating_add(d_lo);
+            hi_u256 = hi_u256.saturating_add(d_hi);
+            let (p0, p1) = (&proven[&q0], &proven[&q1]);
+            let w_pair_max = U512::from(p0.max_weight.max(p1.max_weight).max(1));
+            var_lo = var_lo.saturating_add(U512::from(d_lo).saturating_mul(w_pair_max));
+            var_hi = var_hi.saturating_add(U512::from(d_hi).saturating_mul(w_pair_max));
+            brackets.push(OffChainBracket {
+                q_lo: q0,
+                q_hi: q1,
+                target: p0.easiest_target.max(p1.easiest_target),
+                weight: p0.min_weight.min(p1.min_weight),
+            });
+        }
+        let (refused, refused_work) = off_chain_proven(
             hub,
             a.snapshot_seq,
             b.snapshot_seq,
-            easiest,
+            &brackets,
             &on_chain,
             snaps,
             src,
         );
-        // The mean weight comes from the shares whose target the chain shows;
-        // off-chain ones add to the count only.
-        let mean = U256::from((work / u128::from(count)).max(1));
-        let count = count + refused;
-        let (lo, hi) = credited_bounds(&headers);
-        let lambda = (lo / mean).low_u128();
-        let lambda_hi = (hi / mean).low_u128();
-        match judge_work(count, lambda, lambda_hi) {
+        let w_prov = U512::from(work_on) + U512::from(refused_work);
+        let w_span_max = U512::from(
+            span.iter()
+                .map(|q| proven[q].max_weight)
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        );
+        let count = count_on + refused;
+        let mean = U256::from((work_on / u128::from(count_on)).max(1));
+        let approx = |x: U256| {
+            let q = x / mean;
+            if q > U256::from(u128::MAX) {
+                u128::MAX
+            } else {
+                q.low_u128()
+            }
+        };
+        let lambda = approx(lo_u256);
+        let lambda_hi = approx(hi_u256);
+        match judge_work_weighted(
+            w_prov,
+            U512::from(lo_u256),
+            U512::from(hi_u256),
+            var_lo,
+            var_hi,
+            w_span_max,
+        ) {
             WorkVerdict::TooFew => cx.fail(
                 7,
                 Some(b.snapshot_seq),
@@ -2659,33 +2759,65 @@ fn work_conserved(
 /// Rule 7's verdict on a span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkVerdict {
-    /// Fewer hub-shares than `0.9 λ − 5 √λ`: credited work no hub-share proves.
+    /// Fewer hub-shares (or less proven weight) than `0.98 λ − 5.5 √λ`:
+    /// credited work no hub-share proves.
     TooFew,
-    /// More than `1.1 λ' + 5 √λ' + 2`: hub-shares whose work was not credited
-    /// to the federation.
+    /// More than `1.02 λ' + 5.5 √λ' + 2`: hub-shares whose work was not
+    /// credited to the federation.
     TooMany,
     Pass,
     /// Within the upper bound, but too little work to judge the lower one.
     NotJudged,
 }
 
-/// Rule 7 on `count` hub-shares against `lambda`, the hub-shares the
-/// credited work implies (from below), and `lambda_hi` (from above). In
-/// integers, as everything on an audit path: `n < 0.9 λ − 5 √λ` is
-/// `9 λ − 10 n > 50 √λ`, compared squared, and so is the upper bound.
-pub fn judge_work(count: u64, lambda: u128, lambda_hi: u128) -> WorkVerdict {
-    // No span of work comes near 2^64 hub-shares; bounded, nothing below overflows.
-    let cap = |l: u128| U256::from(l.min(u128::from(u64::MAX)));
-    let (n, l, lh) = (U256::from(count), cap(lambda), cap(lambda_hi));
-    let ten = U256::from(10u8);
-    // Whether `d > 50 √x`, for `d` and `x` not negative.
-    let beyond = |d: U256, x: U256| d * d > U256::from(2_500u16) * x;
-    // The lower bound is above zero: 9 λ > 50 √λ.
-    let judged = U256::from(81u8) * l > U256::from(2_500u16);
-    let nine_l = U256::from(9u8) * l;
-    let too_few = judged && nine_l > ten * n && beyond(nine_l - ten * n, l);
-    let high = U256::from(11u8) * lh + U256::from(20u8);
-    let too_many = ten * n > high && beyond(ten * n - high, lh);
+/// Rule 7 in weight space (`U512`, exact integer arithmetic) with compound-Poisson
+/// variance (`var_lo`, `var_hi`), `2%` systematic margin (`49/50`, `51/50`),
+/// `5.5σ` tail (`275/50`, squared `75_625`), and `+ 2 * w_span_max` carry.
+/// Reduces identically to [`judge_work`] when every share in the span has the
+/// same weight `w` (`var_lo = lo * w`, `var_hi = hi * w`, `w_span_max = w`).
+fn judge_work_weighted(
+    mut w_prov: U512,
+    mut lo: U512,
+    mut hi: U512,
+    mut var_lo: U512,
+    mut var_hi: U512,
+    mut w_span_max: U512,
+) -> WorkVerdict {
+    // Keep squared 50x products strictly below 2^512 even on adversarial headers.
+    let shift = lo
+        .bits()
+        .max(hi.bits())
+        .max(w_prov.bits())
+        .max(w_span_max.bits())
+        .saturating_sub(240);
+    if shift > 0 {
+        w_prov >>= shift;
+        lo >>= shift;
+        hi >>= shift;
+        w_span_max >>= shift;
+        var_lo >>= shift * 2;
+        var_hi >>= shift * 2;
+    }
+    let c49 = U512::from(49u64);
+    let c50 = U512::from(50u64);
+    let c51 = U512::from(51u64);
+    let c100 = U512::from(100u64);
+    let c2401 = U512::from(2_401u64);
+    let c75625 = U512::from(75_625u64);
+
+    // Lower bound is above zero: 49 lo > 275 √var_lo <=> 2_401 lo^2 > 75_625 var_lo.
+    let judged = c2401 * lo * lo > c75625 * var_lo;
+    let lo_49 = c49 * lo;
+    let prov_50 = c50 * w_prov;
+    let too_few = judged && lo_49 > prov_50 && {
+        let d = lo_49 - prov_50;
+        d * d > c75625 * var_lo
+    };
+    let high = c51 * hi + c100 * w_span_max;
+    let too_many = prov_50 > high && {
+        let d = prov_50 - high;
+        d * d > c75625 * var_hi
+    };
     if too_few {
         WorkVerdict::TooFew
     } else if too_many {
@@ -2695,6 +2827,19 @@ pub fn judge_work(count: u64, lambda: u128, lambda_hi: u128) -> WorkVerdict {
     } else {
         WorkVerdict::NotJudged
     }
+}
+
+/// Rule 7 on `count` hub-shares against `lambda`, the hub-shares the
+/// credited work implies (from below), and `lambda_hi` (from above). In
+/// integers, as everything on an audit path: `n < 0.98 λ − 5.5 √λ` is
+/// `49 λ − 50 n > 275 √λ`, compared squared (`275^2 = 75_625`), and so is the
+/// upper bound (`1.02 λ' + 5.5 √λ' + 2`).
+pub fn judge_work(count: u64, lambda: u128, lambda_hi: u128) -> WorkVerdict {
+    // No span of work comes near 2^64 hub-shares; bounded to u64::MAX so counts
+    // and implied shares share the same domain without overflow.
+    let cap = |l: u128| U512::from(l.min(u128::from(u64::MAX)));
+    let (n, l, lh) = (U512::from(count), cap(lambda), cap(lambda_hi));
+    judge_work_weighted(n, l, lh, l, lh, U512::one())
 }
 
 /// A stretch the hub mined standalone, its node gone (`/federation/fallbacks`), and the
@@ -2757,39 +2902,43 @@ fn fallbacks(hub: &Key32, src: &dyn Sources) -> Result<Vec<Fallback>> {
 }
 
 /// The weight credited between the first and last of `headers` (committed
-/// snapshots of one scale generation, oldest first), bounded from below by
-/// `(total_last − total_first) · d_last / 2^64`, as rule 7 always read it,
-/// and from above by the sum over consecutive pairs of the total's rise at
-/// the earlier snapshot's `D`.
+/// snapshots of one scale generation, oldest first), bounded pair by pair
+/// across consecutive snapshots: from below at the later snapshot's `D`, and
+/// from above at the earlier snapshot's `D`.
 pub fn credited_bounds(headers: &[&SnapshotHeader]) -> (U256, U256) {
-    let (Some(a), Some(b)) = (headers.first(), headers.last()) else {
-        return (U256::zero(), U256::zero());
-    };
-    let lo = (U256::from(b.total_stored.saturating_sub(a.total_stored))
-        * U256::from(b.d_at_snapshot))
-        >> 64;
+    let lo = headers.windows(2).fold(U256::zero(), |acc, w| {
+        acc.saturating_add(
+            (U256::from(w[1].total_stored.saturating_sub(w[0].total_stored))
+                * U256::from(w[1].d_at_snapshot))
+                >> 64,
+        )
+    });
     let hi = headers.windows(2).fold(U256::zero(), |acc, w| {
-        acc + ((U256::from(w[1].total_stored.saturating_sub(w[0].total_stored))
-            * U256::from(w[0].d_at_snapshot))
-            >> 64)
+        acc.saturating_add(
+            (U256::from(w[1].total_stored.saturating_sub(w[0].total_stored))
+                * U256::from(w[0].d_at_snapshot))
+                >> 64,
+        )
     });
     (lo, hi)
 }
 
 /// The hub's hub-shares committing snapshots in `[a, b)` that the sharechain
 /// does not show, whose proof holds: the root of the snapshot it names, and a
-/// hash meeting `easiest`.
+/// hash meeting its local bracket's required target, credited at that bracket's
+/// conservative weight. Returns `(refused_count, refused_work)`.
 fn off_chain_proven(
     hub: &Key32,
     a: u32,
     b: u32,
-    easiest: U256,
+    brackets: &[OffChainBracket],
     on_chain: &std::collections::HashSet<Key32>,
     snaps: &HashMap<u32, SnapView>,
     src: &dyn Sources,
-) -> u64 {
+) -> (u64, u128) {
     let to = b.saturating_sub(1);
-    let mut n = 0;
+    let mut n = 0u64;
+    let mut work = 0u128;
     // Each snapshot's root. When hashrate far outruns the share chain most hub-shares
     // are refused, and a snapshot all of whose shares were refused is in no chain
     // record, so `snaps` has not got it: its header is asked for here, once. Skipping
@@ -2804,13 +2953,13 @@ fn off_chain_proven(
             &format!("/hubshares?from_seq={a}&to_seq={to}&offset={offset}"),
             None,
         ) else {
-            return n;
+            return (n, work);
         };
         let Ok(body) = verified(env, hub) else {
-            return n;
+            return (n, work);
         };
         let page = body["hub_shares"].as_array().cloned().unwrap_or_default();
-        let mut wanted: Vec<(Key32, u32)> = Vec::new();
+        let mut wanted: Vec<(Key32, u32, u64)> = Vec::new();
         let mut new = 0usize;
         for r in &page {
             let Ok(share) = Key32::from_hex(r["share_hash"].as_str().unwrap_or("")) else {
@@ -2823,32 +2972,35 @@ fn off_chain_proven(
                 continue;
             }
             new += 1;
-            if !on_chain.contains(&share) && meets(&share.0, easiest) {
-                wanted.push((share, seq));
+            if let Some((t_check, w_credit)) = bracket_for(brackets, seq) {
+                if !on_chain.contains(&share) && meets(&share.0, t_check) {
+                    wanted.push((share, seq, w_credit));
+                }
             }
         }
         // A page of nothing new does not move the list on: a hub that serves the
         // same page for ever has no more to count.
         if new == 0 || seen.len() > MAX_ITEMS {
-            return n;
+            return (n, work);
         }
         let shares: Vec<Key32> = wanted.iter().map(|w| w.0).collect();
         let proven = src.prove_hub_shares(hub, &shares);
-        for (share, seq) in wanted {
+        for (share, seq, w_credit) in wanted {
             let root = *roots.entry(seq).or_insert_with(|| match snaps.get(&seq) {
                 Some(view) => Some(Key32(view.header.hub_ledger_root())),
                 None => served_root(hub, seq, src),
             });
             if root.is_some() && proven.get(&share) == root.map(|r| (seq, r)).as_ref() {
                 n += 1;
+                work = work.saturating_add(u128::from(w_credit));
             }
         }
         if body["truncated"] != json!(true) {
-            return n;
+            return (n, work);
         }
         offset += page.len();
     }
-    n
+    (n, work)
 }
 
 /// The root of the federation snapshot `seq`, by the header the hub serves.
@@ -3126,11 +3278,17 @@ mod tests {
             rows: rows.clone(),
         };
         let on_chain: HashSet<Key32> = [rows[0].0].into_iter().collect();
-        let n = off_chain_proven(
+        let brackets = [OffChainBracket {
+            q_lo: 1,
+            q_hi: 8,
+            target: U256::MAX,
+            weight: 10,
+        }];
+        let (n, w) = off_chain_proven(
             &key.pubkey(),
             1,
             8,
-            U256::MAX,
+            &brackets,
             &on_chain,
             &HashMap::new(),
             &hub,
@@ -3140,6 +3298,7 @@ mod tests {
             seqs.len() as u64 - 1,
             "one is on the chain, the rest proven once"
         );
+        assert_eq!(w, u128::from(n) * 10);
     }
 
     #[test]
@@ -3197,24 +3356,26 @@ mod tests {
         // the two hub-shares a span's end may carry over.
         assert_eq!(judge_work(3, 4, 4), WorkVerdict::NotJudged);
         assert_eq!(judge_work(2, 0, 0), WorkVerdict::NotJudged);
-        // The bounds exactly, in integers: at λ = 100 the low bound is 40 and the
-        // high one 162; λ = 31 is the least work judged from below.
-        assert_eq!(judge_work(40, 100, 100), WorkVerdict::Pass);
-        assert_eq!(judge_work(39, 100, 100), WorkVerdict::TooFew);
-        assert_eq!(judge_work(162, 100, 100), WorkVerdict::Pass);
-        assert_eq!(judge_work(163, 100, 100), WorkVerdict::TooMany);
-        assert_eq!(judge_work(0, 30, 30), WorkVerdict::NotJudged);
-        assert_eq!(judge_work(0, 31, 31), WorkVerdict::TooFew);
+        assert_eq!(judge_work(3, 0, 0), WorkVerdict::TooMany);
+        // The bounds exactly, in integers (2% + 5.5σ): at λ = 100 the low bound
+        // is 0.98*100 - 5.5*10 = 43 and the high one 1.02*100 + 5.5*10 + 2 = 159;
+        // λ = 32 is the least work judged from below (2401*31 = 74431 <= 75625 < 2401*32).
+        assert_eq!(judge_work(43, 100, 100), WorkVerdict::Pass);
+        assert_eq!(judge_work(42, 100, 100), WorkVerdict::TooFew);
+        assert_eq!(judge_work(159, 100, 100), WorkVerdict::Pass);
+        assert_eq!(judge_work(160, 100, 100), WorkVerdict::TooMany);
+        assert_eq!(judge_work(0, 31, 31), WorkVerdict::NotJudged);
+        assert_eq!(judge_work(0, 32, 32), WorkVerdict::TooFew);
         assert_eq!(
             judge_work(u64::MAX, u128::MAX, u128::MAX),
             WorkVerdict::Pass
         );
     }
 
-    /// Over a span of three decay windows, the credited weight read at the
-    /// last snapshot's `D` is a third of the truth: the lower bound holds,
-    /// but an upper bound from it would fail an honest hub. Read pair by pair
-    /// at each earlier snapshot's `D` it is within a few percent above.
+    /// Over a span of three decay windows, reading both `lo` and `hi` pair by
+    /// pair keeps both within a few percent of the truth (where reading `lo` at
+    /// only the last snapshot's `D` decayed to a third of the truth and let
+    /// multi-window phantom dilution escape).
     #[test]
     fn rule_7_upper_bound_survives_the_decay() {
         let w = 65_536u64;
@@ -3229,23 +3390,394 @@ mod tests {
         let refs: Vec<&SnapshotHeader> = headers.iter().collect();
         let (lo, hi) = credited_bounds(&refs);
         let truth = U256::from(3_000 * w as u128);
-        assert!(lo < truth && truth <= hi, "{lo} {truth} {hi}");
+        assert!(lo <= truth && truth <= hi, "{lo} {truth} {hi}");
         assert!(hi < truth * U256::from(104u8) / U256::from(100u8), "{hi}");
-        assert!(lo < truth / U256::from(3u8) + U256::from(w));
+        assert!(lo > truth * U256::from(96u8) / U256::from(100u8), "{lo}");
         // Hub-shares ten times a share's weight: 300 for the true work.
         let mean = U256::from(10 * w);
         let (lambda, lambda_hi) = ((lo / mean).low_u128(), (hi / mean).low_u128());
         assert_eq!(judge_work(300, lambda, lambda_hi), WorkVerdict::Pass);
-        assert_eq!(judge_work(300, lambda, lambda), WorkVerdict::TooMany);
         // Two thirds of the work receipted upstream: the hub credits 100
         // hub-shares' worth, the chain shows 300.
         assert_eq!(
             judge_work(300, lambda / 3, lambda_hi / 3),
             WorkVerdict::TooMany
         );
-        // One snapshot pair: the same bounds as rule 7 always used below.
+        // One snapshot pair: still uses the single-pair formula (which decays
+        // across 3 windows to a third of truth when intermediate headers are omitted).
         let pair = [&headers[0], &headers[60]];
-        let (lo1, _) = credited_bounds(&pair);
-        assert_eq!(lo1, lo);
+        let (lo_pair, _) = credited_bounds(&pair);
+        assert!(lo_pair < truth / U256::from(3u8) + U256::from(w));
+        assert!(lo > lo_pair * U256::from(2u8));
+    }
+
+    /// Multi-window phantom dilution (25% phantom work across 3 decay windows):
+    /// pairwise `lo` keeps the lower bound tight and catches `TooFew`, whereas
+    /// the old single-endpoint `lo` decayed to ~1/3 of truth and missed it.
+    #[test]
+    fn rule_7_catches_multi_window_phantom_dilution() {
+        let w = 65_536u64;
+        let mut l = ScoreLedger::new(alpha_for_window(1_000), 32);
+        let mut headers = vec![header(1, l.d_fp, l.total_stored)];
+        for i in 1..=4_000u32 {
+            // 3 real shares + 1 phantom share out of every 4 (25% phantom dilution).
+            let miner = if i % 4 == 0 {
+                Key32([9; 32])
+            } else {
+                Key32([2; 32])
+            };
+            l.credit(miner, w);
+            if i % 50 == 0 {
+                headers.push(header(1 + i / 50, l.d_fp, l.total_stored));
+            }
+        }
+        let refs: Vec<&SnapshotHeader> = headers.iter().collect();
+        let (lo, hi) = credited_bounds(&refs);
+        // Hub-shares weigh 2 * w: 3,000 real shares produce 1,500 hub-shares,
+        // while 4,000 credited shares imply ~2,000 hub-shares.
+        let share_w = U256::from(2 * w);
+        let (lambda, lambda_hi) = ((lo / share_w).low_u128(), (hi / share_w).low_u128());
+        assert_eq!(judge_work(1_500, lambda, lambda_hi), WorkVerdict::TooFew);
+        // Under the old single-endpoint lo, 1,500 hub-shares exceeded the decayed bound.
+        let (lo_old, _) = credited_bounds(&[headers.first().unwrap(), headers.last().unwrap()]);
+        let lambda_old = (lo_old / share_w).low_u128();
+        assert!(lambda_old < 1_500, "old decayed lambda was {lambda_old}");
+    }
+
+    /// Helper `Sources` for direct `work_conserved` tests: serves share bits,
+    /// optional off-chain `/hubshares`, and proofs.
+    struct WorkTestSrc {
+        key: SigningKey,
+        bits: HashMap<Key32, u32>,
+        off_chain: Vec<(Key32, u32)>,
+        headers: HashMap<u32, SnapshotHeader>,
+    }
+
+    impl Sources for WorkTestSrc {
+        fn hub_get(&self, path: &str, _auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
+            let body = if let Some(q) = path.strip_prefix("/hubshares?from_seq=") {
+                let (from, rest) = q.split_once("&to_seq=").unwrap();
+                let (to, offset) = rest.split_once("&offset=").unwrap();
+                let (from, to): (u32, u32) = (from.parse().unwrap(), to.parse().unwrap());
+                let off: usize = offset.parse().unwrap();
+                let rows: Vec<&(Key32, u32)> = self
+                    .off_chain
+                    .iter()
+                    .filter(|(_, s)| (from..=to).contains(s))
+                    .skip(off)
+                    .collect();
+                json!({
+                    "truncated": false,
+                    "hub_shares": rows.iter().map(|(h, s)| json!({
+                        "share_hash": h.hex(),
+                        "snapshot_seq": s,
+                    })).collect::<Vec<_>>(),
+                })
+            } else if let Some(rest) = path.strip_prefix("/ledger/") {
+                let seq: u32 = rest.split('?').next().unwrap().parse().unwrap();
+                let h = self
+                    .headers
+                    .get(&seq)
+                    .ok_or_else(|| SourceError::NotFound(path.into()))?;
+                json!({ "header_hex": hex::encode(h.to_bytes()) })
+            } else {
+                return Err(SourceError::NotFound(path.into()));
+            };
+            Ok(Envelope::sign(&self.key, body, 1))
+        }
+        fn share_bits(&self, share: &Key32) -> Option<u32> {
+            self.bits.get(share).copied()
+        }
+        fn prove_hub_share(&self, _hub: &Key32, share: &Key32) -> Option<(u32, Key32)> {
+            let seq = self.off_chain.iter().find(|(h, _)| h == share)?.1;
+            let root = self.headers.get(&seq)?.hub_ledger_root();
+            Some((seq, Key32(root)))
+        }
+        fn fed_hub_shares(&self, _: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
+            Ok(vec![])
+        }
+        fn fed_blocks(&self) -> Result<Vec<BlockRecord>, SourceError> {
+            Ok(vec![])
+        }
+        fn chain_tip(&self) -> Result<u32, SourceError> {
+            Ok(0)
+        }
+        fn chain_payments(&self, _: &[u8]) -> Result<Vec<Payment>, SourceError> {
+            Ok(vec![])
+        }
+        fn publish_evidence(&self, _: &Event) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+
+    fn test_ctx(hub: Key32) -> Ctx {
+        Ctx {
+            report: Report {
+                hub_npub: hub,
+                miner_npub: Key32([2; 32]),
+                path: Path::Federation,
+                checked_ms: 0,
+                rules: BTreeMap::new(),
+                failures: vec![],
+                receipts: 0,
+                snapshots_checked: 0,
+                snapshots_pruned_meanwhile: 0,
+                blocks_checked: 0,
+                expected_sats: 0,
+                received_sats: 0,
+                upstream_due_sats: 0,
+                upstream_days_checked: 0,
+                relay_headers_checked: 0,
+                unexplained_blocks: 0,
+                unexplained_sats: 0,
+                blocks_before_retention: 0,
+                fallbacks: vec![],
+                terms: vec![],
+                upstream_pools: vec![],
+                split: None,
+                account: None,
+                evidence: vec![],
+                notes: vec![],
+                memory: Memory::default(),
+            },
+            touched: BTreeMap::new(),
+        }
+    }
+
+    fn share_block(hub: Key32, hash: Key32, seq: u32) -> ShareBlock {
+        ShareBlock {
+            index: 0,
+            share_hash: hash,
+            prev_share: Key32::default(),
+            hub_npub: hub,
+            payout_script: vec![],
+            snapshot_seq: seq,
+            hub_ledger_root: Key32::default(),
+            donation_bps: 0,
+            weight: 0,
+            height: 0,
+            is_block: false,
+            received_ms: 0,
+        }
+    }
+
+    /// An honest hub crossing a 16x ASERT difficulty ramp within a single span
+    /// passes Rule 7 with compound-Poisson variance, even with an ordinary
+    /// -3σ fluctuation in the high-difficulty phase that skewed the old
+    /// unweighted mean-weight check.
+    #[test]
+    fn rule_7_honest_hub_survives_16x_asert_difficulty_ramp() {
+        let key = SigningKey::from_seed("ramp hub");
+        let hub = key.pubkey();
+        let bits_1x: u32 = 0x1d00_ffff; // diff 1, w = 65_536
+        let bits_16x: u32 = 0x1d00_1000; // ~16x diff, w = 1_048_576
+        let w1 = share_weight(bits_1x);
+        let w16 = share_weight(bits_16x);
+        assert!(w16 >= 15 * w1 && w16 <= 17 * w1);
+
+        // No decay (D = 2^64 constant) to isolate the difficulty-ramp variance.
+        let d = 1u128 << 64;
+        // Phase 1 (seq 1 -> 2): 500 expected shares at 1x -> hub finds 520 (+0.9σ).
+        // Phase 2 (seq 2 -> 3): 40 expected shares at 16x -> hub finds 20 (-3.16σ).
+        let cred_1 = 500u128 * u128::from(w1);
+        let cred_2 = 40u128 * u128::from(w16);
+        let h1 = header(1, d, 0);
+        let h2 = header(2, d, cred_1);
+        let h3 = header(3, d, cred_1 + cred_2);
+        let mut snaps = HashMap::new();
+        for h in [&h1, &h2, &h3] {
+            snaps.insert(
+                h.snapshot_seq,
+                SnapView {
+                    header: h.clone(),
+                    header_hex: hex::encode(h.to_bytes()),
+                    leaf: None,
+                },
+            );
+        }
+        let mut hub_shares = Vec::new();
+        let mut bits = HashMap::new();
+        let mut idx = 1u32;
+        let mut add = |seq: u32, b: u32, count: usize| {
+            for _ in 0..count {
+                let mut raw = [0u8; 32];
+                raw[..4].copy_from_slice(&idx.to_le_bytes());
+                idx += 1;
+                let h = Key32(raw);
+                bits.insert(h, b);
+                hub_shares.push(share_block(hub, h, seq));
+            }
+        };
+        add(1, bits_1x, 520);
+        add(2, bits_16x, 20);
+        add(3, bits_16x, 1);
+
+        let src = WorkTestSrc {
+            key,
+            bits,
+            off_chain: vec![],
+            headers: HashMap::new(),
+        };
+        let mut cx = test_ctx(hub);
+        work_conserved(&hub, &hub_shares, &snaps, &[], &src, &mut cx);
+        assert!(cx.report.failures.is_empty(), "{:?}", cx.report.failures);
+        assert_eq!(cx.touched.get(&7), Some(&true));
+    }
+
+    /// Off-chain PoW amplification attempt: withholding easy (`w=1x`) shares
+    /// next to a hard (`w=128x`) snapshot cannot forge `128x` weight, either at
+    /// the hard snapshot itself (rejected by `exact_target`) or at an
+    /// intermediate snapshot (credited only at `between_weight = min_weight`).
+    #[test]
+    fn rule_7_blocks_off_chain_pow_amplification() {
+        let key = SigningKey::from_seed("amp hub");
+        let hub = key.pubkey();
+        let bits_easy: u32 = 0x1d00_ffff; // w = 65_536
+        let bits_hard: u32 = 0x1c02_0000; // ~128x harder
+        let w_easy = share_weight(bits_easy);
+        let w_hard = share_weight(bits_hard);
+        assert!(w_hard >= 100 * w_easy);
+
+        let t_easy = from_compact(bits_easy);
+        let t_hard = from_compact(bits_hard);
+        assert!(t_easy > t_hard);
+
+        let d = 1u128 << 64;
+        // Hub credits 100 hard shares' worth of work (100 * w_hard) across seq 1..3,
+        // has only 1 real on-chain hard share at seq 1 and 1 easy share at seq 3,
+        // and tries to pad with 100 easy off-chain shares (hashes meeting t_easy
+        // but NOT t_hard) split across seq 1 and intermediate seq 2.
+        let mut h1 = header(1, d, 0);
+        let mut h2 = header(2, d, 50 * u128::from(w_hard));
+        let mut h3 = header(3, d, 100 * u128::from(w_hard));
+        for h in [&mut h1, &mut h2, &mut h3] {
+            h.hub_npub = hub;
+        }
+        let mut snaps = HashMap::new();
+        for h in [&h1, &h3] {
+            snaps.insert(
+                h.snapshot_seq,
+                SnapView {
+                    header: h.clone(),
+                    header_hex: hex::encode(h.to_bytes()),
+                    leaf: None,
+                },
+            );
+        }
+        let mut headers_map = HashMap::new();
+        for h in [&h1, &h2, &h3] {
+            headers_map.insert(h.snapshot_seq, h.clone());
+        }
+
+        let on1 = Key32([0; 32]);
+        let on3 = Key32([1; 32]);
+        let mut bits = HashMap::new();
+        bits.insert(on1, bits_hard);
+        bits.insert(on3, bits_easy);
+        let hub_shares = vec![share_block(hub, on1, 1), share_block(hub, on3, 3)];
+
+        // Easy hashes strictly between t_hard and t_easy (meet t_easy, fail t_hard).
+        let mut off_chain = Vec::new();
+        for i in 1..=100u64 {
+            let val = t_hard + U256::from(i);
+            assert!(val <= t_easy && val > t_hard);
+            let mut raw = [0u8; 32];
+            val.to_little_endian(&mut raw);
+            let seq = if i <= 50 { 1 } else { 2 };
+            off_chain.push((Key32(raw), seq));
+        }
+
+        let src = WorkTestSrc {
+            key,
+            bits,
+            off_chain,
+            headers: headers_map,
+        };
+        let on_chain_set: HashSet<Key32> = [on1, on3].into_iter().collect();
+        let brackets = [OffChainBracket {
+            q_lo: 1,
+            q_hi: 3,
+            target: t_easy,
+            weight: w_easy,
+        }];
+        let (refused, refused_work) =
+            off_chain_proven(&hub, 1, 3, &brackets, &on_chain_set, &snaps, &src);
+        // All 100 easy shares across `[q_lo, q_hi)` count only at `w_easy` (NOT `w_hard`),
+        // so zero PoW amplification is possible.
+        assert_eq!(refused, 100);
+        assert_eq!(refused_work, 100 * u128::from(w_easy));
+
+        let mut cx = test_ctx(hub);
+        work_conserved(&hub, &hub_shares, &snaps, &[], &src, &mut cx);
+        assert!(
+            cx.report.failures.iter().any(|f| f.rule == 7),
+            "expected Rule 7 TooFew failure, got {:?}",
+            cx.report.failures
+        );
+    }
+
+    /// LOW-4 regression: if sharechain difficulty falls while snapshot `q_lo` is
+    /// still current during a refusal burst, off-chain shares at `seq == q_lo`
+    /// meeting the eased target (`max(easiest_target)`) are still counted at
+    /// `min(min_weight)`, so an honest hub passes Rule 7.
+    #[test]
+    fn rule_7_counts_off_chain_shares_at_q_lo_during_falling_difficulty() {
+        let key = SigningKey::from_seed("falling-diff hub");
+        let hub = key.pubkey();
+        let bits_1x: u32 = 0x1d00_ffff; // w = 65_536
+        let bits_4x: u32 = 0x1d00_4000; // ~4x harder
+        let w1 = share_weight(bits_1x);
+        let w4 = share_weight(bits_4x);
+        let t1 = from_compact(bits_1x);
+        let t4 = from_compact(bits_4x);
+        assert!(t1 > t4 && w4 >= 3 * w1 && w4 <= 5 * w1);
+
+        let d = 1u128 << 64;
+        let credited = u128::from(w4) + 200 * u128::from(w1);
+        let mut h1 = header(1, d, 0);
+        let mut h2 = header(2, d, credited);
+        h1.hub_npub = hub;
+        h2.hub_npub = hub;
+        let mut snaps = HashMap::new();
+        let mut headers_map = HashMap::new();
+        for h in [&h1, &h2] {
+            snaps.insert(
+                h.snapshot_seq,
+                SnapView {
+                    header: h.clone(),
+                    header_hex: hex::encode(h.to_bytes()),
+                    leaf: None,
+                },
+            );
+            headers_map.insert(h.snapshot_seq, h.clone());
+        }
+
+        let on1 = Key32([0; 32]);
+        let on2 = Key32([1; 32]);
+        let mut bits = HashMap::new();
+        bits.insert(on1, bits_4x);
+        bits.insert(on2, bits_1x);
+        let hub_shares = vec![share_block(hub, on1, 1), share_block(hub, on2, 2)];
+
+        // 200 refused shares at `seq == q_lo` (1) meeting `t1` (but NOT `t4`).
+        let mut off_chain = Vec::new();
+        for i in 1..=200u64 {
+            let val = t4 + U256::from(i);
+            assert!(val <= t1 && val > t4);
+            let mut raw = [0u8; 32];
+            val.to_little_endian(&mut raw);
+            off_chain.push((Key32(raw), 1));
+        }
+
+        let src = WorkTestSrc {
+            key,
+            bits,
+            off_chain,
+            headers: headers_map,
+        };
+        let mut cx = test_ctx(hub);
+        work_conserved(&hub, &hub_shares, &snaps, &[], &src, &mut cx);
+        assert!(cx.report.failures.is_empty(), "{:?}", cx.report.failures);
+        assert_eq!(cx.touched.get(&7), Some(&true));
     }
 }

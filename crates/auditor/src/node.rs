@@ -29,7 +29,9 @@
 use crate::sources::{hub_get, hub_post, Payment, SourceError, Sources};
 use fed_sidecar::federation::{BlockRecord, HubPaid, ShareBlock};
 use fed_sidecar::ipc::PaidShare;
-use fed_sidecar::p2pool::{attribute, attribute_no_share, NoShareBlock, ShareIndex, WindowParams};
+use fed_sidecar::p2pool::{
+    attribute, attribute_no_share, AttributionError, NoShareBlock, ShareIndex, WindowParams,
+};
 use hub_api::api::HUB_SHARE_PROOFS_PAGE;
 use hub_api::bitcoind::BitcoindRpc;
 use hub_api::p2pool_api::NodeApi;
@@ -162,6 +164,8 @@ struct Scanned {
     left_out: bool,
     /// It pays the hub, and neither the hub nor this node's chain explains it.
     unexplained: bool,
+    /// This hub mined the federated block and its coinbase failed window attribution.
+    malformed: Option<String>,
 }
 
 /// What a coinbase pays `script`. A valid one pays less than 21 million bitcoin in
@@ -484,6 +488,7 @@ impl NodeSources {
                 listed_paid: BTreeMap::new(),
                 unexplained: false,
                 left_out: false,
+                malformed: None,
             })
             .collect();
         Ok(())
@@ -629,7 +634,7 @@ impl NodeSources {
             if b.parts.is_some() || b.left_out || !pays_by_window(b, &script) {
                 continue;
             }
-            let Some(paying) = fed.index.on_chain_by_btc_hash(&b.hash) else {
+            let Some(paying) = fed.index.on_chain_by_btc_hash(&b.hash).cloned() else {
                 // Not a share: it may still be the federation's block, this hub's or
                 // another's. Too near the tip to say yet, it is left for a later run.
                 let time = self.rpc.header_facts(b.height).map_err(other)?.time;
@@ -667,14 +672,78 @@ impl NodeSources {
                 }
                 continue;
             };
-            match attribute(&fed.index, paying, &b.coinbase, &script, &chain, fed.params) {
+            fed.api
+                .index_range_down(
+                    &mut fed.index,
+                    &mut fed.indexed_from,
+                    paying.height.saturating_sub(span),
+                )
+                .map_err(other)?;
+            match attribute(
+                &fed.index,
+                &paying,
+                &b.coinbase,
+                &script,
+                &chain,
+                fed.params,
+            ) {
                 Ok(a) => {
                     b.parts = Some(a.parts);
                     b.listed_paid = a.listed_paid;
                 }
-                Err(e) => {
-                    tracing::warn!(block = %b.hash.short(), "window not attributed: {e}");
-                    b.parts = Some(vec![(b.hash, 0)]);
+                Err(e @ AttributionError::Missing(_)) => {
+                    // Data-availability gap (e.g. an uncle or parent share the node API did
+                    // not serve): leave `b.parts = None` so a later run retries, never
+                    // accusing the hub under Rule 6.
+                    tracing::warn!(
+                        block = %b.hash.short(),
+                        height = b.height,
+                        "window attribution incomplete (will retry): {e}"
+                    );
+                }
+                Err(
+                    e @ (AttributionError::Unreadable(_)
+                    | AttributionError::Payout(_)
+                    | AttributionError::NotInWindow),
+                ) => {
+                    // Non-malformed attribution failure: peer-chosen address/list parse error,
+                    // auditor-side reconstruction error, or a valid coinbase paying the hub via
+                    // another peer's payee list while the hub has no share in the window. Report
+                    // as unexplained without failing Rule 6, while keeping `(b.hash, 0)` on a
+                    // proven own block so Rule 3 still checks its root commitment.
+                    tracing::warn!(
+                        block = %b.hash.short(),
+                        height = b.height,
+                        "window not attributed: {e}"
+                    );
+                    self.prove_many(hub, fed, &[b.hash])?;
+                    let own = fed.proven.get(&b.hash).is_some_and(|p| p.0 != UNLISTED_SEQ);
+                    b.parts = Some(if own { vec![(b.hash, 0)] } else { vec![] });
+                    b.unexplained = true;
+                }
+                Err(
+                    e @ (AttributionError::UnaccountedSats { .. }
+                    | AttributionError::Mismatch { .. }
+                    | AttributionError::CoinbaseOverflow),
+                ) => {
+                    // Coinbase-content violation: attribute to this hub only when its own
+                    // signed proof admits mining this block (`paying.payee` is public and
+                    // any third party could set it).
+                    self.prove_many(hub, fed, &[b.hash])?;
+                    let own = fed.proven.get(&b.hash).is_some_and(|p| p.0 != UNLISTED_SEQ);
+                    if own {
+                        tracing::warn!(
+                            block = %b.hash.short(),
+                            height = b.height,
+                            "hub's own federated block failed window attribution: {e}"
+                        );
+                        b.malformed = Some(e.to_string());
+                        b.parts = Some(vec![(b.hash, paid_to(&b.coinbase, &script))]);
+                    } else {
+                        tracing::warn!(block = %b.hash.short(), "window not attributed: {e}");
+                        b.parts = Some(vec![]);
+                        b.unexplained = true;
+                    }
                 }
             }
         }
@@ -710,6 +779,7 @@ impl NodeSources {
             if gone {
                 b.parts = None;
                 b.listed_paid.clear();
+                b.malformed = None;
                 b.left_out = true;
                 left_out += 1;
             }
@@ -822,6 +892,7 @@ impl NodeSources {
                     listed_paid: BTreeMap::new(),
                     unexplained: false,
                     left_out: false,
+                    malformed: None,
                 });
             }
         }
@@ -1283,6 +1354,15 @@ impl Sources for NodeSources {
             .collect()
     }
 
+    fn malformed_blocks(&self) -> Vec<(Key32, u32, String)> {
+        let scan = self.scan.lock().unwrap();
+        scan.blocks
+            .iter()
+            .filter(|b| !b.left_out)
+            .filter_map(|b| b.malformed.as_ref().map(|e| (b.hash, b.height, e.clone())))
+            .collect()
+    }
+
     fn relay_rotations(&self, authors: &[Key32]) -> Vec<Event> {
         if self.relays.is_empty() {
             return Vec::new();
@@ -1434,6 +1514,7 @@ mod tests {
             listed_paid: BTreeMap::new(),
             left_out: false,
             unexplained: false,
+            malformed: None,
         });
         let heights = |p: Vec<Payment>| p.iter().map(|p| p.height).collect::<Vec<_>>();
         assert_eq!(
@@ -1633,5 +1714,451 @@ mod tests {
         assert_eq!(first_height_from(50, 0, 4, at).unwrap(), Some(4));
         assert_eq!(first_height_from(55, 0, 4, at).unwrap(), None);
         assert_eq!(first_height_from(25, 3, 2, at).unwrap(), None);
+    }
+
+    /// A federated block whose coinbase takes an illegal finder's cut fails the
+    /// audit (Rule 6) when mined by this hub (even with a valid Rule 3 share
+    /// proof, and Rule 5 accounts for the hub's sats rather than zero), whereas
+    /// a malformed block mined by another peer marks `unexplained_blocks == 1`
+    /// without framing the honest hub.
+    #[test]
+    fn malformed_federated_block_fails_own_hub_and_does_not_frame_honest_hub() {
+        struct TimedBlocks(Blocks);
+        impl BlockReader for TimedBlocks {
+            fn tip(&self) -> anyhow::Result<u32> {
+                self.0.tip()
+            }
+            fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+                self.0.block_hash(height)
+            }
+            fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+                self.0.block_txs(hash)
+            }
+            fn header_facts(&self, height: u32) -> anyhow::Result<BlockFacts> {
+                Ok(BlockFacts {
+                    height,
+                    time: 1_000 + height,
+                    mediantime: 1_000 + height,
+                    bits: 0x1d00_ffff,
+                })
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            /// Hub proved mining the malformed block -> fails Rule 6.
+            OwnMalformed,
+            /// Peer mined the malformed block (peer payee, no hub proof) -> unexplained, ok.
+            PeerMalformed,
+            /// MEDIUM-3: third party set `paying.payee = hub_script` without hub proof -> unexplained, ok.
+            SpoofedPayeeMalformed,
+            /// HIGH-2: missing uncle in node API (`AttributionError::Missing`) -> retries (`parts = None`), ok.
+            MissingUncle,
+            /// HIGH-2: peer share has undecodable address (`AttributionError::Unreadable`) -> unexplained, ok.
+            UnreadablePeerShare,
+            /// MEDIUM-N1: peer share's payee list names `hub_script` above dust while the hub has no
+            /// share in the window (`AttributionError::NotInWindow`), on a valid coinbase mined and
+            /// proved by the hub -> ok, not malformed, Rule 3 still checks the block's commitment.
+            ListedHubNotInWindow,
+        }
+
+        let run_case = |case: Case| {
+            let key = SigningKey::from_seed("malformed-test-hub");
+            let miner_key = SigningKey::from_seed("malformed-test-miner");
+            let hub = key.pubkey();
+            let hub_script = vec![
+                0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            ];
+            let peer_script = vec![
+                0x00, 0x14, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+                39, 40,
+            ];
+            let cut_script = vec![
+                0x00, 0x14, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+                99, 99,
+            ];
+            let hub_addr = btc::script_to_address(&hub_script, "signet").unwrap();
+            let peer_addr = btc::script_to_address(&peer_script, "signet").unwrap();
+
+            let header = SnapshotHeader {
+                hub_npub: hub,
+                path: Path::Federation,
+                snapshot_seq: 1,
+                scale_gen: 0,
+                d_at_snapshot: 1 << 64,
+                total_stored: 100,
+                leaf_count: 1,
+                tree_root: Key32([5; 32]),
+                donation_bps_committed: 0,
+                taken_at_ms: 1_000,
+                version: hubledger::SNAPSHOT_V2,
+            };
+            let root = header.hub_ledger_root();
+
+            let mut outputs = match case {
+                Case::ListedHubNotInWindow => vec![
+                    TxOut {
+                        value: 250_000,
+                        script: hub_script.clone(),
+                    },
+                    TxOut {
+                        value: 750_000,
+                        script: peer_script.clone(),
+                    },
+                ],
+                _ => vec![
+                    TxOut {
+                        value: 500_000,
+                        script: hub_script.clone(),
+                    },
+                    TxOut {
+                        value: 500_000,
+                        script: peer_script.clone(),
+                    },
+                ],
+            };
+            if matches!(
+                case,
+                Case::OwnMalformed | Case::PeerMalformed | Case::SpoofedPayeeMalformed
+            ) {
+                outputs.push(TxOut {
+                    value: 50_000,
+                    script: cut_script,
+                });
+            }
+            let mut tag = Vec::with_capacity(36);
+            tag.extend_from_slice(hub_api::engine::ROOT_TAG);
+            tag.extend_from_slice(&root);
+            let (c1, c2) = btc::coinbase_parts_tagged(1, &outputs, 8, &tag);
+            let cb_bytes = btc::assemble_coinbase(&c1, &[0; 4], &[0; 4], &c2);
+            let cb_txid = btc::txid(&cb_bytes);
+            let btc_hdr = btc::Header {
+                version: 1,
+                prev_hash: [0; 32],
+                merkle_root: cb_txid,
+                time: 1_002,
+                bits: 0x1d00_ffff,
+                nonce: 42,
+            };
+            let block_hash = Key32(btc_hdr.hash());
+
+            let share_hashes = [Key32([0xa0; 32]), Key32([0xa1; 32]), Key32([0xa2; 32])];
+            let missing_uncle = Key32([0xee; 32]);
+            let zero_hex = btc::display_hex(&[0; 32]);
+            let disp = |k: &Key32| btc::display_hex(&k.0);
+            let share_bits = 0x1b38_4bd7u32;
+            let btc_hdr_json = |h: &btc::Header| {
+                json!({
+                    "version": h.version,
+                    "prev_blockhash": btc::display_hex(&h.prev_hash),
+                    "merkle_root": btc::display_hex(&h.merkle_root),
+                    "time": h.time,
+                    "bits": h.bits,
+                    "nonce": h.nonce,
+                })
+            };
+            let dummy_hdr = |n: u32| btc::Header {
+                version: 1,
+                prev_hash: [0; 32],
+                merkle_root: [n as u8; 32],
+                time: 1_000 + n,
+                bits: 0x1d00_ffff,
+                nonce: n,
+            };
+            let share0_addr = match case {
+                Case::UnreadablePeerShare => "not-a-valid-bitcoin-address",
+                _ => peer_addr.as_str(),
+            };
+            let share1_addr = match case {
+                Case::ListedHubNotInWindow => peer_addr.as_str(),
+                _ => hub_addr.as_str(),
+            };
+            let share1_payees = match case {
+                Case::ListedHubNotInWindow => json!([
+                    { "script": hex::encode(&hub_script), "part": 1u32 << 31 }
+                ]),
+                _ => json!([]),
+            };
+            let share1_uncles = match case {
+                Case::MissingUncle => json!([disp(&missing_uncle)]),
+                _ => json!([]),
+            };
+            let paying_addr = match case {
+                Case::PeerMalformed => peer_addr.as_str(),
+                Case::OwnMalformed
+                | Case::SpoofedPayeeMalformed
+                | Case::MissingUncle
+                | Case::UnreadablePeerShare
+                | Case::ListedHubNotInWindow => hub_addr.as_str(),
+            };
+            let p2pool_api = crate::mock::serve_status(vec![
+                (
+                    "/chain_info".into(),
+                    200,
+                    serde_json::to_vec(&json!({
+                        "genesis_blockhash": disp(&share_hashes[0]),
+                        "chain_tip_height": 2,
+                    }))
+                    .unwrap(),
+                ),
+                (
+                    "/shares?to=2&num=3".into(),
+                    200,
+                    serde_json::to_vec(&json!({
+                        "from_height": 0,
+                        "shares": [
+                            { "height": 0, "blockhash": disp(&share_hashes[0]), "payees": [] },
+                            { "height": 1, "blockhash": disp(&share_hashes[1]), "payees": share1_payees },
+                            { "height": 2, "blockhash": disp(&share_hashes[2]), "payees": [] },
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                (
+                    "/share_headers?to=2&num=3".into(),
+                    200,
+                    serde_json::to_vec(&json!({
+                        "from_height": 0,
+                        "headers": [
+                            {
+                                "prev_share_blockhash": zero_hex,
+                                "miner_bitcoin_address": share0_addr,
+                                "bits": share_bits,
+                                "uncles": [],
+                                "time": 1_000,
+                                "bitcoin_header": btc_hdr_json(&dummy_hdr(0)),
+                            },
+                            {
+                                "prev_share_blockhash": disp(&share_hashes[0]),
+                                "miner_bitcoin_address": share1_addr,
+                                "bits": share_bits,
+                                "uncles": share1_uncles,
+                                "time": 1_001,
+                                "bitcoin_header": btc_hdr_json(&dummy_hdr(1)),
+                            },
+                            {
+                                "prev_share_blockhash": disp(&share_hashes[1]),
+                                "miner_bitcoin_address": paying_addr,
+                                "bits": share_bits,
+                                "uncles": [],
+                                "time": 1_002,
+                                "bitcoin_header": btc_hdr_json(&btc_hdr),
+                            },
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+            ]);
+
+            let signed = |body: serde_json::Value| {
+                serde_json::to_vec(&Envelope::sign(&key, body, 1_000)).unwrap()
+            };
+            let has_proof = matches!(
+                case,
+                Case::OwnMalformed
+                    | Case::MissingUncle
+                    | Case::UnreadablePeerShare
+                    | Case::ListedHubNotInWindow
+            );
+            let proofs = if has_proof {
+                json!({
+                    "proofs": [{
+                        "share_hash": block_hash.hex(),
+                        "snapshot_seq": 1,
+                        "header_hex": hex::encode(btc_hdr.to_bytes()),
+                        "coinbase_hex": hex::encode(&cb_bytes),
+                        "branch": [],
+                    }]
+                })
+            } else {
+                json!({ "proofs": [] })
+            };
+            let miner_hex = miner_key.pubkey().hex();
+            let hub_api = crate::mock::serve_status(vec![
+                (
+                    "/key/rotations".into(),
+                    200,
+                    signed(json!({ "rotations": [] })),
+                ),
+                (
+                    "/hub".into(),
+                    200,
+                    signed(json!({
+                        "payout_script": hex::encode(&hub_script),
+                        "coinbase_maturity": 100,
+                        "fee_bps": 0,
+                        "donation_bps": 0,
+                        "distribution": { "min_sats": 1000, "dust_sats": 1000, "interval_days": 7 },
+                    })),
+                ),
+                (
+                    format!("/receipts/{miner_hex}?path=federation&since=0&limit=1000"),
+                    200,
+                    signed(json!({ "receipts": [], "next": null })),
+                ),
+                (
+                    "/rescales?path=federation".into(),
+                    200,
+                    signed(json!({ "rescales": [] })),
+                ),
+                ("/hubshares/proofs".into(), 200, signed(proofs)),
+                (
+                    "/ledger/1?path=federation".into(),
+                    200,
+                    signed(json!({ "header_hex": hex::encode(header.to_bytes()) })),
+                ),
+                (
+                    "/federation/fallbacks".into(),
+                    200,
+                    signed(json!({ "fallbacks": [] })),
+                ),
+            ]);
+
+            let blocks = TimedBlocks(Blocks(vec![
+                (
+                    Key32([0xb0; 32]),
+                    vec![btc::BlockTx {
+                        txid: [0; 32],
+                        outputs: vec![],
+                    }],
+                ),
+                (
+                    block_hash,
+                    vec![btc::BlockTx {
+                        txid: cb_txid,
+                        outputs,
+                    }],
+                ),
+            ]));
+            let params = WindowParams {
+                maturity_skip: 100,
+                window_shares: 100,
+            };
+            let src = NodeSources::new(hub_api, blocks, None, 0)
+                .with_p2pool(NodeApi::new(&p2pool_api, None, None, "signet"), params);
+            let cfg = crate::AuditConfig {
+                miner_npub: miner_key.pubkey(),
+                miner_key: None,
+                hub_npub: hub,
+                expected_script: None,
+                donation_bps: None,
+                accepted_shares: None,
+                grace_blocks: 0,
+                credit_tolerance_ppm: 1,
+                chain: "signet".into(),
+                path: Path::Federation,
+                known_terms: vec![],
+                federation_id: None,
+                split: None,
+                account: None,
+                pool_days_file: None,
+                account_since_ms: None,
+                max_unpaid_sats: None,
+                max_interval_days: None,
+                max_settle_days: None,
+                max_outage_secs_per_day: None,
+                genesis_share_hash: None,
+                clock: Clock::default(),
+                ehash_wallet_file: None,
+                max_ehash_hold_days: None,
+            };
+            let report = crate::audit(&cfg, &src).unwrap();
+            (report, src, block_hash)
+        };
+
+        // Case 1: hub mined the malformed block itself (proven) -> fails audit (Rule 6),
+        // and Rule 5's `fed_blocks` accounts for the 500_000 sats paid to hub_script.
+        let (report, src, block_hash) = run_case(Case::OwnMalformed);
+        assert!(!report.ok(), "own malformed block must fail audit");
+        assert_eq!(report.rules[&6], crate::Status::Fail);
+        assert_eq!(report.unexplained_blocks, 0);
+        let f = report.failures.iter().find(|f| f.rule == 6).unwrap();
+        assert!(
+            f.detail.contains(&block_hash.hex())
+                && f.detail.contains("height 1")
+                && f.detail.contains("window payees account for"),
+            "unexpected failure detail: {}",
+            f.detail
+        );
+        let fb = src.fed_blocks().unwrap();
+        let paid = fb
+            .iter()
+            .find(|b| b.block_hash == block_hash)
+            .expect("malformed block present in fed_blocks");
+        assert_eq!(paid.hubs[0].shares[0].sats, 500_000);
+
+        // Case 2: another peer mined the malformed block -> unexplained_blocks == 1,
+        // honest hub is NOT framed.
+        let (report, src, _) = run_case(Case::PeerMalformed);
+        assert!(
+            report.ok(),
+            "non-own malformed block must not frame honest hub: {:?}",
+            report.failures
+        );
+        assert_eq!(report.unexplained_blocks, 1);
+        assert_eq!(report.unexplained_sats, 500_000);
+        assert!(src.malformed_blocks().is_empty());
+
+        // Case 3 (MEDIUM-3): a third party set `paying.payee = hub_script` without a hub
+        // proof -> still unexplained, honest hub is NOT framed under Rule 3 or Rule 6.
+        let (report, src, _) = run_case(Case::SpoofedPayeeMalformed);
+        assert!(
+            report.ok(),
+            "spoofed payee without hub proof must not frame honest hub: {:?}",
+            report.failures
+        );
+        assert_eq!(report.unexplained_blocks, 1);
+        assert_eq!(report.unexplained_sats, 500_000);
+        assert!(src.malformed_blocks().is_empty());
+
+        // Case 4 (HIGH-2): node API omits an uncle (`AttributionError::Missing`) on the
+        // hub's own block -> Rule 6 does NOT fail, and `parts` stays `None` for retry.
+        let (report, src, _) = run_case(Case::MissingUncle);
+        assert!(
+            report.ok(),
+            "missing uncle must not fail Rule 6: {:?}",
+            report.failures
+        );
+        assert!(src.malformed_blocks().is_empty());
+        assert_eq!(report.unexplained_blocks, 0);
+        assert!(
+            src.scan
+                .lock()
+                .unwrap()
+                .blocks
+                .iter()
+                .all(|b| b.parts.is_none()),
+            "missing-uncle block must keep parts = None for retry"
+        );
+
+        // Case 5 (HIGH-2): a peer's share in the window has an undecodable address
+        // (`AttributionError::Unreadable`) -> Rule 6 does NOT fail; marked unexplained,
+        // and Rule 3 still checks the proven own block's commitment.
+        let (report, src, _) = run_case(Case::UnreadablePeerShare);
+        assert!(
+            report.ok(),
+            "unreadable peer share must not fail Rule 6: {:?}",
+            report.failures
+        );
+        assert!(src.malformed_blocks().is_empty());
+        assert_eq!(report.unexplained_blocks, 1);
+        assert_eq!(report.rules[&3], crate::Status::Pass);
+
+        // Case 6 (MEDIUM-N1): a peer share's payee list names `hub_script` above dust
+        // while the hub has no share in the window (`AttributionError::NotInWindow`) on
+        // a valid coinbase mined and proved by the hub -> Rule 6 does NOT fail,
+        // `malformed_blocks` is empty, Rule 3 verifies the block's commitment, and the
+        // block is noted in `unexplained_blocks`.
+        let (report, src, _) = run_case(Case::ListedHubNotInWindow);
+        assert!(
+            report.ok(),
+            "listed hub script not in window must not fail Rule 6: {:?}",
+            report.failures
+        );
+        assert!(src.malformed_blocks().is_empty());
+        assert_eq!(report.rules[&3], crate::Status::Pass);
+        assert_eq!(report.snapshots_checked, 1);
+        assert_eq!(report.unexplained_blocks, 1);
+        assert_eq!(report.unexplained_sats, 250_000);
     }
 }

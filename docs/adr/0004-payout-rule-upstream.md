@@ -60,6 +60,16 @@ the whole coinbase. A per-hub or per-miner rate cannot be expressed in it. So:
   identically on both paths.
 - The fee cut (upstream's node-operator fee) is not used either. The hub fee
   stays a per-miner deduction at distribution, as today.
+- **Consensus enforcement (Amendment 55):** On the HashBridge sharechain
+  (`hashbridge-node` `291ca61ef8ab6844be18fdfb6d26ca4f0c3f7428`), all non-zero
+  share-header `donation*`/`fee*` finder cuts are consensus-forbidden (`0` bps)
+  and rejected in share validation and config; in lockstep,
+  `fed_sidecar::p2pool::attribute` rejects any coinbase with non-zero outputs
+  outside the window (`AttributionError::UnaccountedSats`) or duplicate outputs
+  to a window payee. For blocks whose paying share is not on the sharechain,
+  `attribute_by_tip` rejects cut-bearing coinbases and `attribute_no_share`
+  falls back to own/latest-share attribution without failing Rule 6 (relying on
+  node consensus to forbid cuts on-chain).
 
 ## Consequences
 

@@ -325,7 +325,7 @@ every cheat becomes a signed, publishable contradiction. What ADR-006 changes:
 | Undercount or drop a miner's shares | Rules 1 and 2, and the device's accepted count against receipts | A miner who never runs the auditor. |
 | Arrangement 2: open the channel under another username, or skim part of the work | The miner's own pool dashboard, against the device's hashrate | Skims within the pool's hashrate-estimate noise. |
 | Omit, underweight or substitute a miner in the payee list | F1, on the proof-of-work sharechain, from the address alone | None. |
-| Credit fake miners to dilute real ones | F2 | Statistical: ±10% over a day for a hub with 100 hub-shares a day, ±2% over a month. |
+| Credit fake miners to dilute real ones | F2 | Statistical: `2% + 5.5/√λ` of federation work per audited span (`~57%` at `λ = 100` hub-shares/day, `~19%` at `λ = 1,000` over a two-week window for a 1% hub, `~9%` at `λ = 6,000`/month, `~5%` at `λ = 30,000`, approaching `2%` for large hubs; Amendment 55). |
 | Inflate the dust or output cap to fold more into its own script | Consensus: both are `params.toml` values peers enforce | None. |
 | Keep folded dust and upstream earnings (exit) | Rule 5 flags overdue balances | One distribution period of upstream earnings plus folded dust. This is the trust the hub keeps. |
 | Change the payout rule in its own node | Peers reject a coinbase that does not match the window | None. |

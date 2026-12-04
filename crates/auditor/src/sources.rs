@@ -61,6 +61,12 @@ pub trait Sources {
     fn unexplained_blocks(&self) -> Vec<(Key32, u64)> {
         Vec::new()
     }
+    /// Federated blocks mined by this hub whose coinbase failed window attribution
+    /// (for example, an illegal finder's cut or duplicate payee outputs):
+    /// `(block_hash, height, error_message)`.
+    fn malformed_blocks(&self) -> Vec<(Key32, u32, String)> {
+        Vec::new()
+    }
     /// The key rotation events (kind 1382) by these authors on the auditor's relays,
     /// with the confirmations that name them.
     fn relay_rotations(&self, _authors: &[Key32]) -> Vec<Event> {

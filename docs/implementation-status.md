@@ -2041,6 +2041,50 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       federation audit), store migration and engine unit tests,
       `scripts/test-hub-up.sh` case (n), and `MINT=1 scripts/regtest-smoke.sh`.
 
+55. **Lockstep finder's-cut prohibition and Rule 7 tightening** (no change to receipt, leaf,
+    snapshot, or Nostr formats).
+    - **Share-header cut prohibition and node pin (`fed_sidecar::p2pool`, `auditor::node`,
+      `scripts/hub-up.sh`).** `hashbridge-node` commit `291ca61ef8ab6844be18fdfb6d26ca4f0c3f7428`
+      (pinned as `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh`) rejects all non-zero
+      `donation*`/`fee*` share-header cuts in consensus validation and config. In lockstep,
+      `fed_sidecar::p2pool::attribute` sums the coinbase with checked arithmetic
+      (`AttributionError::CoinbaseOverflow`), sums `remaining` over all `weights.total.keys()`
+      (including zero-pre-fold-weight fallbacks whose payee list summed to `2^32`, which can
+      still receive folded dust or `> max_outputs` weight), requires `remaining == coinbase_total`
+      (`AttributionError::UnaccountedSats { coinbase, window }`), and runs `pay_with_fold` plus
+      exact output (`Mismatch`) and total (`expected_total == coinbase_total`) verification
+      before checking `items.is_empty()` — rejecting non-zero outputs outside the window (finder
+      cuts), wrong distributions, and duplicate outputs to a window payee while allowing
+      zero-value `OP_RETURN` commitments (witness commitment, `HBR1`). `AttributionError::NotInWindow`
+      is thus reached only for a fully window-valid coinbase paying `hub_script` via another
+      peer's payee list when the hub has no share in the window. For blocks whose paying share is
+      not on the sharechain, `attribute_by_tip` rejects cut-bearing coinbases and
+      `attribute_no_share` falls back to own/latest-share attribution without failing Rule 6
+      (relying on node consensus to forbid cuts on-chain). In `NodeSources::attribute_fed`, the
+      auditor first extends the share index down to `paying.height.saturating_sub(span)`
+      (matching `fedwatch`) and classifies `AttributionError` explicitly: `Missing` leaves
+      `b.parts = None` so a later run retries; `Unreadable`, `Payout`, and `NotInWindow` mark
+      the block `unexplained` without failing Rule 6 (keeping `(b.hash, 0)` on proven own blocks
+      so Rule 3 still verifies the root commitment); only coinbase-content violations
+      (`UnaccountedSats`, `Mismatch`, `CoinbaseOverflow`) can fail Rule 6, and only when the
+      hub's signed proof admits mining the block (`fed.proven[&b.hash].0 != UNLISTED_SEQ`, never
+      relying on the public `paying.payee` script alone): a proven hub-mined malformed block is
+      recorded on the scan (`Sources::malformed_blocks`), fails Rule 6 with its block hash,
+      height, and `AttributionError` message, and carries `paid_to(&b.coinbase, &script)` into
+      Rule 5 instead of zero, while an unproven malformed block is marked `unexplained` without
+      framing an honest hub.
+    - **Rule 7 tightening (`auditor::work_conserved`, `credited_bounds`, `judge_work`).**
+      `credited_bounds` now computes `lo` pairwise across `headers.windows(2)` at each later
+      snapshot's `D`, mirroring `hi` at the earlier snapshot's `D`, eliminating the multi-window
+      `(1 - e^-K) / K` decay asymmetry so phantom dilution across multiple decay windows cannot
+      escape. `work_conserved` judges spans directly in weight space (`U512`, exact integer
+      arithmetic) with compound-Poisson variance (`var_lo = sum d_lo_k * w_pair_max_k`,
+      `var_hi = sum d_hi_k * w_pair_max_k`), tightened bounds of `2% + 5.5 sigma` (`49/50`,
+      `51/50`, `275/50` squared `75_625`, `+ 2 * w_span_max` carry; minimum judged `lambda = 32`),
+      and per-bracket off-chain target and minimum-weight checks (`max(easiest_target)` and
+      `min(min_weight)` uniformly across `q_lo <= seq < q_hi`), preventing both ASERT
+      difficulty-ramp / falling-difficulty false failures and off-chain PoW amplification.
+
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and
