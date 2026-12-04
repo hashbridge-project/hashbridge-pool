@@ -13,6 +13,7 @@ that runs with `cargo test`.
 | `sv2_coinbase` | `Sv2Coinbase::new` and arbitrary field values past `check()`; the legacy, SegWit and SV1 parts, `legacy_tx`/`segwit_tx`/`txid`; the pool's `pool_rebuild_coinbase` must equal the hub's legacy coinbase for every cut of the extranonce, and the JDS's scriptSig length must sit at offset 43; `parse_outputs` round trip and on raw bytes |
 | `sv1_wire` | `exmsg::{parse_header, ExFrame::decode}` + idempotent re-encoding; `wire::{try_decode_buf, WireReader}` interleaved JSON-RPC + `0x7F` framing across arbitrary chunk splits; `coinbase::{sv1_parts, encode_sv1_en2, short_job_id, prevhash_from_stratum}` and downstream/upstream coinbase equality |
 | `ehash_wire` | `hubledger::ehash`: `parse_token` on `cashuA`/`cashuB` text and on raw CBOR and JSON bodies, with V4 re-encoding round trips; `hash_to_curve` and `blind_message`; the NUT JSON types (`Proof`, `BlindedMessage`, `BlindSignature`) round-tripped; compressed points and DLEQ verification on arbitrary bytes (a tampered copy of a verified proof fails); `sign_blinded`'s proof always verifies, under `A` only |
+| `sv2_ingress` | byte 0 picks: downstream SV2 frame header & `parse_downstream_mining_frame` + `parse_user_identity` grammar invariants; `arbitrary`-built sequences of Common/Mining messages + raw frames + feeds + share verdicts into `hub_api::sv2_ingress::Conn` (channel/output caps, reply target matching, silence after close); and arbitrary initiator handshake bytes into `Handshake::responder(...).step_1` + transport decryption |
 
 ## Run
 

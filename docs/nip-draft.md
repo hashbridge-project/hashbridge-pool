@@ -48,8 +48,10 @@ own signature counts, so a relay cannot frame it, and a relay having nothing pro
 ## 38382: hub announcement
 
 The fields of `GET /hub` in tags, so a miner can discover and compare hubs through relays
-alone: `api`, `stratum` (path, url), `fee_bps`, `donation_bps`, `project_address`,
-`payout_mode`, `federation_id`, `chain`, `version`, `relay`. Empty `content`.
+alone: `api`, `stratum` (path, url — SV1 ports only), `sv2_listen` (path, listen, authority_pubkey
+— one per SV2 port), `sv2` (authority_pubkey — 2 elements, present when any SV2 port is
+configured), `fee_bps`, `donation_bps`, `project_address`, `payout_mode`, `federation_id`,
+`chain`, `version`, `relay`. Empty `content`.
 
 ## 1380: rescale
 

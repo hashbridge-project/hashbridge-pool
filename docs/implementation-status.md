@@ -1750,6 +1750,65 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       `tests/sv2.rs::make_before_break_forward_failover_cascades_and_passes_audit_rules`, and
       `tests/sv1.rs::sv1_make_before_break_forward_failover_and_cascade`.
 
+52. **Native downstream Stratum V2 Noise ingress (`[[stratum]] protocol = "sv2"`, B#7)**
+    (amending amendments 12, 14, 17, 42, and 50; no audit format change, no schema version).
+    - **Config, authority key, and CLI (`hub_api::config`, `hb-hub sv2-key`).**
+      `[[stratum]]` gains `protocol = "sv1"` (default) | `"sv2"` (one protocol per port).
+      `version_rolling` becomes `Option<bool>` (default `true` on SV1; explicitly refused on
+      `protocol = "sv2"` where version rolling is negotiated in `SetupConnection`). `[identity]`
+      gains `sv2_authority_key_file`, required whenever any `[[stratum]]` uses `protocol = "sv2"`,
+      loaded once at startup into `Sv2AuthorityKey` (secret zeroized on drop, Unix permission check
+      refusing `mode & 0o077 != 0`). `hb-hub sv2-key --out <FILE>` generates a fresh SRI
+      base58check authority secret key (`0600`) and prints its base58check version-1
+      `authority_pubkey`.
+    - **Discovery (`GET /hub`, Nostr kind `38382`).** `GET /hub` adds `stratum.sv2: [{ listen,
+      path, authority_pubkey }]` and keeps `stratum.{federation,upstream,split}` strictly for SV1
+      listeners (`split` metadata stays populated for SV2-only split hubs). Kind `38382` emits
+      `["sv2_listen", path, listen, authority_pubkey]` per SV2 listener and a strictly 2-element
+      `["sv2", authority_pubkey]` tag, never advertising SV2 ports under `["stratum", ...]`.
+    - **Noise responder & wire bounds (`sv2_link::noise`, `sv2_link::msg`, `hub_api::sv2_ingress`).**
+      Each connection mints an ephemeral Noise NX static key certified by the hub's authority key
+      for 3,600 s (`HANDSHAKE_TIMEOUT = 10 s`). `NoiseReader::read_frame_bounded` checks the
+      decrypted 6-byte SV2 header against `MAX_DOWNSTREAM_PAYLOAD = 2,048 B` before allocating
+      payload buffers; `msg::parse_downstream_mining_frame` rejects non-zero extensions and any
+      message type outside the 7 client-to-server Common/Mining messages before deserialization.
+      Inbound frames travel through a 16-entry bounded channel (`<= 32 KiB` buffered per conn).
+    - **Pure state machine (`sv2_ingress::Conn`) & engine integration.**
+      Supports `SetupConnection` (Mining v2, `REQUIRES_STANDARD_JOBS | REQUIRES_VERSION_ROLLING`,
+      refusing `REQUIRES_WORK_SELECTION` and narrow-mask `REQUIRES_VERSION_ROLLING`), Standard
+      (`extranonce_prefix` = 4 B slot + 4 zero bytes, `NewMiningJob`) and Extended
+      (`extranonce_prefix` = 4 B slot, `extranonce_size = 4`, refusing `min_extranonce_size > 4`,
+      `NewExtendedMiningJob`), `SetNewPrevHash` on tip changes and active same-tip jobs,
+      `SubmitSharesStandard`/`Extended` through the shared `ShareBatcher` (batched
+      `SubmitSharesSuccess` up to 16 shares / 50 ms; immediate `SubmitSharesError`),
+      `UpdateChannel` (holds difficulty raises until the next header space so shares never
+      over-credit; immediate `SetTarget` + fresh job on lowers), and `CloseChannel`.
+      `user_identity = <address|npub|alias>[.<worker>][?<options>]` (≤ 255 B, options ≤ 128 B)
+      delegates directly to `Engine::resolve_username` and `split::parse_password`.
+    - **Multi-channel proxy safety, admission, `En1Slot` headroom, and idle vardiff.**
+      - Valid `CloseChannel` is never rate-limited. `Open*MiningChannel` uses a per-connection
+        token bucket (burst 64, refill 16/s); rate-limited or invalid/capacity-refused opens return
+        `OpenMiningChannelError` without incrementing `unhandled` (which is reserved strictly for
+        protocol violations: pre-setup messages, unknown channel IDs on `CloseChannel`/
+        `UpdateChannel`, and unhandled message types, disconnecting at `MAX_UNHANDLED = 16`).
+        `UpdateChannel` enforces a 5 s per-channel cooldown.
+      - Each SV2 connection caps channels at `min(max_workers_per_session, 256)` and exempts its
+        first open channel from the shared extra-channel budget; channels `2..=N` draw from the
+        listener budget (`max_sessions`) and a per-IP / IPv6 `/64` extra-channel cap (`1,024` when
+        `max_sessions_per_ip == 0`, else `max_sessions_per_ip * max_workers_per_session.min(256)`).
+      - `En1Slot::take_for(needs_u16)` reserves 4,096 16-bit slots (`0x0001..=0xFFFE`) exclusively
+        for `upstream`/`split` ports so federation-only listeners switch to overflow IDs
+        (`>= 0x0001_0000`) before starving `btcagent` session IDs; upstream/split ports refuse
+        overflow slots rather than dropping shares.
+      - Idle vardiff halving refreshes `Conn::heard` for slow miners descending from initial
+        difficulty, unless `UpdateChannel` raised the channel's difficulty (`client_raised`, cleared
+        on the channel's next accepted share).
+    - **Tests & fuzzing.** `hub_api::sv2_ingress::tests`, `hub_api::stratum::tests::slot_pool_reserves_u16_headroom_for_upstream_ports`,
+      `crates/hub-api/tests/sv2_key_cli.rs`, `crates/harness/tests/sv2_ingress.rs` (Standard +
+      Extended over federation/upstream/split alongside SV1 passing Rules 1–10, `btcagent`
+      registration/deregistration, hostile frames/flags/channels, admission budgets, and
+      `UpdateChannel` raise), and `fuzz/fuzz_targets/sv2_ingress.rs` (`fuzz/smoke.sh sv2_ingress`).
+
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 
 This reading covers P2Poolv2 v0.16.2 (`de1c1c73`) and v0.12.0 (`8eca024b`), and

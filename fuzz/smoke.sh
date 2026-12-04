@@ -17,7 +17,7 @@ IMAGE="${HB_FUZZ_IMAGE:-hashbridge-fuzz:nightly}"
 FUZZ_RUNS="${FUZZ_RUNS:-10000}"
 FUZZ_TARGET_DIR="${FUZZ_TARGET_DIR:-/target/fuzz}"
 FUZZ_ARGS="${FUZZ_ARGS:-}"
-TARGETS="${*:-hubledger_binary ipc_and_payees nostr_and_stratum_text sv2_coinbase sv1_wire ehash_wire}"
+TARGETS="${*:-hubledger_binary ipc_and_payees nostr_and_stratum_text sv2_coinbase sv1_wire ehash_wire sv2_ingress}"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -t "$IMAGE" -f fuzz/Dockerfile fuzz

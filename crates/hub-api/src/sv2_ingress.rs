@@ -60,7 +60,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// listener-wide `max_sessions` and per-IP `max_sessions_per_ip` budgets).
 pub const MAX_CHANNELS_PER_CONN: usize = 256;
 
-/// Disconnect after this many unhandled, rejected, or rate-limited control messages.
+/// Disconnect after this many protocol violations (pre-setup messages,
+/// unknown channel IDs on `CloseChannel`/`UpdateChannel`, or unhandled message
+/// types). Normal open/capacity/identity refusals do not increment this counter.
 pub const MAX_UNHANDLED: u32 = 16;
 
 /// Flush `SubmitSharesSuccess` immediately once this many shares are batched.
@@ -88,10 +90,14 @@ pub const MAX_DOWNSTREAM_PAYLOAD: usize = 2_048;
 /// (`16 * 2 KiB = 32 KiB` max buffered inbound bytes per connection).
 const READER_CHAN_CAP: usize = 16;
 
-/// Per-connection token bucket governing `Open*MiningChannel`, `CloseChannel`,
-/// and `UpdateChannel` combined.
-const CONTROL_BURST: f64 = 16.0;
-const CONTROL_REFILL_PER_SEC: f64 = 2.0;
+/// Per-connection token bucket governing `Open*MiningChannel` requests.
+/// Sized so a 256-channel `translator_sv2` proxy absorbs startup bursts and
+/// refills at 16 opens/s without disconnecting healthy channels.
+const OPEN_BURST: f64 = 64.0;
+const OPEN_REFILL_PER_SEC: f64 = 16.0;
+
+/// Minimum interval between accepted `UpdateChannel` messages on a single channel.
+const UPDATE_COOLDOWN: Duration = Duration::from_secs(5);
 
 struct TokenBucket {
     tokens: f64,
@@ -101,7 +107,7 @@ struct TokenBucket {
 impl TokenBucket {
     fn new(now: Instant) -> Self {
         Self {
-            tokens: CONTROL_BURST,
+            tokens: OPEN_BURST,
             last: now,
         }
     }
@@ -109,7 +115,7 @@ impl TokenBucket {
     fn take(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
-        self.tokens = (self.tokens + elapsed * CONTROL_REFILL_PER_SEC).min(CONTROL_BURST);
+        self.tokens = (self.tokens + elapsed * OPEN_REFILL_PER_SEC).min(OPEN_BURST);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -168,8 +174,8 @@ pub(crate) trait EngineView {
     );
     fn end_route(&self, session_id: u32, workers: &[(Key32, String)]);
     fn register_downstream_session(&self, sid: u16) -> Option<Registration>;
-    fn take_en1_slot(&self) -> En1Slot {
-        En1Slot::take()
+    fn take_en1_slot(&self, needs_u16: bool) -> En1Slot {
+        En1Slot::take_for(needs_u16)
     }
 }
 
@@ -287,8 +293,15 @@ struct Channel {
     kind: ChannelKind,
     who: Username,
     session: Session,
-    took_channel: bool,
     ack: AckBatch,
+    /// When the last `UpdateChannel` was processed on this channel (per-channel
+    /// cooldown to prevent job/diff churn without affecting other channels).
+    last_update: Option<Instant>,
+    /// True once `UpdateChannel` raises difficulty; cleared when the channel
+    /// submits a valid accepted share. Suppresses `Conn::heard` refresh during
+    /// idle vardiff halvings so a client cannot keep an idle connection alive
+    /// forever via repeated difficulty raises.
+    client_raised: bool,
 }
 
 /// Pure SV2 connection state machine.
@@ -306,7 +319,7 @@ pub(crate) struct Conn {
     latest: [Option<Arc<JobNotify>>; 2],
     opened: Instant,
     heard: Instant,
-    control_bucket: TokenBucket,
+    open_bucket: TokenBucket,
     slot: Option<Admitted>,
 }
 
@@ -333,12 +346,11 @@ impl Conn {
             latest: [None, None],
             opened: now,
             heard: now,
-            control_bucket: TokenBucket::new(now),
+            open_bucket: TokenBucket::new(now),
             slot,
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
     }
@@ -367,18 +379,6 @@ impl Conn {
             return vec![Out::Close("too many unhandled SV2 messages")];
         }
         Vec::new()
-    }
-
-    fn reject_open(&mut self, request_id: u32, code: &str) -> Vec<Out> {
-        let mut out = vec![open_error(request_id, code)];
-        out.extend(self.note_unhandled());
-        out
-    }
-
-    fn reject_update(&mut self, channel_id: u32, code: &str) -> Vec<Out> {
-        let mut out = vec![update_error(channel_id, code)];
-        out.extend(self.note_unhandled());
-        out
     }
 
     /// True when every currently-known job on paths served by this listener
@@ -520,53 +520,55 @@ impl Conn {
         min_extranonce_size: u16,
         eng: &dyn EngineView,
     ) -> Vec<Out> {
-        if !self.control_bucket.take(Instant::now()) {
-            return self.reject_open(request_id, "rate-limit-exceeded");
+        if !self.open_bucket.take(Instant::now()) {
+            return vec![open_error(request_id, "rate-limit-exceeded")];
         }
         if kind == ChannelKind::Extended && min_extranonce_size as usize > EXTRANONCE2_SIZE {
-            return self.reject_open(request_id, "min-extranonce-size-too-large");
+            return vec![open_error(request_id, "min-extranonce-size-too-large")];
         }
         if !nominal_hash_rate.is_finite() || nominal_hash_rate < 0.0 {
-            return self.reject_open(request_id, "invalid-nominal-hashrate");
+            return vec![open_error(request_id, "invalid-nominal-hashrate")];
         }
         let max_target_u256 = U256::from_little_endian(&max_target);
         if max_target_u256.is_zero() {
-            return self.reject_open(request_id, "max-target-out-of-range");
+            return vec![open_error(request_id, "max-target-out-of-range")];
         }
         if self.channels.len() >= self.max_channels {
-            return self.reject_open(request_id, "channel-capacity-exhausted");
+            return vec![open_error(request_id, "channel-capacity-exhausted")];
         }
         let (user, opts) = match parse_user_identity(raw_identity) {
             Ok(x) => x,
-            Err(_) => return self.reject_open(request_id, "invalid-user-identity"),
+            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
         };
         let split = match split::parse_password(opts, self.serves, eng.default_split()) {
             Ok(s) => s,
-            Err(_) => return self.reject_open(request_id, "invalid-user-identity"),
+            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
         };
         if split == Split::Auto && self.serves == Serves::Both && !eng.auto_available() {
-            return self.reject_open(request_id, "invalid-user-identity");
+            return vec![open_error(request_id, "invalid-user-identity")];
         }
         let who = match eng.resolve_username(user) {
             Ok(u) => u,
-            Err(_) => return self.reject_open(request_id, "invalid-user-identity"),
+            Err(_) => return vec![open_error(request_id, "invalid-user-identity")],
         };
 
-        let en1_slot = eng.take_en1_slot();
-        if self.serves.has(Path::Upstream) && en1_slot.sid().is_none() {
+        let needs_u16 = self.serves.has(Path::Upstream);
+        let en1_slot = eng.take_en1_slot(needs_u16);
+        if needs_u16 && en1_slot.sid().is_none() {
             drop(en1_slot);
-            return self.reject_open(request_id, "channel-capacity-exhausted");
+            return vec![open_error(request_id, "channel-capacity-exhausted")];
         }
-        let took_channel = match &self.slot {
-            Some(a) => {
+        // Exempt each connection's first open channel from the shared
+        // extra-channel budget because the connection itself occupies an
+        // Admission session slot and participates in idle eviction.
+        if !self.channels.is_empty() {
+            if let Some(a) = &self.slot {
                 if !a.add_channel() {
                     drop(en1_slot);
-                    return self.reject_open(request_id, "channel-capacity-exhausted");
+                    return vec![open_error(request_id, "channel-capacity-exhausted")];
                 }
-                true
             }
-            None => false,
-        };
+        }
 
         let mut session = Session::new(en1_slot.en1, &self.cfg);
         session.en1_slot = Some(en1_slot);
@@ -662,8 +664,9 @@ impl Conn {
                 kind,
                 who,
                 session,
-                took_channel,
                 ack: AckBatch::default(),
+                last_update: None,
+                client_raised: false,
             },
         );
         out
@@ -821,6 +824,7 @@ impl Conn {
         };
         match res {
             Ok(_) => {
+                ch.client_raised = false;
                 self.heard = Instant::now();
                 if let Some(slot) = &self.slot {
                     slot.shared();
@@ -865,19 +869,26 @@ impl Conn {
     }
 
     fn on_update_channel(&mut self, u: UpdateChannelOwned) -> Vec<Out> {
-        if !self.control_bucket.take(Instant::now()) {
-            return self.reject_update(u.channel_id, "rate-limit-exceeded");
+        let Some(ch) = self.channels.get_mut(&u.channel_id) else {
+            let mut out = vec![update_error(u.channel_id, "invalid-channel-id")];
+            out.extend(self.note_unhandled());
+            return out;
+        };
+        let now = Instant::now();
+        if ch
+            .last_update
+            .is_some_and(|t| now.saturating_duration_since(t) < UPDATE_COOLDOWN)
+        {
+            return Vec::new();
         }
+        ch.last_update = Some(now);
         if !u.nominal_hash_rate.is_finite() || u.nominal_hash_rate < 0.0 {
-            return self.reject_update(u.channel_id, "invalid-nominal-hashrate");
+            return vec![update_error(u.channel_id, "invalid-nominal-hashrate")];
         }
         let max_target_u256 = U256::from_little_endian(&msg::hash(&u.maximum_target));
         if max_target_u256.is_zero() {
-            return self.reject_update(u.channel_id, "max-target-out-of-range");
+            return vec![update_error(u.channel_id, "max-target-out-of-range")];
         }
-        let Some(ch) = self.channels.get_mut(&u.channel_id) else {
-            return self.reject_update(u.channel_id, "invalid-channel-id");
-        };
         let prev_diff = ch.session.diff;
         let max_target_diff = difficulty_from_target(max_target_u256);
         ch.session.client_min_diff = if max_target_diff.is_finite() && max_target_diff > 0.0 {
@@ -891,6 +902,9 @@ impl Conn {
             ch.session.diff
         };
         let new_diff = ch.session.apply_diff_hint(want, &self.cfg);
+        if new_diff > prev_diff {
+            ch.client_raised = true;
+        }
         if new_diff.to_bits() == prev_diff.to_bits() {
             // Clamped target unchanged: no-op.
             return Vec::new();
@@ -915,9 +929,8 @@ impl Conn {
     }
 
     fn on_close_channel(&mut self, c: CloseChannelOwned, eng: &dyn EngineView) -> Vec<Out> {
-        if !self.control_bucket.take(Instant::now()) {
-            return self.note_unhandled();
-        }
+        // Never rate-limit a valid CloseChannel: it frees En1Slot, Registration,
+        // and extra-channel budget. Only unknown channel IDs count as unhandled.
         let Some(mut ch) = self.channels.remove(&c.channel_id) else {
             return self.note_unhandled();
         };
@@ -929,7 +942,10 @@ impl Conn {
         }
         let workers = [(ch.who.miner, ch.who.worker.clone())];
         eng.end_route(ch.session.id(), &workers);
-        if ch.took_channel {
+        // Admission holds `channels.len().saturating_sub(1)` extra channels.
+        // Because one channel was just removed, if at least one remains open,
+        // one extra-channel slot was freed.
+        if !self.channels.is_empty() {
             if let Some(slot) = &self.slot {
                 slot.remove_channel();
             }
@@ -1062,8 +1078,11 @@ impl Conn {
                     ) {
                         out.push(Out::Send(m));
                     }
-                    // Do not refresh `self.heard` on server-initiated idle vardiff halvings:
-                    // only accepted shares extend the connection idle timeout.
+                    // Preserve slow-miner initial vardiff descent without letting
+                    // client-driven UpdateChannel raises keep an idle connection alive.
+                    if !ch.client_raised {
+                        self.heard = Instant::now();
+                    }
                 }
             }
         }
@@ -1104,12 +1123,10 @@ impl Conn {
         for (_, ch) in self.channels.drain() {
             let workers = [(ch.who.miner, ch.who.worker.clone())];
             eng.end_route(ch.session.id(), &workers);
-            if ch.took_channel {
-                if let Some(slot) = &self.slot {
-                    slot.remove_channel();
-                }
-            }
             drop(ch);
+        }
+        if let Some(slot) = &self.slot {
+            slot.clear_channels();
         }
     }
 }
@@ -1521,6 +1538,262 @@ async fn send_timed(writer: &mut NoiseWriter, m: AnyMessageOwned) -> Result<(), 
     }
 }
 
+/// Pure protocol harness for coverage-guided fuzzing of [`Conn`] without I/O
+/// (`fuzz/fuzz_targets/sv2_ingress.rs`).
+#[doc(hidden)]
+pub mod fuzz_support {
+    use super::*;
+    use hubledger::btc::TxOut;
+    use hubledger::target::to_compact;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    pub enum FuzzOut {
+        Send(AnyMessageOwned),
+        SubmitShare {
+            channel_id: u32,
+            sequence_number: u32,
+            credited_diff: f64,
+        },
+        Close,
+    }
+
+    struct FuzzEngine {
+        default: Split,
+        auto_ok: bool,
+        auto_bps: u16,
+        overflow_en1: bool,
+    }
+
+    impl EngineView for FuzzEngine {
+        fn default_split(&self) -> Split {
+            self.default
+        }
+        fn auto_available(&self) -> bool {
+            self.auto_ok
+        }
+        fn resolve_username(&self, user: &str) -> Result<Username, String> {
+            if user.is_empty() || user.starts_with("bad") {
+                return Err("unknown user".into());
+            }
+            let (name, worker) = user.split_once('.').unwrap_or((user, "default"));
+            if name.is_empty() {
+                return Err("empty name".into());
+            }
+            let mut k = [0u8; 32];
+            for (i, b) in name.bytes().take(32).enumerate() {
+                k[i] = b;
+            }
+            Ok(Username {
+                miner: Key32(k),
+                worker: worker.into(),
+                address_script: None,
+            })
+        }
+        fn split_bps(&self, split: Split) -> u16 {
+            split.upstream_bps(self.auto_bps)
+        }
+        fn upstream_routes_federation(&self) -> bool {
+            false
+        }
+        fn route_work(&self, _workers: &[(Key32, String)]) -> [u128; 2] {
+            [0, 0]
+        }
+        fn note_route(&self, _: u32, _: &[(Key32, String)], _: Split, _: u16, _: Path, _: bool) {}
+        fn end_route(&self, _: u32, _: &[(Key32, String)]) {}
+        fn register_downstream_session(&self, _sid: u16) -> Option<Registration> {
+            None
+        }
+        fn take_en1_slot(&self, needs_u16: bool) -> En1Slot {
+            if self.overflow_en1 {
+                En1Slot::overflow_for_test()
+            } else {
+                En1Slot::take_for(needs_u16)
+            }
+        }
+    }
+
+    fn make_job(id: u64, prev_byte: u8, narrow_mask: bool) -> Arc<JobNotify> {
+        let prev = [prev_byte; 32];
+        let (coinb1, coinb2) = btc::coinbase_parts(
+            100,
+            &[TxOut {
+                value: 5_000_000_000,
+                script: vec![
+                    0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                    20,
+                ],
+            }],
+        );
+        let bits = to_compact(target_from_difficulty(1.0 / 64.0));
+        Arc::new(JobNotify {
+            job_id: format!("{id:x}"),
+            prevhash: btc::stratum_prevhash(&prev),
+            coinb1: hex::encode(coinb1),
+            coinb2: hex::encode(coinb2),
+            branch: vec![],
+            version: "20000000".into(),
+            nbits: format!("{bits:08x}"),
+            ntime: format!("{:08x}", 1_760_000_000u32.wrapping_add(id as u32)),
+            clean: true,
+            max_difficulty: None,
+            space: id,
+            version_mask: narrow_mask.then_some(0x00ff_e000),
+            session_ceilings: None,
+        })
+    }
+
+    fn map_out(actions: Vec<Out>) -> Vec<FuzzOut> {
+        actions
+            .into_iter()
+            .map(|a| match a {
+                Out::Send(m) => FuzzOut::Send(m),
+                Out::SubmitShare(w) => FuzzOut::SubmitShare {
+                    channel_id: w.channel_id,
+                    sequence_number: w.sequence_number,
+                    credited_diff: w.credited_diff,
+                },
+                Out::Close(_) => FuzzOut::Close,
+            })
+            .collect()
+    }
+
+    pub struct FuzzConn {
+        conn: Conn,
+        eng: FuzzEngine,
+        _admission: Arc<Admission>,
+    }
+
+    impl FuzzConn {
+        pub fn new(
+            path: &str,
+            max_workers: u32,
+            with_initial_jobs: bool,
+            narrow_mask: bool,
+            overflow_en1: bool,
+        ) -> Self {
+            let cfg = StratumCfg {
+                protocol: "sv2".into(),
+                path: path.into(),
+                max_sessions: 16,
+                max_sessions_per_ip: 0,
+                max_workers_per_session: max_workers,
+                start_difficulty: 1.0 / 65536.0,
+                min_difficulty: 1.0 / 65536.0,
+                max_difficulty: 0.0,
+                ..StratumCfg::default()
+            };
+            let admission = Admission::new_sv2(&cfg);
+            let (slot, _) = admission
+                .admit(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+                .expect("fresh admission");
+            let mut conn = Conn::new(cfg, Some(slot));
+            if with_initial_jobs {
+                conn.record_initial_job(Path::Federation, make_job(1, 0x11, narrow_mask));
+                conn.record_initial_job(Path::Upstream, make_job(2, 0x22, narrow_mask));
+            }
+            Self {
+                conn,
+                eng: FuzzEngine {
+                    default: Split::Fixed(5_000),
+                    auto_ok: true,
+                    auto_bps: 7_500,
+                    overflow_en1,
+                },
+                _admission: admission,
+            }
+        }
+
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        pub fn open_channels(&self) -> usize {
+            self.conn.channels.len()
+        }
+
+        pub fn max_channels(&self) -> usize {
+            self.conn.max_channels
+        }
+
+        pub fn channel_ids(&self) -> Vec<u32> {
+            self.conn.channels.keys().copied().collect()
+        }
+
+        pub fn on_message(&mut self, msg: AnyMessageOwned) -> Vec<FuzzOut> {
+            map_out(self.conn.on_message(msg, &self.eng))
+        }
+
+        pub fn on_share_verdict(
+            &mut self,
+            channel_id: u32,
+            sequence_number: u32,
+            credited_diff: f64,
+            accepted: bool,
+            err_kind: u8,
+        ) -> Vec<FuzzOut> {
+            let res = if accepted {
+                Ok(Accepted {
+                    share_hash: Key32([0u8; 32]),
+                    credited_compact: 0x1d00_ffff,
+                    meets_federation: false,
+                    meets_bitcoin: false,
+                    block_result: None,
+                })
+            } else {
+                Err(match err_kind % 5 {
+                    0 => SubmitError::JobNotFound,
+                    1 => SubmitError::Stale,
+                    2 => SubmitError::LowDifficulty,
+                    3 => SubmitError::Duplicate(crate::engine::DuplicateOf {
+                        by: crate::engine::DuplicateBy::Submission,
+                        job: Some(1),
+                        accepted_ms: 0,
+                    }),
+                    _ => SubmitError::Invalid("bad".into()),
+                })
+            };
+            map_out(
+                self.conn
+                    .on_share_result(channel_id, sequence_number, credited_diff, res),
+            )
+        }
+
+        pub fn on_feed(
+            &mut self,
+            upstream: bool,
+            job_id: u64,
+            prev_byte: u8,
+            narrow_mask: bool,
+        ) -> Vec<FuzzOut> {
+            let path = if upstream {
+                Path::Upstream
+            } else {
+                Path::Federation
+            };
+            let job = (job_id > 0).then(|| make_job(job_id, prev_byte, narrow_mask));
+            map_out(self.conn.on_feed(path, job, &self.eng))
+        }
+
+        pub fn on_idle_tick(&mut self) -> Vec<FuzzOut> {
+            map_out(self.conn.on_idle_tick(&self.eng))
+        }
+
+        pub fn flush_acks(&mut self) -> Vec<FuzzOut> {
+            map_out(self.conn.flush_acks())
+        }
+
+        pub fn close_all(&mut self) {
+            self.conn.close_all(&self.eng);
+        }
+    }
+
+    impl Drop for FuzzConn {
+        fn drop(&mut self) {
+            self.conn.close_all(&self.eng);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1581,11 +1854,11 @@ mod tests {
         fn register_downstream_session(&self, _sid: u16) -> Option<Registration> {
             None
         }
-        fn take_en1_slot(&self) -> En1Slot {
+        fn take_en1_slot(&self, needs_u16: bool) -> En1Slot {
             if self.overflow_en1 {
                 En1Slot::overflow_for_test()
             } else {
-                En1Slot::take()
+                En1Slot::take_for(needs_u16)
             }
         }
     }
@@ -1921,21 +2194,23 @@ mod tests {
     }
 
     #[test]
-    fn sv2_admission_enforces_listener_and_per_ip_channel_budgets() {
+    fn sv2_admission_first_channel_exempt_and_single_ip_cannot_lock_out_others() {
         use std::net::IpAddr;
         let eng = StubEngine::default();
+
+        // Part 1: listener extra-channel cap + first-channel exemption + out-of-order close.
         let cfg = StratumCfg {
             protocol: "sv2".into(),
-            max_sessions: 4,
-            max_sessions_per_ip: 2,
+            max_sessions: 3,
+            max_sessions_per_ip: 0,
             max_workers_per_session: 10,
             start_difficulty: 1.0 / 65536.0,
             min_difficulty: 1.0 / 65536.0,
             ..StratumCfg::default()
         };
         let admission = Admission::new_sv2(&cfg);
-        let mk_conn = |ip: &str| {
-            let (slot, _) = admission.admit(ip.parse::<IpAddr>().unwrap()).unwrap();
+        let mk_conn = |adm: &Arc<Admission>, cfg: &StratumCfg, ip: &str| {
+            let (slot, _) = adm.admit(ip.parse::<IpAddr>().unwrap()).unwrap();
             let mut c = Conn::new(cfg.clone(), Some(slot));
             c.record_initial_job(Path::Federation, sample_job(1, 0x11));
             c.on_message(setup_msg(0), &eng);
@@ -1955,50 +2230,42 @@ mod tests {
             )
         };
 
-        // IPv4 10.0.0.1: conn1 opens 2 channels; conn2 from same IP hits per-IP cap = 2.
-        let mut c1 = mk_conn("10.0.0.1");
-        let mut c2 = mk_conn("10.0.0.1");
+        let mut c1 = mk_conn(&admission, &cfg, "10.0.0.1");
+        // c1 opens 1st channel (exempt) + 3 extra channels (fills listener max_channels = 3).
+        for req_id in 1..=4 {
+            assert!(matches!(
+                open_std(&mut c1, req_id)[0],
+                Out::Send(AnyMessageOwned::Mining(
+                    MiningOwned::OpenStandardMiningChannelSuccess(_)
+                ))
+            ));
+        }
+        // 5th channel on c1 (4th extra) is refused by listener extra-channel budget.
         assert!(matches!(
-            open_std(&mut c1, 1)[0],
+            &open_std(&mut c1, 5)[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                if msg::text(&e.error_code) == "channel-capacity-exhausted"
+        ));
+        assert!(!c1.is_closed());
+
+        // Even while listener extra-channel budget is 100% full, a new connection from a
+        // second IP can STILL open its exempt first channel!
+        let mut c2 = mk_conn(&admission, &cfg, "10.0.0.2");
+        assert!(matches!(
+            open_std(&mut c2, 10)[0],
             Out::Send(AnyMessageOwned::Mining(
                 MiningOwned::OpenStandardMiningChannelSuccess(_)
             ))
         ));
+        // c2's 2nd channel (extra) is refused while extra budget is full.
         assert!(matches!(
-            open_std(&mut c1, 2)[0],
-            Out::Send(AnyMessageOwned::Mining(
-                MiningOwned::OpenStandardMiningChannelSuccess(_)
-            ))
-        ));
-        assert!(matches!(
-            &open_std(&mut c2, 3)[0],
+            &open_std(&mut c2, 11)[0],
             Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
                 if msg::text(&e.error_code) == "channel-capacity-exhausted"
         ));
 
-        // IPv6 /64 grouping: 2001:db8::1 and 2001:db8::2 share per-IP cap = 2.
-        let mut v6a = mk_conn("2001:db8::1");
-        let mut v6b = mk_conn("2001:db8::2");
-        assert!(matches!(
-            open_std(&mut v6a, 4)[0],
-            Out::Send(AnyMessageOwned::Mining(
-                MiningOwned::OpenStandardMiningChannelSuccess(_)
-            ))
-        ));
-        assert!(matches!(
-            open_std(&mut v6b, 5)[0],
-            Out::Send(AnyMessageOwned::Mining(
-                MiningOwned::OpenStandardMiningChannelSuccess(_)
-            ))
-        ));
-        // Listener total is now 4 == max_sessions; another IPv6 in same /64 also fails.
-        assert!(matches!(
-            &open_std(&mut v6b, 6)[0],
-            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
-                if msg::text(&e.error_code) == "channel-capacity-exhausted"
-        ));
-
-        // Closing one channel on c1 frees both the per-IP slot and listener slot.
+        // Out-of-order close: closing c1's FIRST channel (channel_id 1) while others remain
+        // open still frees 1 extra-channel slot (maintaining extra == len - 1).
         c1.on_message(
             msg::mining(MiningOwned::CloseChannel(CloseChannelOwned {
                 channel_id: 1,
@@ -2007,22 +2274,112 @@ mod tests {
             &eng,
         );
         assert!(matches!(
-            open_std(&mut c2, 7)[0],
+            open_std(&mut c2, 12)[0],
             Out::Send(AnyMessageOwned::Mining(
                 MiningOwned::OpenStandardMiningChannelSuccess(_)
             ))
         ));
 
-        // Listener total is 4 again; closing c1 entirely frees its remaining channel.
+        // Closing c1 entirely frees all its remaining extra channels.
         c1.close_all(&eng);
         drop(c1);
-        let mut c3 = mk_conn("10.0.0.2");
         assert!(matches!(
-            open_std(&mut c3, 8)[0],
+            open_std(&mut c2, 13)[0],
             Out::Send(AnyMessageOwned::Mining(
                 MiningOwned::OpenStandardMiningChannelSuccess(_)
             ))
         ));
+
+        // Part 2: Default per-IP / IPv6 /64 extra-channel cap (1,024) when max_sessions_per_ip == 0.
+        // One IP opening max extra channels cannot block a second IP's single-channel miners OR
+        // multi-channel proxies.
+        let large_cfg = StratumCfg {
+            protocol: "sv2".into(),
+            max_sessions: 4_096,
+            max_sessions_per_ip: 0,
+            max_workers_per_session: 256,
+            start_difficulty: 1.0 / 65536.0,
+            min_difficulty: 1.0 / 65536.0,
+            ..StratumCfg::default()
+        };
+        let large_adm = Admission::new_sv2(&large_cfg);
+        // 1,024 extra channels across 5 connections from the same IPv6 /64 subnet:
+        // 4 connections * 255 extra = 1,020, then 5th connection gets 4 extra (total 1,024).
+        let mut attacker_conns = Vec::new();
+        let mut extra_opened = 0usize;
+        for conn_idx in 0..5u16 {
+            let ip = format!("2001:db8:abcd:1::{}", conn_idx + 1);
+            let mut c = mk_conn(&large_adm, &large_cfg, &ip);
+            let target_opens = if conn_idx < 4 { 256 } else { 5 };
+            for i in 0..target_opens {
+                // Refill open token bucket in test to open full 256 channels on one conn.
+                c.open_bucket.tokens = OPEN_BURST;
+                let out = open_std(&mut c, (i + 1) as u32);
+                assert!(
+                    matches!(
+                        &out[0],
+                        Out::Send(AnyMessageOwned::Mining(
+                            MiningOwned::OpenStandardMiningChannelSuccess(_)
+                        ))
+                    ),
+                    "conn {conn_idx} channel {i} expected success"
+                );
+                if i > 0 {
+                    extra_opened += 1;
+                }
+            }
+            attacker_conns.push(c);
+        }
+        assert_eq!(
+            extra_opened,
+            crate::stratum::SV2_DEFAULT_EXTRA_CHANNELS_PER_IP
+        );
+
+        // The 1,025th extra channel from the same IPv6 /64 is refused!
+        let last_attacker = attacker_conns.last_mut().unwrap();
+        last_attacker.open_bucket.tokens = OPEN_BURST;
+        assert!(matches!(
+            &open_std(last_attacker, 999)[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                if msg::text(&e.error_code) == "channel-capacity-exhausted"
+        ));
+
+        // Even a new connection from the SAME /64 can open its 1st (exempt) channel,
+        // but its 2nd (extra) channel is blocked by the /64 extra-channel cap.
+        let mut same_subnet = mk_conn(&large_adm, &large_cfg, "2001:db8:abcd:1::99");
+        assert!(matches!(
+            open_std(&mut same_subnet, 1)[0],
+            Out::Send(AnyMessageOwned::Mining(
+                MiningOwned::OpenStandardMiningChannelSuccess(_)
+            ))
+        ));
+        assert!(matches!(
+            &open_std(&mut same_subnet, 2)[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                if msg::text(&e.error_code) == "channel-capacity-exhausted"
+        ));
+
+        // A second IP (different IPv4 and different IPv6 /64) is completely unaffected:
+        // both single-channel miners and multi-channel proxies succeed.
+        for other_ip in ["10.99.0.1", "2001:db8:abcd:2::1"] {
+            let mut honest = mk_conn(&large_adm, &large_cfg, other_ip);
+            for req_id in 1..=10 {
+                assert!(
+                    matches!(
+                        open_std(&mut honest, req_id)[0],
+                        Out::Send(AnyMessageOwned::Mining(
+                            MiningOwned::OpenStandardMiningChannelSuccess(_)
+                        ))
+                    ),
+                    "honest {other_ip} channel {req_id} must succeed"
+                );
+            }
+            honest.close_all(&eng);
+        }
+        for c in &mut attacker_conns {
+            c.close_all(&eng);
+        }
+        same_subnet.close_all(&eng);
     }
 
     #[test]
@@ -2078,6 +2435,10 @@ mod tests {
         );
         assert!(out.is_empty(), "unchanged UpdateChannel must be a no-op");
 
+        // Advance past per-channel UpdateChannel cooldown before raising.
+        c.channels.get_mut(&cid).unwrap().last_update =
+            Some(Instant::now() - UPDATE_COOLDOWN - Duration::from_secs(1));
+
         // Raise difficulty to ~256: must NOT emit a bare SetTarget on space 1.
         let high_hr = (256.0 * 4_294_967_296.0 / 15.0) as f32;
         let out = c.on_message(
@@ -2091,6 +2452,10 @@ mod tests {
         assert!(
             out.is_empty(),
             "upward UpdateChannel must wait for next new-space job"
+        );
+        assert!(
+            c.channels[&cid].client_raised,
+            "upward UpdateChannel must mark channel client_raised"
         );
         assert_eq!(
             c.channels[&cid].session.credit_sv2(job1_id),
@@ -2118,8 +2483,26 @@ mod tests {
             "job 2 must credit at raised difficulty (~256), got {credited2}"
         );
 
-        // Lowering difficulty below current space (256 -> 4) emits SetTarget + fresh job immediately.
+        // Immediate UpdateChannel within 5s cooldown is silently ignored (no error, no unhandled).
         let low_hr = (4.0 * 4_294_967_296.0 / 15.0) as f32;
+        let ignored = c.on_message(
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: cid,
+                nominal_hash_rate: low_hr,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            &eng,
+        );
+        assert!(
+            ignored.is_empty(),
+            "UpdateChannel within cooldown must be ignored"
+        );
+        assert_eq!(c.unhandled, 0);
+
+        // Once cooldown elapses, lowering difficulty below current space (256 -> 4) emits
+        // SetTarget + fresh job immediately.
+        c.channels.get_mut(&cid).unwrap().last_update =
+            Some(Instant::now() - UPDATE_COOLDOWN - Duration::from_secs(1));
         let low_out = c.on_message(
             msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
                 channel_id: cid,
@@ -2152,10 +2535,11 @@ mod tests {
     }
 
     #[test]
-    fn control_churn_rate_limited_and_disconnects() {
+    fn multi_channel_proxy_open_burst_close_unthrottled_and_per_channel_update_cooldown() {
         let eng = StubEngine::default();
         let cfg = StratumCfg {
             protocol: "sv2".into(),
+            max_workers_per_session: 256,
             start_difficulty: 16.0,
             min_difficulty: 1.0,
             max_difficulty: 0.0,
@@ -2165,45 +2549,88 @@ mod tests {
         c.record_initial_job(Path::Federation, sample_job(1, 0x11));
         c.on_message(setup_msg(0), &eng);
 
-        // Consume 1 token opening a channel.
-        let open_out = c.on_message(
-            msg::mining(MiningOwned::OpenStandardMiningChannel(
-                OpenStandardMiningChannelOwned {
-                    request_id: 1,
-                    user_identity: s255("alice.rig"),
-                    nominal_hash_rate: 0.0,
-                    max_target: msg::u256(&[0xff; 32]),
-                },
-            )),
-            &eng,
-        );
-        let cid = match &open_out[0] {
-            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
-                ok,
-            ))) => ok.channel_id,
-            _ => panic!("expected open success"),
-        };
-
-        // Drain the remaining 15 burst tokens with valid UpdateChannel calls.
-        for _ in 0..15 {
+        // 1. Burst of 64 OpenExtendedMiningChannel requests succeeds immediately.
+        let mut cids = Vec::with_capacity(64);
+        for req_id in 1..=64u32 {
             let out = c.on_message(
-                msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
-                    channel_id: cid,
-                    nominal_hash_rate: 0.0,
-                    maximum_target: msg::u256(&[0xff; 32]),
-                })),
+                msg::mining(MiningOwned::OpenExtendedMiningChannel(
+                    OpenExtendedMiningChannelOwned {
+                        request_id: req_id,
+                        user_identity: s255("alice.rig"),
+                        nominal_hash_rate: 0.0,
+                        max_target: msg::u256(&[0xff; 32]),
+                        min_extranonce_size: 4,
+                    },
+                )),
                 &eng,
             );
-            assert!(out.is_empty());
-            assert!(!c.is_closed());
+            let cid = match &out[0] {
+                Out::Send(AnyMessageOwned::Mining(
+                    MiningOwned::OpenExtendedMiningChannelSuccess(ok),
+                )) => ok.channel_id,
+                other => panic!(
+                    "burst open {req_id} expected success, got {}",
+                    out_kind(other)
+                ),
+            };
+            cids.push(cid);
         }
 
-        // Next MAX_UNHANDLED calls hit the rate limit and disconnect on the 16th violation.
-        for i in 1..=MAX_UNHANDLED {
+        // 2. Excess opens past burst=64 return OpenMiningChannelError("rate-limit-exceeded")
+        //    WITHOUT incrementing `unhandled` or closing the proxy connection.
+        for req_id in 65..=100u32 {
+            let out = c.on_message(
+                msg::mining(MiningOwned::OpenStandardMiningChannel(
+                    OpenStandardMiningChannelOwned {
+                        request_id: req_id,
+                        user_identity: s255("alice.rig"),
+                        nominal_hash_rate: 0.0,
+                        max_target: msg::u256(&[0xff; 32]),
+                    },
+                )),
+                &eng,
+            );
+            assert!(matches!(
+                &out[0],
+                Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                    if e.request_id == req_id && msg::text(&e.error_code) == "rate-limit-exceeded"
+            ));
+            assert!(!c.is_closed());
+            assert_eq!(c.unhandled, 0);
+        }
+
+        // 3. Repeated invalid-user-identity opens behind a healthy proxy never kill the connection.
+        c.open_bucket.tokens = OPEN_BURST;
+        for req_id in 200..=230u32 {
+            let out = c.on_message(
+                msg::mining(MiningOwned::OpenStandardMiningChannel(
+                    OpenStandardMiningChannelOwned {
+                        request_id: req_id,
+                        user_identity: s255("baduser"),
+                        nominal_hash_rate: 0.0,
+                        max_target: msg::u256(&[0xff; 32]),
+                    },
+                )),
+                &eng,
+            );
+            assert!(matches!(
+                &out[0],
+                Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)))
+                    if msg::text(&e.error_code) == "invalid-user-identity"
+            ));
+            assert!(!c.is_closed());
+            assert_eq!(c.unhandled, 0);
+        }
+
+        // 4. UpdateChannel uses independent per-channel 5s cooldown (does not share open_bucket,
+        //    does not increment unhandled).
+        c.open_bucket.tokens = 0.0; // Completely empty open bucket!
+        let low_hr = (4.0 * 4_294_967_296.0 / 15.0) as f32;
+        for &cid in &cids[..20] {
             let out = c.on_message(
                 msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
                     channel_id: cid,
-                    nominal_hash_rate: 0.0,
+                    nominal_hash_rate: low_hr,
                     maximum_target: msg::u256(&[0xff; 32]),
                 })),
                 &eng,
@@ -2211,22 +2638,67 @@ mod tests {
             assert!(
                 matches!(
                     &out[0],
-                    Out::Send(AnyMessageOwned::Mining(MiningOwned::UpdateChannelError(e)))
-                        if msg::text(&e.error_code) == "rate-limit-exceeded"
+                    Out::Send(AnyMessageOwned::Mining(MiningOwned::SetTarget(t)))
+                        if t.channel_id == cid
                 ),
-                "step {i}: expected rate-limit-exceeded"
+                "first UpdateChannel on channel {cid} must succeed even with empty open_bucket"
             );
+            // Rapid repeat on same channel is ignored cleanly without error or unhandled.
+            let repeat = c.on_message(
+                msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                    channel_id: cid,
+                    nominal_hash_rate: low_hr,
+                    maximum_target: msg::u256(&[0xff; 32]),
+                })),
+                &eng,
+            );
+            assert!(repeat.is_empty());
+            assert_eq!(c.unhandled, 0);
+        }
+
+        // 5. Valid CloseChannel is NEVER rate-limited even with open_bucket == 0.0:
+        //    all 64 channels close immediately and free their slots.
+        assert_eq!(c.open_bucket.tokens, 0.0);
+        for &cid in &cids {
+            let out = c.on_message(
+                msg::mining(MiningOwned::CloseChannel(CloseChannelOwned {
+                    channel_id: cid,
+                    reason_code: s255("done"),
+                })),
+                &eng,
+            );
+            assert!(out.is_empty());
+            assert!(!c.is_closed());
+            assert_eq!(c.unhandled, 0);
+        }
+        assert!(c.channels.is_empty());
+
+        // 6. Unknown-channel UpdateChannel IS a protocol violation and closes at MAX_UNHANDLED.
+        for i in 1..=MAX_UNHANDLED {
+            let out = c.on_message(
+                msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                    channel_id: 99_999,
+                    nominal_hash_rate: 1.0,
+                    maximum_target: msg::u256(&[0xff; 32]),
+                })),
+                &eng,
+            );
+            assert!(matches!(
+                &out[0],
+                Out::Send(AnyMessageOwned::Mining(MiningOwned::UpdateChannelError(e)))
+                    if msg::text(&e.error_code) == "invalid-channel-id"
+            ));
             if i < MAX_UNHANDLED {
                 assert!(!c.is_closed(), "step {i}");
             } else {
-                assert!(c.is_closed(), "must close on {MAX_UNHANDLED}th violation");
+                assert!(c.is_closed());
                 assert!(matches!(out.last(), Some(Out::Close(_))));
             }
         }
     }
 
     #[test]
-    fn idle_vardiff_halving_does_not_refresh_heard() {
+    fn idle_vardiff_halving_refreshes_heard_unless_client_raised() {
         let eng = StubEngine::default();
         let cfg = StratumCfg {
             protocol: "sv2".into(),
@@ -2258,9 +2730,10 @@ mod tests {
             _ => panic!("expected open success"),
         };
 
+        // 1. Slow miner initial descent (client_raised == false): idle vardiff halving
+        //    DOES refresh `c.heard`, matching SV1's documented guarantee.
         let heard_before = Instant::now() - Duration::from_secs(6);
         c.heard = heard_before;
-        // Backdate last_share past 4 * vardiff_target_secs so idle vardiff halves difficulty.
         let ch = c.channels.get_mut(&cid).unwrap();
         ch.session.heard = heard_before;
         ch.session
@@ -2273,13 +2746,59 @@ mod tests {
             ),
             "expected idle vardiff halving to emit SetTarget"
         );
-        assert_eq!(
-            c.heard, heard_before,
-            "idle vardiff halving must NOT refresh Conn::heard"
+        assert!(
+            c.heard > heard_before,
+            "initial slow-miner idle vardiff halving must refresh Conn::heard"
         );
         assert!(!c.is_closed());
 
-        // Once c.heard passes idle_timeout_secs, the connection closes cleanly.
+        // 2. Client raises difficulty via UpdateChannel (client_raised == true) and a new
+        //    header space adopts the raised difficulty: subsequent idle vardiff halving must
+        //    NOT refresh `c.heard`.
+        let raise_hr = (2048.0 * 4_294_967_296.0) as f32;
+        c.on_message(
+            msg::mining(MiningOwned::UpdateChannel(UpdateChannelOwned {
+                channel_id: cid,
+                nominal_hash_rate: raise_hr,
+                maximum_target: msg::u256(&[0xff; 32]),
+            })),
+            &eng,
+        );
+        assert!(c.channels[&cid].client_raised);
+        let _ = c.on_feed(Path::Federation, Some(sample_job(2, 0x11)), &eng);
+
+        let heard_after_raise = Instant::now() - Duration::from_secs(6);
+        c.heard = heard_after_raise;
+        c.channels
+            .get_mut(&cid)
+            .unwrap()
+            .session
+            .set_last_share_for_test(Instant::now() - Duration::from_secs(10));
+        let out = c.on_idle_tick(&eng);
+        assert!(matches!(
+            &out[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::SetTarget(_)))
+        ));
+        assert_eq!(
+            c.heard, heard_after_raise,
+            "idle vardiff halving after client UpdateChannel raise must NOT refresh Conn::heard"
+        );
+
+        // 3. Submitting an accepted share clears `client_raised` back to false.
+        let accepted = Accepted {
+            share_hash: Key32([0; 32]),
+            credited_compact: 0x1d00_ffff,
+            meets_federation: false,
+            meets_bitcoin: false,
+            block_result: None,
+        };
+        let _ = c.on_share_result(cid, 1, 16.0, Ok(accepted));
+        assert!(
+            !c.channels[&cid].client_raised,
+            "accepted share must clear client_raised"
+        );
+
+        // 4. Once c.heard passes idle_timeout_secs without shares, the connection closes cleanly.
         c.heard = Instant::now() - Duration::from_secs(15);
         let out = c.on_idle_tick(&eng);
         assert!(c.is_closed());

@@ -374,21 +374,29 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
         assert_eq!(entry["authority_pubkey"], authority_pk_str);
     }
 
-    // Verify kind-38382 announcement carries ["sv2", path, listen, pubkey] + ["sv2", pubkey]
-    // and never advertises SV2 ports under ["stratum", ...].
+    // Verify kind-38382 announcement carries strictly 2-element ["sv2", pubkey] and
+    // ["sv2_listen", path, listen, pubkey] endpoint tags, never advertising SV2 ports
+    // under ["stratum", ...].
     let batch = engine.lock().unwrap().relay_batch("wss://test.example", 10);
     let announce = batch
         .events
         .iter()
         .find(|ev| ev.kind == hubledger::nostr::kinds::HUB_ANNOUNCEMENT)
         .expect("kind 38382 announcement");
-    assert!(
-        announce
-            .tags
-            .iter()
-            .any(|t| t.len() == 2 && t[0] == "sv2" && t[1] == authority_pk_str),
-        "missing sv2 pubkey tag in {:?}",
+    let sv2_tags: Vec<&Vec<String>> = announce
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("sv2"))
+        .collect();
+    assert_eq!(
+        sv2_tags.len(),
+        1,
+        "expected exactly one 2-element sv2 tag in {:?}",
         announce.tags
+    );
+    assert_eq!(
+        sv2_tags[0].as_slice(),
+        &["sv2".to_string(), authority_pk_str.clone()]
     );
     for (expected_path, expected_addr) in [
         ("split", &sv2_split_addr),
@@ -397,11 +405,11 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
     ] {
         assert!(
             announce.tags.iter().any(|t| t.len() == 4
-                && t[0] == "sv2"
+                && t[0] == "sv2_listen"
                 && t[1] == expected_path
                 && t[2] == *expected_addr
                 && t[3] == authority_pk_str),
-            "missing sv2 endpoint tag for {expected_path} in {:?}",
+            "missing sv2_listen endpoint tag for {expected_path} in {:?}",
             announce.tags
         );
     }
@@ -1206,7 +1214,9 @@ async fn sv2_ingress_channel_budget_and_update_channel_raise() {
     let miner_id = address_miner_id(&miner_script);
     let miner_addr = pool_sim::address_for(&miner_script);
 
-    // 1. Per-IP SV2 channel budget: max_sessions_per_ip = 2 across two connections from 127.0.0.1.
+    // 1. Extra-channel listener budget + first-channel exemption:
+    //    max_sessions = 3 => 3 extra channels across the listener, while each
+    //    connection's first open channel is exempt.
     let mut c1 = MinerConn::connect(&sv2_addr, authority.public, 0, timeout)
         .await
         .unwrap();
@@ -1221,16 +1231,30 @@ async fn sv2_ingress_channel_budget_and_update_channel_raise() {
         .open_standard(2, &format!("{miner_addr}.c2"), 0.0, [0xff; 32], timeout)
         .await
         .unwrap();
-    // 3rd channel from 127.0.0.1 on c2 refused by per-IP channel budget (cap 2).
-    let err = c2
+    let _ch3 = c1
         .open_standard(3, &format!("{miner_addr}.c3"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap();
+    let _ch4 = c1
+        .open_standard(4, &format!("{miner_addr}.c4"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap();
+    // c1 now holds 1 exempt + 3 extra channels (listener extra budget = 3 is full).
+    // c2's first channel is exempt and STILL succeeds!
+    let _c2_first = c2
+        .open_standard(5, &format!("{miner_addr}.c2_1"), 0.0, [0xff; 32], timeout)
+        .await
+        .unwrap();
+    // c2's 2nd channel (extra) is refused while extra-channel budget is full.
+    let err = c2
+        .open_standard(6, &format!("{miner_addr}.c2_2"), 0.0, [0xff; 32], timeout)
         .await
         .unwrap_err();
     assert!(
         matches!(err, sv2_link::Error::ChannelRefused(ref code) if code == "channel-capacity-exhausted"),
-        "expected per-IP channel budget refusal, got {err:?}"
+        "expected extra-channel budget refusal, got {err:?}"
     );
-    // Closing ch2 frees a slot so c2 can now open a channel.
+    // Closing ch2 frees an extra-channel slot so c2's 2nd channel now succeeds.
     c1.send(msg::mining(MiningOwned::CloseChannel(CloseChannelOwned {
         channel_id: ch2.channel_id,
         reason_code: msg::str0255("done").unwrap(),
@@ -1239,8 +1263,8 @@ async fn sv2_ingress_channel_budget_and_update_channel_raise() {
     .unwrap();
     // Small yield for server to process CloseChannel, then c2 succeeds.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let _ch3 = c2
-        .open_standard(4, &format!("{miner_addr}.c3"), 0.0, [0xff; 32], timeout)
+    let _c2_second = c2
+        .open_standard(7, &format!("{miner_addr}.c2_2"), 0.0, [0xff; 32], timeout)
         .await
         .unwrap();
     drop(c2);

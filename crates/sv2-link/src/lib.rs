@@ -38,7 +38,9 @@ pub mod noise;
 pub mod sim;
 
 pub use binary_sv2;
+pub use codec_sv2;
 pub use common_messages_sv2;
+pub use framing_sv2;
 pub use mining_sv2;
 pub use noise_sv2;
 pub use parsers_sv2;

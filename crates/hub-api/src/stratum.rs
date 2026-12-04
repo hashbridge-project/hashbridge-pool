@@ -514,7 +514,8 @@ pub async fn serve(
             );
         }
         let _ = sock.set_nodelay(true);
-        let en1 = En1Slot::take();
+        let needs_u16 = HubConfig::serves(&cfg).has(Path::Upstream);
+        let en1 = En1Slot::take_for(needs_u16);
         let mut s = Session::new(en1.en1, &cfg);
         s.en1_slot = Some(en1);
         s.slot = Some(admitted);
@@ -551,6 +552,11 @@ impl Every {
     }
 }
 
+/// Default per-IP (IPv6 `/64`) cap on extra SV2 channels (channels `2..=N` on
+/// a connection) when `max_sessions_per_ip == 0`, preventing a single IP from
+/// draining the listener's shared extra-channel pool.
+pub(crate) const SV2_DEFAULT_EXTRA_CHANNELS_PER_IP: usize = 1_024;
+
 /// A listener's open connections, in all and by client address, against
 /// its `max_sessions` and `max_sessions_per_ip`, and the workers they
 /// authorize past their first.
@@ -567,9 +573,12 @@ pub(crate) struct Admission {
     per_ip: usize,
     /// The pool of workers past each connection's first (SV1); 0 = no cap.
     max_extra_workers: usize,
-    /// Dedicated total active channel cap across an SV2 listener; 0 = no cap.
+    /// Dedicated total extra-channel cap (channels `2..=N` per connection)
+    /// across an SV2 listener; 0 = no cap. Each connection's first channel is
+    /// exempt because the connection already occupies an `Admission` slot.
     max_channels: usize,
-    /// Dedicated per-IP (IPv6 /64) active channel cap across an SV2 listener; 0 = no cap.
+    /// Dedicated per-IP (IPv6 `/64`) extra-channel cap across an SV2 listener;
+    /// 0 = no cap.
     max_channels_per_ip: usize,
     open: Mutex<Open>,
 }
@@ -652,19 +661,31 @@ impl Admission {
         })
     }
 
-    /// Admission control for an SV2 listener: each open channel holds a full
-    /// [`Session`] and [`En1Slot`], so channels charge a dedicated per-listener
-    /// budget (`max_sessions`) and per-IP / IPv6 `/64` budget (`max_sessions_per_ip`)
-    /// rather than SV1's 4x extra-worker pool.
+    /// Admission control for an SV2 listener: each connection's first open
+    /// channel is exempt (covered by the connection's own `Admission` slot and
+    /// idle eviction). Extra channels (`2..=N` per connection) draw from a
+    /// listener-wide budget (`max_sessions`) and a per-IP / IPv6 `/64` cap
+    /// (`1,024` by default when `max_sessions_per_ip == 0`, or
+    /// `max_sessions_per_ip * max_workers_per_session.min(256)` when set).
     pub(crate) fn new_sv2(cfg: &StratumCfg) -> Arc<Self> {
         let max = cfg.max_sessions as usize;
         let per_ip = cfg.max_sessions_per_ip as usize;
+        let per_conn_cap = if cfg.max_workers_per_session == 0 {
+            crate::sv2_ingress::MAX_CHANNELS_PER_CONN
+        } else {
+            (cfg.max_workers_per_session as usize).min(crate::sv2_ingress::MAX_CHANNELS_PER_CONN)
+        };
+        let max_channels_per_ip = if per_ip == 0 {
+            SV2_DEFAULT_EXTRA_CHANNELS_PER_IP
+        } else {
+            per_ip.saturating_mul(per_conn_cap)
+        };
         Arc::new(Admission {
             max,
             per_ip,
             max_extra_workers: 0,
             max_channels: max,
-            max_channels_per_ip: per_ip,
+            max_channels_per_ip,
             open: Mutex::new(Open::default()),
         })
     }
@@ -778,7 +799,7 @@ impl Admitted {
         true
     }
 
-    /// Return one active SV2 channel slot to the listener and per-IP budgets.
+    /// Return one extra SV2 channel slot to the listener and per-IP budgets.
     pub(crate) fn remove_channel(&self) {
         let mut o = self.admission.lock();
         let Some(ip) = o.slots.get(&self.id).map(|s| s.ip) else {
@@ -793,6 +814,27 @@ impl Admitted {
                     if *n == 0 {
                         o.channels_per_ip.remove(&ip);
                     }
+                }
+            }
+        }
+    }
+
+    /// Return all extra SV2 channel slots held by this connection.
+    pub(crate) fn clear_channels(&self) {
+        let mut o = self.admission.lock();
+        let Some(ip) = o.slots.get(&self.id).map(|s| s.ip) else {
+            return;
+        };
+        let held = o
+            .slots
+            .get_mut(&self.id)
+            .map_or(0, |s| std::mem::take(&mut s.channels));
+        if held > 0 {
+            o.total_channels = o.total_channels.saturating_sub(held);
+            if let Some(n) = o.channels_per_ip.get_mut(&ip) {
+                *n = n.saturating_sub(held);
+                if *n == 0 {
+                    o.channels_per_ip.remove(&ip);
                 }
             }
         }
@@ -836,27 +878,78 @@ fn client_key(ip: IpAddr) -> IpAddr {
 /// The 16-bit extranonce1 slots, `0x0001..=0xFFFE` (amendment 50).
 const FIRST_SLOT: u16 = 0x0001;
 const LAST_SLOT: u16 = 0xFFFE;
+const TOTAL_U16_SLOTS: usize = LAST_SLOT as usize;
+
+/// 16-bit extranonce1 slots reserved exclusively for upstream-capable
+/// (`upstream` / `split`) listeners so federation-only ports can never starve
+/// `btcagent` session IDs.
+pub(crate) const UPSTREAM_U16_RESERVE: usize = 4_096;
 
 /// Process-wide extranonce1 slots: which are taken, where the next search
 /// starts, and the fallback counter for when every slot is.
 struct SlotPool {
     used: Vec<u64>,
+    used_count: usize,
     cursor: u16,
     overflow: u32,
 }
 
 impl SlotPool {
+    fn new(cursor: u16) -> Self {
+        Self {
+            used: vec![0; 1024],
+            used_count: 0,
+            cursor: cursor.clamp(FIRST_SLOT, LAST_SLOT),
+            overflow: 0,
+        }
+    }
+
     fn taken(&self, s: u16) -> bool {
         self.used[s as usize / 64] & (1 << (s % 64)) != 0
     }
 
     fn set(&mut self, s: u16, on: bool) {
         let bit = 1u64 << (s % 64);
+        let was = self.taken(s);
         if on {
-            self.used[s as usize / 64] |= bit;
-        } else {
+            if !was {
+                self.used[s as usize / 64] |= bit;
+                self.used_count += 1;
+            }
+        } else if was {
             self.used[s as usize / 64] &= !bit;
+            self.used_count -= 1;
         }
+    }
+
+    fn free_u16(&self) -> usize {
+        TOTAL_U16_SLOTS.saturating_sub(self.used_count)
+    }
+
+    fn alloc_overflow(&mut self) -> (u32, Option<u16>) {
+        let n = self.overflow;
+        self.overflow = self.overflow.wrapping_add(1);
+        (0x0001_0000 + n % (u32::MAX - 0x0001_0000), None)
+    }
+
+    fn alloc(&mut self, needs_u16: bool) -> (u32, Option<u16>) {
+        if !needs_u16 && self.free_u16() <= UPSTREAM_U16_RESERVE {
+            return self.alloc_overflow();
+        }
+        if self.free_u16() > 0 {
+            let mut s = self.cursor;
+            for _ in 0..LAST_SLOT {
+                if !self.taken(s) {
+                    self.set(s, true);
+                    // Round robin: a freed id is not handed out again at once, so a
+                    // pool's late answer for an old session finds no new one.
+                    self.cursor = if s >= LAST_SLOT { FIRST_SLOT } else { s + 1 };
+                    return (u32::from(s), Some(s));
+                }
+                s = if s >= LAST_SLOT { FIRST_SLOT } else { s + 1 };
+            }
+        }
+        self.alloc_overflow()
     }
 }
 
@@ -867,11 +960,9 @@ fn slots() -> &'static Mutex<SlotPool> {
         // given its old extranonce1 on an unchanged pool job would mine
         // shares it already sent.
         let start = (hubledger::util::now_ms() as u32).wrapping_mul(2_654_435_761);
-        Mutex::new(SlotPool {
-            used: vec![0; 1024],
-            cursor: FIRST_SLOT + (start % u32::from(LAST_SLOT)) as u16,
-            overflow: 0,
-        })
+        Mutex::new(SlotPool::new(
+            FIRST_SLOT + (start % u32::from(LAST_SLOT)) as u16,
+        ))
     })
 }
 
@@ -884,35 +975,22 @@ fn slots() -> &'static Mutex<SlotPool> {
 /// sessions are open (freed when the session ends): an SV1 pool's
 /// `btcagent` mode names a downstream session by those 16 bits, and a
 /// standard SV1 pool's 8-byte extranonce2 takes all four, so no session ever
-/// needs `mining.set_extranonce`. Past that, a counter from `0x0001_0000`.
+/// needs `mining.set_extranonce`. Past that (or below the upstream reserve on
+/// federation-only ports), a counter from `0x0001_0000`.
 pub(crate) struct En1Slot {
     pub(crate) en1: u32,
     slot: Option<u16>,
 }
 
 impl En1Slot {
-    pub(crate) fn take() -> Self {
+    /// Allocate an extranonce1 slot. Pass `needs_u16 = true` for `upstream` and
+    /// `split` listeners that may register with a `btcagent` SV1 pool; pass
+    /// `false` for `federation`-only listeners so they switch to overflow IDs
+    /// once [`UPSTREAM_U16_RESERVE`] 16-bit slots remain free.
+    pub(crate) fn take_for(needs_u16: bool) -> Self {
         let mut p = slots().lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = p.cursor;
-        for _ in 0..LAST_SLOT {
-            if !p.taken(s) {
-                p.set(s, true);
-                // Round robin: a freed id is not handed out again at once, so a
-                // pool's late answer for an old session finds no new one.
-                p.cursor = if s >= LAST_SLOT { FIRST_SLOT } else { s + 1 };
-                return En1Slot {
-                    en1: u32::from(s),
-                    slot: Some(s),
-                };
-            }
-            s = if s >= LAST_SLOT { FIRST_SLOT } else { s + 1 };
-        }
-        let n = p.overflow;
-        p.overflow = p.overflow.wrapping_add(1);
-        En1Slot {
-            en1: 0x0001_0000 + n % (u32::MAX - 0x0001_0000),
-            slot: None,
-        }
+        let (en1, slot) = p.alloc(needs_u16);
+        En1Slot { en1, slot }
     }
 
     /// The recycled 16-bit session id, or `None` if the process-wide pool overflowed.
@@ -920,7 +998,6 @@ impl En1Slot {
         self.slot
     }
 
-    #[cfg(test)]
     pub(crate) fn overflow_for_test() -> Self {
         Self {
             en1: 0x0001_0000,
@@ -2775,5 +2852,54 @@ mod tests {
         let out = super::authorize(&serde_json::json!(1), &params, &mut s, &engine, &fed_cfg);
         let resp: Value = serde_json::from_str(&out[0]).unwrap();
         assert_eq!(resp["result"], serde_json::json!(true), "{resp}");
+    }
+
+    #[test]
+    fn slot_pool_reserves_u16_headroom_for_upstream_ports() {
+        use super::{SlotPool, FIRST_SLOT, LAST_SLOT, TOTAL_U16_SLOTS, UPSTREAM_U16_RESERVE};
+        let mut pool = SlotPool::new(FIRST_SLOT);
+        let fed_cap = TOTAL_U16_SLOTS - UPSTREAM_U16_RESERVE;
+        assert_eq!(pool.free_u16(), TOTAL_U16_SLOTS);
+
+        // Federation-only allocations may draw u16 slots down to UPSTREAM_U16_RESERVE.
+        let mut fed_slots = Vec::with_capacity(fed_cap);
+        for _ in 0..fed_cap {
+            let (en1, slot) = pool.alloc(false);
+            assert!(slot.is_some());
+            assert!(en1 >= u32::from(FIRST_SLOT) && en1 <= u32::from(LAST_SLOT));
+            fed_slots.push(slot.unwrap());
+        }
+        assert_eq!(pool.free_u16(), UPSTREAM_U16_RESERVE);
+
+        // Additional federation-only allocations switch immediately to overflow en1 (>= 0x0001_0000)
+        // and never consume the reserved upstream headroom.
+        for i in 0..32u32 {
+            let (en1, slot) = pool.alloc(false);
+            assert!(slot.is_none());
+            assert_eq!(en1, 0x0001_0000 + i);
+        }
+        assert_eq!(pool.free_u16(), UPSTREAM_U16_RESERVE);
+
+        // Upstream / split ports still receive all UPSTREAM_U16_RESERVE u16 slots.
+        let mut up_slots = Vec::with_capacity(UPSTREAM_U16_RESERVE);
+        for _ in 0..UPSTREAM_U16_RESERVE {
+            let (en1, slot) = pool.alloc(true);
+            assert!(slot.is_some());
+            assert!(en1 >= u32::from(FIRST_SLOT) && en1 <= u32::from(LAST_SLOT));
+            up_slots.push(slot.unwrap());
+        }
+        assert_eq!(pool.free_u16(), 0);
+
+        // Past total exhaustion, upstream also overflows (refused by caller).
+        let (en1, slot) = pool.alloc(true);
+        assert!(slot.is_none());
+        assert!(en1 >= 0x0001_0000);
+
+        // Releasing a slot restores free_u16 accurately and lets upstream reclaim it.
+        pool.set(up_slots.pop().unwrap(), false);
+        assert_eq!(pool.free_u16(), 1);
+        assert!(pool.alloc(false).1.is_none());
+        assert!(pool.alloc(true).1.is_some());
+        assert_eq!(pool.free_u16(), 0);
     }
 }

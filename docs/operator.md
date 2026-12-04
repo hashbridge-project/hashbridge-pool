@@ -797,15 +797,37 @@ limit (Docker's default soft limit is 1,024) and holds each port's cap to its pa
 that, less 256 for its own files. A full port takes a new connection in place of the one
 that has gone longest without an accepted share (one that never had one first), which it
 closes: connections that hold places and do no work lose them to the miners that come. A
-connection must authorize a worker within `authorize_timeout_secs` (60) and is closed after
-`idle_timeout_secs` (600) with no share accepted, though not while vardiff is still
-lowering a slow miner's difficulty. It may authorize `max_workers_per_session` workers
-(4,096, for a pass-through proxy); past each connection's first, they come from a pool of
-four per `max_sessions`, so all of a port's workers take some 60 MB at most at 50,000
-connections. Per address, `max_sessions_per_ip` is off by default: a farm behind NAT is one
-address, and so is every miner when the hub sees them through rootless Docker's port
-forwarding or a proxy (an IPv6 /64 counts as one address). Refused and evicted connections
-are logged at most once a minute per port. `examples/hub.toml` lists the keys.
+connection must authorize a worker (or open an SV2 channel) within `authorize_timeout_secs`
+(60) and is closed after `idle_timeout_secs` (600) with no share accepted, though not while
+vardiff is still lowering a slow miner's difficulty (except on SV2 channels after a client
+`UpdateChannel` difficulty raise, until the channel submits a valid share). On SV1 it may
+authorize `max_workers_per_session` workers (4,096, for a pass-through proxy); past each
+connection's first, they come from a pool of four per `max_sessions`, so all of a port's
+workers take some 60 MB at most at 50,000 connections. Per address, `max_sessions_per_ip` is
+off by default: a farm behind NAT is one address, and so is every miner when the hub sees
+them through rootless Docker's port forwarding or a proxy (an IPv6 /64 counts as one
+address). Refused and evicted connections are logged at most once a minute per port.
+`examples/hub.toml` lists the keys.
+
+**Native Stratum V2 ingress (`protocol = "sv2"`).** A hub may expose one or more
+Noise-encrypted Stratum V2 listeners beside or instead of SV1 ports. Generate a dedicated
+authority key with `hb-hub sv2-key --out /secrets/sv2-authority.key` (mode `0600` on Unix;
+group- or world-readable key files are refused at startup), set `[identity]
+sv2_authority_key_file`, and add a `[[stratum]]` block with `protocol = "sv2"` (omit
+`version_rolling`, which is SV1-only and refused on SV2 ports). The hub prints the
+base58check version-1 `authority_pubkey` on `hb-hub sv2-key` and `hb-hub config-check`,
+publishes it in `GET /hub` under `stratum.sv2`, and announces `["sv2_listen", path, listen,
+pubkey]` plus `["sv2", pubkey]` on kind `38382`. Miners connect with `user_identity =
+<address|npub|alias>[.<worker>][?<options>]` (routing options after `?` use the SV1
+password grammar, e.g. `bc1q...rig1?split=auto`). Standard channels receive per-channel
+`NewMiningJob`; Extended channels receive `NewExtendedMiningJob` with `extranonce_size = 4`
+(`min_extranonce_size > 4` is refused). Each SV2 connection caps channels at
+`min(max_workers_per_session, 256)`, exempts its first open channel from the shared
+extra-channel budget, caps extra channels (`2..=N`) at `max_sessions` listener-wide and
+`1,024` per IP / IPv6 `/64` when `max_sessions_per_ip = 0`, rate-limits `Open*MiningChannel`
+at burst 64 / 16/s without closing healthy proxy channels, cools down `UpdateChannel` to
+once per 5 s per channel, and never rate-limits valid `CloseChannel`. Federation-only ports
+reserve 4,096 16-bit extranonce1 slots for upstream/split `btcagent` headroom.
 
 **Payouts to many miners.** A distribution pays every balance due in one transaction,
 and a standard transaction holds about 3,200 P2WPKH outputs. A hub with more miners due

@@ -78,3 +78,10 @@ path = "fuzz_targets/ehash_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sv2_ingress"
+path = "fuzz_targets/sv2_ingress.rs"
+test = false
+doc = false
+bench = false

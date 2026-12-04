@@ -33,6 +33,10 @@ fuzz session. Seeds:
                           A || B_ || C_ || e || s || r || secret; mode 4: a
                           scalar and an output; modes 5 and 6: the CBOR and JSON
                           inside the cashuB and cashuA tokens
+  sv2_ingress             mode 0: valid downstream SV2 Mining/Common frame
+                          headers and payloads plus user_identity strings;
+                          mode 1: pseudo-random structured state-machine inputs;
+                          mode 2: 64-byte Noise responder step-1 inputs
 """
 import base64
 import hashlib
@@ -154,7 +158,7 @@ def noise(tag, size):
 
 def main(fixtures, out):
     n = {"hubledger_binary": 0, "ipc_and_payees": 0, "nostr_and_stratum_text": 0,
-         "sv2_coinbase": 0, "sv1_wire": 0, "ehash_wire": 0}
+         "sv2_coinbase": 0, "sv1_wire": 0, "ehash_wire": 0, "sv2_ingress": 0}
 
     def seed(target, data):
         put(out, target, data)
@@ -275,6 +279,29 @@ def main(fixtures, out):
         seed("hubledger_binary", t["json"].encode())
     for u in ac["pool_users"]["valid"] + [u["user"] for u in ac["pool_users"]["invalid"]]:
         seed("hubledger_binary", u.encode())
+    # sv2_ingress seeds: mode 0 (downstream frames + user_identity), mode 1 (Conn), mode 2 (Noise step_1).
+    sv2_setup_payload = (
+        b"\x00" + b"\x02\x00" + b"\x02\x00" + b"\x04\x00\x00\x00"
+        + b"\x09127.0.0.1" + b"\x08\x0d"
+        + b"\x04test" + b"\x02v1" + b"\x030.1" + b"\x02d1"
+    )
+    sv2_frames = [
+        b"\x00\x00\x00" + len(sv2_setup_payload).to_bytes(3, "little") + sv2_setup_payload,
+        b"\x00\x00\x10" + (45).to_bytes(3, "little") + b"\x01\x00\x00\x00\x05alice\x00\x00\x80\x3f" + b"\xff" * 32,
+        b"\x00\x00\x13" + (47).to_bytes(3, "little") + b"\x02\x00\x00\x00\x05alice\x00\x00\x80\x3f" + b"\xff" * 32 + b"\x04\x00",
+        b"\x00\x80\x16" + (40).to_bytes(3, "little") + b"\x01\x00\x00\x00\x00\x00\x80\x3f" + b"\xff" * 32,
+        b"\x00\x80\x18" + (9).to_bytes(3, "little") + b"\x01\x00\x00\x00\x04done",
+        b"\x00\x80\x1a" + (24).to_bytes(3, "little") + b"\x01\x00\x00\x00" * 6,
+        b"\x00\x80\x1b" + (29).to_bytes(3, "little") + b"\x01\x00\x00\x00" * 6 + b"\x04\x00\x00\x00\x01",
+    ]
+    for frame in sv2_frames:
+        seed("sv2_ingress", b"\x00" + frame)
+    for ident in (b"bc1qabc.rig1?split=auto", b"alice.s19?path=upstream", b"alice?bad?bad"):
+        seed("sv2_ingress", b"\x00" + ident)
+    for i, size in enumerate([64, 128, 256, 512, 1024]):
+        seed("sv2_ingress", b"\x01" + noise(b"sv2-ingress-conn-%d" % i, size))
+    for i, size in enumerate([64, 96, 128]):
+        seed("sv2_ingress", b"\x02" + noise(b"sv2-ingress-hs-%d" % i, size))
     regressions = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
     if os.path.isdir(regressions):
         for target in sorted(os.listdir(regressions)):

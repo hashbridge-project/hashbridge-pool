@@ -67,6 +67,7 @@ tip_poll_ms = 1000                   # O  new-block polling interval (ms)
 [identity]
 hub_nsec_file = "/secrets/hub.nsec"  # O  path to hub nsec or 64 hex chars (hot signing key)
 # hub_nsec = ""                      # O  inline key (devnets only)
+# sv2_authority_key_file = "/secrets/sv2-authority.key"  # O  SRI base58check SV2 Noise authority secret key (mode 0600 on Unix; created by `hb-hub sv2-key --out <FILE>`); required when any [[stratum]] uses protocol = "sv2"
 payout_address = "bc1q..."           # C  segwit address (or payout_script hex); committed in shares
 # payout_script = ""                 # C  optional hex scriptPubKey alternative to payout_address
 payout_change_delay_blocks = 144     # P  blocks before a miner's binding script change takes effect
@@ -77,17 +78,18 @@ relays = ["wss://relay.example"]     # P  NIP-01 relays (policy: at least two)
 
 [[stratum]]                          # one or more listeners
 listen = "0.0.0.0:3333"              # O  default "0.0.0.0:3333"
+protocol = "sv1"                     # P  "sv1" (default) | "sv2"; one protocol per port
 path = "split"                       # P  "federation" | "upstream" | "split" (default "federation")
-version_rolling = true               # O  ASICBoost
+version_rolling = true               # O  SV1 only: ASICBoost (default true when omitted on sv1; refused on protocol = "sv2")
 vardiff_target_secs = 15             # O  target seconds per local share per worker
 start_difficulty = 1024.0            # O  initial session difficulty
 min_difficulty = 0.0000152587890625  # O  floor under difficulty ceilings (default 1/65536)
 max_difficulty = 0.0                 # O  0.0 = no cap (still capped by path ceiling)
 alias_usernames = true               # P  accept registered alias.worker usernames
 max_sessions = 50000                 # O  evicts longest-idle (no accepted share first) when full; 0 = OS fd limit
-max_sessions_per_ip = 0              # O  0 = off; IPv6 counted per /64
-max_workers_per_session = 4096       # O  0 = no cap
-authorize_timeout_secs = 60          # O  close unauthorized connections after N secs; 0 = never
+max_sessions_per_ip = 0              # O  0 = off; IPv6 counted per /64 (SV2 extra channels still default to 1,024 per IP / /64)
+max_workers_per_session = 4096       # O  0 = no cap (SV2 caps channels per connection at min(val, 256))
+authorize_timeout_secs = 60          # O  close unauthorized / channelless connections after N secs; 0 = never
 idle_timeout_secs = 600              # O  never under 5 * vardiff_target_secs; 0 = never
 
 [split]                              # per-worker split defaults; published in kind 1383 terms with [upstream]
@@ -807,7 +809,7 @@ Seven provisional NIP-01 event kinds (documented in `docs/nip-draft.md`). Binary
 }
 ```
 
-**`38382` — Hub announcement.** Re-published whenever tags change or every 24 h.
+**`38382` — Hub announcement.** Re-published whenever tags change or every 24 h. When any `[[stratum]]` listener uses `protocol = "sv2"`, it emits one `["sv2_listen", path, listen, authority_pubkey]` tag per SV2 port and one 2-element `["sv2", authority_pubkey]` tag (never advertising SV2 ports under `["stratum", ...]`).
 
 ```json
 {
@@ -823,6 +825,8 @@ Seven provisional NIP-01 event kinds (documented in `docs/nip-draft.md`). Binary
     ["chain", "mainnet"],
     ["version", "0.1.0"],
     ["stratum", "split", "0.0.0.0:3333"],
+    ["sv2_listen", "split", "0.0.0.0:3336", "9auq..."],
+    ["sv2", "9auq..."],
     ["relay", "wss://relay.example"]
   ],
   "content": ""
@@ -891,7 +895,7 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 
 | Endpoint | Body (inside signed `Envelope`, unless noted) |
 | --- | --- |
-| `GET /hub` | `{ npub, pubkey, chain, mode: "federated"\|"standalone", federation_id, params_hash, genesis_share_hash, api_version, software_version, fee_bps, donation_bps, project_script, project_address, donation_owed_sats, payout_mode: "A", payout_script, distribution: { interval_days, min_sats, dust_sats }, coinbase_maturity, hub_share_days, wallet: "bdk"\|"bitcoind", payout_change_delay_blocks, template_source: "gbt", template_policy, stratum: { federation, upstream, split }, split: { default, auto: { available, method, share_interval_s, target_blocks_per_month, floor_bps, terms_seq, today: { day, status, f_bps, upstream_bps } } } \| null, paths: ["federation", ...], upstream: { pool, jds, authority_pubkey, user_identity, protocol: "sv2"\|"sv1" (the active pool's), agent: "btcagent"\|"sv1"\|null, mode: "full_template"\|"pool_template", commit_root, outage_solo_secs, nominal_hashrate, scheme, arrangements, fpps_method, terms_seq, terms_pending, pool_fee_bps, settle_days, payout_address, settled_through, link: "up"\|"down", jobs: "sv2"\|"sv1"\|"solo"\|"none", channel, outage, active_pool, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], listen } \| null, upstream_pool, relays, public_base_url, seeds, mint_url: null, receipts_retention_days, alpha_fp, rescale_log2_threshold }` |
+| `GET /hub` | `{ npub, pubkey, chain, mode: "federated"\|"standalone", federation_id, params_hash, genesis_share_hash, api_version, software_version, fee_bps, donation_bps, project_script, project_address, donation_owed_sats, payout_mode: "A", payout_script, distribution: { interval_days, min_sats, dust_sats }, coinbase_maturity, hub_share_days, wallet: "bdk"\|"bitcoind", payout_change_delay_blocks, template_source: "gbt", template_policy, stratum: { federation, upstream, split, sv2: [{ listen, path, authority_pubkey }] }, split: { default, auto: { available, method, share_interval_s, target_blocks_per_month, floor_bps, terms_seq, today: { day, status, f_bps, upstream_bps } } } \| null, paths: ["federation", ...], upstream: { pool, jds, authority_pubkey, user_identity, protocol: "sv2"\|"sv1" (the active pool's), agent: "btcagent"\|"sv1"\|null, mode: "full_template"\|"pool_template", commit_root, outage_solo_secs, nominal_hashrate, scheme, arrangements, fpps_method, terms_seq, terms_pending, pool_fee_bps, settle_days, payout_address, settled_through, link: "up"\|"down", jobs: "sv2"\|"sv1"\|"solo"\|"none", channel, outage, active_pool, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], listen } \| null, upstream_pool, relays, public_base_url, seeds, mint_url: null, receipts_retention_days, alpha_fp, rescale_log2_threshold }` |
 | `GET /key/rotations` | `{ rotations: [{ rotation: Event, confirmation: Event }] }` (oldest first) |
 | `GET /network` | `{ params: NetworkParams, federation_id }` (404 if `[network] params_file` unset) |
 | `GET /miner/{miner}?path=` | *(NIP-98 if private)* `{ npub, alias, binding: { event_id, script, addr, donation_bps, effective_block, pending } \| null, warning, ledgers: { federation: { stored_score, real_score, share_of_hub_ppm, snapshot_seq, scale_gen }, upstream: {...} \| null }, workers: [{ name, path, split, split_upstream_bps, switches, online, last_share_ms, hashrate_5m, hashrate_1h, hashrate_24h, hashrate_is_estimate, accepted, stale, rejected, best_share_diff, work_today: { federation, upstream }, by_path: { federation, upstream } }], balance: { pending_sats, by_path: { federation, upstream }, by_block: [{ block_hash, path, sats, matured }] }, payouts: [{ txid, vout, sats, confirmed_height }], receipts_path, receipts_recent: [ReceiptJson], audit: { last_run_ms, rules } }` |

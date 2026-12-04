@@ -180,7 +180,7 @@ impl Engine {
             for s in self.cfg.stratum.iter().filter(|s| s.protocol == "sv2") {
                 has_sv2 = true;
                 tags.push(vec![
-                    "sv2".into(),
+                    "sv2_listen".into(),
                     s.path.clone(),
                     s.listen.clone(),
                     pk.clone(),
