@@ -70,8 +70,10 @@ fn text(s: &str) {
             Split::UPSTREAM,
             Split::Fixed(5_000),
         ] {
-            if let Ok(Split::Fixed(bps)) = parse_password(s, serves, default) {
-                assert!(bps <= 10_000, "split of {bps} bps from {s:?}");
+            if let Ok(route) = parse_password(s, serves, default) {
+                if let Split::Fixed(bps) = route.split {
+                    assert!(bps <= 10_000, "split of {bps} bps from {s:?}");
+                }
             }
         }
     }

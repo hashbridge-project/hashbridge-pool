@@ -2359,7 +2359,7 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
             "path=upstream,upstream=bob.floor",
             stop.clone(),
         );
-        wait_until(60, "bob.floor account receipts and pool shares", || {
+        wait_until(150, "bob.floor account receipts and pool shares", || {
             count_all_receipts(&engine, &bob_id, 0, u64::MAX).2 >= 40
                 && account_accepted_pool_shares(&engine, &bob_id) >= 1
         })

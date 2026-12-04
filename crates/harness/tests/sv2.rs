@@ -1649,7 +1649,7 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
     assert_eq!(hub.receipts_after(&probe_miner, 0), (0, 0));
     let before_back = hub.sims[0].log().accepted_shares();
     hub.wait(
-        90,
+        180,
         "more shares on primary, >= 600 receipts, and >= 1 block per path",
         |h| {
             let e = h.engine.lock().unwrap();

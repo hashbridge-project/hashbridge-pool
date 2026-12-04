@@ -2082,9 +2082,16 @@ async fn authorize(
     }
     let user = params.first().and_then(|u| u.as_str()).unwrap_or("");
     let password = params.get(1).and_then(|p| p.as_str()).unwrap_or("");
-    let (default, auto_offered) = {
+    let (default, auto_offered, accounts_enabled) = {
         let e = engine.lock().unwrap();
-        (e.default_split(), e.auto_available())
+        (
+            e.default_split(),
+            e.auto_available(),
+            e.cfg
+                .upstream
+                .as_ref()
+                .is_some_and(|u| u.allow_miner_accounts),
+        )
     };
     let route = match split::parse_password(password, s.serves, default) {
         Ok(x) => x,
@@ -2099,6 +2106,13 @@ async fn authorize(
             24,
             "split=auto is not offered on this hub (it needs [upstream] terms and the node's \
              read API); use split=<0..100>",
+        )];
+    }
+    if route.account.is_some() && !accounts_enabled {
+        return vec![err(
+            id,
+            24,
+            "miner pool accounts are not available on this hub; use x",
         )];
     }
     // SV1 sends one job stream per connection (TDR 06 §5.3, step 7): a second
