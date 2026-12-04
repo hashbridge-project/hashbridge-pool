@@ -9,7 +9,9 @@ chain (TDR 06 step 6, method hb-auto-1), or exits non-zero.
 
     python3 tools/pyledger/pyledger.py fixtures/v1
 """
+import base64
 import hashlib
+import hmac
 import json
 import sys
 
@@ -1060,6 +1062,479 @@ def check_key_rotation(f):
         check(key_chain(k["a"], r["chain"]) is None, f"rotation refused: {r['why']}")
 
 
+
+# ---------------------------------------------------------------- eHash (Cashu NUT-00, 01, 02, 12; B#8)
+
+
+EHASH_DOMAIN = b"Secp256k1_HashToCurve_Cashu_"
+EHASH_MAX_TOKEN_LEN = 131_072
+EHASH_MAX_PROOFS = 256
+EHASH_MAX_SECRET_LEN = 512
+EHASH_MAX_MINT_URL_LEN = 1024
+EHASH_MAX_UNIT_LEN = 32
+EHASH_MAX_MEMO_LEN = 4096
+EHASH_MAX_WITNESS_LEN = 4096
+EHASH_KEYS = 32
+
+
+def ec_decode(b: bytes):
+    """A SEC1 compressed point (02/03 || x), or None."""
+    if len(b) != 33 or b[0] not in (2, 3):
+        return None
+    x = _i(b[1:])
+    if x >= P:
+        return None
+    y_sq = (pow(x, 3, P) + 7) % P
+    y = pow(y_sq, (P + 1) // 4, P)
+    if pow(y, 2, P) != y_sq:
+        return None
+    if (y & 1) != (b[0] & 1):
+        y = P - y
+    return (x, y)
+
+
+def ec_compressed(pt) -> bytes:
+    return bytes([2 | (pt[1] & 1)]) + _b(pt[0])
+
+
+def ec_uncompressed(pt) -> bytes:
+    return b"\x04" + _b(pt[0]) + _b(pt[1])
+
+
+def ec_neg(pt):
+    return None if pt is None else (pt[0], (P - pt[1]) % P)
+
+
+def hash_to_curve(secret: bytes):
+    msg = sha256(EHASH_DOMAIN + secret)
+    for counter in range(1 << 16):
+        pt = ec_decode(b"\x02" + sha256(msg + counter.to_bytes(4, "little")))
+        if pt is not None:
+            return pt
+    return None
+
+
+def hmac_sha256(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha256).digest()
+
+
+def hash_e(*pts) -> bytes:
+    return sha256("".join(ec_uncompressed(p).hex() for p in pts).encode())
+
+
+def dleq_sign(a: int, b_):
+    """NUT-12 with the deterministic nonce: (C_, e, s)."""
+    A = _mul(G, a)
+    c_ = _mul(b_, a)
+    data = b"Cashu_DLEQ_R_v1" + ec_uncompressed(A) + ec_uncompressed(b_) + ec_uncompressed(c_)
+    for ctr in range(256):
+        r = _i(hmac_sha256(_b(a), data + bytes([ctr])))
+        if 0 < r < N:
+            break
+    else:
+        return None
+    e = hash_e(_mul(G, r), _mul(b_, r), A, c_)
+    return c_, e, _b((r + _i(e) * a) % N)
+
+
+def dleq_verify(A, b_, c_, e: bytes, s: bytes) -> bool:
+    ei, si = _i(e), _i(s)
+    if not (0 < ei < N and 0 < si < N):
+        return False
+    r1 = _add(_mul(G, si), ec_neg(_mul(A, ei)))
+    r2 = _add(_mul(b_, si), ec_neg(_mul(c_, ei)))
+    if r1 is None or r2 is None:
+        return False
+    return hash_e(r1, r2, A, c_) == e
+
+
+def dleq_verify_proof(A, secret: bytes, c, e, s, r) -> bool:
+    ri = _i(r)
+    y = hash_to_curve(secret)
+    if y is None or not 0 < ri < N:
+        return False
+    b_ = _add(y, _mul(G, ri))
+    c_ = _add(c, _mul(A, ri))
+    return b_ is not None and c_ is not None and dleq_verify(A, b_, c_, e, s)
+
+
+def keyset_id_v1(keys) -> str:
+    return "00" + sha256(b"".join(ec_compressed(p) for _, p in sorted(keys))).hex()[:14]
+
+
+def keyset_id_v2(keys, unit, fee=None, expiry=None) -> str:
+    pre = ",".join(f"{a}:{ec_compressed(p).hex()}" for a, p in sorted(keys)) + f"|unit:{unit}"
+    if fee:
+        pre += f"|input_fee_ppk:{fee}"
+    if expiry:
+        pre += f"|final_expiry:{expiry}"
+    return "01" + sha256(pre.encode()).hex()
+
+
+def ehash_key(seed: bytes, chain: str, day: int, i: int) -> int:
+    for ctr in range(256):
+        k = _i(tagged_hash("hashbridge/ehash-key", seed + chain.encode() + b"\x00" + le(day, 4) + bytes([i, ctr])))
+        if 0 < k < N:
+            return k
+    raise ValueError("no key")
+
+
+def derive_keyset(seed: bytes, chain: str, day: int):
+    keys = [(1 << i, ehash_key(seed, chain, day, i)) for i in range(EHASH_KEYS)]
+    return keys, keyset_id_v2([(a, _mul(G, k)) for a, k in keys], "sat")
+
+
+def issuance_id(npub: bytes, keyset_id: str, outputs) -> bytes:
+    outs = sorted((b, a) for a, b in outputs)
+    body = npub + compact_size(len(keyset_id)) + keyset_id.encode() + compact_size(len(outs))
+    body += b"".join(le(a, 8) + b for b, a in outs)
+    return tagged_hash("hashbridge/ehash-issuance", body)
+
+
+def redeem_id(ys, script: bytes) -> bytes:
+    ys = sorted(ys)
+    body = compact_size(len(ys)) + b"".join(ys) + compact_size(len(script)) + script
+    return tagged_hash("hashbridge/ehash-redeem-id", body)
+
+
+def redemption_account(rid: bytes) -> bytes:
+    return tagged_hash("hashbridge/ehash-redeem", rid)
+
+
+def is_structured_secret(s: str) -> bool:
+    return s.lstrip(" \t\n\r\x0c").startswith("[")
+
+
+def keyset_id_ok(s) -> bool:
+    return (isinstance(s, str) and all(c in "0123456789abcdef" for c in s)
+            and ((len(s) == 16 and s[:2] in ("00", "01")) or (len(s) == 66 and s[:2] == "01")))
+
+
+def secret_ok(s) -> bool:
+    return isinstance(s, str) and 1 <= len(s.encode()) <= EHASH_MAX_SECRET_LEN and not is_structured_secret(s)
+
+
+class TokenError(Exception):
+    pass
+
+
+def _cbor_decode(b: bytes):
+    """The CBOR a token uses: definite lengths, unsigned and negative integers,
+    byte and text strings, arrays, maps (as lists of pairs), and simple values."""
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        if pos + n > len(b):
+            raise TokenError("CBOR truncated")
+        pos += n
+        return b[pos - n:pos]
+
+    def item(depth):
+        if depth > 64:
+            raise TokenError("CBOR too deep")
+        ib = take(1)[0]
+        major, ai = ib >> 5, ib & 31
+        if ai < 24:
+            n = ai
+        elif ai in (24, 25, 26, 27):
+            n = int.from_bytes(take(1 << (ai - 24)), "big")
+        else:
+            raise TokenError("CBOR length")
+        if major == 0:
+            return n
+        if major == 1:
+            return -1 - n
+        if major == 2:
+            return bytes(take(n))
+        if major == 3:
+            try:
+                return take(n).decode("utf-8")
+            except UnicodeDecodeError:
+                raise TokenError("CBOR text")
+        if major == 4:
+            return [item(depth + 1) for _ in range(n)]
+        if major == 5:
+            return ("map", [(item(depth + 1), item(depth + 1)) for _ in range(n)])
+        if major == 6:
+            return item(depth + 1)
+        if major == 7 and ai in (20, 21, 22):
+            return ("simple", ai)
+        raise TokenError("CBOR item")
+
+    v = item(0)
+    if pos != len(b):
+        raise TokenError("bytes after the token")
+    return v
+
+
+def _fields(v, known):
+    if not (isinstance(v, tuple) and v[0] == "map"):
+        raise TokenError("expected a map")
+    out = {}
+    for k, val in v[1]:
+        if isinstance(k, str) and k in known:
+            if k in out:
+                raise TokenError(f"duplicate key {k}")
+            out[k] = val
+    return out
+
+
+def _cbor_encode(x) -> bytes:
+    def head(major, n):
+        if n < 24:
+            return bytes([major << 5 | n])
+        for ai, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+            if n < 1 << (8 * size):
+                return bytes([major << 5 | ai]) + n.to_bytes(size, "big")
+    if isinstance(x, int):
+        return head(0, x)
+    if isinstance(x, bytes):
+        return head(2, len(x)) + x
+    if isinstance(x, str):
+        b = x.encode()
+        return head(3, len(b)) + b
+    if isinstance(x, list):
+        return head(4, len(x)) + b"".join(_cbor_encode(v) for v in x)
+    if isinstance(x, dict):  # insertion order is the order written
+        return head(5, len(x)) + b"".join(_cbor_encode(k) + _cbor_encode(v) for k, v in x.items())
+    raise TypeError(x)
+
+
+def _b64url_decode(s: str) -> bytes:
+    s = s[:-2] if s.endswith("==") else s[:-1] if s.endswith("=") else s
+    if len(s) % 4 == 1 or "=" in s:
+        raise TokenError("base64")
+    try:
+        return base64.b64decode(s + "=" * (-len(s) % 4), altchars=b"-_", validate=True)
+    except ValueError:
+        raise TokenError("base64")
+
+
+def _check_token(t):
+    if not 1 <= len(t["proofs"]) <= EHASH_MAX_PROOFS:
+        raise TokenError("proof count")
+    if not 1 <= len(t["mint"].encode()) <= EHASH_MAX_MINT_URL_LEN:
+        raise TokenError("mint")
+    if not 1 <= len(t["unit"].encode()) <= EHASH_MAX_UNIT_LEN:
+        raise TokenError("unit")
+    if t["memo"] is not None and len(t["memo"].encode()) > EHASH_MAX_MEMO_LEN:
+        raise TokenError("memo")
+    for p in t["proofs"]:
+        a = p["amount"]
+        if not (0 < a < 1 << 64 and a & (a - 1) == 0):
+            raise TokenError("amount")
+        if not secret_ok(p["secret"]):
+            raise TokenError("secret")
+        if p.get("witness") is not None and len(p["witness"].encode()) > EHASH_MAX_WITNESS_LEN:
+            raise TokenError("witness")
+
+
+def _proof_json(p):
+    """A NUT-00 JSON proof, as serde reads hubledger::ehash::Proof."""
+    def h32(x):
+        if not isinstance(x, str) or len(x) != 64:
+            raise TokenError("hex32")
+        try:
+            return bytes.fromhex(x).hex()
+        except ValueError:
+            raise TokenError("hex32")
+    if not isinstance(p, dict):
+        raise TokenError("proof")
+    a, i, s, c = p.get("amount"), p.get("id"), p.get("secret"), p.get("C")
+    if not (isinstance(a, int) and not isinstance(a, bool) and 0 <= a < 1 << 64):
+        raise TokenError("amount")
+    if not keyset_id_ok(i) or not isinstance(s, str) or not isinstance(c, str):
+        raise TokenError("proof fields")
+    try:
+        cb = bytes.fromhex(c)
+    except ValueError:
+        raise TokenError("C")
+    if ec_decode(cb) is None:
+        raise TokenError("C")
+    out = {"amount": a, "id": i, "secret": s, "C": cb.hex()}
+    d = p.get("dleq")
+    if d is not None:
+        if not isinstance(d, dict):
+            raise TokenError("dleq")
+        out["dleq"] = {k: h32(d.get(k)) for k in ("e", "s", "r")}
+    w = p.get("witness")
+    if w is not None:
+        if not isinstance(w, str):
+            raise TokenError("witness")
+        out["witness"] = w
+    return out
+
+
+def parse_token(s: str):
+    """hubledger::ehash::parse_token: {mint, unit, memo, proofs} or TokenError."""
+    if len(s.encode()) > EHASH_MAX_TOKEN_LEN:
+        raise TokenError("too long")
+    if s.startswith("cashuA"):
+        try:
+            doc = json.loads(_b64url_decode(s[6:]).decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+        except (ValueError, UnicodeDecodeError):
+            raise TokenError("V3 JSON")
+        if not isinstance(doc, dict) or not isinstance(doc.get("token"), list) or not doc["token"]:
+            raise TokenError("V3 entries")
+        entries = doc["token"]
+        if any(not isinstance(e, dict) or not isinstance(e.get("mint"), str)
+               or not isinstance(e.get("proofs"), list) for e in entries):
+            raise TokenError("V3 entry")
+        if any(e["mint"] != entries[0]["mint"] for e in entries):
+            raise TokenError("V3 from more than one mint")
+        unit, memo = doc.get("unit"), doc.get("memo")
+        if unit is not None and not isinstance(unit, str) or memo is not None and not isinstance(memo, str):
+            raise TokenError("V3 unit or memo")
+        proofs = [_proof_json(p) for e in entries for p in e["proofs"]]
+        t = {"mint": entries[0]["mint"], "unit": "sat" if unit is None else unit, "memo": memo, "proofs": proofs}
+    elif s.startswith("cashuB"):
+        top = _fields(_cbor_decode(_b64url_decode(s[6:])), ("t", "d", "m", "u"))
+        if not isinstance(top.get("t"), list):
+            raise TokenError("t")
+        proofs = []
+        for g in top["t"]:
+            gf = _fields(g, ("i", "p"))
+            i, ps = gf.get("i"), gf.get("p")
+            if not isinstance(i, bytes) or len(i) not in (8, 33) or not keyset_id_ok(i.hex()):
+                raise TokenError("i")
+            if not isinstance(ps, list):
+                raise TokenError("p")
+            for p in ps:
+                if len(proofs) == EHASH_MAX_PROOFS:
+                    raise TokenError("too many proofs")
+                pf = _fields(p, ("a", "s", "c", "d", "w"))
+                a, sec, c = pf.get("a"), pf.get("s"), pf.get("c")
+                if not (isinstance(a, int) and 0 <= a < 1 << 64) or not isinstance(sec, str):
+                    raise TokenError("a or s")
+                if not isinstance(c, bytes) or ec_decode(c) is None:
+                    raise TokenError("c")
+                out = {"amount": a, "id": i.hex(), "secret": sec, "C": c.hex()}
+                if "d" in pf:
+                    df = _fields(pf["d"], ("e", "s", "r"))
+                    if any(not isinstance(df.get(k), bytes) or len(df[k]) != 32 for k in "esr"):
+                        raise TokenError("d")
+                    out["dleq"] = {k: df[k].hex() for k in "esr"}
+                if "w" in pf:
+                    if not isinstance(pf["w"], str):
+                        raise TokenError("w")
+                    out["witness"] = pf["w"]
+                proofs.append(out)
+        for k in ("m", "u"):
+            if not isinstance(top.get(k), str):
+                raise TokenError(k)
+        if "d" in top and not isinstance(top["d"], str):
+            raise TokenError("d")
+        t = {"mint": top["m"], "unit": top["u"], "memo": top.get("d"), "proofs": proofs}
+    else:
+        raise TokenError("prefix")
+    _check_token(t)
+    return t
+
+
+def encode_token_v4(t) -> str:
+    """hubledger::ehash::encode_token_v4: proofs grouped by id in first-seen
+    order, keys t, d, m, u / i, p / a, s, c, d, w, padded base64_urlsafe."""
+    groups = {}
+    for p in t["proofs"]:
+        m = {"a": p["amount"], "s": p["secret"], "c": bytes.fromhex(p["C"])}
+        if "dleq" in p:
+            m["d"] = {k: bytes.fromhex(p["dleq"][k]) for k in "esr"}
+        if "witness" in p:
+            m["w"] = p["witness"]
+        groups.setdefault(p["id"], []).append(m)
+    top = {"t": [{"i": bytes.fromhex(i), "p": ps} for i, ps in groups.items()]}
+    if t["memo"] is not None:
+        top["d"] = t["memo"]
+    top["m"] = t["mint"]
+    top["u"] = t["unit"]
+    return "cashuB" + base64.urlsafe_b64encode(_cbor_encode(top)).decode()
+
+
+def binding_mode(tags):
+    """hubledger::nostr::PayoutMode::from_tags: "A", "B", or None (refused)."""
+    modes = [t for t in tags if t and t[0] == "mode"]
+    if not modes:
+        return "A"
+    if len(modes) > 1 or len(modes[0]) < 2 or modes[0][1] not in ("A", "B"):
+        return None
+    return modes[0][1]
+
+
+def check_ehash(f):
+    """fixtures/v1/ehash.json (B#8)."""
+    for i, v in enumerate(f["hmac_sha256"]):
+        check(hmac_sha256(H(v["key"]), H(v["data"])).hex() == v["mac"], f"ehash hmac {i}")
+    for i, v in enumerate(f["hash_to_curve"]):
+        check(ec_compressed(hash_to_curve(H(v["secret_hex"]))).hex() == v["point"], f"ehash hash_to_curve {i}")
+    for i, v in enumerate(f["blind"]):
+        b = _add(hash_to_curve(H(v["secret_hex"])), _mul(G, _i(H(v["r"]))))
+        check(ec_compressed(b).hex() == v["B_"], f"ehash blind {i}")
+    for i, v in enumerate(f["sign"]):
+        check(ec_compressed(_mul(ec_decode(H(v["B_"])), _i(H(v["k"])))).hex() == v["C_"], f"ehash sign {i}")
+    pts = [ec_decode(H(p)) for p in f["hash_e"]["points"]]
+    check(hash_e(*pts).hex() == f["hash_e"]["e"], "ehash hash_e")
+    for i, v in enumerate(f["dleq"]):
+        A, b_, c_ = (ec_decode(H(v[k])) for k in ("A", "B_", "C_"))
+        check(dleq_verify(A, b_, c_, H(v["e"]), H(v["s"])) == v["valid"], f"ehash dleq {i}")
+        if "a" in v:
+            c2, e, s = dleq_sign(_i(H(v["a"])), b_)
+            check((ec_compressed(c2).hex(), e.hex(), s.hex()) == (v["C_"], v["e"], v["s"]), f"ehash dleq {i} deterministic")
+    for i, v in enumerate(f["dleq_proofs"]):
+        ok = dleq_verify_proof(ec_decode(H(v["A"])), v["secret"].encode(), ec_decode(H(v["C"])),
+                               H(v["e"]), H(v["s"]), H(v["r"]))
+        check(ok == v["valid"], f"ehash dleq proof {i}")
+    for i, v in enumerate(f["keyset_ids"]):
+        keys = [(int(a), ec_decode(H(p))) for a, p in v["keys"].items()]
+        got = keyset_id_v1(keys) if v["version"] == 1 else keyset_id_v2(keys, v["unit"], v["input_fee_ppk"], v["final_expiry"])
+        check(got == v["id"], f"ehash keyset id {i}")
+    secrets = {}
+    for i, v in enumerate(f["keysets"]):
+        keys, kid = derive_keyset(H(v["seed"]), v["chain"], v["day"])
+        check(kid == v["id"], f"ehash keyset {i} id")
+        check({str(a): ec_compressed(_mul(G, k)).hex() for a, k in keys} == v["keys"], f"ehash keyset {i} keys")
+        secrets[kid] = dict(keys)
+    for i, v in enumerate(f["flows"]):
+        k = secrets[v["keyset"]][v["amount"]]
+        A = _mul(G, k)
+        r = _i(H(v["r"]))
+        y = hash_to_curve(v["secret"].encode())
+        b_ = _add(y, _mul(G, r))
+        c_, e, s = dleq_sign(k, b_)
+        c = _add(c_, ec_neg(_mul(A, r)))
+        got = {"A": A, "Y": y, "B_": b_, "C_": c_, "C": c}
+        check(all(ec_compressed(got[n]).hex() == v[n] for n in got), f"ehash flow {i} points")
+        check((e.hex(), s.hex()) == (v["e"], v["s"]), f"ehash flow {i} dleq")
+        check(_mul(y, k) == c, f"ehash flow {i} verify")
+    for i, v in enumerate(f["tokens"]["valid"]):
+        try:
+            t = parse_token(v["token"])
+        except TokenError as e:
+            check(False, f"ehash token {i}: {e}")
+            continue
+        check((t["mint"], t["unit"], t["memo"]) == (v["mint"], v["unit"], v["memo"]), f"ehash token {i} fields")
+        check(t["proofs"] == v["proofs"], f"ehash token {i} proofs")
+        check(encode_token_v4(t) == v["v4"], f"ehash token {i} V4 bytes")
+    for v in f["tokens"]["invalid"]:
+        try:
+            parse_token(v["token"])
+            check(False, f"ehash token refused: {v['why']}")
+        except TokenError:
+            pass
+    for i, v in enumerate(f["issuance_ids"]):
+        outs = [(o["amount"], H(o["B_"])) for o in v["outputs"]]
+        check(issuance_id(H(v["npub"]), v["keyset_id"], outs).hex() == v["id"], f"ehash issuance id {i}")
+    for i, v in enumerate(f["redeem_ids"]):
+        rid = redeem_id([H(y) for y in v["ys"]], H(v["script"]))
+        check(rid.hex() == v["id"], f"ehash redeem id {i}")
+        check(redemption_account(rid).hex() == v["account"], f"ehash redemption account {i}")
+    for v in f["structured_secrets"]:
+        check(is_structured_secret(v["secret"]) == v["structured"], f"ehash structured {v['secret']!r}")
+    for v in f["binding_modes"]:
+        check(binding_mode(v["tags"]) == (None if v.get("error") else v["mode"]), f"ehash binding mode {v['tags']}")
+    return len(f["flows"]), len(f["tokens"]["valid"]), len(f["tokens"]["invalid"])
+
+
 def check(cond, what):
     if not cond:
         FAILS.append(what)
@@ -1213,6 +1688,7 @@ def main(d):
     n_auto_days, n_auto_fractions, n_auto_filters = check_split_auto(load("split-auto.json"), hub_sk)
     check_key_rotation(load("key-rotation.json"))
     check_network_params(load("network-params.json"))
+    n_flows, n_tokens, n_refused = check_ehash(load("ehash.json"))
 
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")
@@ -1225,7 +1701,8 @@ def main(d):
           f"{len(pl['windows'])} payee-list windows, {len(pl['derive'])} hub lists, {len(pl['checks'])} list checks, "
           f"{len(lab['cases'])} P2Poolv2 lab coinbases, an upstream terms chain, "
           f"{n_rates} daily FPPS rates, {n_obligations} upstream obligations, {n_auto_days} split=auto days"
-          f", {n_auto_fractions} auto fractions and {n_auto_filters} Bitcoin-target filters reproduced bit-for-bit")
+          f", {n_auto_fractions} auto fractions, {n_auto_filters} Bitcoin-target filters, eHash (NUT-00/02/12 vectors, "
+          f"{n_flows} mint flows, {n_tokens} tokens parsed and {n_refused} refused) reproduced bit-for-bit")
     return 0
 
 

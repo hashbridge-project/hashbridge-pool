@@ -1101,7 +1101,9 @@ dependencies = [
 name = "hubledger"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bech32",
+ "ciborium",
  "hex",
  "primitive-types 0.12.2",
  "rand 0.8.8",

@@ -238,4 +238,85 @@ test('compareFederationPeers: detects chain, federation_id, and height agreement
   assert.strictEqual(diff.heightSpread, 1);
 });
 
+// ---- eHash (B#8): fixtures/v1/ehash.json, as tools/pyledger checks it ----
+
+const ehash = fx('ehash.json');
+const pt = (h) => HB.pointDecode(HB.unhex(h));
+const ptHex = (p) => HB.hex(HB.pointCompressed(p));
+
+test('ehash: HMAC-SHA256 (RFC 4231), hash_to_curve, blind, sign, hash_e', () => {
+  for (const v of ehash.hmac_sha256) assert.strictEqual(HB.hex(HB.hmacSha256(HB.unhex(v.key), HB.unhex(v.data))), v.mac);
+  for (const v of ehash.hash_to_curve) assert.strictEqual(ptHex(HB.hashToCurve(HB.unhex(v.secret_hex))), v.point);
+  for (const v of ehash.blind) assert.strictEqual(ptHex(HB.blindMessage(HB.unhex(v.secret_hex), BigInt('0x' + v.r))), v.B_);
+  for (const v of ehash.sign) assert.strictEqual(ptHex(HB.dleqSign(BigInt('0x' + v.k), pt(v.B_)).C_), v.C_);
+  assert.strictEqual(HB.hex(HB.hashE(ehash.hash_e.points.map(pt))), ehash.hash_e.e);
+  assert.strictEqual(HB.pointDecode(HB.unhex('04' + '00'.repeat(32))), null);
+  assert.strictEqual(HB.pointDecode(HB.unhex('02' + '00'.repeat(31) + '05')), null);
+});
+
+test('ehash: NUT-12 DLEQ proofs, deterministic and tampered', () => {
+  for (const [i, v] of ehash.dleq.entries()) {
+    assert.strictEqual(HB.dleqVerify(pt(v.A), pt(v.B_), pt(v.C_), HB.unhex(v.e), HB.unhex(v.s)), v.valid, 'dleq ' + i);
+    if (v.a) {
+      const d = HB.dleqSign(BigInt('0x' + v.a), pt(v.B_));
+      assert.deepStrictEqual([ptHex(d.C_), HB.hex(d.e), HB.hex(d.s)], [v.C_, v.e, v.s]);
+    }
+  }
+  for (const [i, v] of ehash.dleq_proofs.entries()) {
+    const ok = HB.dleqVerifyProof(pt(v.A), HB.utf8(v.secret), pt(v.C), HB.unhex(v.e), HB.unhex(v.s), HB.unhex(v.r));
+    assert.strictEqual(ok, v.valid, 'dleq proof ' + i);
+  }
+});
+
+test('ehash: NUT-02 keyset ids and the hub keysets', () => {
+  for (const v of ehash.keyset_ids) {
+    const id = v.version === 1 ? HB.keysetIdV1(v.keys) : HB.keysetIdV2(v.keys, v.unit, v.input_fee_ppk, v.final_expiry);
+    assert.strictEqual(id, v.id);
+  }
+  for (const v of ehash.keysets) {
+    const k = HB.deriveKeyset(HB.unhex(v.seed), v.chain, v.day);
+    assert.strictEqual(k.id, v.id);
+    assert.deepStrictEqual(k.pubs, v.keys);
+  }
+  const k = HB.deriveKeyset(HB.unhex(ehash.keysets[0].seed), ehash.keysets[0].chain, ehash.keysets[0].day);
+  for (const v of ehash.flows) {
+    const key = k.keys[String(v.amount)];
+    assert.strictEqual(ptHex(key.pub), v.A);
+    const y = HB.hashToCurve(HB.utf8(v.secret));
+    assert.strictEqual(ptHex(y), v.Y);
+    const r = BigInt('0x' + v.r);
+    assert.strictEqual(ptHex(HB.blindMessage(HB.utf8(v.secret), r)), v.B_);
+    const d = HB.dleqSign(key.secret, pt(v.B_));
+    assert.deepStrictEqual([ptHex(d.C_), HB.hex(d.e), HB.hex(d.s)], [v.C_, v.e, v.s]);
+    assert.strictEqual(ptHex(HB.unblindSignature(d.C_, r, key.pub)), v.C);
+    assert.deepStrictEqual(HB.dleqSign(key.secret, y).C_, pt(v.C), 'C = kY');
+    assert(HB.dleqVerifyProof(key.pub, HB.utf8(v.secret), pt(v.C), d.e, d.s, HB.unhex(v.r)));
+  }
+});
+
+test('ehash: cashuA / cashuB tokens parsed, re-encoded, refused', () => {
+  for (const v of ehash.tokens.valid) {
+    const t = HB.parseToken(v.token);
+    assert.deepStrictEqual([t.mint, t.unit, t.memo], [v.mint, v.unit, v.memo]);
+    assert.deepStrictEqual(t.proofs, v.proofs);
+    assert.strictEqual(HB.encodeTokenV4(t), v.v4);
+  }
+  for (const v of ehash.tokens.invalid) assert.throws(() => HB.parseToken(v.token), undefined, v.why);
+  assert.strictEqual(HB.b64urlEncode(HB.b64urlDecode('YWJj')), 'YWJj');
+});
+
+test('ehash: issuance and redemption ids, structured secrets, binding mode', () => {
+  for (const v of ehash.issuance_ids) {
+    const outs = v.outputs.map((o) => ({ amount: o.amount, B_: HB.unhex(o.B_) }));
+    assert.strictEqual(HB.hex(HB.issuanceId(HB.unhex(v.npub), v.keyset_id, outs)), v.id);
+  }
+  for (const v of ehash.redeem_ids) {
+    const rid = HB.redeemId(v.ys.map(HB.unhex), HB.unhex(v.script));
+    assert.strictEqual(HB.hex(rid), v.id);
+    assert.strictEqual(HB.hex(HB.redemptionAccount(rid)), v.account);
+  }
+  for (const v of ehash.structured_secrets) assert.strictEqual(HB.isStructuredSecret(v.secret), v.structured, JSON.stringify(v.secret));
+  for (const v of ehash.binding_modes) assert.strictEqual(HB.bindingMode(v.tags), v.error ? null : v.mode, JSON.stringify(v.tags));
+});
+
 console.log(`${n} passed`);

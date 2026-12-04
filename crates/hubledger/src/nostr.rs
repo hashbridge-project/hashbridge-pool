@@ -100,6 +100,46 @@ pub fn tag(name: &str, value: impl Into<String>) -> Vec<String> {
     vec![name.to_string(), value.into()]
 }
 
+/// How a miner is paid, from its kind-38380 binding (B#8): mode A on chain, mode
+/// B in eHash tokens it mints against its settled balance. The hub cannot forge
+/// it, since the miner signs the binding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PayoutMode {
+    #[default]
+    A,
+    B,
+}
+
+impl PayoutMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PayoutMode::A => "A",
+            PayoutMode::B => "B",
+        }
+    }
+
+    /// A binding's `["mode", "A" | "B"]` tag: absent means A, so every binding made
+    /// before mode B reads as it did. Any other value, a tag with no value, or two
+    /// mode tags is refused.
+    pub fn from_tags(tags: &[Vec<String>]) -> Result<Self, String> {
+        let mut modes = tags
+            .iter()
+            .filter(|t| t.first().is_some_and(|n| n == "mode"));
+        let Some(t) = modes.next() else {
+            return Ok(PayoutMode::A);
+        };
+        if modes.next().is_some() {
+            return Err("more than one mode tag".into());
+        }
+        match t.get(1).map(String::as_str) {
+            Some("A") => Ok(PayoutMode::A),
+            Some("B") => Ok(PayoutMode::B),
+            Some(m) => Err(format!("unknown payout mode {m:?}: must be A or B")),
+            None => Err("mode tag has no value".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +159,38 @@ mod tests {
         let mut bad = e.clone();
         bad.content.push('!');
         assert!(!bad.verify());
+    }
+
+    #[test]
+    fn payout_mode_tag() {
+        let t = |v: &[&[&str]]| -> Vec<Vec<String>> {
+            v.iter()
+                .map(|t| t.iter().map(|s| s.to_string()).collect())
+                .collect()
+        };
+        let base: &[&str] = &["d", "any"];
+        assert_eq!(PayoutMode::from_tags(&t(&[base])), Ok(PayoutMode::A));
+        assert_eq!(
+            PayoutMode::from_tags(&t(&[base, &["mode", "A"]])),
+            Ok(PayoutMode::A)
+        );
+        assert_eq!(
+            PayoutMode::from_tags(&t(&[&["mode", "B"], base])),
+            Ok(PayoutMode::B)
+        );
+        assert_eq!(
+            PayoutMode::from_tags(&t(&[&["mode", "B", "x"]])),
+            Ok(PayoutMode::B)
+        );
+        for bad in [
+            t(&[&["mode", "b"]]),
+            t(&[&["mode", "C"]]),
+            t(&[&["mode", ""]]),
+            t(&[&["mode"]]),
+            t(&[&["mode", "B"], &["mode", "B"]]),
+        ] {
+            assert!(PayoutMode::from_tags(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(PayoutMode::default().as_str(), "A");
     }
 }

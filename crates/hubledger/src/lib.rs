@@ -11,6 +11,7 @@
 pub mod btc;
 pub mod canon;
 pub mod due;
+pub mod ehash;
 pub mod fpps;
 pub mod hash;
 pub mod keyrot;

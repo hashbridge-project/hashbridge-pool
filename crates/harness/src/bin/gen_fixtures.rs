@@ -314,7 +314,459 @@ fn main() -> Result<()> {
     write(&dir, "split-auto.json", &split_auto(&hub))?;
     write(&dir, "key-rotation.json", &key_rotation())?;
     write(&dir, "network-params.json", &network_params())?;
+    write(&dir, "ehash.json", &ehash())?;
     Ok(())
+}
+
+/// A little CBOR, for the tokens `ehash.json` holds that `encode_token_v4` refuses to write.
+enum Cbor {
+    U(u64),
+    T(String),
+    B(Vec<u8>),
+    A(Vec<Cbor>),
+    M(Vec<(&'static str, Cbor)>),
+}
+
+impl Cbor {
+    fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+        let m = major << 5;
+        match n {
+            0..=23 => out.push(m | n as u8),
+            24..=0xff => out.extend_from_slice(&[m | 24, n as u8]),
+            0x100..=0xffff => {
+                out.push(m | 25);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            0x1_0000..=0xffff_ffff => {
+                out.push(m | 26);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            _ => {
+                out.push(m | 27);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Cbor::U(n) => Self::head(out, 0, *n),
+            Cbor::B(b) => {
+                Self::head(out, 2, b.len() as u64);
+                out.extend_from_slice(b);
+            }
+            Cbor::T(s) => {
+                Self::head(out, 3, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            }
+            Cbor::A(a) => {
+                Self::head(out, 4, a.len() as u64);
+                a.iter().for_each(|v| v.write(out));
+            }
+            Cbor::M(m) => {
+                Self::head(out, 5, m.len() as u64);
+                for (k, v) in m {
+                    Cbor::T(k.to_string()).write(out);
+                    v.write(out);
+                }
+            }
+        }
+    }
+
+    fn token(&self, tail: &[u8]) -> String {
+        let mut out = Vec::new();
+        self.write(&mut out);
+        out.extend_from_slice(tail);
+        format!("cashuB{}", b64url(&out))
+    }
+}
+
+/// Padded `base64_urlsafe`, as `encode_token_v4` writes it.
+fn b64url(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// B#8 (`hubledger::ehash`): the published NUT-00, NUT-02 and NUT-12 vectors, RFC
+/// 4231 HMAC, two hub keysets, a mint-unblind-verify flow on one with its DLEQ
+/// proofs and tampered copies, tokens every implementation parses (and the V4
+/// bytes it re-encodes them to) or refuses, the issuance and redemption ids, and
+/// the binding's payout mode tag.
+fn ehash() -> Value {
+    use hubledger::ehash::{self as eh, vectors as v, Point, Proof, ProofDleq, Token};
+    use hubledger::nostr::PayoutMode;
+    let hx = |p: &eh::PublicKey| hex::encode(p.serialize());
+    let keys_obj = |ks: &[(u64, &str)]| -> Value {
+        Value::Object(ks.iter().map(|(a, p)| (a.to_string(), json!(p))).collect())
+    };
+
+    let hmac: Vec<Value> = v::HMAC_RFC4231
+        .iter()
+        .map(|(k, d, m)| json!({ "key": k, "data": d, "mac": m }))
+        .collect();
+    let mut htc: Vec<Value> = v::HASH_TO_CURVE
+        .iter()
+        .map(|(m, p)| json!({ "secret_hex": m, "point": p }))
+        .collect();
+    for s in [
+        "",
+        "test",
+        "407915bc212be61a77e3e6d2aeb4c727980bda51cd06a6afc29e2861768a7837",
+    ] {
+        let p = eh::hash_to_curve(s.as_bytes()).unwrap();
+        htc.push(json!({ "secret_hex": hex::encode(s), "point": hx(&p) }));
+    }
+
+    // Two hub keysets, and a flow on the first.
+    let seed: [u8; 32] = hubledger::sha256(b"fixture-ehash-seed");
+    let ks = [
+        eh::derive_keyset(&seed, "signet", 20_425),
+        eh::derive_keyset(&seed, "testnet4", 20_426),
+    ];
+    let keysets: Vec<Value> = ks
+        .iter()
+        .zip(["signet", "testnet4"])
+        .map(|(k, chain)| {
+            json!({
+                "seed": hex::encode(seed),
+                "chain": chain,
+                "day": k.day,
+                "id": k.id,
+                "keys": Value::Object(k.keys.iter().map(|m| (m.amount.to_string(), json!(hx(&m.public)))).collect()),
+            })
+        })
+        .collect();
+
+    let k = &ks[0];
+    let mut flows = Vec::new();
+    let mut dleq = Vec::new();
+    let mut dleq_proofs = Vec::new();
+    let mut hub_proofs = Vec::new();
+    let mut outputs = Vec::new();
+    for (i, amount) in [1u64, 64, 2_147_483_648].into_iter().enumerate() {
+        let key = k.key(amount).unwrap();
+        let secret = hex::encode(hubledger::sha256(
+            format!("fixture-ehash-secret-{i}").as_bytes(),
+        ));
+        let r = eh::parse_scalar(&hubledger::sha256(
+            format!("fixture-ehash-r-{i}").as_bytes(),
+        ))
+        .unwrap();
+        let b = eh::blind_message(secret.as_bytes(), &r).unwrap();
+        let (c_blind, proof) = eh::sign_blinded(&key.secret, &b).unwrap();
+        let c = eh::unblind_signature(&c_blind, &r, &key.public).unwrap();
+        assert!(eh::verify_proof(&key.secret, secret.as_bytes(), &c));
+        let pd = ProofDleq {
+            e: proof.e,
+            s: proof.s,
+            r: r.secret_bytes(),
+        };
+        assert!(eh::dleq_verify_proof(
+            &key.public,
+            secret.as_bytes(),
+            &c,
+            &pd
+        ));
+        flows.push(json!({
+            "keyset": k.id, "amount": amount, "A": hx(&key.public),
+            "secret": secret, "r": hex::encode(r.secret_bytes()),
+            "Y": hex::encode(eh::secret_y(&secret).unwrap()),
+            "B_": hx(&b), "C_": hx(&c_blind),
+            "e": hex::encode(proof.e), "s": hex::encode(proof.s), "C": hx(&c),
+        }));
+        dleq.push(
+            json!({ "A": hx(&key.public), "B_": hx(&b), "C_": hx(&c_blind),
+            "e": hex::encode(proof.e), "s": hex::encode(proof.s), "valid": true }),
+        );
+        dleq_proofs.push(json!({ "A": hx(&key.public), "secret": secret, "C": hx(&c),
+            "e": hex::encode(proof.e), "s": hex::encode(proof.s), "r": hex::encode(r.secret_bytes()), "valid": true }));
+        hub_proofs.push(Proof {
+            amount,
+            id: eh::KeysetIdStr::parse(&k.id).unwrap(),
+            secret,
+            c: Point(c),
+            dleq: Some(pd),
+            witness: None,
+        });
+        outputs.push((amount, b.serialize()));
+    }
+
+    // NUT-12's own: the deterministic nonce (implementations sign with "a"), a
+    // blind signature and a proof.
+    let [a, big_a, b, c, e, s] = v::DLEQ_DETERMINISTIC;
+    dleq.insert(
+        0,
+        json!({ "a": a, "A": big_a, "B_": b, "C_": c, "e": e, "s": s, "valid": true }),
+    );
+    let [big_a, b, c, e, s] = v::DLEQ_BLIND_SIGNATURE;
+    dleq.insert(
+        1,
+        json!({ "A": big_a, "B_": b, "C_": c, "e": e, "s": s, "valid": true }),
+    );
+    let [big_a, secret, c, e, s, r] = v::DLEQ_PROOF;
+    dleq_proofs.insert(
+        0,
+        json!({ "A": big_a, "secret": secret, "C": c, "e": e, "s": s, "r": r, "valid": true }),
+    );
+    // Tampered copies of a hub signature's proof: e, s, B_, C_ and A each changed.
+    let flip = |h: &Value| {
+        let mut b = hex::decode(h.as_str().unwrap()).unwrap();
+        b[31] ^= 1;
+        json!(hex::encode(b))
+    };
+    let base = dleq[2].clone();
+    let other = json!(hx(&k.key(2).unwrap().public));
+    for (field, val) in [
+        ("e", flip(&base["e"])),
+        ("s", flip(&base["s"])),
+        ("B_", other.clone()),
+        ("C_", other.clone()),
+        ("A", other.clone()),
+        ("e", json!("00".repeat(32))),
+        ("s", json!("ff".repeat(32))),
+    ] {
+        let mut t = base.clone();
+        t[field] = val;
+        t["valid"] = json!(false);
+        dleq.push(t);
+    }
+    let pbase = dleq_proofs[1].clone();
+    for (field, val) in [
+        ("r", flip(&pbase["r"])),
+        ("secret", json!("not the secret")),
+        ("C", other.clone()),
+        ("A", other.clone()),
+    ] {
+        let mut t = pbase.clone();
+        t[field] = val;
+        t["valid"] = json!(false);
+        dleq_proofs.push(t);
+    }
+
+    let keyset_ids = json!([
+        { "version": 1, "keys": keys_obj(&v::KEYSET_V1.0), "id": v::KEYSET_V1.1 },
+        { "version": 2, "keys": keys_obj(&v::KEYSET_V2_FEE_EXPIRY.0), "unit": "sat",
+          "input_fee_ppk": 100, "final_expiry": v::FINAL_EXPIRY, "id": v::KEYSET_V2_FEE_EXPIRY.1 },
+        { "version": 2, "keys": keys_obj(&v::KEYSET_V2_64), "unit": "sat",
+          "input_fee_ppk": 0, "final_expiry": v::FINAL_EXPIRY, "id": v::KEYSET_V2_64_EXPIRY_ID },
+        { "version": 2, "keys": keys_obj(&v::KEYSET_V2_64), "unit": "sat",
+          "input_fee_ppk": 0, "final_expiry": null, "id": v::KEYSET_V2_64_ID },
+    ]);
+
+    // Tokens.
+    let proof_json = |p: &Proof| serde_json::to_value(p).unwrap();
+    let valid_token = |token: String| -> Value {
+        let t = eh::parse_token(&token).unwrap();
+        json!({
+            "token": token,
+            "mint": t.mint, "unit": t.unit, "memo": t.memo,
+            "proofs": t.proofs.iter().map(proof_json).collect::<Vec<_>>(),
+            "v4": eh::encode_token_v4(&t).unwrap(),
+        })
+    };
+    let hub_token = Token {
+        mint: "https://hub.example/ehash".into(),
+        unit: "sat".into(),
+        memo: Some("hub-shares".into()),
+        proofs: hub_proofs.clone(),
+    };
+    let mut witnessed = hub_proofs[0].clone();
+    witnessed.dleq = None;
+    witnessed.witness = Some("{\"signatures\":[]}".into());
+    let mut short_id = hub_proofs[1].clone();
+    short_id.id = eh::KeysetIdStr::parse(&k.id[..16]).unwrap();
+    let mixed = Token {
+        mint: "http://127.0.0.1:8080/ehash".into(),
+        unit: "sat".into(),
+        memo: None,
+        proofs: vec![witnessed, short_id, hub_proofs[2].clone()],
+    };
+    let valid = vec![
+        valid_token(v::TOKEN_V3.into()),
+        valid_token(v::TOKEN_V3_PADDED.into()),
+        valid_token(v::TOKEN_V3_UNPADDED.into()),
+        valid_token(v::TOKEN_V4_SINGLE.into()),
+        valid_token(v::TOKEN_V4_MULTI.into()),
+        valid_token(eh::encode_token_v4(&hub_token).unwrap()),
+        valid_token(eh::encode_token_v4(&mixed).unwrap()),
+    ];
+
+    let c_bytes = hub_proofs[0].c.0.serialize().to_vec();
+    let id_bytes = hex::decode(&k.id).unwrap();
+    let p = |a: u64, s: &str, c: &[u8]| {
+        Cbor::M(vec![
+            ("a", Cbor::U(a)),
+            ("s", Cbor::T(s.into())),
+            ("c", Cbor::B(c.to_vec())),
+        ])
+    };
+    let tok = |id: &[u8], proofs: Vec<Cbor>, extra: Vec<(&'static str, Cbor)>| {
+        let mut m = vec![
+            (
+                "t",
+                Cbor::A(vec![Cbor::M(vec![
+                    ("i", Cbor::B(id.to_vec())),
+                    ("p", Cbor::A(proofs)),
+                ])]),
+            ),
+            ("m", Cbor::T("https://hub.example/ehash".into())),
+            ("u", Cbor::T("sat".into())),
+        ];
+        m.extend(extra);
+        Cbor::M(m)
+    };
+    let ok = |s: &str| tok(&id_bytes, vec![p(1, s, &c_bytes)], vec![]);
+    let mut bad_c = c_bytes.clone();
+    bad_c[0] = 4;
+    let v3 = |body: Value| format!("cashuA{}", b64url(body.to_string().as_bytes()));
+    let v3_proof = proof_json(&hub_proofs[0]);
+    let mut v3_structured = v3_proof.clone();
+    v3_structured["secret"] = json!("  [\"P2PK\",{\"nonce\":\"00\",\"data\":\"02\"}]");
+    let invalid = vec![
+        json!({ "why": "wrong prefix", "token": v::TOKEN_V3_BAD_PREFIX }),
+        json!({ "why": "no prefix", "token": &v::TOKEN_V3["cashuA".len()..] }),
+        json!({ "why": "unknown version", "token": format!("cashuC{}", &v::TOKEN_V4_SINGLE["cashuB".len()..]) }),
+        json!({ "why": "not base64", "token": "cashuB!!!!" }),
+        json!({ "why": "a valid token, CBOR plus one more byte", "token": ok("a").token(&[0]) }),
+        json!({ "why": "NUT-10 secret (P2PK)", "token": ok("[\"P2PK\",{\"nonce\":\"00\",\"data\":\"02\"}]").token(&[]) }),
+        json!({ "why": "NUT-10 secret after whitespace", "token": ok(" \n[\"HTLC\",{}]").token(&[]) }),
+        json!({ "why": "NUT-10 secret in V3", "token": v3(json!({ "token": [{ "mint": "https://hub.example/ehash", "proofs": [v3_structured] }] })) }),
+        json!({ "why": "empty secret", "token": ok("").token(&[]) }),
+        json!({ "why": "secret of 513 bytes", "token": ok(&"s".repeat(513)).token(&[]) }),
+        json!({ "why": "amount 0", "token": tok(&id_bytes, vec![p(0, "a", &c_bytes)], vec![]).token(&[]) }),
+        json!({ "why": "amount 3", "token": tok(&id_bytes, vec![p(3, "a", &c_bytes)], vec![]).token(&[]) }),
+        json!({ "why": "C not a compressed point", "token": tok(&id_bytes, vec![p(1, "a", &bad_c)], vec![]).token(&[]) }),
+        json!({ "why": "C of 32 bytes", "token": tok(&id_bytes, vec![p(1, "a", &c_bytes[1..])], vec![]).token(&[]) }),
+        json!({ "why": "keyset id of 7 bytes", "token": tok(&id_bytes[..7], vec![p(1, "a", &c_bytes)], vec![]).token(&[]) }),
+        json!({ "why": "keyset id version 02", "token": tok(&[2, 0, 0, 0, 0, 0, 0, 0], vec![p(1, "a", &c_bytes)], vec![]).token(&[]) }),
+        json!({ "why": "no proofs", "token": tok(&id_bytes, vec![], vec![]).token(&[]) }),
+        json!({ "why": "257 proofs", "token": tok(&id_bytes, (0..257).map(|_| p(1, "a", &c_bytes)).collect(), vec![]).token(&[]) }),
+        json!({ "why": "mint twice", "token": tok(&id_bytes, vec![p(1, "a", &c_bytes)], vec![("m", Cbor::T("https://other.example".into()))]).token(&[]) }),
+        json!({ "why": "no mint", "token": Cbor::M(vec![("t", Cbor::A(vec![Cbor::M(vec![("i", Cbor::B(id_bytes.clone())), ("p", Cbor::A(vec![p(1, "a", &c_bytes)]))])])), ("u", Cbor::T("sat".into()))]).token(&[]) }),
+        json!({ "why": "amount as text", "token": tok(&id_bytes, vec![Cbor::M(vec![("a", Cbor::T("1".into())), ("s", Cbor::T("a".into())), ("c", Cbor::B(c_bytes.clone()))])], vec![]).token(&[]) }),
+        json!({ "why": "V3 from two mints", "token": v3(json!({ "token": [
+            { "mint": "https://hub.example/ehash", "proofs": [v3_proof.clone()] },
+            { "mint": "https://other.example", "proofs": [v3_proof.clone()] }] })) }),
+        json!({ "why": "V3 without entries", "token": v3(json!({ "token": [] })) }),
+    ];
+    for t in &invalid {
+        assert!(
+            eh::parse_token(t["token"].as_str().unwrap()).is_err(),
+            "{}",
+            t["why"]
+        );
+    }
+    let unknown = tok(
+        &id_bytes,
+        vec![p(1, "a", &c_bytes)],
+        vec![("x", Cbor::U(7))],
+    )
+    .token(&[]);
+    let mut valid = valid;
+    valid.push(valid_token(unknown));
+
+    let npub = SigningKey::from_seed("fixture-miner-0").pubkey();
+    let issuance = |o: &[(u64, [u8; 33])], id: &str| {
+        json!({
+            "npub": npub.hex(), "keyset_id": id,
+            "outputs": o.iter().map(|(a, b)| json!({ "amount": a, "B_": hex::encode(b) })).collect::<Vec<_>>(),
+            "id": eh::issuance_id(&npub, id, o).hex(),
+        })
+    };
+    let mut rev = outputs.clone();
+    rev.reverse();
+    let issuance_ids = json!([
+        issuance(&outputs, &k.id),
+        issuance(&rev, &k.id),
+        issuance(&outputs[..1], &k.id),
+        issuance(&outputs, &k.id[..16]),
+    ]);
+    let ys: Vec<[u8; 33]> = hub_proofs.iter().map(|p| p.y().unwrap()).collect();
+    let redeem = |ys: &[[u8; 33]], script: &[u8]| {
+        let id = eh::redeem_id(ys, script);
+        json!({
+            "ys": ys.iter().map(hex::encode).collect::<Vec<_>>(),
+            "script": hex::encode(script),
+            "id": id.hex(),
+            "account": eh::redemption_account(&id).hex(),
+        })
+    };
+    let p2wpkh = [&[0x00, 0x14][..], &[0x11; 20]].concat();
+    let p2tr = [&[0x51, 0x20][..], &[0x22; 32]].concat();
+    let mut ys_rev = ys.clone();
+    ys_rev.reverse();
+    let redeem_ids = json!([
+        redeem(&ys, &p2wpkh),
+        redeem(&ys_rev, &p2wpkh),
+        redeem(&ys, &p2tr),
+        redeem(&ys[..1], &p2wpkh)
+    ]);
+
+    let structured: Vec<Value> = [
+        "[\"P2PK\",{}]",
+        " [",
+        "\t\r\n\u{c}[x",
+        "\u{b}[x",
+        "\u{a0}[x",
+        "x[",
+        "",
+        "daf4dd00",
+    ]
+    .iter()
+    .map(|s| json!({ "secret": s, "structured": eh::is_structured_secret(s) }))
+    .collect();
+
+    let modes: Vec<Value> = [
+        json!([["d", "any"], ["script", "0014"]]),
+        json!([["mode", "A"]]),
+        json!([["d", "any"], ["mode", "B"]]),
+        json!([["mode", "B", "extra"]]),
+        json!([["mode", "b"]]),
+        json!([["mode", "C"]]),
+        json!([["mode"]]),
+        json!([["mode", "A"], ["mode", "B"]]),
+    ]
+    .into_iter()
+    .map(|tags| {
+        let t: Vec<Vec<String>> = serde_json::from_value(tags.clone()).unwrap();
+        match PayoutMode::from_tags(&t) {
+            Ok(m) => json!({ "tags": tags, "mode": m.as_str() }),
+            Err(_) => json!({ "tags": tags, "error": true }),
+        }
+    })
+    .collect();
+
+    let (hash_e_points, hash_e_value) = v::HASH_E;
+    json!({
+        "hmac_sha256": hmac,
+        "hash_to_curve": htc,
+        "blind": v::BLIND.iter().map(|(x, r, b)| json!({ "secret_hex": x, "r": r, "B_": b })).collect::<Vec<_>>(),
+        "sign": v::SIGN.iter().map(|(k, b, c)| json!({ "k": k, "B_": b, "C_": c })).collect::<Vec<_>>(),
+        "hash_e": { "points": hash_e_points, "e": hash_e_value },
+        "dleq": dleq,
+        "dleq_proofs": dleq_proofs,
+        "keyset_ids": keyset_ids,
+        "keysets": keysets,
+        "flows": flows,
+        "tokens": { "valid": valid, "invalid": invalid },
+        "issuance_ids": issuance_ids,
+        "redeem_ids": redeem_ids,
+        "structured_secrets": structured,
+        "binding_modes": modes,
+    })
 }
 
 /// TDR 06 §5.6 and §5.7 (method `hb-fpps-1`): a chain over six UTC days,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run every fuzz target in Docker for FUZZ_RUNS iterations each (default 10000).
-#   fuzz/smoke.sh                         all four targets
+#   fuzz/smoke.sh                         every target
 #   FUZZ_RUNS=1000000 fuzz/smoke.sh sv2_coinbase
 # Seeds come from fixtures/ (fuzz/seed_corpus.py) into fuzz/corpus/<target>,
 # which libFuzzer grows; crashes land in fuzz/artifacts/<target>. Both are
@@ -17,7 +17,7 @@ IMAGE="${HB_FUZZ_IMAGE:-hashbridge-fuzz:nightly}"
 FUZZ_RUNS="${FUZZ_RUNS:-10000}"
 FUZZ_TARGET_DIR="${FUZZ_TARGET_DIR:-/target/fuzz}"
 FUZZ_ARGS="${FUZZ_ARGS:-}"
-TARGETS="${*:-hubledger_binary ipc_and_payees nostr_and_stratum_text sv2_coinbase sv1_wire}"
+TARGETS="${*:-hubledger_binary ipc_and_payees nostr_and_stratum_text sv2_coinbase sv1_wire ehash_wire}"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -t "$IMAGE" -f fuzz/Dockerfile fuzz

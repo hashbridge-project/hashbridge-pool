@@ -25,7 +25,14 @@ fuzz session. Seeds:
   sv1_wire                mode 0: btcpool 0x7F ExMessage frames; modes 1 and 2:
                           interleaved JSON-RPC lines + 0x7F binary frames; mode
                           3: structured coinbase/short_job_id inputs
+  ehash_wire              from fixtures/v1/ehash.json: mode 0: every token as
+                          text; mode 1: hash_to_curve secrets; mode 2: NUT JSON
+                          proofs, outputs and signatures; mode 3: DLEQ proofs as
+                          A || B_ || C_ || e || s || r || secret; mode 4: a
+                          scalar and an output; modes 5 and 6: the CBOR and JSON
+                          inside the cashuB and cashuA tokens
 """
+import base64
 import hashlib
 import json
 import os
@@ -145,7 +152,7 @@ def noise(tag, size):
 
 def main(fixtures, out):
     n = {"hubledger_binary": 0, "ipc_and_payees": 0, "nostr_and_stratum_text": 0,
-         "sv2_coinbase": 0, "sv1_wire": 0}
+         "sv2_coinbase": 0, "sv1_wire": 0, "ehash_wire": 0}
 
     def seed(target, data):
         put(out, target, data)
@@ -225,6 +232,36 @@ def main(fixtures, out):
     seed("sv1_wire", b"\x02" + interleaved)
     for i, size in enumerate([64, 128, 256, 1024]):
         seed("sv1_wire", b"\x03" + noise(b"sv1-%d" % i, size))
+    with open(os.path.join(v1, "ehash.json"), encoding="utf-8") as f:
+        eh = json.load(f)
+    H = bytes.fromhex
+    for t in eh["tokens"]["valid"] + eh["tokens"]["invalid"]:
+        tok = t["token"]
+        seed("ehash_wire", b"\x00" + tok.encode())
+        body = tok[6:].rstrip("=")
+        try:
+            raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        except ValueError:
+            continue
+        if tok.startswith("cashuB"):
+            seed("ehash_wire", b"\x05" + raw)
+        elif tok.startswith("cashuA"):
+            seed("ehash_wire", b"\x06" + raw)
+    for v in eh["hash_to_curve"]:
+        seed("ehash_wire", b"\x01" + H(v["secret_hex"]))
+    for t in eh["tokens"]["valid"]:
+        for p in t["proofs"]:
+            seed("ehash_wire", b"\x02" + json.dumps(p, separators=(",", ":")).encode())
+    for v in eh["flows"]:
+        output = {"amount": v["amount"], "id": v["keyset"], "B_": v["B_"]}
+        sig = {"amount": v["amount"], "id": v["keyset"], "C_": v["C_"], "dleq": {"e": v["e"], "s": v["s"]}}
+        for doc in (output, [output, output], sig):
+            seed("ehash_wire", b"\x02" + json.dumps(doc, separators=(",", ":")).encode())
+        seed("ehash_wire", b"\x03" + H(v["A"]) + H(v["B_"]) + H(v["C_"]) + H(v["e"]) + H(v["s"])
+             + H(v["r"]) + v["secret"].encode())
+        seed("ehash_wire", b"\x04" + noise(v["secret"].encode(), 32) + H(v["B_"]))
+    for v in eh["dleq"]:
+        seed("ehash_wire", b"\x03" + H(v["A"]) + H(v["B_"]) + H(v["C_"]) + H(v["e"]) + H(v["s"]))
     regressions = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
     if os.path.isdir(regressions):
         for target in sorted(os.listdir(regressions)):

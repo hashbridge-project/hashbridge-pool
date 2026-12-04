@@ -2,7 +2,7 @@
 // bech32 npub/nsec, the hubledger byte formats, canonical JSON and the signed
 // API envelope. Everything is synchronous and dependency-free so it works in an
 // insecure context (crypto.subtle is unavailable over plain http on a LAN IP).
-// Must match crates/hubledger: canon.rs, hash.rs, keys.rs, merkle.rs, types.rs, nostr.rs.
+// Must match crates/hubledger: canon.rs, hash.rs, keys.rs, merkle.rs, types.rs, nostr.rs, ehash.rs.
 (function (root) {
   'use strict';
 
@@ -813,6 +813,421 @@
     };
   }
 
+  // ---- eHash, payout mode B (B#8; crates/hubledger/src/ehash.rs) ----
+  //
+  // Cashu NUT-00 BDHKE and tokens, NUT-02 keyset ids, NUT-12 DLEQ proofs, and the
+  // hub's keysets and audit ids. Points are affine [x, y] BigInt pairs, null at
+  // infinity; bytes in and out are Uint8Arrays.
+
+  const EHASH = {
+    DOMAIN: 'Secp256k1_HashToCurve_Cashu_',
+    MAX_TOKEN_LEN: 131072,
+    MAX_PROOFS: 256,
+    MAX_SECRET_LEN: 512,
+    MAX_MINT_URL_LEN: 1024,
+    MAX_UNIT_LEN: 32,
+    MAX_MEMO_LEN: 4096,
+    MAX_WITNESS_LEN: 4096,
+  };
+
+  function hmacSha256(key, data) {
+    const k = new Uint8Array(64);
+    k.set(key.length > 64 ? sha256(key) : key);
+    const pad = (x) => k.map((b) => b ^ x);
+    return sha256(concat(pad(0x5c), sha256(concat(pad(0x36), data))));
+  }
+
+  const toJ = (p) => (p ? [p[0], p[1], 1n] : null);
+  const ptAdd = (p, q) => affine(jAdd(toJ(p), toJ(q)));
+  const ptMul = (p, k) => (p ? affine(jMul(p, mod(k, N))) : null);
+  const ptNeg = (p) => (p ? [p[0], mod(-p[1])] : null);
+
+  /** A SEC1 compressed point (02/03 || x), or null. */
+  function pointDecode(b) {
+    if (!b || b.length !== 33 || (b[0] !== 2 && b[0] !== 3)) return null;
+    const pt = liftX(beInt(b.subarray(1)));
+    if (!pt) return null;
+    return BigInt(b[0] & 1) === (pt[1] & 1n) ? pt : [pt[0], P - pt[1]];
+  }
+
+  const pointCompressed = (p) => concat(new Uint8Array([2 | Number(p[1] & 1n)]), be32(p[0]));
+  const pointUncompressed = (p) => concat(new Uint8Array([4]), be32(p[0]), be32(p[1]));
+
+  function hashToCurve(secret) {
+    const msg = sha256(concat(utf8(EHASH.DOMAIN), secret));
+    for (let c = 0; c < 65536; c++) {
+      const ctr = new Uint8Array([c & 0xff, c >> 8, 0, 0]);
+      const pt = pointDecode(concat(new Uint8Array([2]), sha256(concat(msg, ctr))));
+      if (pt) return pt;
+    }
+    throw new Error('no point for this secret');
+  }
+
+  /** NUT-12 hash(R1, R2, A, C_): SHA-256 over the lowercase hex of the uncompressed points. */
+  const hashE = (pts) => sha256(utf8(pts.map((p) => hex(pointUncompressed(p))).join('')));
+
+  /** NUT-12 deterministic proof that log_G(A) == log_B_(C_), for the scalar a (a BigInt). */
+  function dleqSign(a, B) {
+    const A = ptMul(G, a);
+    const C = ptMul(B, a);
+    const data = concat(utf8('Cashu_DLEQ_R_v1'), pointUncompressed(A), pointUncompressed(B), pointUncompressed(C));
+    for (let ctr = 0; ctr < 256; ctr++) {
+      const r = beInt(hmacSha256(be32(a), concat(data, new Uint8Array([ctr]))));
+      if (r <= 0n || r >= N) continue;
+      const e = hashE([ptMul(G, r), ptMul(B, r), A, C]);
+      return { C_: C, e, s: be32(mod(r + beInt(e) * a, N)) };
+    }
+    throw new Error('no DLEQ nonce');
+  }
+
+  function dleqVerify(A, B, C, e, s) {
+    const ei = beInt(e);
+    const si = beInt(s);
+    if (!A || !B || !C || ei <= 0n || ei >= N || si <= 0n || si >= N) return false;
+    const R1 = ptAdd(ptMul(G, si), ptNeg(ptMul(A, ei)));
+    const R2 = ptAdd(ptMul(B, si), ptNeg(ptMul(C, ei)));
+    return Boolean(R1 && R2) && eq(hashE([R1, R2, A, C]), e);
+  }
+
+  /** NUT-00 blinding, B_ = Y + rG, and unblinding, C = C_ - rA (r a BigInt). */
+  const blindMessage = (secret, r) => ptAdd(hashToCurve(secret), ptMul(G, r));
+  const unblindSignature = (Cb, r, A) => ptAdd(Cb, ptNeg(ptMul(A, r)));
+
+  /** Carol's check of a proof passed on with its DLEQ: B_ = Y + rG, C_ = C + rA. */
+  function dleqVerifyProof(A, secret, C, e, s, r) {
+    const ri = beInt(r);
+    if (!A || !C || ri <= 0n || ri >= N) return false;
+    const B = ptAdd(hashToCurve(secret), ptMul(G, ri));
+    const Cb = ptAdd(C, ptMul(A, ri));
+    return Boolean(B && Cb) && dleqVerify(A, B, Cb, e, s);
+  }
+
+  /** keys: { "<amount>": "<compressed hex>" }, amounts as decimal strings. */
+  const sortedKeys = (keys) =>
+    Object.entries(keys).sort((x, y) => (BigInt(x[0]) < BigInt(y[0]) ? -1 : BigInt(x[0]) > BigInt(y[0]) ? 1 : 0));
+
+  const keysetIdV1 = (keys) => '00' + hex(sha256(concat(...sortedKeys(keys).map(([, p]) => unhex(p))))).slice(0, 14);
+
+  function keysetIdV2(keys, unit, inputFeePpk, finalExpiry) {
+    let pre = sortedKeys(keys).map(([a, p]) => a + ':' + p.toLowerCase()).join(',') + '|unit:' + unit;
+    if (inputFeePpk) pre += '|input_fee_ppk:' + inputFeePpk;
+    if (finalExpiry) pre += '|final_expiry:' + finalExpiry;
+    return '01' + hex(sha256(utf8(pre)));
+  }
+
+  const le32 = (n) => new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]);
+  const le64 = (n) => {
+    const out = new Uint8Array(8);
+    let v = BigInt(n);
+    for (let i = 0; i < 8; i++, v >>= 8n) out[i] = Number(v & 0xffn);
+    return out;
+  };
+
+  function compactSize(n) {
+    if (n < 0xfd) return new Uint8Array([n]);
+    if (n <= 0xffff) return new Uint8Array([0xfd, n & 0xff, n >> 8]);
+    return concat(new Uint8Array([0xfe]), le32(n));
+  }
+
+  /** The day's keyset for a chain, from a 32-byte seed: { id, keys: { amount: { secret, pub } }, pubs }. */
+  function deriveKeyset(seed, chain, day) {
+    const keys = {};
+    const pubs = {};
+    for (let i = 0; i < 32; i++) {
+      let k = 0n;
+      for (let ctr = 0; ctr < 256 && !k; ctr++) {
+        const c = beInt(taggedHash('hashbridge/ehash-key', concat(seed, utf8(chain), new Uint8Array([0]), le32(day), new Uint8Array([i, ctr]))));
+        if (c > 0n && c < N) k = c;
+      }
+      const amount = (1n << BigInt(i)).toString();
+      const pub = ptMul(G, k);
+      keys[amount] = { secret: k, pub };
+      pubs[amount] = hex(pointCompressed(pub));
+    }
+    return { id: keysetIdV2(pubs, 'sat'), keys, pubs };
+  }
+
+  /** hubledger::ehash::issuance_id; outputs: [{ amount, B_ (33 bytes) }]. */
+  function issuanceId(npub, keysetId, outputs) {
+    const outs = outputs.slice().sort((x, y) => {
+      const d = hex(x.B_).localeCompare(hex(y.B_));
+      return d || (BigInt(x.amount) < BigInt(y.amount) ? -1 : BigInt(x.amount) > BigInt(y.amount) ? 1 : 0);
+    });
+    const id = utf8(keysetId);
+    const body = concat(npub, compactSize(id.length), id, compactSize(outs.length), ...outs.map((o) => concat(le64(o.amount), o.B_)));
+    return taggedHash('hashbridge/ehash-issuance', body);
+  }
+
+  /** hubledger::ehash::redeem_id; the Ys are sorted here. */
+  function redeemId(ys, script) {
+    const sorted = ys.slice().sort((x, y) => hex(x).localeCompare(hex(y)));
+    return taggedHash('hashbridge/ehash-redeem-id', concat(compactSize(sorted.length), ...sorted, compactSize(script.length), script));
+  }
+
+  const redemptionAccount = (rid) => taggedHash('hashbridge/ehash-redeem', rid);
+
+  /** A NUT-10 well-known secret (a JSON array after optional ASCII whitespace). */
+  const isStructuredSecret = (s) => s.replace(/^[ \t\n\r\f]*/, '').startsWith('[');
+
+  /** A binding's payout mode (nostr.rs PayoutMode::from_tags): 'A', 'B', or null when refused. */
+  function bindingMode(tags) {
+    const modes = tags.filter((t) => t[0] === 'mode');
+    if (!modes.length) return 'A';
+    if (modes.length > 1 || (modes[0][1] !== 'A' && modes[0][1] !== 'B')) return null;
+    return modes[0][1];
+  }
+
+  // -- tokens (NUT-00): cashuA (V3, JSON) and cashuB (V4, CBOR) parsed, V4 encoded
+
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+  function b64urlDecode(s) {
+    s = s.endsWith('==') ? s.slice(0, -2) : s.endsWith('=') ? s.slice(0, -1) : s;
+    if (s.length % 4 === 1) throw new Error('base64');
+    const out = [];
+    let acc = 0;
+    let bits = 0;
+    for (const ch of s) {
+      const v = B64.indexOf(ch === '+' ? '-' : ch === '/' ? '_' : ch);
+      if (v < 0) throw new Error('base64');
+      acc = ((acc << 6) | v) & 0xffff;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((acc >> bits) & 0xff);
+      }
+    }
+    return new Uint8Array(out);
+  }
+
+  function b64urlEncode(b) {
+    let s = '';
+    for (let i = 0; i < b.length; i += 3) {
+      const n = (b[i] << 16) | ((b[i + 1] || 0) << 8) | (b[i + 2] || 0);
+      for (let j = 0; j < 4; j++) s += j <= b.length - i ? B64[(n >> (18 - 6 * j)) & 63] : '=';
+    }
+    return s;
+  }
+
+  const tokenErr = (m) => {
+    throw new Error('token: ' + m);
+  };
+
+  function cborDecode(b) {
+    let pos = 0;
+    const take = (n) => {
+      if (pos + n > b.length) tokenErr('CBOR truncated');
+      pos += n;
+      return b.subarray(pos - n, pos);
+    };
+    const td = new TextDecoder('utf-8', { fatal: true });
+    function item(depth) {
+      if (depth > 64) tokenErr('CBOR too deep');
+      const ib = take(1)[0];
+      const major = ib >> 5;
+      const ai = ib & 31;
+      let n;
+      if (ai < 24) n = BigInt(ai);
+      else if (ai <= 27) n = beInt(take(1 << (ai - 24)));
+      else tokenErr('CBOR length');
+      const len = () => (n > BigInt(b.length) ? tokenErr('CBOR length') : Number(n));
+      switch (major) {
+        case 0:
+          return n;
+        case 1:
+          return -1n - n;
+        case 2:
+          return { bytes: take(len()).slice() };
+        case 3:
+          try {
+            return td.decode(take(len()));
+          } catch (e) {
+            return tokenErr('CBOR text');
+          }
+        case 4:
+          return Array.from({ length: len() }, () => item(depth + 1));
+        case 5:
+          return { map: Array.from({ length: len() }, () => [item(depth + 1), item(depth + 1)]) };
+        case 6:
+          return item(depth + 1);
+        default:
+          if (ai >= 20 && ai <= 22) return { simple: ai };
+          return tokenErr('CBOR item');
+      }
+    }
+    const v = item(0);
+    if (pos !== b.length) tokenErr('bytes after the token');
+    return v;
+  }
+
+  function cborFields(v, known) {
+    if (!v || !v.map) tokenErr('expected a map');
+    const out = {};
+    for (const [k, val] of v.map) {
+      if (typeof k === 'string' && known.includes(k)) {
+        if (Object.prototype.hasOwnProperty.call(out, k)) tokenErr('duplicate key ' + k);
+        out[k] = val;
+      }
+    }
+    return out;
+  }
+
+  function cborEncode(x) {
+    const head = (major, n) => {
+      n = BigInt(n);
+      if (n < 24n) return new Uint8Array([(major << 5) | Number(n)]);
+      for (const [ai, size] of [[24, 1], [25, 2], [26, 4], [27, 8]]) {
+        if (n < 1n << BigInt(8 * size)) {
+          const out = new Uint8Array(1 + size);
+          out[0] = (major << 5) | ai;
+          for (let i = 0; i < size; i++) out[size - i] = Number((n >> BigInt(8 * i)) & 0xffn);
+          return out;
+        }
+      }
+      throw new Error('CBOR integer');
+    };
+    if (typeof x === 'number' || typeof x === 'bigint') return head(0, x);
+    if (x instanceof Uint8Array) return concat(head(2, x.length), x);
+    if (typeof x === 'string') {
+      const b = utf8(x);
+      return concat(head(3, b.length), b);
+    }
+    if (Array.isArray(x)) return concat(head(4, x.length), ...x.map(cborEncode));
+    const es = Object.entries(x);
+    return concat(head(5, es.length), ...es.map(([k, v]) => concat(cborEncode(k), cborEncode(v))));
+  }
+
+  const keysetIdOk = (s) =>
+    typeof s === 'string' && /^[0-9a-f]*$/.test(s) && ((s.length === 16 && /^0[01]/.test(s)) || (s.length === 66 && s.startsWith('01')));
+  const utf8Len = (s) => utf8(s).length;
+  const safeAmount = (a) => (a <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(a) : a);
+
+  function checkToken(t) {
+    if (t.proofs.length < 1 || t.proofs.length > EHASH.MAX_PROOFS) tokenErr('proof count');
+    if (utf8Len(t.mint) < 1 || utf8Len(t.mint) > EHASH.MAX_MINT_URL_LEN) tokenErr('mint');
+    if (utf8Len(t.unit) < 1 || utf8Len(t.unit) > EHASH.MAX_UNIT_LEN) tokenErr('unit');
+    if (t.memo != null && utf8Len(t.memo) > EHASH.MAX_MEMO_LEN) tokenErr('memo');
+    for (const p of t.proofs) {
+      const a = BigInt(p.amount);
+      if (a <= 0n || a >= 1n << 64n || (a & (a - 1n)) !== 0n) tokenErr('amount');
+      const n = utf8Len(p.secret);
+      if (n < 1 || n > EHASH.MAX_SECRET_LEN || isStructuredSecret(p.secret)) tokenErr('secret');
+      if (p.witness != null && utf8Len(p.witness) > EHASH.MAX_WITNESS_LEN) tokenErr('witness');
+    }
+    return t;
+  }
+
+  /** parseRaw's tree as plain values: integers as BigInt, a repeated key refused (serde's duplicate field). */
+  function rawValue(node) {
+    if (node.t === 'a') return node.items.map(rawValue);
+    if (node.t === 'o') {
+      const o = {};
+      for (const [k, , v] of node.entries) {
+        if (Object.prototype.hasOwnProperty.call(o, k)) tokenErr('duplicate key ' + k);
+        o[k] = rawValue(v);
+      }
+      return o;
+    }
+    return /^-?\d+$/.test(node.raw) ? BigInt(node.raw) : JSON.parse(node.raw);
+  }
+
+  function proofFromJson(p) {
+    const h32 = (x) => (typeof x === 'string' && x.length === 64 ? hex(unhex(x)) : tokenErr('hex32'));
+    if (!p || typeof p !== 'object' || Array.isArray(p)) tokenErr('proof');
+    if (typeof p.amount !== 'bigint' || p.amount < 0n || p.amount >= 1n << 64n) tokenErr('amount');
+    if (!keysetIdOk(p.id) || typeof p.secret !== 'string' || typeof p.C !== 'string') tokenErr('proof fields');
+    let c = null;
+    try {
+      c = pointDecode(unhex(p.C));
+    } catch (e) {
+      c = null;
+    }
+    if (!c) tokenErr('C');
+    const out = { amount: safeAmount(p.amount), id: p.id, secret: p.secret, C: p.C.toLowerCase() };
+    if (p.dleq != null) {
+      if (typeof p.dleq !== 'object') tokenErr('dleq');
+      out.dleq = { e: h32(p.dleq.e), s: h32(p.dleq.s), r: h32(p.dleq.r) };
+    }
+    if (p.witness != null) {
+      if (typeof p.witness !== 'string') tokenErr('witness');
+      out.witness = p.witness;
+    }
+    return out;
+  }
+
+  /** hubledger::ehash::parse_token: { mint, unit, memo, proofs: [NUT-00 JSON proofs] }, or throws. */
+  function parseToken(s) {
+    if (utf8Len(s) > EHASH.MAX_TOKEN_LEN) tokenErr('too long');
+    let t;
+    if (s.startsWith('cashuA')) {
+      let doc;
+      try {
+        doc = rawValue(parseRaw(new TextDecoder('utf-8', { fatal: true }).decode(b64urlDecode(s.slice(6)))));
+      } catch (e) {
+        tokenErr('V3 JSON');
+      }
+      const entries = doc && doc.token;
+      if (!Array.isArray(entries) || !entries.length) tokenErr('V3 entries');
+      if (entries.some((e) => !e || typeof e.mint !== 'string' || !Array.isArray(e.proofs))) tokenErr('V3 entry');
+      if (entries.some((e) => e.mint !== entries[0].mint)) tokenErr('V3 from more than one mint');
+      if ((doc.unit != null && typeof doc.unit !== 'string') || (doc.memo != null && typeof doc.memo !== 'string')) tokenErr('V3 unit or memo');
+      t = {
+        mint: entries[0].mint,
+        unit: doc.unit == null ? 'sat' : doc.unit,
+        memo: doc.memo == null ? null : doc.memo,
+        proofs: entries.flatMap((e) => e.proofs.map(proofFromJson)),
+      };
+    } else if (s.startsWith('cashuB')) {
+      const top = cborFields(cborDecode(b64urlDecode(s.slice(6))), ['t', 'd', 'm', 'u']);
+      if (!Array.isArray(top.t)) tokenErr('t');
+      const proofs = [];
+      for (const g of top.t) {
+        const gf = cborFields(g, ['i', 'p']);
+        if (!gf.i || !gf.i.bytes || (gf.i.bytes.length !== 8 && gf.i.bytes.length !== 33) || !keysetIdOk(hex(gf.i.bytes))) tokenErr('i');
+        if (!Array.isArray(gf.p)) tokenErr('p');
+        for (const p of gf.p) {
+          if (proofs.length === EHASH.MAX_PROOFS) tokenErr('too many proofs');
+          const pf = cborFields(p, ['a', 's', 'c', 'd', 'w']);
+          if (typeof pf.a !== 'bigint' || pf.a < 0n || typeof pf.s !== 'string') tokenErr('a or s');
+          if (!pf.c || !pf.c.bytes || !pointDecode(pf.c.bytes)) tokenErr('c');
+          const out = { amount: safeAmount(pf.a), id: hex(gf.i.bytes), secret: pf.s, C: hex(pf.c.bytes) };
+          if ('d' in pf) {
+            const df = cborFields(pf.d, ['e', 's', 'r']);
+            for (const k of 'esr') if (!df[k] || !df[k].bytes || df[k].bytes.length !== 32) tokenErr('d');
+            out.dleq = { e: hex(df.e.bytes), s: hex(df.s.bytes), r: hex(df.r.bytes) };
+          }
+          if ('w' in pf) {
+            if (typeof pf.w !== 'string') tokenErr('w');
+            out.witness = pf.w;
+          }
+          proofs.push(out);
+        }
+      }
+      if (typeof top.m !== 'string' || typeof top.u !== 'string') tokenErr('m or u');
+      if ('d' in top && typeof top.d !== 'string') tokenErr('d');
+      t = { mint: top.m, unit: top.u, memo: 'd' in top ? top.d : null, proofs };
+    } else tokenErr('prefix');
+    return checkToken(t);
+  }
+
+  /** hubledger::ehash::encode_token_v4 (the key order and padding pin the bytes). */
+  function encodeTokenV4(t) {
+    checkToken(t);
+    const groups = new Map();
+    for (const p of t.proofs) {
+      const m = { a: BigInt(p.amount), s: p.secret, c: unhex(p.C) };
+      if (p.dleq) m.d = { e: unhex(p.dleq.e), s: unhex(p.dleq.s), r: unhex(p.dleq.r) };
+      if (p.witness != null) m.w = p.witness;
+      if (!groups.has(p.id)) groups.set(p.id, []);
+      groups.get(p.id).push(m);
+    }
+    const top = { t: [...groups].map(([i, p]) => ({ i: unhex(i), p })) };
+    if (t.memo != null) top.d = t.memo;
+    top.m = t.mint;
+    top.u = t.unit;
+    return 'cashuB' + b64urlEncode(cborEncode(top));
+  }
+
   const HB = {
     hex, unhex, concat, eq, utf8,
     sha256, sha256d, taggedHash, TAGS,
@@ -823,6 +1238,10 @@
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
     tomlString, pacer, poolProtocol, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,
+    EHASH, hmacSha256, pointDecode, pointCompressed, pointUncompressed, hashToCurve, hashE, blindMessage,
+    unblindSignature, dleqSign, dleqVerify,
+    dleqVerifyProof, keysetIdV1, keysetIdV2, deriveKeyset, issuanceId, redeemId, redemptionAccount,
+    isStructuredSecret, bindingMode, parseToken, encodeTokenV4, b64urlDecode, b64urlEncode,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;
   else root.HB = HB;

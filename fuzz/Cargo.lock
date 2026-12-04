@@ -905,6 +905,7 @@ dependencies = [
  "hub-api",
  "hubledger",
  "libfuzzer-sys",
+ "serde",
  "serde_json",
  "sv1-link",
  "sv2-link",
@@ -1057,7 +1058,9 @@ dependencies = [
 name = "hubledger"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bech32",
+ "ciborium",
  "hex",
  "primitive-types",
  "rand 0.8.8",
