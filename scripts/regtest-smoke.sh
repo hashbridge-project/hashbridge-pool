@@ -248,8 +248,20 @@ curl -s http://127.0.0.1:8080/health
 echo
 
 # Audit the hub from the chain alone: its coinbase commitments and the payouts.
-sleep 3
-$CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm the distributions
+# Under single-round-in-flight (amendment 47), coinbases that matured while an
+# earlier round was in the mempool are signed only after a block confirms that
+# round (next tip poll on Core; <=30s wallet sync on BDK). Drain rounds until
+# no new transaction enters the mempool after confirmation.
+WAIT_ROUND=3
+[ -z "${BDK:-}" ] || WAIT_ROUND=35
+for _ in $(seq 1 10); do
+  sleep "$WAIT_ROUND"
+  if [ "$($CLI getrawmempool | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')" -eq 0 ]; then
+    break
+  fi
+  $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null
+done
+$CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm any race-edge send
 if [ -z "${BDK:-}" ]; then
   # Signed by Core's wallet and sent by the hub, each distribution is that wallet's own.
   TXIDS=$($CLI -rpcwallet=miner listreceivedbyaddress 0 false false "$MINER_ADDR" \
