@@ -175,15 +175,19 @@ whichever pool the hub is on: a dearer backup costs you the difference (and the 
 warning at start and in `config-check`; set `[upstream] pool_fee_bps` to the highest fee among
 your pools, or list the dearest pool first, to carry zero failover spread).
 
-**Failover and failback.** When the active pool has taken no custom job for `failover_secs`
-(60) since its trouble began, the hub moves to the next pool. From a backup it probes the
-primary each minute, and once the primary has passed for `failback_secs` (300) it goes back
-at the next block, a gap of seconds. A primary that takes the hub's connection but not its
-jobs fails again soon after: each such failback doubles the wait before the next, up to 6 h,
-and a day on the primary resets it. With `failback_secs = 0` the hub does not go back on
-its own: it stays on a backup until that pool fails too (failover then goes on to the next
-pool, round to the primary) or you restart it. `UpstreamOnBackup` fires while the hub mines
-for a backup.
+**Failover and failback.** When the active pool has taken no custom job (or fresh SV1 job) for
+`failover_secs` (60) since its trouble began, the hub moves to the next pool. If the active
+session is still connected while in trouble, the hub pre-warms the next pool's connection and
+first job before `failover_secs` elapses and cuts over make-before-break (cancelling cleanly if
+the active pool recovers first); if the link dropped, reconnect sleeps cap at the exact failover
+deadline and dial the next pool immediately. From a backup it probes the primary each minute with
+full job declarations (or fresh SV1 jobs), and once the primary has passed for `failback_secs`
+(300) it cuts back make-before-break at the next block with no outage gap. A primary that takes
+the hub's connection but not its jobs fails again soon after: each such failback doubles the wait
+before the next, up to 6 h, and a day on the primary resets it. With `failback_secs = 0` the hub
+does not go back on its own: it stays on a backup until that pool fails too (failover then goes on
+to the next pool, round to the primary) or you restart it. `UpstreamOnBackup` fires while the hub
+mines for a backup.
 
 **Stratum V1 pools.** A pool that speaks Stratum V1 rather than SV2 (a `btcpool`-style FPPS pool,
 or any SV1 pool) takes `protocol = "sv1"` in `[upstream]` or a `[[upstream.backup]]`, with `pool`

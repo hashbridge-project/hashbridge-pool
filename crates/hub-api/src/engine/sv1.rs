@@ -59,6 +59,7 @@ impl Engine {
             last_job: None,
             behind_since: None,
             republish: false,
+            watchdog_tripped: false,
         });
         self.sv1_register_all();
         self.sv2.session
@@ -380,12 +381,21 @@ impl Engine {
         };
         let session = self.sv2.session;
         let pool = self.upstream_active_pool().1.name;
-        let notify = self.sv1_issue(&pj, height, template_id, header.snapshot_seq, session, pool);
+        let notify = self.sv1_issue(
+            &pj,
+            height,
+            template_id,
+            header.snapshot_seq,
+            session,
+            pool,
+            false,
+        );
         self.upstream_refresh_ms = self.now();
         self.metrics.upstream_jobs_active += 1;
         if let Some(l) = self.sv2.sv1.as_mut() {
             l.last_job = Some(Instant::now());
             l.behind_since = None;
+            l.watchdog_tripped = false;
         }
         self.upstream_took_job();
         self.persist();
@@ -393,6 +403,7 @@ impl Engine {
     }
 
     /// Build, insert and announce an SV1 pool job on snapshot `snapshot_seq`.
+    #[allow(clippy::too_many_arguments)]
     fn sv1_issue(
         &mut self,
         pj: &PoolJob,
@@ -401,6 +412,7 @@ impl Engine {
         snapshot_seq: u32,
         session: u64,
         pool: String,
+        force_clean: bool,
     ) -> JobNotify {
         let (pool_target, pool_bits) = target_of(pj.difficulty);
         let diffs = self
@@ -424,7 +436,7 @@ impl Engine {
             txs: Vec::new(),
             witness_commitment: None,
         };
-        let clean = pj.clean_jobs || self.upstream_tip != Some(pj.prev_hash);
+        let clean = force_clean || pj.clean_jobs || self.upstream_tip != Some(pj.prev_hash);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
         let job = Job {
@@ -533,35 +545,57 @@ impl Engine {
         self.check_store("pool share", r);
     }
 
-    /// Why the SV1 session should end now, if it should: no job issued
-    /// `declare_timeout_secs + custom_job_timeout_secs` after it came up, or
-    /// the pool's jobs behind the hub's own tip that long (a pool wedged on
-    /// an old tip). Its end opens an outage, and `failover_secs` of it moves
-    /// the hub to the next pool.
+    /// Watchdog for a live SV1 session: no job issued within
+    /// `declare_timeout_secs + custom_job_timeout_secs` of coming up, or the
+    /// pool's jobs stayed behind the hub's own tip that long (a wedged pool).
+    ///
+    /// With no backup pools (`n == 1`), returns `Some(why)` so the session
+    /// tears down and reconnects. With backups configured (`n > 1`, amendment
+    /// 51), opens trouble + outage in-session and returns `None` so the hub
+    /// can recover if the pool catches up before `failover_secs` or cut over
+    /// to the next pool via pre-warmed make-before-break handover.
     pub fn upstream_sv1_watchdog(&mut self) -> Option<String> {
-        let limit = crate::sv1_upstream::job_timeout(self.cfg.upstream.as_ref()?);
+        let u = self.cfg.upstream.as_ref()?;
+        let limit = crate::sv1_upstream::job_timeout(u);
+        let has_backups = !u.backup.is_empty();
         let hub = self.tip.map(|t| t.0);
         let height = self.sv2.sv1.as_ref()?.job_height;
         let behind = self.sv1_behind(height);
         let l = self.sv2.sv1.as_mut()?;
-        if l.last_job.is_none() && l.up.elapsed() >= limit {
-            return Some(format!(
+        let tripped = if l.last_job.is_none() && l.up.elapsed() >= limit {
+            Some(format!(
                 "no job from the SV1 pool within {} s",
                 limit.as_secs()
-            ));
-        }
-        if !behind {
+            ))
+        } else if !behind {
             l.behind_since = None;
-            return None;
+            if l.last_job.is_some() {
+                l.watchdog_tripped = false;
+            }
+            None
+        } else {
+            let since = *l.behind_since.get_or_insert_with(Instant::now);
+            (since.elapsed() >= limit).then(|| {
+                format!(
+                    "the SV1 pool's jobs stayed behind the hub's tip for {} s (job height {height}, hub tip {})",
+                    limit.as_secs(),
+                    hub.unwrap_or(0)
+                )
+            })
+        };
+        let why = tripped?;
+        if !has_backups {
+            return Some(why);
         }
-        let since = *l.behind_since.get_or_insert_with(Instant::now);
-        (since.elapsed() >= limit).then(|| {
-            format!(
-                "the SV1 pool's jobs stayed behind the hub's tip for {} s (job height {height}, hub tip {})",
-                limit.as_secs(),
-                hub.unwrap_or(0)
-            )
-        })
+        if !l.watchdog_tripped {
+            l.watchdog_tripped = true;
+            let now = self.now();
+            self.sv2.trouble_ms.get_or_insert(now);
+            self.sv2.probe.primary_since = None;
+            tracing::warn!("{why}");
+            self.upstream_outage_begin(&why);
+        }
+        None
     }
 
     /// The difficulty to ask a plain SV1 pool for (`mining.suggest_difficulty`)
@@ -595,29 +629,28 @@ impl Engine {
         d.is_finite().then_some(d)
     }
 
-    /// Cut over from the live backup session (SV2 or SV1) to a standby SV1
-    /// primary whose first job just arrived: freeze the snapshot, close the
-    /// backup's period and open the primary's at the same moment (no
-    /// outage), and issue the primary's job. Returns `(new_session, notify,
-    /// backup_outbox, outbox_share_tags)`; the backup's queued shares go out
-    /// on the backup's handle.
-    pub fn upstream_sv1_failback_cutover(
+    /// Cut over from the live session (SV2 or SV1) to a standby SV1 pool
+    /// (primary failback or forward failover, amendments 50 & 51) whose first
+    /// fresh job arrived: freeze the snapshot, close the old pool's period,
+    /// close any open outage, open the target pool's period at `now`, and issue
+    /// the target pool's job. Returns `(new_session, notify, old_outbox,
+    /// outbox_share_tags)`; the old pool's queued shares go out on the old link.
+    pub fn upstream_sv1_standby_cutover(
         &mut self,
+        kind: sv2_upstream::StandbyKind,
         info: SessionInfo,
         pj: PoolJob,
     ) -> anyhow::Result<(u64, JobNotify, Vec<Outgoing>, Vec<u64>)> {
         self.sv2.standby_in_flight = false;
-        if let Some(e) = &self.storage_error {
-            anyhow::bail!("hub stopped: {e}");
-        }
-        anyhow::ensure!(
-            self.sv2.active != 0 && self.upstream_session_up(),
-            "backup session is no longer active"
-        );
+        self.ensure_standby_cutover_eligible(kind)?;
         let height = btc::coinbase_height(&pj.pool_coinb1).unwrap_or(0);
         if self.sv1_behind(height) {
-            let msg = "the primary's job is behind the hub's tip";
-            self.upstream_failback_failed(msg);
+            let msg = if kind.is_failback() {
+                "the primary's job is behind the hub's tip"
+            } else {
+                "the standby pool's job is behind the hub's tip"
+            };
+            self.on_standby_cutover_rejected(kind, msg);
             anyhow::bail!("{msg}");
         }
         let template_id = self.state.next_template_id;
@@ -625,44 +658,7 @@ impl Engine {
         let header = self.take_snapshot(Path::Upstream, template_id)?;
 
         let now = self.now();
-        let pools = self.upstream_pools();
-        let (from, to) = (&pools[self.sv2.active], &pools[0]);
-        let why = format!("failing back to {}", to.name);
-        let backup_out = std::mem::take(&mut self.sv2.outbox);
-        let mut out_tags = Vec::new();
-        for o in &backup_out {
-            match o {
-                Outgoing::Share { tag, .. } | Outgoing::Sv1Share { tag, .. } => out_tags.push(*tag),
-                _ => {}
-            }
-        }
-        let tags: Vec<u64> = self
-            .sv2
-            .pending
-            .keys()
-            .copied()
-            .filter(|t| !out_tags.contains(t))
-            .collect();
-        for tag in tags {
-            self.pool_share_final(tag, PoolVerdict::Unconfirmed, Some("failback".into()), None);
-        }
-        self.upstream_close_period_at(now, &why);
-        tracing::info!(from = %from.name, to = %to.name, pool = %to.pool, "upstream: {why}");
-        self.metrics.upstream_failbacks += 1;
-        let to_name = to.name.clone();
-        self.sv2.active = 0;
-        self.sv2.next_active = None;
-        self.sv2.switching = None;
-        self.sv2.trouble_ms = None;
-        self.sv2.retarget_pending = false;
-        self.sv2.capped.clear();
-        let p = &mut self.sv2.probe;
-        p.ok_since = None;
-        p.ready_tip = None;
-        p.failed_back_ms = Some(now);
-        p.primary_since = Some(now);
-        p.next_ms = p.next_after(now);
-        p.failback_gen = p.failback_gen.wrapping_add(1);
+        let (to_name, old_out, out_tags) = self.upstream_cutover_transition(kind, now);
 
         let session = self.upstream_sv1_link_up(&info);
         let notify = self.sv1_issue(
@@ -672,6 +668,7 @@ impl Engine {
             header.snapshot_seq,
             session,
             to_name,
+            true,
         );
         if let Some(l) = self.sv2.sv1.as_mut() {
             l.job_height = height;
@@ -681,7 +678,7 @@ impl Engine {
         self.metrics.upstream_jobs_active += 1;
         self.upstream_took_job_at(now);
         self.persist();
-        Ok((session, notify, backup_out, out_tags))
+        Ok((session, notify, old_out, out_tags))
     }
 }
 

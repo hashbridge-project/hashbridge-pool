@@ -308,6 +308,8 @@ pub struct Sv1Link {
     /// The newest job goes out again at the session's next tick: a session
     /// id's `0x05` difficulty was forgotten (`Engine::upstream_sv1_republish_due`).
     pub republish: bool,
+    /// Watchdog already tripped in-session trouble for forward failover (amendment 51).
+    pub watchdog_tripped: bool,
 }
 
 impl Sv1Link {
@@ -321,8 +323,46 @@ impl Sv1Link {
     }
 }
 
-/// How a make-before-break failback reaches the primary: by its protocol.
-pub enum FailbackPlan {
+/// Why a make-before-break standby connection is being opened (amendments 48, 51).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyKind {
+    /// Failback to the primary (index 0) after passing probes for `failback_secs`.
+    Failback,
+    /// Forward failover to `target = (from + 1) % n` while the active pool is in trouble.
+    Failover {
+        /// Pool index being left (guards against stale standby tasks).
+        from: usize,
+        /// Pool index being cut over to.
+        target: usize,
+    },
+}
+
+impl StandbyKind {
+    pub fn target(self) -> usize {
+        match self {
+            StandbyKind::Failback => 0,
+            StandbyKind::Failover { target, .. } => target,
+        }
+    }
+
+    pub fn is_failback(self) -> bool {
+        matches!(self, StandbyKind::Failback)
+    }
+}
+
+/// Engine view of an in-session forward failover attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverStatus {
+    /// Active pool recovered, changed, or hub stopped: abort any standby.
+    Cancelled,
+    /// Active pool is still in trouble, but `failover_secs` has not elapsed yet.
+    Waiting,
+    /// Active pool is still in trouble and `now >= trouble_ms + failover_secs * 1000`.
+    Due,
+}
+
+/// How to reach a target pool for probing or make-before-break standby.
+pub enum StandbyTransport {
     Sv2 {
         cfg: ClientConfig,
         chain: Arc<dyn ChainBackend>,
@@ -332,6 +372,32 @@ pub enum FailbackPlan {
         job_timeout: Duration,
         chain: Arc<dyn ChainBackend>,
     },
+}
+
+/// A make-before-break standby plan (failback to primary or forward failover to next pool).
+pub struct StandbyPlan {
+    pub kind: StandbyKind,
+    pub pool_name: String,
+    pub transport: StandbyTransport,
+}
+
+/// Maximum lead time before `failover_due` to start pre-warming the next pool's
+/// standby connection while an active session is in trouble.
+pub const FAILOVER_PREWARM_CAP_MS: u64 = 15_000;
+
+/// How many milliseconds before `failover_due` (`trouble_ms + failover_secs * 1000`)
+/// to start warming the standby connection to `(active + 1) % n`.
+/// Capped at half of `failover_secs` so a newly connected pool's first job or a brief
+/// transient glitch does not needlessly dial the next backup.
+pub fn failover_prewarm_ms(u: &UpstreamCfg) -> u64 {
+    let failover_ms = u.failover_secs.saturating_mul(1000);
+    let job_budget_ms = u
+        .declare_timeout_secs
+        .saturating_add(u.custom_job_timeout_secs)
+        .saturating_mul(1000);
+    job_budget_ms
+        .min(failover_ms / 2)
+        .min(FAILOVER_PREWARM_CAP_MS)
 }
 
 /// A job set declared and not yet active: everything the engine needs to
@@ -630,23 +696,46 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
             Ok(SessionEnd::Handover {
                 link,
                 session: new_session,
-                pool_addr: primary_addr,
+                pool_addr: next_addr,
+                pool_index,
             }) => {
                 backoff = 1;
-                last = Some(0);
-                handover = Some((link, new_session, primary_addr));
+                last = Some(pool_index);
+                handover = Some((link, new_session, next_addr));
                 continue;
             }
             Ok(SessionEnd::Down(why)) => why,
             Err(e) => format!("{e:#}"),
         };
         tracing::warn!(pool = %pool_addr, "upstream link ended: {why}");
-        let _ = on_engine(&engine, move |e| e.upstream_link_down(&why)).await;
+        let (active_now, remaining_ms) = match on_engine(&engine, move |e| {
+            e.upstream_link_down(&why);
+            (e.sv2.active, e.upstream_failover_remaining_ms())
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
         if started.elapsed() > Duration::from_secs(60) {
             backoff = 1;
         }
-        // Not past the moment the next pool is due.
-        tokio::time::sleep(Duration::from_secs(backoff.min(up.failover_secs.max(1)))).await;
+        // If failover already moved `active` to another pool (e.g. after a
+        // failed in-session standby) or `failover_due` has already elapsed,
+        // connect to the next pool immediately with zero extra sleep.
+        if last.is_some_and(|prev| prev != active_now) || remaining_ms == Some(0) {
+            backoff = 1;
+            continue;
+        }
+        // Cap reconnect sleep to the exact remaining time until `failover_due`
+        // so disconnected-link failover wakes on time instead of overshooting.
+        let mut sleep_dur = Duration::from_secs(backoff);
+        if let Some(rem) = remaining_ms {
+            sleep_dur = sleep_dur.min(Duration::from_millis(rem));
+        }
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur).await;
+        }
         backoff = (backoff * 2).min(60);
     }
 }
@@ -811,13 +900,13 @@ async fn probe_loop(engine: SharedEngine) {
             let u = e.cfg.upstream.as_ref()?;
             // The primary's protocol, whatever the backup speaks.
             let plan = if pool.protocol == "sv1" {
-                Ok(FailbackPlan::Sv1 {
+                Ok(StandbyTransport::Sv1 {
                     cfg: crate::sv1_upstream::client_config(u, &pool),
                     job_timeout: crate::sv1_upstream::job_timeout(u),
                     chain: e.chain_backend(),
                 })
             } else {
-                client_config(u, &pool, e.upstream_max_target()).map(|cfg| FailbackPlan::Sv2 {
+                client_config(u, &pool, e.upstream_max_target()).map(|cfg| StandbyTransport::Sv2 {
                     cfg,
                     chain: e.chain_backend(),
                 })
@@ -831,8 +920,8 @@ async fn probe_loop(engine: SharedEngine) {
             Err(_) => return,
         };
         let res = match plan {
-            Ok(FailbackPlan::Sv2 { cfg, chain }) => probe_primary(cfg, chain).await,
-            Ok(FailbackPlan::Sv1 {
+            Ok(StandbyTransport::Sv2 { cfg, chain }) => probe_primary(cfg, chain).await,
+            Ok(StandbyTransport::Sv1 {
                 cfg,
                 job_timeout,
                 chain,
@@ -870,34 +959,331 @@ pub(crate) enum Link {
 
 pub(crate) enum SessionEnd {
     Down(String),
-    /// A make-before-break failback: the primary's link, already live.
+    /// A make-before-break handover (failback or forward failover): the new
+    /// pool's link, already live with an active job.
     Handover {
         link: Link,
         session: u64,
         pool_addr: String,
+        pool_index: usize,
     },
 }
 
-/// A standby primary ready to cut over to, by its protocol.
+/// A standby pool session ready to cut over to, by its protocol.
 pub(crate) enum Standby {
     Sv2(Box<StandbyReady>),
     Sv1(Box<crate::sv1_upstream::Sv1StandbyReady>),
 }
 
-pub(crate) type StandbyTask = AbortOnDrop<std::result::Result<Standby, String>>;
+impl Standby {
+    pub(crate) fn close(self) {
+        match self {
+            Standby::Sv2(r) => r.h.close(),
+            Standby::Sv1(r) => r.h.close(),
+        }
+    }
+}
 
-/// Start a make-before-break failback to the primary per `plan`.
+/// Event read from a parked forward-failover standby while waiting for `failover_due`.
+pub(crate) enum StandbyEvent {
+    Sv2(Event),
+    Sv1(sv1_link::Event),
+}
+
+/// Next asynchronous event owned by [`StandbyState`] (either an in-flight
+/// standby task completing or an event arriving on a parked standby link).
+pub(crate) enum StandbyStep {
+    TaskDone(
+        StandbyKind,
+        std::result::Result<std::result::Result<Standby, String>, tokio::task::JoinError>,
+    ),
+    ParkedEvent(Option<StandbyEvent>),
+}
+
+struct ParkedStandby {
+    kind: StandbyKind,
+    standby: Option<Standby>,
+}
+
+impl Drop for ParkedStandby {
+    fn drop(&mut self) {
+        if let Some(s) = self.standby.take() {
+            s.close();
+        }
+    }
+}
+
+/// Lifecycle of a make-before-break standby (failback or pre-warmed forward
+/// failover) owned by a live SV2 or SV1 session loop.
+pub(crate) struct StandbyState {
+    task: Option<(
+        StandbyKind,
+        AbortOnDrop<std::result::Result<Standby, String>>,
+    )>,
+    ready: Option<ParkedStandby>,
+    failed: Option<(StandbyKind, String)>,
+}
+
+impl StandbyState {
+    pub(crate) fn new() -> Self {
+        Self {
+            task: None,
+            ready: None,
+            failed: None,
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.task.is_some() || self.ready.is_some() || self.failed.is_some()
+    }
+
+    pub(crate) fn is_failover(&self) -> bool {
+        self.task.as_ref().is_some_and(|(k, _)| !k.is_failback())
+            || self.ready.as_ref().is_some_and(|p| !p.kind.is_failback())
+            || self.failed.as_ref().is_some_and(|(k, _)| !k.is_failback())
+    }
+
+    pub(crate) fn start(&mut self, engine: SharedEngine, plan: StandbyPlan) {
+        let kind = plan.kind;
+        self.task = Some((kind, AbortOnDrop(Some(spawn_standby(engine, plan)))));
+    }
+
+    pub(crate) fn abort_all(&mut self) {
+        self.task = None;
+        self.ready = None;
+        self.failed = None;
+    }
+
+    /// Cancel-safe wait for either the in-flight standby task to finish or an
+    /// event on a parked forward-failover standby (mutually exclusive states).
+    pub(crate) async fn next_step(&mut self) -> StandbyStep {
+        if let Some((_, aod)) = self.task.as_mut() {
+            let res = match aod.0.as_mut() {
+                Some(jh) => jh.await,
+                None => std::future::pending().await,
+            };
+            let (kind, mut aod) = self.task.take().expect("task present");
+            aod.0 = None;
+            return StandbyStep::TaskDone(kind, res);
+        }
+        match self.ready.as_mut().and_then(|p| p.standby.as_mut()) {
+            Some(Standby::Sv2(r)) => {
+                StandbyStep::ParkedEvent(r.events.recv().await.map(StandbyEvent::Sv2))
+            }
+            Some(Standby::Sv1(r)) => {
+                StandbyStep::ParkedEvent(r.events.recv().await.map(StandbyEvent::Sv1))
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn on_parked_event(&mut self, ev: Option<StandbyEvent>) {
+        let Some(parked) = self.ready.as_mut() else {
+            return;
+        };
+        let disconnect = match ev {
+            None => Some("standby session events ended".to_string()),
+            Some(StandbyEvent::Sv2(Event::Disconnected { reason }))
+            | Some(StandbyEvent::Sv1(sv1_link::Event::Disconnected { reason })) => Some(reason),
+            Some(StandbyEvent::Sv1(sv1_link::Event::JobActive(pj))) => {
+                if let Some(Standby::Sv1(r)) = parked.standby.as_mut() {
+                    r.job = pj;
+                    r.info = r.h.session_info();
+                }
+                None
+            }
+            Some(StandbyEvent::Sv1(
+                sv1_link::Event::DifficultyChanged { .. }
+                | sv1_link::Event::VersionMaskChanged { .. },
+            )) => {
+                if let Some(Standby::Sv1(r)) = parked.standby.as_mut() {
+                    r.info = r.h.session_info();
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(reason) = disconnect {
+            if let Some(parked) = self.ready.take() {
+                self.failed = Some((parked.kind, format!("standby disconnected: {reason}")));
+            }
+        }
+    }
+
+    /// Handle completion of `next_task()`. Failbacks cut over immediately;
+    /// forward failovers park until `failover_due` (or abort if active recovered).
+    pub(crate) async fn handle_task_done(
+        &mut self,
+        engine: &SharedEngine,
+        jobs: &watch::Sender<Option<Arc<JobNotify>>>,
+        kind: StandbyKind,
+        res: std::result::Result<std::result::Result<Standby, String>, tokio::task::JoinError>,
+        send_old: impl FnOnce(Vec<Outgoing>) -> std::result::Result<Vec<u64>, ()>,
+        close_old: impl FnOnce(),
+    ) -> Result<Option<SessionEnd>> {
+        match kind {
+            StandbyKind::Failback => {
+                finish_standby(engine, jobs, kind, res, send_old, close_old).await
+            }
+            StandbyKind::Failover { from, target } => {
+                let status =
+                    on_engine(engine, move |e| e.upstream_failover_status(from, target)).await?;
+                match status {
+                    FailoverStatus::Cancelled => {
+                        if let Ok(Ok(s)) = res {
+                            s.close();
+                        }
+                        on_engine(engine, |e| e.upstream_standby_cancel()).await?;
+                        Ok(None)
+                    }
+                    FailoverStatus::Waiting => {
+                        match res {
+                            Ok(Ok(ready)) => {
+                                self.ready = Some(ParkedStandby {
+                                    kind,
+                                    standby: Some(ready),
+                                });
+                            }
+                            Ok(Err(why)) => {
+                                self.failed = Some((kind, why));
+                            }
+                            Err(join_err) => {
+                                self.failed =
+                                    Some((kind, format!("standby task panicked: {join_err}")));
+                            }
+                        }
+                        Ok(None)
+                    }
+                    FailoverStatus::Due => {
+                        finish_standby(engine, jobs, kind, res, send_old, close_old).await
+                    }
+                }
+            }
+        }
+    }
+
+    /// Poll parked/in-flight/failed forward-failover state on each session tick:
+    /// abort on active recovery, cut over (or refresh if tip/channel moved) at
+    /// `failover_due`, or advance `active` if the standby failed once due.
+    pub(crate) async fn tick_standby(
+        &mut self,
+        engine: &SharedEngine,
+        jobs: &watch::Sender<Option<Arc<JobNotify>>>,
+        send_old: impl FnOnce(Vec<Outgoing>) -> std::result::Result<Vec<u64>, ()>,
+        close_old: impl FnOnce(),
+    ) -> Result<Option<SessionEnd>> {
+        if let Some((StandbyKind::Failover { from, target }, _)) = &self.task {
+            let (from, target) = (*from, *target);
+            if on_engine(engine, move |e| e.upstream_failover_status(from, target)).await?
+                == FailoverStatus::Cancelled
+            {
+                self.abort_all();
+                on_engine(engine, |e| e.upstream_standby_cancel()).await?;
+            }
+            return Ok(None);
+        }
+        if let Some(StandbyKind::Failover { from, target }) = self.ready.as_ref().map(|p| p.kind) {
+            let (status, cached_tip) = on_engine(engine, move |e| {
+                (e.upstream_failover_status(from, target), e.cached_tip())
+            })
+            .await?;
+            match status {
+                FailoverStatus::Cancelled => {
+                    self.abort_all();
+                    on_engine(engine, |e| e.upstream_standby_cancel()).await?;
+                    return Ok(None);
+                }
+                FailoverStatus::Waiting => return Ok(None),
+                FailoverStatus::Due => {
+                    let mut parked = self.ready.take().expect("parked standby");
+                    let ready = parked.standby.take().expect("standby handle");
+                    let kind = parked.kind;
+                    match ready {
+                        Standby::Sv2(r) => {
+                            let live_info = r.h.channel_info();
+                            let channel_changed = live_info.extranonce_prefix
+                                != r.info.extranonce_prefix
+                                || live_info.extranonce_size != r.info.extranonce_size
+                                || live_info.pool_outputs != r.info.pool_outputs;
+                            let tip_moved = cached_tip
+                                .is_some_and(|(_, t)| t != r.declaring.template.prev_hash);
+                            if channel_changed || tip_moved {
+                                let jh = spawn_standby_refresh_sv2(engine.clone(), kind, *r);
+                                self.task = Some((kind, AbortOnDrop(Some(jh))));
+                                return Ok(None);
+                            }
+                            return finish_standby(
+                                engine,
+                                jobs,
+                                kind,
+                                Ok(Ok(Standby::Sv2(r))),
+                                send_old,
+                                close_old,
+                            )
+                            .await;
+                        }
+                        Standby::Sv1(r) => {
+                            let jh_height = btc::coinbase_height(&r.job.pool_coinb1).unwrap_or(0);
+                            let behind =
+                                jh_height > 0 && cached_tip.is_some_and(|(h, _)| h >= jh_height);
+                            if behind {
+                                let jh = spawn_standby_refresh_sv1(*r);
+                                self.task = Some((kind, AbortOnDrop(Some(jh))));
+                                return Ok(None);
+                            }
+                            return finish_standby(
+                                engine,
+                                jobs,
+                                kind,
+                                Ok(Ok(Standby::Sv1(r))),
+                                send_old,
+                                close_old,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((StandbyKind::Failover { from, target }, _)) = &self.failed {
+            let (from, target) = (*from, *target);
+            let status =
+                on_engine(engine, move |e| e.upstream_failover_status(from, target)).await?;
+            match status {
+                FailoverStatus::Cancelled => {
+                    self.failed = None;
+                    on_engine(engine, |e| e.upstream_standby_cancel()).await?;
+                }
+                FailoverStatus::Waiting => {}
+                FailoverStatus::Due => {
+                    let (_, why) = self.failed.take().expect("failed standby");
+                    if let Some(switch_why) = on_engine(engine, move |e| {
+                        e.upstream_failover_failed(from, target, &why)
+                    })
+                    .await?
+                    {
+                        return Ok(Some(SessionEnd::Down(switch_why)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Start a make-before-break standby (failback or forward failover) per `plan`.
 pub(crate) fn spawn_standby(
     engine: SharedEngine,
-    plan: FailbackPlan,
+    plan: StandbyPlan,
 ) -> tokio::task::JoinHandle<std::result::Result<Standby, String>> {
-    match plan {
-        FailbackPlan::Sv2 { cfg, chain } => tokio::spawn(async move {
-            run_standby(engine, cfg, chain)
+    let kind = plan.kind;
+    match plan.transport {
+        StandbyTransport::Sv2 { cfg, chain } => tokio::spawn(async move {
+            run_standby(engine, kind, cfg, chain)
                 .await
                 .map(|r| Standby::Sv2(Box::new(r)))
         }),
-        FailbackPlan::Sv1 {
+        StandbyTransport::Sv1 {
             cfg,
             job_timeout,
             chain,
@@ -909,31 +1295,62 @@ pub(crate) fn spawn_standby(
     }
 }
 
-/// A standby failback task ended: cut over to the primary (whichever
-/// protocol either pool speaks), publish its job, send the backup's queued
-/// shares on the backup's link (`send_backup`: `Ok` with the tags its full
-/// queue refused, `Err` when the link is gone) and close it
-/// (`close_backup`). Shares handed to the backup are unconfirmed
-/// (`failback`), refused ones dropped (`queue-full`), and all of them dropped
-/// (`link-down`) when the backup is gone. `Some` hands the primary's link to the run loop;
-/// `None` keeps the backup session (the failback failed and backs off).
+fn spawn_standby_refresh_sv2(
+    engine: SharedEngine,
+    kind: StandbyKind,
+    ready: StandbyReady,
+) -> tokio::task::JoinHandle<std::result::Result<Standby, String>> {
+    tokio::spawn(async move {
+        activate_standby_sv2(
+            engine,
+            kind,
+            ready.h,
+            ready.events,
+            ready.pool_addr,
+            ready.timeout,
+            ready.chain,
+        )
+        .await
+        .map(|r| Standby::Sv2(Box::new(r)))
+    })
+}
+
+fn spawn_standby_refresh_sv1(
+    ready: crate::sv1_upstream::Sv1StandbyReady,
+) -> tokio::task::JoinHandle<std::result::Result<Standby, String>> {
+    tokio::spawn(async move {
+        crate::sv1_upstream::refresh_standby(ready)
+            .await
+            .map(|r| Standby::Sv1(Box::new(r)))
+    })
+}
+
+/// A standby task ended and is due to cut over: cut over to the target pool
+/// (whichever protocol either pool speaks), publish its job, send the old
+/// session's queued shares on the old link (`send_old`: `Ok` with the tags its
+/// full queue refused, `Err` when the link is gone) and close it (`close_old`).
+/// Shares handed to the old pool are unconfirmed (`failback` / `failover`),
+/// refused ones dropped (`queue-full`), and all of them dropped (`link-down`)
+/// when the old link is gone. `Some(SessionEnd::Handover)` hands the new pool's
+/// link to the run loop; `Some(SessionEnd::Down)` ends the old session after a
+/// failed forward failover advanced `active` to `target`; `None` keeps the
+/// current session.
 pub(crate) async fn finish_standby(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
+    kind: StandbyKind,
     res: std::result::Result<std::result::Result<Standby, String>, tokio::task::JoinError>,
-    send_backup: impl FnOnce(Vec<Outgoing>) -> std::result::Result<Vec<u64>, ()>,
-    close_backup: impl FnOnce(),
+    send_old: impl FnOnce(Vec<Outgoing>) -> std::result::Result<Vec<u64>, ()>,
+    close_old: impl FnOnce(),
 ) -> Result<Option<SessionEnd>> {
     let ready = match res {
         Ok(Ok(ready)) => ready,
         Ok(Err(why)) => {
-            on_engine(engine, move |e| e.upstream_failback_failed(&why)).await?;
-            return Ok(None);
+            return handle_standby_failure(engine, kind, why).await;
         }
         Err(join_err) => {
             let why = format!("standby task panicked: {join_err}");
-            on_engine(engine, move |e| e.upstream_failback_failed(&why)).await?;
-            return Ok(None);
+            return handle_standby_failure(engine, kind, why).await;
         }
     };
     let (cut, link, pool_addr) = match ready {
@@ -948,9 +1365,11 @@ pub(crate) async fn finish_standby(
                 pool_job_id,
                 target,
                 missing_tx_rounds,
+                ..
             } = *ready;
             let cut = on_engine(engine, move |e| {
-                e.upstream_failback_cutover(
+                e.upstream_standby_cutover(
+                    kind,
                     info,
                     declaring,
                     sv2_job,
@@ -969,19 +1388,22 @@ pub(crate) async fn finish_standby(
                 pool_addr,
                 info,
                 job,
+                ..
             } = *ready;
-            let cut =
-                on_engine(engine, move |e| e.upstream_sv1_failback_cutover(info, job)).await?;
+            let cut = on_engine(engine, move |e| {
+                e.upstream_sv1_standby_cutover(kind, info, job)
+            })
+            .await?;
             (cut, Link::Sv1(h, events), pool_addr)
         }
     };
     match cut {
-        Ok((new_session, notify, backup_out, out_tags)) => {
+        Ok((new_session, notify, old_out, out_tags)) => {
             crate::stratum::publish_newer(jobs, notify);
-            let sent = if backup_out.is_empty() {
+            let sent = if old_out.is_empty() {
                 Ok(Vec::new())
             } else {
-                send_backup(backup_out)
+                send_old(old_out)
             };
             if !out_tags.is_empty() {
                 on_engine(engine, move |e| match sent {
@@ -991,26 +1413,57 @@ pub(crate) async fn finish_standby(
                             .into_iter()
                             .filter(|t| !refused.contains(t))
                             .collect();
-                        e.upstream_finish_backup_out(&handed, true);
+                        e.upstream_finish_standby_out(&handed, true, kind);
                     }
-                    Err(()) => e.upstream_finish_backup_out(&out_tags, false),
+                    Err(()) => e.upstream_finish_standby_out(&out_tags, false, kind),
                 })
                 .await?;
             }
-            close_backup();
+            close_old();
             Ok(Some(SessionEnd::Handover {
                 link,
                 session: new_session,
                 pool_addr,
+                pool_index: kind.target(),
             }))
         }
         Err(e) => {
-            tracing::warn!("upstream failback cutover skipped: {e:#}");
+            let label = if kind.is_failback() {
+                "failback"
+            } else {
+                "failover"
+            };
+            tracing::warn!("upstream {label} cutover skipped: {e:#}");
             match link {
                 Link::Sv2(h, _) => h.close(),
                 Link::Sv1(h, _) => h.close(),
             }
+            if let StandbyKind::Failover { from, .. } = kind {
+                if on_engine(engine, move |eng| eng.sv2.active != from).await? {
+                    return Ok(Some(SessionEnd::Down(format!("{e:#}"))));
+                }
+            }
             Ok(None)
+        }
+    }
+}
+
+async fn handle_standby_failure(
+    engine: &SharedEngine,
+    kind: StandbyKind,
+    why: String,
+) -> Result<Option<SessionEnd>> {
+    match kind {
+        StandbyKind::Failback => {
+            on_engine(engine, move |e| e.upstream_failback_failed(&why)).await?;
+            Ok(None)
+        }
+        StandbyKind::Failover { from, target } => {
+            let switch_why = on_engine(engine, move |e| {
+                e.upstream_failover_failed(from, target, &why)
+            })
+            .await?;
+            Ok(switch_why.map(SessionEnd::Down))
         }
     }
 }
@@ -1025,6 +1478,8 @@ pub(crate) struct StandbyReady {
     pool_job_id: u32,
     target: Hash32,
     missing_tx_rounds: u32,
+    timeout: Duration,
+    chain: Arc<dyn ChainBackend>,
 }
 
 pub(crate) struct AbortOnDrop<T>(pub(crate) Option<tokio::task::JoinHandle<T>>);
@@ -1037,20 +1492,36 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Connect to the primary in the background while the backup keeps mining,
-/// freeze an upstream snapshot and activate the primary's first committed
+/// Connect to the target pool in the background while the active session stays
+/// up, freeze an upstream snapshot and activate the target's first committed
 /// custom job before handing over.
 async fn run_standby(
     engine: SharedEngine,
+    kind: StandbyKind,
     cfg: ClientConfig,
     chain: Arc<dyn ChainBackend>,
 ) -> std::result::Result<StandbyReady, String> {
     let limit = 2 * cfg.connect_timeout + 4 * cfg.reply_timeout;
-    let (h, mut events) = tokio::time::timeout(limit, sv2_link::connect(cfg.clone()))
+    let (h, events) = tokio::time::timeout(limit, sv2_link::connect(cfg.clone()))
         .await
         .map_err(|_| "standby connect timed out".to_string())?
         .map_err(|e| format!("standby connect: {e}"))?;
     let timeout = cfg.declare_timeout + cfg.custom_job_timeout;
+    activate_standby_sv2(engine, kind, h, events, cfg.pool_addr, timeout, chain).await
+}
+
+/// Declare and activate one committed custom job on an already-connected SV2
+/// standby link (used both on initial warm-up and to refresh a parked standby
+/// if the tip or channel moved before `failover_due`).
+async fn activate_standby_sv2(
+    engine: SharedEngine,
+    kind: StandbyKind,
+    h: sv2_link::Sv2Handle,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    pool_addr: String,
+    timeout: Duration,
+    chain: Arc<dyn ChainBackend>,
+) -> std::result::Result<StandbyReady, String> {
     let mut redeclares = 0u32;
     let mut stale_retries = 0u32;
     loop {
@@ -1064,7 +1535,7 @@ async fn run_standby(
         let info = h.channel_info();
         let info_clone = info.clone();
         let declaring = match on_engine(&engine, move |e| {
-            e.upstream_standby_prepare(&info_clone, template)
+            e.upstream_standby_prepare(kind, &info_clone, template)
         })
         .await
         {
@@ -1130,13 +1601,15 @@ async fn run_standby(
                 return Ok(StandbyReady {
                     h,
                     events,
-                    pool_addr: cfg.pool_addr,
+                    pool_addr,
                     info: live_info,
                     declaring,
                     sv2_job: job_id,
                     pool_job_id,
                     target,
                     missing_tx_rounds,
+                    timeout,
+                    chain,
                 });
             }
             DeclareOutcome::Redeclare if redeclares < 2 => {
@@ -1158,8 +1631,8 @@ async fn run_standby(
 }
 
 /// Drive one live session: declare due job sets, forward the engine's shares
-/// and solutions, orchestrate make-before-break standby failback when due on a
-/// backup, and feed the session's events to the engine until it ends or cuts
+/// and solutions, orchestrate make-before-break standby failback and forward
+/// failover, and feed the session's events to the engine until it ends or cuts
 /// over.
 async fn session(
     engine: &SharedEngine,
@@ -1176,7 +1649,7 @@ async fn session(
     // A new tip seen by another pipeline wakes the declaration at once; the
     // tick stays as the fallback (and finds tips no job has carried yet).
     let tip_wake = on_engine(engine, |e| e.tip_wake.clone()).await?;
-    let mut standby: StandbyTask = AbortOnDrop(None);
+    let mut standby = StandbyState::new();
     loop {
         tokio::select! {
             ev = events.recv() => {
@@ -1185,68 +1658,103 @@ async fn session(
                     return Ok(SessionEnd::Down(reason));
                 }
                 let info = h.channel_info();
-                if let Some(n) = on_engine(engine, move |e| e.upstream_event(session, ev, info)).await? {
+                let is_failover = standby.is_failover();
+                let (n, cancel_failover) = on_engine(engine, move |e| {
+                    let n = e.upstream_event(session, ev, info);
+                    let cancel = is_failover && e.sv2.trouble_ms.is_none();
+                    if cancel {
+                        e.upstream_standby_cancel();
+                    }
+                    (n, cancel)
+                })
+                .await?;
+                if cancel_failover {
+                    standby.abort_all();
+                }
+                if let Some(n) = n {
                     crate::stratum::publish_newer(jobs, n);
                 }
             }
-            res = async {
-                match standby.0.as_mut() {
-                    Some(jh) => jh.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                standby.0 = None;
-                let backup = h.clone();
-                let close = h.clone();
-                if let Some(end) = finish_standby(
-                    engine,
-                    jobs,
-                    res,
-                    move |out| if send_out(&backup, out) { Ok(Vec::new()) } else { Err(()) },
-                    move || close.close(),
-                )
-                .await?
-                {
-                    return Ok(end);
+            step = standby.next_step() => {
+                match step {
+                    StandbyStep::ParkedEvent(ev) => standby.on_parked_event(ev),
+                    StandbyStep::TaskDone(kind, res) => {
+                        let old = h.clone();
+                        let close = h.clone();
+                        if let Some(end) = standby
+                            .handle_task_done(
+                                engine,
+                                jobs,
+                                kind,
+                                res,
+                                move |out| if send_out(&old, out) { Ok(Vec::new()) } else { Err(()) },
+                                move || close.close(),
+                            )
+                            .await?
+                        {
+                            return Ok(end);
+                        }
+                    }
                 }
             }
             _ = async { tokio::select! { _ = declare_tick.tick() => {}, _ = tip_wake.notified() => {} } } => {
+                if standby.is_busy() {
+                    let old = h.clone();
+                    let close = h.clone();
+                    if let Some(end) = standby
+                        .tick_standby(
+                            engine,
+                            jobs,
+                            move |out| if send_out(&old, out) { Ok(Vec::new()) } else { Err(()) },
+                            move || close.close(),
+                        )
+                        .await?
+                    {
+                        return Ok(end);
+                    }
+                }
                 // What the engine queued goes out before a job set on a new
                 // tip: the pool stales every earlier job when it takes the
                 // new tip's, and `PushSolution` applies to the latest
                 // declaration. Shares queued after this see the new tip and
                 // are not sent (TDR 06a section 5.4).
-                let standby_busy = standby.0.is_some();
-                let (out, due, retarget, switch, failback) = on_engine(engine, move |e| {
+                let standby_busy = standby.is_busy();
+                let (out, due, retarget, switch, standby_plan) = on_engine(engine, move |e| {
+                    let standby_plan = if !standby_busy {
+                        e.upstream_standby_due()
+                    } else {
+                        None
+                    };
+                    // Fallback break-before-make only if no standby could start
+                    // (e.g. invalid backup config).
+                    let switch = if standby_plan.is_none() && !standby_busy {
+                        e.upstream_switch_due()
+                    } else {
+                        None
+                    };
                     // No job set for a pool the hub is leaving.
-                    let switch = e.upstream_switch_due();
                     let due = match switch {
                         Some(_) => Ok(None),
                         None => e.upstream_job_due(),
-                    };
-                    let failback = if switch.is_none() && !standby_busy {
-                        e.upstream_failback_due()
-                    } else {
-                        None
                     };
                     (
                         e.take_upstream_out(),
                         due,
                         e.upstream_retarget_due(),
                         switch,
-                        failback,
+                        standby_plan,
                     )
                 })
                 .await?;
                 if !send_out(&h, out) {
                     return Ok(SessionEnd::Down("the session ended".into()));
                 }
-                // The hub moves to another pool on failover (TDR 06b §4.4).
+                // Fallback failover when no standby could be spawned.
                 if let Some(why) = switch {
                     return Ok(SessionEnd::Down(why));
                 }
-                if let Some((_name, plan)) = failback {
-                    standby.0 = Some(spawn_standby(engine.clone(), plan));
+                if let Some(plan) = standby_plan {
+                    standby.start(engine.clone(), plan);
                 }
                 if let Some((hashrate, max_target)) = retarget {
                     if h.update_channel(hashrate, max_target).is_err() {

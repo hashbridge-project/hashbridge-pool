@@ -27,7 +27,7 @@
 use crate::chain::ChainBackend;
 use crate::config::{PoolCfg, UpstreamCfg};
 use crate::engine::{Engine, JobNotify};
-use crate::sv2_upstream::{finish_standby, spawn_standby, AbortOnDrop, Outgoing, SessionEnd};
+use crate::sv2_upstream::{Outgoing, SessionEnd, StandbyState, StandbyStep};
 use crate::SharedEngine;
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
@@ -170,7 +170,7 @@ async fn session_inner(
     let mut tick = tokio::time::interval(Duration::from_millis(poll_ms.clamp(50, 1000)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let tip_wake = on_engine(engine, |e| e.tip_wake.clone()).await?;
-    let mut standby: crate::sv2_upstream::StandbyTask = AbortOnDrop(None);
+    let mut standby = StandbyState::new();
     loop {
         tokio::select! {
             ev = events.recv() => {
@@ -178,45 +178,81 @@ async fn session_inner(
                 if let Event::Disconnected { reason } = ev {
                     return Ok(SessionEnd::Down(reason));
                 }
-                if let Some(n) = on_engine(engine, move |e| e.upstream_sv1_event(session, ev)).await? {
+                let is_failover = standby.is_failover();
+                let (n, cancel_failover) = on_engine(engine, move |e| {
+                    let n = e.upstream_sv1_event(session, ev);
+                    let cancel = is_failover && e.sv2.trouble_ms.is_none();
+                    if cancel {
+                        e.upstream_standby_cancel();
+                    }
+                    (n, cancel)
+                })
+                .await?;
+                if cancel_failover {
+                    standby.abort_all();
+                }
+                if let Some(n) = n {
                     crate::stratum::publish_newer(jobs, n);
                 }
             }
-            res = async {
-                match standby.0.as_mut() {
-                    Some(jh) => jh.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                standby.0 = None;
-                let backup = h.clone();
-                let close = h.clone();
-                if let Some(end) = finish_standby(
-                    engine,
-                    jobs,
-                    res,
-                    move |out| send_out(&backup, out),
-                    move || close.close(),
-                )
-                .await?
-                {
-                    return Ok(end);
+            step = standby.next_step() => {
+                match step {
+                    StandbyStep::ParkedEvent(ev) => standby.on_parked_event(ev),
+                    StandbyStep::TaskDone(kind, res) => {
+                        let old = h.clone();
+                        let close = h.clone();
+                        if let Some(end) = standby
+                            .handle_task_done(
+                                engine,
+                                jobs,
+                                kind,
+                                res,
+                                move |out| send_out(&old, out),
+                                move || close.close(),
+                            )
+                            .await?
+                        {
+                            return Ok(end);
+                        }
+                    }
                 }
             }
             _ = async { tokio::select! { _ = tick.tick() => {}, _ = tip_wake.notified() => {} } } => {
-                let standby_busy = standby.0.is_some();
-                let (out, switch, watchdog, failback, suggest) = on_engine(engine, move |e| {
-                    let switch = e.upstream_switch_due();
-                    let watchdog = match switch {
-                        Some(_) => None,
-                        None => e.upstream_sv1_watchdog(),
-                    };
-                    let failback = if switch.is_none() && watchdog.is_none() && !standby_busy {
-                        e.upstream_failback_due()
+                if standby.is_busy() {
+                    let old = h.clone();
+                    let close = h.clone();
+                    if let Some(end) = standby
+                        .tick_standby(
+                            engine,
+                            jobs,
+                            move |out| send_out(&old, out),
+                            move || close.close(),
+                        )
+                        .await?
+                    {
+                        return Ok(end);
+                    }
+                }
+                let standby_busy = standby.is_busy();
+                let (out, switch, watchdog, standby_plan, suggest) = on_engine(engine, move |e| {
+                    let watchdog = e.upstream_sv1_watchdog();
+                    let standby_plan = if watchdog.is_none() && !standby_busy {
+                        e.upstream_standby_due()
                     } else {
                         None
                     };
-                    (e.take_upstream_out(), switch, watchdog, failback, e.upstream_sv1_suggest_due())
+                    let switch = if watchdog.is_none() && standby_plan.is_none() && !standby_busy {
+                        e.upstream_switch_due()
+                    } else {
+                        None
+                    };
+                    (
+                        e.take_upstream_out(),
+                        switch,
+                        watchdog,
+                        standby_plan,
+                        e.upstream_sv1_suggest_due(),
+                    )
                 })
                 .await?;
                 if !flush(engine, h, out).await? {
@@ -228,8 +264,8 @@ async fn session_inner(
                 if let Some(why) = watchdog {
                     return Ok(SessionEnd::Down(why));
                 }
-                if let Some((_name, plan)) = failback {
-                    standby.0 = Some(spawn_standby(engine.clone(), plan));
+                if let Some(plan) = standby_plan {
+                    standby.start(engine.clone(), plan);
                 }
                 if let Some(d) = suggest {
                     let _ = h.suggest_difficulty(d);
@@ -307,17 +343,19 @@ pub(crate) async fn probe_primary(
     res.map(|_| ()).map_err(|e| anyhow!(e))
 }
 
-/// A standby SV1 primary whose first fresh job arrived: the cutover issues it.
+/// A standby SV1 pool whose first fresh job arrived: the cutover issues it.
 pub(crate) struct Sv1StandbyReady {
     pub h: Sv1Handle,
     pub events: mpsc::Receiver<Event>,
     pub pool_addr: String,
     pub info: SessionInfo,
     pub job: PoolJob,
+    pub timeout: Duration,
+    pub chain: Arc<dyn ChainBackend>,
 }
 
-/// Connect to an SV1 primary in the background while the backup keeps
-/// mining, and wait for its first fresh job.
+/// Connect to an SV1 target pool in the background while the active session
+/// stays up, and wait for its first fresh job.
 pub(crate) async fn run_standby(
     cfg: ClientConfig,
     timeout: Duration,
@@ -336,9 +374,29 @@ pub(crate) async fn run_standby(
             events,
             pool_addr,
             job,
+            timeout,
+            chain,
         }),
         Err(why) => {
             h.close();
+            Err(format!("standby job failed: {why}"))
+        }
+    }
+}
+
+/// Wait for a fresh job on an already-connected parked SV1 standby whose
+/// previously held job fell behind the hub's tip before `failover_due`.
+pub(crate) async fn refresh_standby(
+    mut ready: Sv1StandbyReady,
+) -> std::result::Result<Sv1StandbyReady, String> {
+    match first_fresh_job(&mut ready.events, ready.timeout, &ready.chain).await {
+        Ok(job) => {
+            ready.info = ready.h.session_info();
+            ready.job = job;
+            Ok(ready)
+        }
+        Err(why) => {
+            ready.h.close();
             Err(format!("standby job failed: {why}"))
         }
     }

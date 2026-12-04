@@ -1726,6 +1726,301 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
     }
 }
 
+/// Amendment 51: pre-warmed make-before-break forward failover when the active
+/// SV2 pool stops taking custom jobs while TCP stays up:
+/// 1. Transient declaration refusal that recovers before `failover_secs` aborts
+///    the pre-warmed standby and stays on the primary (`upstream_failovers == 0`).
+/// 2. Persistent declaration refusal on primary while `b1` ALSO refuses
+///    declarations cascades cleanly `primary -> b1 -> b2` in one outage, cutting
+///    over make-before-break onto `b2`.
+/// 3. Direct make-before-break forward failover (`b2 -> primary` wrap-around)
+///    hands over seamlessly, stales the old `b2` job, increments
+///    `hb_upstream_failovers_total`, and passes FPPS settlement and Audit Rules 1-10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn make_before_break_forward_failover_cascades_and_passes_audit_rules() {
+    use hub_api::split::Split;
+    let d0 = now_ms() / 86_400_000 + 1;
+    let clock = hubledger::util::Clock::starting_at(d0 * 86_400_000 + 3_600_000);
+    let chain = Arc::new(SimChain::with_clock(
+        bits_for(1.0 / 512.0),
+        2,
+        clock.clone(),
+    ));
+    chain.advance(12);
+    let mut sims = Vec::new();
+    for _ in 0..3 {
+        sims.push(sv2_sim::start(&chain, pool_scfg()).await.unwrap());
+    }
+    let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"mbb-fwd-node"), 3);
+    let node_stats = Arc::new(Mutex::new(PoolStats::default()));
+    let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pl.local_addr().unwrap().to_string();
+    tokio::spawn(pool_sim::serve_ipc(
+        pl,
+        chain.clone(),
+        sharechain.clone(),
+        1.0 / 2048.0,
+        node_stats,
+        TOKEN.into(),
+    ));
+    let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_api = nl.local_addr().unwrap().to_string();
+    tokio::spawn(pool_sim::serve_api(nl, sharechain));
+
+    let mut cfg = hub_config(None, "normal", 1);
+    let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let split_port = sl.local_addr().unwrap().to_string();
+    cfg.stratum = vec![port(split_port.clone(), "split")];
+    cfg.split.default = SplitSetting::Percent(0);
+    cfg.wallet.coinbase_maturity = 2;
+    cfg.sidecar.node_url = Some(pool_addr);
+    cfg.sidecar.node_token = Some(TOKEN.into());
+    let mut up = sv2_sim::upstream_cfg(&sims[0], USER);
+    up.pool_fee_bps = 200;
+    up.settle_days = 0;
+    up.failover_secs = 3;
+    up.failback_secs = 0;
+    up.retry_secs = 1;
+    up.outage_solo_secs = 30;
+    up.backup.push(sv2_sim::backup_cfg(&sims[1], "b1", USER));
+    up.backup.push(sv2_sim::backup_cfg(&sims[2], "b2", USER));
+    cfg.upstream = Some(up);
+    cfg.validate().unwrap();
+    let key = cfg.hub_key().unwrap();
+    let hub_npub = key.pubkey();
+    let hub_script = cfg.payout_script().unwrap();
+    let engine = Arc::new(Mutex::new(
+        Engine::with_clock(cfg.clone(), key, chain.clone(), None, None, clock.clone()).unwrap(),
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (up_tx, up_rx) = tokio::sync::watch::channel(None);
+    tokio::spawn(node_link::run(
+        engine.clone(),
+        tx.clone(),
+        node_link::NodeLinkCfg {
+            url: cfg.sidecar.node_url.clone().unwrap(),
+            token: TOKEN.into(),
+            payout_address: pool_sim::address_for(&hub_script),
+        },
+    ));
+    tokio::spawn(fedwatch::run(
+        engine.clone(),
+        fedwatch::FedWatchCfg {
+            api_url: node_api.clone(),
+            api_user: None,
+            api_password: None,
+            params: pool_sim::SIM_PARAMS,
+            poll_ms: 200,
+        },
+    ));
+    tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
+    tokio::spawn(stratum::run_upstream_driver(
+        engine.clone(),
+        up_tx.clone(),
+        100,
+    ));
+    tokio::spawn(sv2_upstream::run(engine.clone(), up_tx));
+    tokio::spawn(hub_api::engine::fpps::run(engine.clone(), 100));
+    let feeds = stratum::Feeds::for_listener(&cfg.stratum[0], &rx, &up_rx);
+    tokio::spawn(stratum::serve(
+        engine.clone(),
+        sl,
+        cfg.stratum[0].clone(),
+        feeds,
+    ));
+    let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", al.local_addr().unwrap());
+    tokio::spawn(api::serve(engine.clone(), al));
+
+    let hub = Hub {
+        engine,
+        chain: chain.clone(),
+        sim: sims[0].clone(),
+        sims,
+        api_url,
+        split_port: split_port.clone(),
+        up_port: split_port.clone(),
+        hub_npub,
+        node: Some((node_api, Arc::new(Mutex::new(PoolStats::default())))),
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    let m = hub.miner(&split_port, b"mbb-fwd-split-miner", "split=50", 2);
+    let custom = |h: &Hub| h.newest_upstream().is_some_and(|(_, sv2)| sv2);
+
+    // 1. Mine on primary.
+    hub.wait(60, "shares accepted on primary", |h| {
+        active_pool(h) == 0 && custom(h) && h.sims[0].log().accepted_shares() >= 5
+    })
+    .await;
+
+    // 2. Transient refusal on primary that recovers before `failover_secs` (4 s):
+    //    standby to `b1` pre-warms at 2 s, then primary recovers -> standby
+    //    aborts cleanly and hub stays on primary with zero failovers.
+    hub.sims[0].update_faults(|f| f.refuse_declare = Some(Refuse::every("invalid-job")));
+    chain.advance_with_fees(1, 25_000);
+    hub.wait(10, "primary enters in-session trouble", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2.outage.is_some() && e.sv2.channel.is_some()
+    })
+    .await;
+    // Wait until standby to b1 starts pre-warming (halfway through 4 s window),
+    // still before failover_secs, then heal primary.
+    hub.wait(10, "standby to b1 pre-warms", |h| {
+        h.engine.lock().unwrap().sv2.standby_in_flight
+    })
+    .await;
+    hub.sims[0].update_faults(|f| f.refuse_declare = None);
+    hub.wait(10, "primary recovers before failover_secs", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2.outage.is_none() && !e.sv2.standby_in_flight && e.upstream_active_pool().0 == 0
+    })
+    .await;
+    assert_eq!(hub.engine.lock().unwrap().metrics.upstream_failovers, 0);
+
+    // 3. Persistent trouble on primary while `b1` ALSO refuses declarations
+    //    (TCP up on both): cascades `0 -> 1 -> 2` in a single outage, cutting
+    //    over make-before-break onto `b2`.
+    hub.sims[0].update_faults(|f| f.refuse_declare = Some(Refuse::every("invalid-job")));
+    hub.sims[1].update_faults(|f| f.refuse_declare = Some(Refuse::every("invalid-job")));
+    chain.advance_with_fees(1, 25_000);
+    hub.wait(30, "cascade failover onto b2 with accepted shares", |h| {
+        active_pool(h) == 2 && custom(h) && h.sims[2].log().accepted_shares() >= 5
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.metrics.upstream_failovers, 2);
+        let outages = e.store().outages(0, u64::MAX).unwrap();
+        assert_eq!(
+            outages.len(),
+            2,
+            "one transient outage + one cascade outage: {outages:?}"
+        );
+        assert!(outages.iter().all(|o| o.end_ms.is_some()));
+    }
+    let b2_job = {
+        let e = hub.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream)
+            .expect("b2 custom job")
+            .clone()
+    };
+    assert_eq!(b2_job.sv2.as_ref().unwrap().pool, "b2");
+
+    // 4. Heal primary and make `b2` refuse declarations -> direct single-hop
+    //    make-before-break handover (`2 -> 0`, wrap-around to primary).
+    hub.sims[0].update_faults(|f| f.refuse_declare = None);
+    let primary_before = hub.sims[0].log().accepted_shares();
+    let sessions_before = hub.engine.lock().unwrap().metrics.upstream_sessions;
+    hub.sims[2].update_faults(|f| f.refuse_declare = Some(Refuse::every("invalid-job")));
+    chain.advance_with_fees(1, 25_000);
+    hub.wait(
+        20,
+        "make-before-break handover from b2 back to primary",
+        |h| active_pool(h) == 0 && custom(h),
+    )
+    .await;
+    // Superseded b2 job must be rejected (Stale if still in ring, or JobNotFound
+    // if evicted during the trouble window) with zero receipts.
+    let probe_miner = hubledger::SigningKey::from_seed("mbb-fwd-stale-probe").pubkey();
+    let err = probe(&hub, &b2_job, probe_miner, [0u8; 4]).unwrap_err();
+    assert!(
+        matches!(err, SubmitError::Stale | SubmitError::JobNotFound),
+        "b2 job must be rejected after forward handover: {err:?}"
+    );
+    assert_eq!(hub.receipts_after(&probe_miner, 0), (0, 0));
+    hub.wait(30, "shares accepted on primary after handover", |h| {
+        h.sims[0].log().accepted_shares() > primary_before
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.metrics.upstream_failovers, 3);
+        assert_eq!(
+            e.metrics.upstream_sessions,
+            sessions_before + 1,
+            "single handover session with zero reconnect retry"
+        );
+        assert!(e.sv2.outage.is_none());
+    }
+    let metrics = hub.get_text("/metrics").await;
+    assert!(
+        metrics.contains("hb_upstream_failovers_total 3"),
+        "{metrics}"
+    );
+
+    // 5. Gather post-handover (non-outage) receipts & blocks, settle FPPS, and
+    //    verify Audit Rules 1-10.
+    let after_handover = clock.now_ms();
+    hub.wait(
+        180,
+        "enough post-handover receipts and >= 1 block per path for audit",
+        |h| {
+            let e = h.engine.lock().unwrap();
+            let fed_ok = e.metrics.node_window_payouts >= 1;
+            let up_ok = e.metrics.path_blocks[1] >= 1;
+            drop(e);
+            let (f, u) = h.receipts_after(&m.id, after_handover);
+            f + u >= 520 && fed_ok && up_ok
+        },
+    )
+    .await;
+    hub.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    clock.advance_ms(86_400_000);
+    chain.advance_with_fees(12, 25_000);
+    hub.wait(60, "day settled", |h| {
+        h.engine.lock().unwrap().store().last_settled_day().unwrap() == Some(d0)
+    })
+    .await;
+    let st = hub.get("/upstream/statements").await;
+    let owed: u64 = st.body["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["settled"] == true)
+        .map(|d| d["obligation"]["value_sats"].as_u64().unwrap())
+        .sum();
+    assert!(owed > 0);
+    chain.pay_external(&hub_script, owed);
+    chain.advance(1);
+    hub.wait(60, "hub receives pool payment and pays miner", |h| {
+        let e = h.engine.lock().unwrap();
+        let paid: u64 = e
+            .store()
+            .upstream_payments(0, u64::MAX / 2)
+            .unwrap()
+            .iter()
+            .map(|p| p.sats)
+            .sum();
+        paid == owed && e.state.balance(&m.id) == 0
+    })
+    .await;
+
+    let audit_clock = clock.clone();
+    let r_fed = hub
+        .audit_with(Path::Federation, &m, move |c| {
+            c.split = Some(Split::Fixed(5_000));
+            c.clock = audit_clock;
+        })
+        .await;
+    assert!(r_fed.ok(), "federation audit failed: {:?}", r_fed.failures);
+    for rule in [1u8, 2, 3, 4, 5, 6, 10] {
+        assert_eq!(r_fed.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+    assert_ne!(r_fed.rules[&7], auditor::Status::Fail);
+
+    let audit_clock = clock.clone();
+    let r_up = hub
+        .audit_with(Path::Upstream, &m, move |c| {
+            c.clock = audit_clock;
+        })
+        .await;
+    assert!(r_up.ok(), "upstream audit failed: {:?}", r_up.failures);
+    for rule in [1u8, 2, 3, 4, 5, 8, 9] {
+        assert_eq!(r_up.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+}
+
 /// TDR 06b §4.6: every pool down past `outage_solo_secs`. The hub cycles
 /// through its pools in one outage, and a miner on the upstream port mines
 /// the federation until a pool takes jobs again, then upstream.

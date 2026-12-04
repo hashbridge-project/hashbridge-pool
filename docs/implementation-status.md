@@ -74,9 +74,6 @@ Software that could be written and is not:
 - `join.sh`'s public seed list and status page (3.1), and changing a running network's
   parameters (2.5): these need a public network to exist first. The parameter files are built
   (amendment 26).
-- Switching to a backup pool without an outage gap when the active pool stops taking jobs
-  (amendment 43); primary failback uses make-before-break and full job-declaring probes
-  (amendment 48).
 - Vetted pools: every `pools/<chain>.toml` ships empty until a pool is verified (phase plan 4.2).
 
 Not software, and not something a build can finish. Each needs people, money or a decision:
@@ -1715,6 +1712,43 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       failback's backup shares refused by a full queue are dropped (`queue-full`), and `sv1-link`
       writes what a closing handle queued before it closes. A session's registration is an RAII
       guard dropped before its extranonce1 slot; `HubConfig::redacted` clears SV1 passwords.
+
+51. **Make-before-break and pre-warmed forward failover across SV2 and SV1 upstreams** (amending
+    amendments 43, 48, and 50; no audit format change, no schema version).
+    - **Generalized standby handover (`sv2_upstream`, `sv1_upstream`, `engine`, `engine/sv1`).**
+      `StandbyPlan` / `StandbyKind` (`Failback` -> index `0`, `Failover { from, target }` ->
+      `(active + 1) % n`) and `StandbyState` generalize Amendment 48's make-before-break handover
+      across both SV2 and SV1 protocols in every direction (`SV2 <-> SV2`, `SV2 <-> SV1`,
+      `SV1 <-> SV1`). `SessionEnd::Handover` carries `pool_index`, so `sv2_upstream::run` hands
+      over directly into the target pool's live session with `backoff = 1` and zero teardown or
+      reconnect gap.
+    - **Pre-warmed in-session forward failover.** While an active SV2 or SV1 session stays
+      connected in trouble (`trouble_ms = Some(since)`, from a failed SV2 declaration/custom job or
+      a tripped SV1 watchdog when backups are configured), the hub respects `failover_secs` and
+      starts pre-warming the standby connection + first job for `next = (active + 1) % n` within
+      `failover_prewarm_ms` (bounded by `min(declare_timeout + custom_job_timeout, failover_secs / 2, 15 s)`
+      before `failover_due`). If the active pool recovers before cutover, the standby task or parked
+      connection is aborted/closed cleanly and `standby_in_flight` cleared. While parked before
+      `failover_due`, the session drains standby events (updating fresh SV1 jobs and detecting
+      disconnects) and refreshes an SV2/SV1 standby in place on its open connection if the tip or
+      channel changed before `failover_due`. At `failover_due`, `upstream_standby_cutover` /
+      `upstream_sv1_standby_cutover` atomically advances `active -> next`, increments
+      `hb_upstream_failovers_total`, runs primary flap backoff detection and `backup_alerted`,
+      closes the old pool period and any open outage, opens `next`'s period at `now`, drains queued
+      shares on the old link (`failover` / `queue-full` / `link-down`), and closes the old handle.
+      If the standby to `next` fails once `failover_due` elapses, `upstream_failover_failed`
+      advances `active` to `next` (`upstream_move(next, false)`) with a fresh `trouble_ms = Some(now)`
+      and ends the old session so the hub immediately dials `next` and cascades to `(next + 1) % n`
+      if `next` is also down or refusing jobs.
+    - **Disconnected-link exact-deadline wakeup (`sv2_upstream::run`).** When a session ends with
+      `SessionEnd::Down` or connect error, `run()` caps its reconnect sleep to the exact
+      `upstream_failover_remaining_ms()` until `failover_due` (instead of `backoff.min(failover_secs)`),
+      and skips sleeping entirely (`backoff = 1`) whenever `active` already advanced or
+      `remaining_ms == Some(0)`, dialing the next pool immediately.
+    - **Tests.** `engine::tests::forward_failover_standby_prewarms_cancels_cuts_over_and_cascades`,
+      `engine::tests::failover_remaining_ms_tracks_exact_deadline`,
+      `tests/sv2.rs::make_before_break_forward_failover_cascades_and_passes_audit_rules`, and
+      `tests/sv1.rs::sv1_make_before_break_forward_failover_and_cascade`.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

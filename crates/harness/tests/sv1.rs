@@ -1636,3 +1636,120 @@ async fn sv1_cheats_caught_by_rules_8_9_and_10() {
         assert!(r.ok(), "skew_split {who} upstream audit: {:?}", r.failures);
     }
 }
+
+/// Amendment 51: pre-warmed make-before-break forward failover across SV1 and
+/// SV2 pools when the active pool wedges on an old tip or refuses declarations
+/// while TCP stays up:
+/// 1. Wedged SV1 primary trips the watchdog in-session (TCP stays up), then
+///    catches up before `failover_secs` -> pre-warmed standby cancels cleanly.
+/// 2. Wedged SV1 primary + refusing SV1 `b1` -> cascades cleanly onto SV2 `b2`.
+/// 3. Refusing SV2 `b2` -> direct cross-protocol make-before-break handover
+///    (`SV2 -> SV1`) back to primary, passing upstream Audit Rules 1-4 & 8.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sv1_make_before_break_forward_failover_and_cascade() {
+    use sv1_sim::SimConfig;
+    let hub = start(
+        Setup::new(vec![
+            Spec::Sv1(sv1_cfg(SimConfig::btc_agent()), "auto"),
+            Spec::Sv1(sv1_cfg(SimConfig::standard_sv1(8, false)), "off"),
+            Spec::Sv2,
+        ]),
+        |c| {
+            let u = c.upstream.as_mut().unwrap();
+            u.declare_timeout_secs = 2;
+            u.custom_job_timeout_secs = 2;
+            u.failover_secs = 4;
+            u.failback_secs = 0;
+            u.retry_secs = 1;
+            u.outage_solo_secs = 30;
+        },
+    )
+    .await;
+    let primary = pool_name(&hub, 0);
+    let m = hub.miner(
+        &hub.up_port,
+        b"sv1-mbb-fwd-miner",
+        "x",
+        Split::Fixed(10_000),
+        1,
+    );
+    hub.wait(60, "shares accepted on SV1 primary", |h| {
+        h.active() == 0 && h.jobs() == "sv1" && h.accepted_rows(&primary) >= 3
+    })
+    .await;
+
+    // 1. Wedge SV1 primary: watchdog opens in-session trouble while TCP stays
+    //    up; primary catches up before `failover_secs` -> stays on primary.
+    hub.pools[0].sv1().set_follow(false);
+    hub.wait(30, "SV1 watchdog opens in-session trouble", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2.outage.is_some() && e.sv2.sv1.is_some() && e.sv2.trouble_ms.is_some()
+    })
+    .await;
+    hub.pools[0].sv1().set_follow(true);
+    hub.pools[0].sv1().catch_up(&hub.chain);
+    hub.wait(15, "SV1 primary recovers before failover_secs", |h| {
+        let e = h.engine.lock().unwrap();
+        e.sv2.outage.is_none() && e.upstream_active_pool().0 == 0 && !e.sv2.standby_in_flight
+    })
+    .await;
+    assert_eq!(hub.engine.lock().unwrap().metrics.upstream_failovers, 0);
+
+    // 2. Wedge SV1 primary AND refuse auth on SV1 `b1` -> cascades `0 -> 1 -> 2`
+    //    onto SV2 `b2` in one outage.
+    hub.pools[0].sv1().set_follow(false);
+    hub.pools[1].sv1().pool.set_allow_authorize(false);
+    hub.wait(60, "cascade failover onto SV2 b2", |h| {
+        h.active() == 2 && h.jobs() == "sv2" && h.pools[2].sv2().log().accepted_shares() >= 3
+    })
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.metrics.upstream_failovers, 2);
+        let o = e.store().outages(0, u64::MAX).unwrap();
+        assert_eq!(
+            o.len(),
+            2,
+            "one recovered outage + one cascade outage: {o:?}"
+        );
+        assert!(o.iter().all(|row| row.end_ms.is_some()));
+    }
+
+    // 3. Restore SV1 primary and make SV2 `b2` refuse declarations while TCP
+    //    stays up -> direct cross-protocol make-before-break handover `SV2 -> SV1`.
+    hub.pools[0].sv1().set_follow(true);
+    hub.pools[0].sv1().catch_up(&hub.chain);
+    let primary_before = hub.accepted_rows(&primary);
+    let sessions_before = hub.engine.lock().unwrap().metrics.upstream_sessions;
+    hub.pools[2]
+        .sv2()
+        .update_faults(|f| f.refuse_declare = Some(harness::sv2_sim::Refuse::every("invalid-job")));
+    hub.wait(
+        30,
+        "cross-protocol SV2 -> SV1 handover back to primary",
+        |h| h.active() == 0 && h.jobs() == "sv1" && h.accepted_rows(&primary) > primary_before,
+    )
+    .await;
+    {
+        let e = hub.engine.lock().unwrap();
+        assert_eq!(e.metrics.upstream_failovers, 3);
+        assert_eq!(e.metrics.upstream_sessions, sessions_before + 1);
+        assert!(e.sv2.outage.is_none());
+    }
+    let metrics = hub.get_text("/metrics").await;
+    assert!(
+        metrics.contains("hb_upstream_failovers_total 3"),
+        "{metrics}"
+    );
+    hub.wait(30, "upstream receipts", |h| {
+        h.receipts(&m.id, 0, u64::MAX / 2).1 >= 30
+    })
+    .await;
+    hub.stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let r = hub.audit(Path::Upstream, &m, 0).await;
+    assert!(r.ok(), "upstream audit: {:?}", r.failures);
+    for rule in [1u8, 2, 3, 4, 8] {
+        assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
+    }
+}
