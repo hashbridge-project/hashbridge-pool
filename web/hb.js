@@ -1016,6 +1016,25 @@
   }
 
   /**
+   * The warning a hub minting eHash (mode B, amendment 54) shows on every page, from
+   * `/hub`'s `payout_modes` and `ehash`; null when it does not mint.
+   */
+  function ehashBanner(h) {
+    const e = h && h.ehash;
+    const modes = (h && Array.isArray(h.payout_modes) && h.payout_modes) || [];
+    if (!e || typeof e !== 'object' || !modes.includes('B')) return null;
+    const hold = Number(e.hold_days);
+    return (
+      'Experimental: this hub mints eHash (payout mode B). Its tokens are IOUs of this hub alone, ' +
+      'not bitcoin, and a hub that fails or cheats can leave them unpaid' +
+      (Number.isFinite(e.max_outstanding_sats) ? ` (at most ${e.max_outstanding_sats} sats outstanding)` : '') +
+      '. Redeem on chain often' +
+      (Number.isFinite(hold) ? `; a balance left unminted ${hold} days is paid on chain` : '') +
+      ', and audit with rule 12.'
+    );
+  }
+
+  /**
    * Parse and validate peer hub origins (`http://` or `https://`, no userinfo),
    * deduplicated in input order. Returns `{ origins, invalid }`.
    */
@@ -1257,6 +1276,26 @@
   }
 
   const redemptionAccount = (rid) => taggedHash('hashbridge/ehash-redeem', rid);
+
+  /** hubledger::ehash::swap_origin; ys and outputs ({ amount, B_ }) are sorted here. */
+  function swapOrigin(ys, outputs) {
+    const sorted = ys.slice().sort(cmpBytes);
+    const outs = outputs.slice().sort((x, y) => {
+      const d = cmpBytes(x.B_, y.B_);
+      return d || (BigInt(x.amount) < BigInt(y.amount) ? -1 : BigInt(x.amount) > BigInt(y.amount) ? 1 : 0);
+    });
+    const body = concat(compactSize(sorted.length), ...sorted, compactSize(outs.length), ...outs.map((o) => concat(le64(o.amount), o.B_)));
+    return taggedHash('hashbridge/ehash-swap', body);
+  }
+
+  /** hubledger::ehash::ehash_account: the hub's eHash pseudo-account. */
+  const ehashAccount = () => taggedHash('hashbridge/ehash-account', utf8('v1'));
+
+  /** hubledger::ehash::keys_hash; keys: { "amount": "pubkey hex" }. */
+  const keysHash = (keys) => sha256(utf8(Object.keys(keys).sort((a, b) => {
+    const x = BigInt(a), y = BigInt(b);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }).map((a) => `${a}:${keys[a]}`).join(',')));
 
   /** A NUT-10 well-known secret (a JSON array after optional ASCII whitespace). */
   const isStructuredSecret = (s) => s.replace(/^[ \t\n\r\f]*/, '').startsWith('[');
@@ -1638,10 +1677,10 @@
     fromCompactChecked, accountMeetsPoolTarget, accountShareWeight, arrangementsProblem, termsArrangements,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
-    tomlString, pacer, poolProtocol, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,
+    tomlString, pacer, poolProtocol, upstreamPool, ehashBanner, parsePeerOrigins, extractPeersQuery, compareFederationPeers,
     EHASH, hmacSha256, pointDecode, pointCompressed, pointUncompressed, hashToCurve, hashE, blindMessage,
     unblindSignature, dleqSign, dleqVerify,
-    dleqVerifyProof, keysetIdV1, keysetIdV2, deriveKeyset, issuanceId, redeemId, redemptionAccount,
+    dleqVerifyProof, keysetIdV1, keysetIdV2, deriveKeyset, issuanceId, redeemId, redemptionAccount, swapOrigin, ehashAccount, keysHash,
     isStructuredSecret, bindingMode, parseToken, encodeTokenV4, b64urlDecode, b64urlEncode,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = HB;

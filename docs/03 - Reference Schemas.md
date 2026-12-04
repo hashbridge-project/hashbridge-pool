@@ -142,6 +142,15 @@ password = "x"                       # -  sv1 only; secret
 scheme = "fpps"                      # P  default "fpps"
 pool_fee_bps = 150                   # P  default 0
 
+[ehash]                              # experimental Mode B (amendment 54); needs HB_EXPERIMENTAL_EHASH=1 (+ HB_ALLOW_MAINNET_EHASH=1 on mainnet)
+enabled = false                      # P  publishes payout_modes ["A","B"] and /hub ehash {...}
+seed_file = "/etc/hashbridge/ehash.seed"  # -  32 bytes or 64 hex, 0600, never the hub key (hb-hub ehash-init)
+hold_days = 7.0                      # P  0..=14; unminted mode B balance paid by mode A after this
+redeem_min_sats = 50000              # P  default and floor [wallet] distribution_min_sats
+max_outstanding_sats = 10000000      # P  1..=2.1e15; mints refused past it (11005)
+max_outputs = 64                     # O  1..=256 per mint/swap/restore
+max_inputs = 256                     # O  1..=256 per swap/redemption/checkstate
+
 [ledger]
 alpha_fp = "18446462598732840960"    # P  Q64.64 decimal string (default 1 - 2^-16)
 rescale_log2_threshold = 32          # P  rescale when D_fp < 2^threshold
@@ -772,9 +781,70 @@ CREATE TABLE IF NOT EXISTS account_outages (
   reason          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS account_outages_acct_start ON account_outages (account_id, start_ms);
+-- Schema v15 (Amendment 54 — Mode B eHash, experimental): bindings gain
+-- payout_mode TEXT NOT NULL DEFAULT 'A', and ledger_entries.kind gains 'ehash_mint' and
+-- 'ehash_redeem' (rebuilt by id from v14).
+-- Schema 15: since when an account's balance (both paths) has been above zero, kept
+-- with the entries that move it. Mode B holds a balance this long before mode A pays it.
+CREATE TABLE IF NOT EXISTS account_positive_since (
+  npub            BLOB PRIMARY KEY,
+  since_ms        INTEGER NOT NULL
+);
+-- Schema 15 (B#8): the hub's mode B mint. An issuance is one POST /ehash/blind, its id
+-- by content; every blind signature the hub made is in ehash_blinded under the
+-- issuance or swap it came from (origin); every proof burned is in ehash_spent.
+CREATE TABLE IF NOT EXISTS ehash_issuances (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  id              BLOB NOT NULL UNIQUE,
+  npub            BLOB NOT NULL,
+  keyset_day      INTEGER NOT NULL,
+  sats            INTEGER NOT NULL,
+  ledger_entry_ids TEXT NOT NULL,
+  auth_event      TEXT NOT NULL,
+  unix_ms         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ehash_issuances_npub ON ehash_issuances (npub, seq);
+CREATE TABLE IF NOT EXISTS ehash_blinded (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  b               BLOB NOT NULL UNIQUE,
+  keyset_day      INTEGER NOT NULL,
+  amount          INTEGER NOT NULL,
+  c               BLOB NOT NULL,
+  dleq_e          BLOB NOT NULL,
+  dleq_s          BLOB NOT NULL,
+  origin          BLOB NOT NULL,
+  output_idx      INTEGER NOT NULL,
+  unix_ms         INTEGER NOT NULL,
+  listed          INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_ehash_blinded_day_seq ON ehash_blinded (keyset_day, seq);
+CREATE INDEX IF NOT EXISTS idx_ehash_blinded_origin ON ehash_blinded (origin, output_idx);
+CREATE TABLE IF NOT EXISTS ehash_spent (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  y               BLOB NOT NULL UNIQUE,
+  keyset_day      INTEGER NOT NULL,
+  amount          INTEGER NOT NULL,
+  origin          BLOB NOT NULL,
+  unix_ms         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ehash_spent_day_seq ON ehash_spent (keyset_day, seq);
+CREATE INDEX IF NOT EXISTS idx_ehash_spent_origin ON ehash_spent (origin);
+CREATE TABLE IF NOT EXISTS ehash_redemptions (
+  id              BLOB PRIMARY KEY,
+  script          BLOB NOT NULL,
+  sats            INTEGER NOT NULL,
+  unix_ms         INTEGER NOT NULL,
+  queued_sats     INTEGER
+);
+CREATE TABLE IF NOT EXISTS ehash_keysets (
+  day             INTEGER PRIMARY KEY,
+  id              TEXT NOT NULL UNIQUE,
+  issued_sats     INTEGER NOT NULL,
+  burned_sats     INTEGER NOT NULL
+);
 ```
 
-**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47) -> v14 (`miner_accounts`, `account_receipts`, `account_pool_shares`, `account_outages`, `hub_meta.next_account_receipt_seq`; amendment 53). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47) -> v14 (`miner_accounts`, `account_receipts`, `account_pool_shares`, `account_outages`, `hub_meta.next_account_receipt_seq`; amendment 53) -> v15 (`bindings.payout_mode`, `ledger_entries.kind` gains `ehash_mint` and `ehash_redeem`: the table is rebuilt by id; `account_positive_since`, seeded for balances above zero at the migration; `ehash_issuances`, `ehash_blinded`, `ehash_spent`, `ehash_redemptions`, `ehash_keysets`; amendment 54). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
 **Retention jobs:**
 - **Incremental (100 ms timer, ≤ 50 rows / 5 snapshots per tick, key-bisected):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`; deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot while within retention).
@@ -981,7 +1051,14 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 | `GET /upstream/pools?from=&to=` | `{ from_ms, to_ms, active, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], periods: [{ pool, start_ms, end_ms, end_reason }] }` (never a password) |
 | `GET /split/auto?from=&to=` | `{ method: "hb-auto-1", params: AutoParams, today: { day, status, f_bps, upstream_bps }, from_ms, to_ms, days: [{ day, label, from_day, terms_seq, params, range: { lo, hi }, shares, left_out, first, last, mean_q64, expected_milli, f_bps, upstream_bps, computed_ms }] }` (404 if auto unavailable) |
 | `POST /binding` | Request: signed kind-`38380` `Event` JSON (≤ 4 KiB). Body `{ accepted: true, event_id }` |
-| `POST /ehash/blind`, `GET /ehash/{miner}` | Returns `501 mode_disabled` (Mode B not implemented) |
+| `/ehash/*` (Mode B disabled) | Every route returns `501 mode_disabled` |
+| `GET /ehash/v1/info`, `/ehash/v1/keys`, `/ehash/v1/keys/{id}`, `/ehash/v1/keysets` | *(Unsigned, NUT-06/01/02)* the mint's info; `{ keysets: [{ id, unit: "sat", active, input_fee_ppk: 0, keys: { amount: point } }] }` for the active (or named) keyset; `{ keysets: [{ id, unit, active, input_fee_ppk: 0 }] }` |
+| `POST /ehash/v1/swap`, `/ehash/v1/checkstate`, `/ehash/v1/restore` | *(Unsigned, NUT-03/07/09; ≤ 128 KiB)* `{ inputs, outputs }` → `{ signatures }`; `{ Ys }` → `{ states: [{ Y, state, witness }] }`; `{ outputs }` → `{ outputs, signatures, promises }` (only outputs the mint signed). Refusals `400 { detail, code }`: 10002 signed already, 10003 invalid proof, 11001 spent, 11002 unbalanced, 11005 limit or cap, 11006 amount, 12001 unknown keyset |
+| `POST /ehash/blind?hub=` | *(NIP-98 with `payload` = SHA-256 of the body, its `u` exactly this path with one `hub=` naming this hub)* `{ keyset, outputs }` → signed `{ issuance_id, keyset, amount, signatures }`; a repeated body answers its stored record |
+| `POST /ehash/redeem-onchain`, `GET /ehash/redeem/{id}` | `{ inputs, address }` → signed receipt `{ redeem_id, script, sats, queued_ms }` (≥ `redeem_min_sats`); status: the receipt plus `status: "queued"\|"pending"\|"paid"`, `txid` (display order), `confirmed` |
+| `GET /ehash/{miner}?after=&limit=` | *(NIP-98)* `{ npub, mode, binding, mintable_sats, positive_since_ms, truncated, next_after, issuances: [{ seq, issuance_id, keyset, keyset_day, sats, parts: { federation, upstream }, outputs: [{ amount, id, B_, C_, dleq }], ledger_entry_ids, auth_event, auth_body, unix_ms }] }` |
+| `GET /ehash/liabilities` | `{ keysets: [{ id, day, active, keys_hash, issued_sats, burned_sats, max_issued_seq, max_spent_seq }], ehash_account_balance_sats, total_issued_sats, total_burned_sats, outstanding_sats }` |
+| `GET /ehash/keysets/{id}/issued?after=&limit=`, `/spent?after=&limit=` | `{ keyset, day, items: [{ seq, amount, B_, C_, dleq, unix_ms }], next_after }` / `{ keyset, day, items: [{ seq, amount, Y, unix_ms }], next_after }`, `limit` 1..=500 |
 | `GET /health` | *(Unsigned)* `{ ok, bitcoind: { reachable, height, read_ms_ago }, sidecar: { configured, standalone_fallback, missed_refreshes }, last_snapshot_ms, last_hub_share_ms, uptime_ms, upstream: { link, outage } \| null, distribution: { failing_since_ms, reason } \| null, alerts: [...] }` |
 | `GET /metrics` | *(Plain text)* Prometheus exposition format |
 | `GET /ui/`, `GET /ui/{file}` | *(Static HTML/JS/CSS)* Embedded miner web UI (`index.html`, `app.js`, `hb.js`, `style.css`) with CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer` |

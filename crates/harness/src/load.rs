@@ -320,6 +320,7 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
             synchronous: synchronous.into(),
             ..Default::default()
         },
+        ehash: EhashCfg::default(),
         cheats: CheatFlags::default(),
     }
 }

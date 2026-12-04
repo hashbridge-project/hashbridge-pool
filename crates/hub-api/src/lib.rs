@@ -9,6 +9,7 @@ pub mod api;
 pub mod bitcoind;
 pub mod chain;
 pub mod config;
+pub mod ehash;
 pub mod engine;
 pub mod fedwatch;
 pub mod nip98;

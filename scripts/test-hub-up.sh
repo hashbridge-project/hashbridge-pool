@@ -488,3 +488,94 @@ check
 checked '^# upstream pool 0 myv1: '
 checked '^# upstream pool 1 vetV1: '
 echo "ok m: Stratum V1 pools, vetted by flag and custom in the wizard"
+
+# (n) Amendment 54: --mint. The seed, the [ehash] section, .env's gate, mintd's env file
+# with two valid, distinct BIP-39 mnemonics and the RPC password, and its config; a
+# start brings up the mint profile; a re-run keeps every secret; mainnet needs
+# HB_ALLOW_MAINNET_EHASH as well. HB_MINTD_OUT, if set, receives the written mintd files
+# (for cdk-mintd config validate in its own image).
+mapfile -t BIP39 < <(tr -d '\r' < "$REPO/scripts/bip39-english.txt")
+[ ${#BIP39[@]} = 2048 ] || { echo "FAIL: scripts/bip39-english.txt has ${#BIP39[@]} words" >&2; exit 1; }
+declare -A BIP39_AT=()
+for i in "${!BIP39[@]}"; do BIP39_AT[${BIP39[i]}]=$i; done
+bip39_ok() { # "12 words": each in the list, and the checksum right
+  local w i b idx bits="" hex="" sum
+  # shellcheck disable=SC2086
+  set -- $1
+  [ $# = 12 ] || return 1
+  for w; do
+    idx="${BIP39_AT[$w]:-}"
+    [ -n "$idx" ] || return 1
+    for ((b = 10; b >= 0; b--)); do bits+="$(((idx >> b) & 1))"; done
+  done
+  for ((i = 0; i < 128; i += 4)); do hex+="$(printf '%x' "$((2#${bits:i:4}))")"; done
+  sum="$(printf "$(printf '%s' "$hex" | sed 's/../\\x&/g')" | openssl dgst -sha256 | awk '{print $NF}')"
+  [ "$((16#${sum:0:1}))" = "$((2#${bits:128:4}))" ]
+}
+bip39_ok "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about" ||
+  { echo "FAIL: bip39_ok refuses the BIP-39 test vector" >&2; exit 1; }
+! bip39_ok "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon" ||
+  { echo "FAIL: bip39_ok takes a bad checksum" >&2; exit 1; }
+mode() { stat -c %a "$1"; }
+envline() { sed -n "s/^$1=//p" "$2"; }
+DOCKER_LOG="$T/docker-mint.log" run n "$T/pools" --chain signet --host h.example --standalone --mint
+written
+has '[ehash]' 'enabled = true' 'seed_file = "/etc/hashbridge/ehash.seed"'
+count 1 '[ehash]'
+grep -qxF "HB_EXPERIMENTAL_EHASH='1'" "$D/.env" || fail ".env has no HB_EXPERIMENTAL_EHASH='1'"
+! grep -q '^HB_ALLOW_MAINNET_EHASH=' "$D/.env" || fail ".env allows mainnet eHash on signet"
+grep -qxE '[0-9a-f]{64}' "$D/config/ehash.seed" && [ "$(wc -l < "$D/config/ehash.seed")" = 1 ] ||
+  fail "config/ehash.seed is not 64 hex digits and a newline"
+[ "$(mode "$D/config/ehash.seed")" = 600 ] || fail "config/ehash.seed is mode $(mode "$D/config/ehash.seed")"
+[ "$(mode "$D/config/mintd.env")" = 600 ] || fail "config/mintd.env is mode $(mode "$D/config/mintd.env")"
+M1="$(envline CDK_MINTD_MNEMONIC "$D/config/mintd.env")"
+M2="$(envline CDK_MINTD_BDK_MNEMONIC "$D/config/mintd.env")"
+bip39_ok "$M1" || fail "CDK_MINTD_MNEMONIC is not a valid 12-word BIP-39 mnemonic"
+bip39_ok "$M2" || fail "CDK_MINTD_BDK_MNEMONIC is not a valid 12-word BIP-39 mnemonic"
+[ "$M1" != "$M2" ] || fail "the two mnemonics are the same"
+[ "$(envline HB_RPC_PASSWORD "$D/config/mintd.env")" = "$(sed -n "s/^RPCPASS='\(.*\)'$/\1/p" "$D/.env")" ] ||
+  fail "config/mintd.env's HB_RPC_PASSWORD is not the RPC password"
+for l in 'payment_backend = []' 'listen_port = 8085' 'mnemonic = "env:CDK_MINTD_MNEMONIC"' \
+  'onchain_backend = "bdk"' 'mnemonic = "env:CDK_MINTD_BDK_MNEMONIC"' 'network = "signet"' \
+  'chain_source_type = "bitcoind_rpc"' 'bitcoind_rpc_host = "bitcoind"' 'bitcoind_rpc_port = 38332' \
+  'bitcoind_rpc_user = "hb"' 'bitcoind_rpc_password = "env:HB_RPC_PASSWORD"' 'engine = "sqlite"' \
+  'url = "http://h.example:8085/"'; do
+  grep -qxF -- "$l" "$D/config/mintd.toml" || fail "mintd.toml has no line: $l"
+done
+grep -q -- "--profile mint" "$T/docker-mint.log" || fail "the start did not bring up the mint profile"
+check
+checked '^# ehash: experimental mode B enabled'
+if [ -n "${HB_MINTD_OUT:-}" ]; then cp "$D/config/mintd.toml" "$D/config/mintd.env" "$HB_MINTD_OUT/"; fi
+SEED="$(cat "$D/config/ehash.seed")"
+run n "$T/pools" --no-start --chain signet --host h.example --standalone
+written
+count 1 '[ehash]'
+[ "$(cat "$D/config/ehash.seed")" = "$SEED" ] || fail "a re-run replaced the mint's seed"
+[ "$(envline CDK_MINTD_MNEMONIC "$D/config/mintd.env")" = "$M1" ] || fail "a re-run replaced mintd's mnemonic"
+# A hub written without --mint gains the section on a run with it.
+run n_late "$T/pools" "${BASE[@]}" --standalone
+written
+lacks '[ehash]'
+[ ! -e "$D/config/mintd.env" ] || fail "mintd.env written without --mint"
+run n_late "$T/pools" "${BASE[@]}" --standalone --mint
+written
+count 1 '[ehash]'
+HB_ALLOW_MAINNET=1 run n_main "$T/pools" --no-start --chain mainnet --host h.example --standalone --mint
+[ "$RC" != 0 ] || fail "--mint on mainnet without HB_ALLOW_MAINNET_EHASH"
+said 'HB_ALLOW_MAINNET_EHASH'
+[ ! -e "$D/config/hub.toml" ] || fail "hub.toml written for a refused mainnet mint"
+# The gate is "1", as the hub reads it: any other value is refused here too.
+HB_ALLOW_MAINNET=1 HB_ALLOW_MAINNET_EHASH=yes run n_main_yes "$T/pools" --no-start --chain mainnet --host h.example --standalone --mint
+[ "$RC" != 0 ] || fail "--mint on mainnet with HB_ALLOW_MAINNET_EHASH=yes"
+said 'HB_ALLOW_MAINNET_EHASH'
+# mintd's port is checked as every other port is.
+for p in 0 65536 99999 8085x; do
+  HB_MINTD_PORT=$p run n_port "$T/pools" --no-start --chain signet --host h.example --standalone --mint
+  [ "$RC" != 0 ] || fail "HB_MINTD_PORT=$p taken"
+  said 'HB_MINTD_PORT'
+done
+HB_ALLOW_MAINNET=1 HB_ALLOW_MAINNET_EHASH=1 run n_main2 "$T/pools" --no-start --chain mainnet --host h.example --standalone --mint
+written
+grep -qxF "HB_ALLOW_MAINNET_EHASH='1'" "$D/.env" || fail ".env has no HB_ALLOW_MAINNET_EHASH='1'"
+grep -qxF 'network = "bitcoin"' "$D/config/mintd.toml" || fail "mainnet mintd.toml is not on network bitcoin"
+echo "ok n: --mint writes the mint's seed, section, gate and mintd's files"

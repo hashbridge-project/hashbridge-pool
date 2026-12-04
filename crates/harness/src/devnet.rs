@@ -7,11 +7,13 @@ use anyhow::Result;
 use auditor::{AuditConfig, HttpSources, Report};
 use fed_sidecar::federation::{FedParams, Federation, SHARE_VERSION};
 use hb_miner::client::{MinerConfig, MinerStats};
-use hb_miner::{binding_event, BindingSpec};
+use hb_miner::{binding_event_with_mode, BindingSpec};
 use hub_api::config::*;
 use hub_api::sidecar::{InProcessLink, SidecarLink};
 use hub_api::{api, stratum, Engine, SharedEngine};
+use hubledger::nostr::PayoutMode;
 use hubledger::target::{target_from_difficulty, to_compact};
+use hubledger::util::Clock;
 use hubledger::{Key32, SigningKey};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +44,13 @@ pub struct DevnetConfig {
     /// `[wallet] rbf_after_blocks` and `max_outputs_per_tx` of every hub (amendment 47).
     pub rbf_after_blocks: u32,
     pub max_outputs_per_tx: usize,
+    /// `[ehash]` of every hub (amendment 54): `enabled` is set and a seed written for
+    /// each hub. `None`: no hub mints.
+    pub ehash: Option<EhashCfg>,
+    /// Miners, by their index in `Devnet::miners`, that bind mode B.
+    pub mode_b_miners: Vec<usize>,
+    /// The time of the chain, every hub and the auditor, which a test may move.
+    pub clock: Clock,
 }
 
 impl Default for DevnetConfig {
@@ -65,6 +74,9 @@ impl Default for DevnetConfig {
             standalone_hubs: vec![],
             rbf_after_blocks: 6,
             max_outputs_per_tx: 2_000,
+            ehash: None,
+            mode_b_miners: vec![],
+            clock: Clock::default(),
         }
     }
 }
@@ -107,6 +119,23 @@ pub fn p2wpkh_for(seed: &[u8]) -> Vec<u8> {
     s
 }
 
+/// A fresh mint seed for devnet hub `i`, in a file of its own (mode 0600).
+fn ehash_seed(i: usize) -> Result<String> {
+    let path = std::env::temp_dir().join(format!(
+        "hb-devnet-ehash-{}-{}-{i}.seed",
+        std::process::id(),
+        hubledger::util::now_ms()
+    ));
+    let seed = hubledger::sha256(format!("devnet ehash seed {i} {}", path.display()).as_bytes());
+    std::fs::write(&path, format!("{}\n", hex::encode(seed)))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn bits(d: f64) -> u32 {
     to_compact(target_from_difficulty(d))
 }
@@ -119,9 +148,10 @@ async fn listen(host: &str, port: u16) -> Result<(tokio::net::TcpListener, Strin
 
 impl Devnet {
     pub async fn start(cfg: DevnetConfig) -> Result<Self> {
-        let chain = Arc::new(SimChain::new(
+        let chain = Arc::new(SimChain::with_clock(
             bits(cfg.bitcoin_difficulty),
             cfg.coinbase_maturity,
+            cfg.clock.clone(),
         ));
         let project_script = p2wpkh_for(b"hashbridge project donation");
         let fed = Arc::new(Mutex::new(Federation::new(
@@ -219,6 +249,14 @@ impl Devnet {
                     ..ApiCfg::default()
                 },
                 storage: StorageCfg::default(),
+                ehash: match &cfg.ehash {
+                    Some(e) => EhashCfg {
+                        enabled: true,
+                        seed_file: Some(ehash_seed(i)?),
+                        ..e.clone()
+                    },
+                    None => EhashCfg::default(),
+                },
                 cheats,
             };
             let (link, params) = if cfg.standalone_hubs.contains(&i) {
@@ -235,12 +273,13 @@ impl Devnet {
                     .register_hub(key.pubkey(), payout_script.clone());
                 (Some(l), Some(p))
             };
-            let engine = Arc::new(Mutex::new(Engine::new(
+            let engine = Arc::new(Mutex::new(Engine::with_clock(
                 hub_cfg.clone(),
                 key.clone(),
                 chain.clone(),
                 link.clone().map(|l| l as Arc<dyn SidecarLink>),
                 params,
+                cfg.clock.clone(),
             )?));
             let (tx, rx) = tokio::sync::watch::channel(None);
             tasks.push(tokio::spawn(stratum::run_driver(engine.clone(), tx, 100)));
@@ -311,7 +350,12 @@ impl Devnet {
                 } else {
                     None
                 };
-                let ev = binding_event(
+                let mode = if self.cfg.mode_b_miners.contains(&self.miners.len()) {
+                    PayoutMode::B
+                } else {
+                    PayoutMode::A
+                };
+                let ev = binding_event_with_mode(
                     &key,
                     &BindingSpec {
                         hub: Some(h.key.pubkey()),
@@ -322,6 +366,7 @@ impl Devnet {
                         chain: "regtest",
                         public: false,
                     },
+                    mode,
                     now,
                 );
                 h.engine
@@ -414,7 +459,9 @@ impl Devnet {
             max_settle_days: None,
             max_outage_secs_per_day: None,
             genesis_share_hash: None,
-            clock: Default::default(),
+            ehash_wallet_file: None,
+            max_ehash_hold_days: None,
+            clock: self.cfg.clock.clone(),
         }
     }
 

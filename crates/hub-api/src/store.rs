@@ -94,6 +94,13 @@
 //! (kept separate from `pool_shares` so no FPPS statement query counts them), and
 //! `account_outages`.
 
+//! Schema version 15 (amendment 54, B#8) adds mode B eHash: `ehash_issuances`,
+//! `ehash_blinded`, `ehash_spent`, `ehash_redemptions` and `ehash_keysets`;
+//! `bindings.payout_mode`; `account_positive_since` (since when an account's balance has
+//! been above zero, written with the entries that move it); and `ledger_entries.kind`
+//! gains `ehash_mint` and `ehash_redeem`, so the table is rebuilt for its CHECK, every
+//! row kept under its id.
+
 use crate::state::*;
 use anyhow::{anyhow, bail, Context, Result};
 use hubledger::account::AccountReceipt;
@@ -109,7 +116,7 @@ use hubledger::{Hash32, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
@@ -141,7 +148,8 @@ CREATE TABLE IF NOT EXISTS bindings (
   alias           TEXT,
   created_ms      INTEGER NOT NULL,
   effective_block INTEGER NOT NULL,
-  raw_event       TEXT NOT NULL
+  raw_event       TEXT NOT NULL,
+  payout_mode     TEXT NOT NULL DEFAULT 'A'
 );
 CREATE INDEX IF NOT EXISTS bindings_npub_eff ON bindings (npub, effective_block DESC);
 CREATE TABLE IF NOT EXISTS binding_state (
@@ -299,7 +307,8 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   id              INTEGER PRIMARY KEY,
   npub            BLOB NOT NULL,
   path            TEXT NOT NULL,
-  kind            TEXT NOT NULL CHECK (kind IN ('credit','hub_fee','donation','payout','dust_carry')),
+  kind            TEXT NOT NULL CHECK (kind IN ('credit','hub_fee','donation','payout','dust_carry',
+                    'ehash_mint','ehash_redeem')),
   sats            INTEGER NOT NULL,
   block_hash      BLOB,
   snapshot_seq    INTEGER,
@@ -316,6 +325,64 @@ CREATE TABLE IF NOT EXISTS account_balances (
   path            TEXT NOT NULL,
   balance_sats    INTEGER NOT NULL,
   PRIMARY KEY (npub, path)
+);
+-- Schema 15: since when an account's balance (both paths) has been above zero, kept
+-- with the entries that move it. Mode B holds a balance this long before mode A pays it.
+CREATE TABLE IF NOT EXISTS account_positive_since (
+  npub            BLOB PRIMARY KEY,
+  since_ms        INTEGER NOT NULL
+);
+-- Schema 15 (B#8): the hub's mode B mint. An issuance is one POST /ehash/blind, its id
+-- by content; every blind signature the hub made is in ehash_blinded under the
+-- issuance or swap it came from (origin); every proof burned is in ehash_spent.
+CREATE TABLE IF NOT EXISTS ehash_issuances (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  id              BLOB NOT NULL UNIQUE,
+  npub            BLOB NOT NULL,
+  keyset_day      INTEGER NOT NULL,
+  sats            INTEGER NOT NULL,
+  ledger_entry_ids TEXT NOT NULL,
+  auth_event      TEXT NOT NULL,
+  unix_ms         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ehash_issuances_npub ON ehash_issuances (npub, seq);
+CREATE TABLE IF NOT EXISTS ehash_blinded (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  b               BLOB NOT NULL UNIQUE,
+  keyset_day      INTEGER NOT NULL,
+  amount          INTEGER NOT NULL,
+  c               BLOB NOT NULL,
+  dleq_e          BLOB NOT NULL,
+  dleq_s          BLOB NOT NULL,
+  origin          BLOB NOT NULL,
+  output_idx      INTEGER NOT NULL,
+  unix_ms         INTEGER NOT NULL,
+  listed          INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_ehash_blinded_day_seq ON ehash_blinded (keyset_day, seq);
+CREATE INDEX IF NOT EXISTS idx_ehash_blinded_origin ON ehash_blinded (origin, output_idx);
+CREATE TABLE IF NOT EXISTS ehash_spent (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  y               BLOB NOT NULL UNIQUE,
+  keyset_day      INTEGER NOT NULL,
+  amount          INTEGER NOT NULL,
+  origin          BLOB NOT NULL,
+  unix_ms         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ehash_spent_day_seq ON ehash_spent (keyset_day, seq);
+CREATE INDEX IF NOT EXISTS idx_ehash_spent_origin ON ehash_spent (origin);
+CREATE TABLE IF NOT EXISTS ehash_redemptions (
+  id              BLOB PRIMARY KEY,
+  script          BLOB NOT NULL,
+  sats            INTEGER NOT NULL,
+  unix_ms         INTEGER NOT NULL,
+  queued_sats     INTEGER
+);
+CREATE TABLE IF NOT EXISTS ehash_keysets (
+  day             INTEGER PRIMARY KEY,
+  id              TEXT NOT NULL UNIQUE,
+  issued_sats     INTEGER NOT NULL,
+  burned_sats     INTEGER NOT NULL
 );
 -- What a block credited, read again when it is decided again. Added without a schema bump,
 -- as are the indexes and the table below: an older build ignores them.
@@ -889,6 +956,8 @@ fn kind_str(k: EntryKind) -> &'static str {
         EntryKind::Donation => "donation",
         EntryKind::Payout => "payout",
         EntryKind::DustCarry => "dust_carry",
+        EntryKind::EhashMint => "ehash_mint",
+        EntryKind::EhashRedeem => "ehash_redeem",
     }
 }
 
@@ -899,6 +968,8 @@ fn kind_of(s: &str) -> rusqlite::Result<EntryKind> {
         "donation" => EntryKind::Donation,
         "payout" => EntryKind::Payout,
         "dust_carry" => EntryKind::DustCarry,
+        "ehash_mint" => EntryKind::EhashMint,
+        "ehash_redeem" => EntryKind::EhashRedeem,
         other => {
             return Err(rusqlite::Error::FromSqlConversionFailure(
                 0,
@@ -965,7 +1036,7 @@ impl Store {
             // so a crash cannot add a column and keep the version.
             Some(v)
                 if [
-                    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
+                    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
                 ]
                 .contains(&v.as_str()) =>
             {
@@ -996,6 +1067,11 @@ impl Store {
                 }
                 if !has("pool_shares", "pool")? {
                     tx.execute_batch("ALTER TABLE pool_shares ADD COLUMN pool TEXT;")?;
+                }
+                if !has("bindings", "payout_mode")? {
+                    tx.execute_batch(
+                        "ALTER TABLE bindings ADD COLUMN payout_mode TEXT NOT NULL DEFAULT 'A';",
+                    )?;
                 }
                 tx.execute_batch("DROP INDEX IF EXISTS receipts_npub_seq;")?;
                 // Schema 12: populate durable `account_balances` from all existing
@@ -1032,6 +1108,51 @@ impl Store {
                          SELECT txid, created_ms, broadcast_ms, confirmed_height, fee_sats, status, raw
                            FROM distributions_v12 ORDER BY rowid;
                          DROP TABLE distributions_v12;",
+                    )?;
+                }
+                // Schema 15: `ledger_entries.kind` may be `ehash_mint` or `ehash_redeem`.
+                // Rebuilt as `distributions` was, every row under its own id, then its
+                // indexes made again (they went with the old table).
+                let sql: String = tx.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger_entries'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !sql.contains("'ehash_mint'") {
+                    tx.execute_batch(
+                        "ALTER TABLE ledger_entries RENAME TO ledger_entries_v14;
+                         CREATE TABLE ledger_entries (
+                           id              INTEGER PRIMARY KEY,
+                           npub            BLOB NOT NULL,
+                           path            TEXT NOT NULL,
+                           kind            TEXT NOT NULL CHECK (kind IN ('credit','hub_fee',
+                                             'donation','payout','dust_carry','ehash_mint',
+                                             'ehash_redeem')),
+                           sats            INTEGER NOT NULL,
+                           block_hash      BLOB,
+                           snapshot_seq    INTEGER,
+                           txid            BLOB,
+                           created_ms      INTEGER NOT NULL,
+                           period_day      INTEGER
+                         );
+                         INSERT INTO ledger_entries (id, npub, path, kind, sats, block_hash,
+                           snapshot_seq, txid, created_ms, period_day)
+                         SELECT id, npub, path, kind, sats, block_hash, snapshot_seq, txid,
+                           created_ms, period_day FROM ledger_entries_v14 ORDER BY id;
+                         DROP TABLE ledger_entries_v14;
+                         CREATE INDEX IF NOT EXISTS entries_npub ON ledger_entries (npub, created_ms);
+                         CREATE INDEX IF NOT EXISTS entries_block ON ledger_entries (block_hash)
+                           WHERE block_hash IS NOT NULL;",
+                    )?;
+                }
+                // Every account above zero is so from now: mode B (which reads it) is new,
+                // and every miner was mode A until now.
+                if old < 15 {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO account_positive_since (npub, since_ms)
+                         SELECT npub, ?1 FROM account_balances GROUP BY npub
+                         HAVING SUM(balance_sats) > 0",
+                        [ms_i64(hubledger::util::now_ms())],
                     )?;
                 }
                 tx.execute(
@@ -1605,8 +1726,8 @@ impl Store {
             if let Some((b, st, miner)) = item.address_binding {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO bindings (event_id, npub, payout_script, donation_bps,
-                       alias, created_ms, effective_block, raw_event)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                       alias, created_ms, effective_block, raw_event, payout_mode)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?
                 .execute(params![
                     hex::decode(&b.event_id)?,
@@ -1617,6 +1738,7 @@ impl Store {
                     (b.created_at * 1000) as i64,
                     b.effective_block,
                     serde_json::to_string(&b.raw_event)?,
+                    b.payout_mode.as_str(),
                 ])?;
                 Self::write_binding_state(&tx, &npub, st)?;
                 Self::write_miner(&tx, &npub, miner)?;
@@ -3991,6 +4113,15 @@ impl Store {
     }
 
     fn write_entries(tx: &Transaction<'_>, entries: &[LedgerEntry]) -> rusqlite::Result<()> {
+        Self::write_entries_ids(tx, entries).map(|_| ())
+    }
+
+    /// [`Self::write_entries`], returning the entries' ids.
+    fn write_entries_ids(
+        tx: &Transaction<'_>,
+        entries: &[LedgerEntry],
+    ) -> rusqlite::Result<Vec<i64>> {
+        let mut ids = Vec::with_capacity(entries.len());
         let mut st = tx.prepare_cached(
             "INSERT INTO ledger_entries (npub, path, kind, sats, block_hash, snapshot_seq, txid,
                created_ms, period_day) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -3999,6 +4130,9 @@ impl Store {
             "INSERT INTO account_balances (npub, path, balance_sats) VALUES (?1, ?2, ?3)
              ON CONFLICT (npub, path) DO UPDATE SET balance_sats = balance_sats + excluded.balance_sats",
         )?;
+        // Each account's total and `positive_since` as the entries move them, one entry at a
+        // time as `HubState::push_entries` moves them.
+        let mut totals: HashMap<Key32, (i64, Option<u64>)> = HashMap::new();
         for e in entries {
             st.execute(params![
                 blob(&e.npub),
@@ -4011,9 +4145,44 @@ impl Store {
                 e.created_ms as i64,
                 e.period_day.map(|d| d as i64),
             ])?;
+            ids.push(tx.last_insert_rowid());
+            if let std::collections::hash_map::Entry::Vacant(v) = totals.entry(e.npub) {
+                let total: i64 = tx
+                    .prepare_cached(
+                        "SELECT IFNULL(SUM(balance_sats), 0) FROM account_balances WHERE npub = ?1",
+                    )?
+                    .query_row([blob(&e.npub)], |r| r.get(0))?;
+                let since: Option<i64> = tx
+                    .prepare_cached("SELECT since_ms FROM account_positive_since WHERE npub = ?1")?
+                    .query_row([blob(&e.npub)], |r| r.get(0))
+                    .optional()?;
+                v.insert((total, since.map(|s| s.max(0) as u64)));
+            }
             bal.execute(params![blob(&e.npub), e.path.as_str(), e.sats])?;
+            let t = totals.get_mut(&e.npub).expect("just inserted");
+            let before = t.0;
+            t.0 = t.0.saturating_add(e.sats);
+            let mut one = HashMap::new();
+            if let Some(s) = t.1 {
+                one.insert(e.npub, s);
+            }
+            next_positive_since(&mut one, &e.npub, before, t.0, e.created_ms);
+            t.1 = one.get(&e.npub).copied();
         }
-        Ok(())
+        for (npub, (_, since)) in totals {
+            match since {
+                Some(s) => tx
+                    .prepare_cached(
+                        "INSERT INTO account_positive_since (npub, since_ms) VALUES (?1, ?2)
+                         ON CONFLICT (npub) DO UPDATE SET since_ms = excluded.since_ms",
+                    )?
+                    .execute(params![blob(&npub), ms_i64(s)])?,
+                None => tx
+                    .prepare_cached("DELETE FROM account_positive_since WHERE npub = ?1")?
+                    .execute([blob(&npub)])?,
+            };
+        }
+        Ok(ids)
     }
 
     /// A distribution, the ledger entries that pay it and the transaction it is, in one
@@ -4283,7 +4452,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO bindings (event_id, npub, payout_script, donation_bps, alias,
-               created_ms, effective_block, raw_event) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               created_ms, effective_block, raw_event, payout_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 hex::decode(&b.event_id)?,
                 blob(npub),
@@ -4293,6 +4463,7 @@ impl Store {
                 (b.created_at * 1000) as i64,
                 b.effective_block,
                 serde_json::to_string(&b.raw_event)?,
+                b.payout_mode.as_str(),
             ],
         )?;
         Self::write_binding_state(&tx, npub, st)?;
@@ -5071,21 +5242,29 @@ impl Store {
             let mut by_id: HashMap<Vec<u8>, Binding> = HashMap::new();
             let mut q = c.prepare(
                 "SELECT event_id, payout_script, donation_bps, alias, created_ms, effective_block,
-                   raw_event FROM bindings",
+                   raw_event, payout_mode FROM bindings",
             )?;
             let rows = q.query_map([], |r| {
                 Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Option<u16>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    (
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Option<u16>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ),
                     r.get::<_, i64>(4)?,
                     r.get::<_, u32>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })?;
             for row in rows {
-                let (id, script, bps, alias, created_ms, eff, raw) = row?;
+                let ((id, script, bps, alias), created_ms, eff, raw, mode) = row?;
+                let payout_mode = if mode == "B" {
+                    hubledger::nostr::PayoutMode::B
+                } else {
+                    hubledger::nostr::PayoutMode::A
+                };
                 // `null` for an address miner's implicit binding, which is public.
                 let ev: Option<Event> = serde_json::from_str(&raw).context("bindings.raw_event")?;
                 by_id.insert(
@@ -5099,6 +5278,7 @@ impl Store {
                         created_at: created_ms as u64 / 1000,
                         effective_block: eff,
                         raw_event: ev,
+                        payout_mode,
                     },
                 );
             }
@@ -5199,6 +5379,11 @@ impl Store {
             })? {
                 let (npub, path, sats) = row?;
                 st.balances.insert((npub, path), sats);
+            }
+            let mut q = c.prepare("SELECT npub, since_ms FROM account_positive_since")?;
+            for row in q.query_map([], |r| Ok((key(r.get(0)?)?, r.get::<_, i64>(1)?)))? {
+                let (npub, since) = row?;
+                st.positive_since.insert(npub, since.max(0) as u64);
             }
         }
         {
@@ -5321,6 +5506,563 @@ impl Store {
         st.last_distribution_ms = meta.last_distribution_ms;
         Ok((st, meta))
     }
+}
+
+// Mode B eHash (schema 15, amendment 54): the mint's records. Each write is one
+// durable transaction made before the hub answers.
+impl Store {
+    fn blind_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::ehash::BlindRow> {
+        Ok(crate::ehash::BlindRow {
+            seq: r.get(0)?,
+            b: arr::<33>(r.get(1)?)?,
+            keyset_day: r.get(2)?,
+            amount: r.get::<_, i64>(3)?.max(0) as u64,
+            c: arr::<33>(r.get(4)?)?,
+            dleq_e: arr::<32>(r.get(5)?)?,
+            dleq_s: arr::<32>(r.get(6)?)?,
+            origin: key(r.get(7)?)?,
+            output_idx: r.get(8)?,
+            unix_ms: r.get::<_, i64>(9)?.max(0) as u64,
+            listed: r.get(10)?,
+        })
+    }
+
+    const BLIND_COLS: &'static str =
+        "seq, b, keyset_day, amount, c, dleq_e, dleq_s, origin, output_idx, unix_ms, listed";
+
+    fn spent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::ehash::SpentRow> {
+        Ok(crate::ehash::SpentRow {
+            seq: r.get(0)?,
+            y: arr::<33>(r.get(1)?)?,
+            keyset_day: r.get(2)?,
+            amount: r.get::<_, i64>(3)?.max(0) as u64,
+            origin: key(r.get(4)?)?,
+            unix_ms: r.get::<_, i64>(5)?.max(0) as u64,
+        })
+    }
+
+    fn issuance_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::ehash::IssuanceRow> {
+        let ids: String = r.get(5)?;
+        let auth: String = r.get(6)?;
+        let bad = |e: serde_json::Error| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        };
+        Ok(crate::ehash::IssuanceRow {
+            seq: r.get(0)?,
+            id: key(r.get(1)?)?,
+            npub: key(r.get(2)?)?,
+            keyset_day: r.get(3)?,
+            sats: r.get::<_, i64>(4)?.max(0) as u64,
+            ledger_entry_ids: serde_json::from_str(&ids).map_err(bad)?,
+            auth_event: serde_json::from_str(&auth).map_err(bad)?,
+            unix_ms: r.get::<_, i64>(7)?.max(0) as u64,
+        })
+    }
+
+    const ISSUANCE_COLS: &'static str =
+        "seq, id, npub, keyset_day, sats, ledger_entry_ids, auth_event, unix_ms";
+
+    /// The blind signatures made for `origin`, in output order.
+    pub fn ehash_blinded_of(&self, origin: &Key32) -> Result<Vec<crate::ehash::BlindRow>> {
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM ehash_blinded WHERE origin = ?1 ORDER BY output_idx",
+            Self::BLIND_COLS
+        ))?;
+        let rows = q.query_map([blob(origin)], Self::blind_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Each of `bs`'s blind signature, if the hub made one.
+    pub fn ehash_blinded(&self, bs: &[[u8; 33]]) -> Result<Vec<Option<crate::ehash::BlindRow>>> {
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM ehash_blinded WHERE b = ?1",
+            Self::BLIND_COLS
+        ))?;
+        bs.iter()
+            .map(|b| Ok(q.query_row([&b[..]], Self::blind_row).optional()?))
+            .collect()
+    }
+
+    /// Each of `ys`'s burn, if it was burned.
+    pub fn ehash_spent(&self, ys: &[[u8; 33]]) -> Result<Vec<Option<crate::ehash::SpentRow>>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT seq, y, keyset_day, amount, origin, unix_ms FROM ehash_spent WHERE y = ?1",
+        )?;
+        ys.iter()
+            .map(|y| Ok(q.query_row([&y[..]], Self::spent_row).optional()?))
+            .collect()
+    }
+
+    /// The issuance `id`.
+    pub fn ehash_issuance(&self, id: &Key32) -> Result<Option<crate::ehash::IssuanceRow>> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {} FROM ehash_issuances WHERE id = ?1",
+                Self::ISSUANCE_COLS
+            ))?
+            .query_row([blob(id)], Self::issuance_row)
+            .optional()?)
+    }
+
+    /// A miner's issuances after `after` (a `seq`), oldest first, at most `limit`.
+    pub fn ehash_issuances_after(
+        &self,
+        npub: &Key32,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::ehash::IssuanceRow>> {
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM ehash_issuances WHERE npub = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            Self::ISSUANCE_COLS
+        ))?;
+        let rows = q.query_map(
+            params![blob(npub), after, i64::try_from(limit).unwrap_or(i64::MAX)],
+            Self::issuance_row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every redemption's id.
+    pub fn ehash_redemption_ids(&self) -> Result<Vec<Key32>> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT id FROM ehash_redemptions")?;
+        let rows = q.query_map([], |r| key(r.get(0)?))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Each keyset day's rows summed: what was signed listed and unlisted, and burned.
+    pub fn ehash_day_sums(&self) -> Result<BTreeMap<u32, crate::ehash::DaySums>> {
+        let mut out: BTreeMap<u32, crate::ehash::DaySums> = BTreeMap::new();
+        let mut q = self.conn.prepare_cached(
+            "SELECT keyset_day, listed, IFNULL(SUM(amount), 0) FROM ehash_blinded
+             GROUP BY keyset_day, listed",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (day, listed, sats) = row?;
+            let s = out.entry(day).or_default();
+            let sats = sats.max(0) as u64;
+            if listed {
+                s.listed = s.listed.saturating_add(sats);
+            } else {
+                s.unlisted = s.unlisted.saturating_add(sats);
+            }
+        }
+        let mut q = self.conn.prepare_cached(
+            "SELECT keyset_day, IFNULL(SUM(amount), 0) FROM ehash_spent GROUP BY keyset_day",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (day, sats) = row?;
+            out.entry(day).or_default().burned = sats.max(0) as u64;
+        }
+        Ok(out)
+    }
+
+    /// `/ehash/liabilities`' figures in one read transaction: the eHash account, and each
+    /// keyset with the last `seq` of its `issued` and `spent` lists.
+    pub fn ehash_liabilities_snapshot(&self) -> Result<crate::ehash::LiabilitiesSnapshot> {
+        let tx = self.conn.unchecked_transaction()?;
+        let balance: i64 = tx.query_row(
+            "SELECT IFNULL(SUM(balance_sats), 0) FROM account_balances WHERE npub = ?1",
+            [blob(&hubledger::ehash::ehash_account())],
+            |r| r.get(0),
+        )?;
+        let mut q = tx.prepare_cached(
+            "SELECT k.day, k.id, k.issued_sats, k.burned_sats,
+               (SELECT IFNULL(MAX(seq), 0) FROM ehash_blinded b
+                 WHERE b.keyset_day = k.day AND b.listed = 1),
+               (SELECT IFNULL(MAX(seq), 0) FROM ehash_spent s WHERE s.keyset_day = k.day)
+             FROM ehash_keysets k ORDER BY k.day",
+        )?;
+        let keysets = q
+            .query_map([], |r| {
+                Ok((
+                    crate::ehash::KeysetRow {
+                        day: r.get(0)?,
+                        id: r.get(1)?,
+                        issued_sats: r.get::<_, i64>(2)?.max(0) as u64,
+                        burned_sats: r.get::<_, i64>(3)?.max(0) as u64,
+                    },
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        tx.finish()?;
+        Ok(crate::ehash::LiabilitiesSnapshot { balance, keysets })
+    }
+
+    /// A payout script no longer needed (a redemption paid).
+    pub fn delete_pay_script(&mut self, npub: &Key32) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM pay_scripts WHERE npub = ?1", [blob(npub)])?;
+        Ok(())
+    }
+
+    /// Sats a miner has minted in all.
+    pub fn ehash_minted_by(&self, npub: &Key32) -> Result<u64> {
+        let s: i64 = self.conn.query_row(
+            "SELECT IFNULL(SUM(sats), 0) FROM ehash_issuances WHERE npub = ?1",
+            [blob(npub)],
+            |r| r.get(0),
+        )?;
+        Ok(s.max(0) as u64)
+    }
+
+    /// The parts of entries `ids` debiting `npub`, per path: `(federation, upstream)`.
+    pub fn entry_parts(&self, ids: &[i64], npub: &Key32) -> Result<(i64, i64)> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT path, sats FROM ledger_entries WHERE id = ?1 AND npub = ?2")?;
+        let (mut f, mut u) = (0i64, 0i64);
+        for id in ids {
+            if let Some((path, sats)) = q
+                .query_row(params![id, blob(npub)], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()?
+            {
+                match path.as_str() {
+                    "upstream" => u = u.saturating_sub(sats),
+                    _ => f = f.saturating_sub(sats),
+                }
+            }
+        }
+        Ok((f, u))
+    }
+
+    /// An account's balance, both paths.
+    pub fn account_balance(&self, npub: &Key32) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT IFNULL(SUM(balance_sats), 0) FROM account_balances WHERE npub = ?1",
+            [blob(npub)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The redemption `id`.
+    pub fn ehash_redemption(&self, id: &Key32) -> Result<Option<crate::ehash::RedemptionRow>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT id, script, sats, unix_ms, queued_sats FROM ehash_redemptions
+                 WHERE id = ?1",
+            )?
+            .query_row([blob(id)], |r| {
+                let sats = r.get::<_, i64>(2)?.max(0) as u64;
+                Ok(crate::ehash::RedemptionRow {
+                    id: key(r.get(0)?)?,
+                    script: r.get(1)?,
+                    sats,
+                    unix_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                    queued_sats: r
+                        .get::<_, Option<i64>>(4)?
+                        .map_or(sats, |q| q.max(0) as u64),
+                })
+            })
+            .optional()?)
+    }
+
+    /// The transaction paying a redemption's account, as it stands (a fee bump moves the
+    /// outputs to the bumping transaction), and its distribution's status.
+    pub fn ehash_redemption_payment(&self, account: &Key32) -> Result<Option<(Key32, String)>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT o.txid, d.status FROM distribution_outputs o
+                   JOIN distributions d ON d.txid = o.txid
+                 WHERE o.npub = ?1 AND d.status != 'replaced'
+                 ORDER BY d.created_ms DESC, d.rowid DESC LIMIT 1",
+            )?
+            .query_row([blob(account)], |r| Ok((key(r.get(0)?)?, r.get(1)?)))
+            .optional()?)
+    }
+
+    /// Every keyset the mint has had, oldest first.
+    pub fn ehash_keysets(&self) -> Result<Vec<crate::ehash::KeysetRow>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT day, id, issued_sats, burned_sats FROM ehash_keysets ORDER BY day",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(crate::ehash::KeysetRow {
+                day: r.get(0)?,
+                id: r.get(1)?,
+                issued_sats: r.get::<_, i64>(2)?.max(0) as u64,
+                burned_sats: r.get::<_, i64>(3)?.max(0) as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Day `day`'s keyset, `id`, from now on listed (its counters at zero).
+    pub fn ehash_put_keyset(&mut self, day: u32, id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ehash_keysets (day, id, issued_sats, burned_sats) VALUES (?1, ?2, 0, 0)
+             ON CONFLICT (day) DO NOTHING",
+            params![day, id],
+        )?;
+        Ok(())
+    }
+
+    /// What keyset `day` signed, after `after` (a `seq`), oldest first.
+    pub fn ehash_issued_page(
+        &self,
+        day: u32,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::ehash::BlindRow>> {
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM ehash_blinded WHERE keyset_day = ?1 AND seq > ?2 AND listed = 1
+             ORDER BY seq LIMIT ?3",
+            Self::BLIND_COLS
+        ))?;
+        let rows = q.query_map(params![day, after, limit as i64], Self::blind_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What was burned of keyset `day`, after `after`, oldest first.
+    pub fn ehash_spent_page(
+        &self,
+        day: u32,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::ehash::SpentRow>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT seq, y, keyset_day, amount, origin, unix_ms FROM ehash_spent
+             WHERE keyset_day = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = q.query_map(params![day, after, limit as i64], Self::spent_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The blinded messages of `outs` signed under another origin than theirs.
+    fn ehash_check_outputs(tx: &Transaction<'_>, outs: &[crate::ehash::BlindRow]) -> Result<bool> {
+        let mut q = tx.prepare_cached("SELECT 1 FROM ehash_blinded WHERE b = ?1")?;
+        for o in outs {
+            if q.exists([&o.b[..]])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn ehash_insert_outputs(tx: &Transaction<'_>, outs: &[crate::ehash::BlindRow]) -> Result<()> {
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO ehash_blinded (b, keyset_day, amount, c, dleq_e, dleq_s, origin,
+               output_idx, unix_ms, listed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut count = tx.prepare_cached(
+            "UPDATE ehash_keysets SET issued_sats = issued_sats + ?2 WHERE day = ?1",
+        )?;
+        for o in outs {
+            ins.execute(params![
+                &o.b[..],
+                o.keyset_day,
+                sats_i64(o.amount),
+                &o.c[..],
+                &o.dleq_e[..],
+                &o.dleq_s[..],
+                blob(&o.origin),
+                o.output_idx,
+                ms_i64(o.unix_ms),
+                o.listed,
+            ])?;
+            if o.listed && count.execute(params![o.keyset_day, sats_i64(o.amount)])? != 1 {
+                bail!(
+                    "signed on keyset day {} the mint never listed",
+                    o.keyset_day
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every one of `burns` is unspent.
+    fn ehash_check_unspent(tx: &Transaction<'_>, burns: &[crate::ehash::Burn]) -> Result<bool> {
+        let mut q = tx.prepare_cached("SELECT 1 FROM ehash_spent WHERE y = ?1")?;
+        for b in burns {
+            if q.exists([&b.y[..]])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether every keyset of `burns` has issued at least what it will have burned.
+    fn ehash_burns_covered(tx: &Transaction<'_>, burns: &[crate::ehash::Burn]) -> Result<bool> {
+        let mut by_day: BTreeMap<u32, u64> = BTreeMap::new();
+        for b in burns {
+            let s = by_day.entry(b.keyset_day).or_default();
+            *s = s.saturating_add(b.amount);
+        }
+        let mut q = tx
+            .prepare_cached("SELECT issued_sats - burned_sats FROM ehash_keysets WHERE day = ?1")?;
+        for (day, sats) in by_day {
+            let left: Option<i64> = q.query_row([day], |r| r.get(0)).optional()?;
+            if left.is_none_or(|l| l < sats_i64(sats)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn ehash_insert_burns(
+        tx: &Transaction<'_>,
+        burns: &[crate::ehash::Burn],
+        origin: &Key32,
+        at_ms: u64,
+    ) -> Result<()> {
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO ehash_spent (y, keyset_day, amount, origin, unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut count = tx.prepare_cached(
+            "UPDATE ehash_keysets SET burned_sats = burned_sats + ?2 WHERE day = ?1",
+        )?;
+        for b in burns {
+            ins.execute(params![
+                &b.y[..],
+                b.keyset_day,
+                sats_i64(b.amount),
+                blob(origin),
+                ms_i64(at_ms)
+            ])?;
+            if count.execute(params![b.keyset_day, sats_i64(b.amount)])? != 1 {
+                bail!(
+                    "burned on keyset day {} the mint never listed",
+                    b.keyset_day
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A mint: the miner's entries moving its balance to the eHash account, the issuance
+    /// and its signatures, durably. `Ok(Err(..))` when an output was signed before (the
+    /// caller looked up the issuance itself first). The ids of the entries written.
+    pub fn ehash_mint(
+        &mut self,
+        iss: &crate::ehash::IssuanceRow,
+        outs: &[crate::ehash::BlindRow],
+        entries: &[LedgerEntry],
+    ) -> Result<std::result::Result<Vec<i64>, crate::ehash::Conflict>> {
+        self.durably(|tx| {
+            if !Self::ehash_check_outputs(tx, outs)? {
+                return Ok(Err(crate::ehash::Conflict::OutputSigned));
+            }
+            let ids = Self::write_entries_ids(tx, entries)?;
+            tx.execute(
+                "INSERT INTO ehash_issuances (id, npub, keyset_day, sats, ledger_entry_ids,
+                   auth_event, unix_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    blob(&iss.id),
+                    blob(&iss.npub),
+                    iss.keyset_day,
+                    sats_i64(iss.sats),
+                    serde_json::to_string(&ids)?,
+                    serde_json::to_string(&iss.auth_event)?,
+                    ms_i64(iss.unix_ms),
+                ],
+            )?;
+            Self::ehash_insert_outputs(tx, outs)?;
+            Ok(Ok(ids))
+        })
+    }
+
+    /// A swap: its inputs burned, its outputs signed, durably; no ledger entry. With
+    /// `cap`, no keyset burns past what it issued.
+    pub fn ehash_swap(
+        &mut self,
+        origin: &Key32,
+        burns: &[crate::ehash::Burn],
+        outs: &[crate::ehash::BlindRow],
+        at_ms: u64,
+        cap: bool,
+    ) -> Result<std::result::Result<(), crate::ehash::Conflict>> {
+        self.durably(|tx| {
+            if !Self::ehash_check_unspent(tx, burns)? {
+                return Ok(Err(crate::ehash::Conflict::Spent));
+            }
+            if cap && !Self::ehash_burns_covered(tx, burns)? {
+                return Ok(Err(crate::ehash::Conflict::Uncovered));
+            }
+            if !Self::ehash_check_outputs(tx, outs)? {
+                return Ok(Err(crate::ehash::Conflict::OutputSigned));
+            }
+            Self::ehash_insert_burns(tx, burns, origin, at_ms)?;
+            Self::ehash_insert_outputs(tx, outs)?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// A redemption: its proofs burned, the eHash account debited and the redemption's
+    /// own account credited with the redeemer's script to pay, durably. With `cap`, no
+    /// keyset burns past what it issued.
+    pub fn ehash_redeem(
+        &mut self,
+        r: &crate::ehash::RedemptionRow,
+        burns: &[crate::ehash::Burn],
+        entries: &[LedgerEntry],
+        cap: bool,
+    ) -> Result<std::result::Result<(), crate::ehash::Conflict>> {
+        self.durably(|tx| {
+            if !Self::ehash_check_unspent(tx, burns)? {
+                return Ok(Err(crate::ehash::Conflict::Spent));
+            }
+            if cap && !Self::ehash_burns_covered(tx, burns)? {
+                return Ok(Err(crate::ehash::Conflict::Uncovered));
+            }
+            // The eHash account pays the redemption: it holds at least its sats, in the
+            // same transaction as the debit.
+            let held: i64 = tx.query_row(
+                "SELECT IFNULL(SUM(balance_sats), 0) FROM account_balances WHERE npub = ?1",
+                [blob(&hubledger::ehash::ehash_account())],
+                |row| row.get(0),
+            )?;
+            if cap && held < sats_i64(r.sats) {
+                return Ok(Err(crate::ehash::Conflict::Uncovered));
+            }
+            Self::ehash_insert_burns(tx, burns, &r.id, r.unix_ms)?;
+            Self::write_entries_ids(tx, entries)?;
+            tx.execute(
+                "INSERT INTO ehash_redemptions (id, script, sats, unix_ms, queued_sats)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    blob(&r.id),
+                    r.script,
+                    sats_i64(r.sats),
+                    ms_i64(r.unix_ms),
+                    sats_i64(r.queued_sats)
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
+                 ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
+                params![blob(&hubledger::ehash::redemption_account(&r.id)), r.script],
+            )?;
+            Ok(Ok(()))
+        })
+    }
+}
+
+fn arr<const N: usize>(b: Vec<u8>) -> rusqlite::Result<[u8; N]> {
+    b.try_into().map_err(|v: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            v.len(),
+            rusqlite::types::Type::Blob,
+            format!("expected {N} bytes").into(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -5769,7 +6511,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         assert!(!s.unsent_distribution().unwrap());
         let raw = [0xab; 4];
         s.put_distribution(
@@ -5934,7 +6676,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -5946,6 +6688,7 @@ mod tests {
             created_at: 1_761_600_000,
             effective_block: 5,
             raw_event: None,
+            payout_mode: Default::default(),
         };
         let st = BindingState {
             active: Some(b),
@@ -6000,6 +6743,7 @@ mod tests {
             created_at,
             effective_block: 0,
             raw_event: None,
+            payout_mode: Default::default(),
         }
     }
 
@@ -6167,7 +6911,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -6457,7 +7201,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -6577,7 +7321,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -6731,7 +7475,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -6925,7 +7669,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,
@@ -7237,7 +7981,7 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let id = s.open_pool_period("primary", 5).unwrap();
         assert!(id > 0);
         assert_eq!(s.pool_share_counts(0, u64::MAX).unwrap(), vec![]);
@@ -7326,7 +8070,7 @@ mod tests {
                 .is_err());
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.distributions.len(), 2, "rows kept");
         assert_eq!(st.balance(&miner), -10_000);
@@ -7537,7 +8281,7 @@ mod tests {
             }
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("14"));
+        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.path_balance(&m1, Path::Federation), 4_950);
         assert_eq!(st.path_balance(&m1, Path::Upstream), 2_000);
@@ -7972,6 +8716,431 @@ mod tests {
     /// (`miner_accounts`, `account_receipts`, `account_pool_shares`,
     /// `account_outages`), preserves existing rows, round-trips account data
     /// and `known_share`, and rejects future schema versions.
+    fn ehash_entry(npub: Key32, path: Path, kind: EntryKind, sats: i64, at: u64) -> LedgerEntry {
+        LedgerEntry {
+            npub,
+            path,
+            kind,
+            sats,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms: at,
+            period_day: None,
+        }
+    }
+
+    fn blind(
+        b: u8,
+        day: u32,
+        amount: u64,
+        origin: Key32,
+        idx: u32,
+        listed: bool,
+    ) -> crate::ehash::BlindRow {
+        crate::ehash::BlindRow {
+            seq: 0,
+            b: [b; 33],
+            keyset_day: day,
+            amount,
+            c: [b ^ 0xff; 33],
+            dleq_e: [1; 32],
+            dleq_s: [2; 32],
+            origin,
+            output_idx: idx,
+            unix_ms: 5_000,
+            listed,
+        }
+    }
+
+    /// Schema 15's mint records: a mint moves a balance to the eHash account with its
+    /// signatures, a swap burns and signs, a redemption burns, debits the eHash account
+    /// and credits its own account with the script it pays; every reuse is refused, and
+    /// the counters agree with the account.
+    #[test]
+    fn ehash_mint_swap_and_redeem_records() {
+        let mut s = Store::open(None, "normal", Key32([0x42; 32])).unwrap();
+        let _ = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+        let miner = Key32([0x11; 32]);
+        let ehash = hubledger::ehash::ehash_account();
+        s.ehash_put_keyset(7, "01aa").unwrap();
+        s.ehash_put_keyset(7, "01aa").unwrap();
+        // The miner's balance, before it mints.
+        s.durably(|tx| {
+            Store::write_entries_ids(
+                tx,
+                &[ehash_entry(
+                    miner,
+                    Path::Federation,
+                    EntryKind::Credit,
+                    1_000,
+                    10,
+                )],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let iss_id = Key32([0x33; 32]);
+        let iss = crate::ehash::IssuanceRow {
+            seq: 0,
+            id: iss_id,
+            npub: miner,
+            keyset_day: 7,
+            sats: 12,
+            ledger_entry_ids: vec![],
+            auth_event: serde_json::json!({ "event": {}, "body": "{}" }),
+            unix_ms: 20,
+        };
+        let entries = [
+            ehash_entry(miner, Path::Federation, EntryKind::EhashMint, -12, 20),
+            ehash_entry(ehash, Path::Federation, EntryKind::EhashMint, 12, 20),
+        ];
+        let outs = [
+            blind(1, 7, 4, iss_id, 0, true),
+            blind(2, 7, 8, iss_id, 1, true),
+        ];
+        let ids = s.ehash_mint(&iss, &outs, &entries).unwrap().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            s.ehash_issuance(&iss_id).unwrap().unwrap().ledger_entry_ids,
+            ids
+        );
+        assert_eq!(s.entry_parts(&ids, &miner).unwrap(), (12, 0));
+        assert_eq!(s.account_balance(&ehash).unwrap(), 12);
+        assert_eq!(s.ehash_minted_by(&miner).unwrap(), 12);
+        // An output signed before is refused, and nothing of the mint is written.
+        let again = crate::ehash::IssuanceRow {
+            id: Key32([0x34; 32]),
+            ..iss.clone()
+        };
+        assert_eq!(
+            s.ehash_mint(&again, &[blind(2, 7, 8, again.id, 0, true)], &entries)
+                .unwrap(),
+            Err(crate::ehash::Conflict::OutputSigned)
+        );
+        assert_eq!(s.account_balance(&ehash).unwrap(), 12);
+        assert!(s.ehash_issuance(&again.id).unwrap().is_none());
+        // A swap: 4 in, 4 out, the second output hidden (as the cheat would).
+        let burn = |y: u8, amount: u64| crate::ehash::Burn {
+            y: [y; 33],
+            keyset_day: 7,
+            amount,
+        };
+        let origin = Key32([0x44; 32]);
+        s.ehash_swap(
+            &origin,
+            &[burn(9, 4)],
+            &[
+                blind(3, 7, 2, origin, 0, true),
+                blind(4, 7, 2, origin, 1, false),
+            ],
+            30,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            s.ehash_swap(
+                &Key32([0x45; 32]),
+                &[burn(9, 4)],
+                &[blind(5, 7, 4, origin, 0, true)],
+                31,
+                true
+            )
+            .unwrap(),
+            Err(crate::ehash::Conflict::Spent)
+        );
+        assert_eq!(s.ehash_blinded_of(&origin).unwrap().len(), 2);
+        let ks = s.ehash_keysets().unwrap();
+        assert_eq!(
+            ks,
+            vec![crate::ehash::KeysetRow {
+                day: 7,
+                id: "01aa".into(),
+                issued_sats: 14,
+                burned_sats: 4
+            }]
+        );
+        assert_eq!(
+            s.ehash_issued_page(7, 0, 500).unwrap().len(),
+            3,
+            "the hidden one is not listed"
+        );
+        assert_eq!(s.ehash_issued_page(7, 0, 1).unwrap().len(), 1);
+        let first = s.ehash_issued_page(7, 0, 1).unwrap()[0].seq;
+        assert_eq!(s.ehash_issued_page(7, first, 500).unwrap().len(), 2);
+        assert_eq!(s.ehash_spent_page(7, 0, 500).unwrap().len(), 1);
+        let found = s.ehash_blinded(&[[3; 33], [6; 33]]).unwrap();
+        assert!(found[0].is_some() && found[1].is_none());
+        // A redemption of 8.
+        let rid = Key32([0x55; 32]);
+        let account = hubledger::ehash::redemption_account(&rid);
+        let r = crate::ehash::RedemptionRow {
+            id: rid,
+            script: vec![0x51],
+            sats: 8,
+            unix_ms: 40,
+            queued_sats: 8,
+        };
+        let entries = [
+            ehash_entry(ehash, Path::Federation, EntryKind::EhashRedeem, -8, 40),
+            ehash_entry(account, Path::Federation, EntryKind::Credit, 8, 40),
+        ];
+        s.ehash_redeem(&r, &[burn(2, 8)], &entries, true)
+            .unwrap()
+            .unwrap();
+        // Proofs worth more than the keyset has outstanding (14 issued, 12 burned):
+        // refused, whatever their signatures.
+        assert_eq!(
+            s.ehash_redeem(
+                &crate::ehash::RedemptionRow {
+                    id: Key32([0x57; 32]),
+                    ..r.clone()
+                },
+                &[burn(0x66, 4)],
+                &entries,
+                true
+            )
+            .unwrap(),
+            Err(crate::ehash::Conflict::Uncovered)
+        );
+        assert!(s.ehash_spent(&[[0x66; 33]]).unwrap()[0].is_none());
+        assert_eq!(
+            s.ehash_redeem(
+                &crate::ehash::RedemptionRow {
+                    id: Key32([0x56; 32]),
+                    ..r.clone()
+                },
+                &[burn(2, 8)],
+                &entries,
+                true
+            )
+            .unwrap(),
+            Err(crate::ehash::Conflict::Spent)
+        );
+        // Proofs the keyset covers (2 of 14 left), for more than the eHash account holds
+        // (4): refused in the same transaction.
+        assert_eq!(
+            s.ehash_redeem(
+                &crate::ehash::RedemptionRow {
+                    id: Key32([0x58; 32]),
+                    sats: 5,
+                    ..r.clone()
+                },
+                &[burn(0x67, 2)],
+                &entries,
+                true
+            )
+            .unwrap(),
+            Err(crate::ehash::Conflict::Uncovered)
+        );
+        assert!(s.ehash_spent(&[[0x67; 33]]).unwrap()[0].is_none());
+        let got = s.ehash_redemption(&rid).unwrap().unwrap();
+        assert_eq!((got.sats, got.queued_sats, got.script), (8, 8, vec![0x51]));
+        assert_eq!(s.account_balance(&ehash).unwrap(), 4);
+        let ks = &s.ehash_keysets().unwrap()[0];
+        // Issued 14 listed of 16 signed: the account (4) is not issued less burned (2).
+        assert_eq!((ks.issued_sats, ks.burned_sats), (14, 12));
+        assert!(s.ehash_redemption_payment(&account).unwrap().is_none());
+        let sums = s.ehash_day_sums().unwrap();
+        assert_eq!(
+            (sums[&7].listed, sums[&7].unlisted, sums[&7].burned),
+            (14, 2, 12)
+        );
+        let snap = s.ehash_liabilities_snapshot().unwrap();
+        assert_eq!(snap.balance, 4);
+        assert_eq!(snap.keysets[0].0, *ks);
+        assert!(snap.keysets[0].1 > 0 && snap.keysets[0].2 > 0);
+        assert_eq!(s.ehash_redemption_ids().unwrap(), vec![rid]);
+        // Reloaded: the redemption's account is paid to its script; positive_since kept.
+        let (st, _) = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+        assert_eq!(st.pay_scripts[&account].0, vec![0x51]);
+        assert_eq!(st.balance(&account), 8);
+        assert_eq!(
+            st.positive_since.get(&miner),
+            Some(&10),
+            "a partial mint keeps it"
+        );
+        assert_eq!(st.positive_since.get(&account), Some(&40));
+    }
+
+    /// `account_positive_since` follows each account's total: set when it rises above
+    /// zero, kept while it stays there, cleared at zero, as the state's own rule.
+    #[test]
+    fn positive_since_follows_the_balance() {
+        let mut s = Store::open(None, "normal", Key32([0x42; 32])).unwrap();
+        let _ = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+        let m = Key32([0x11; 32]);
+        let write = |s: &mut Store, e: Vec<LedgerEntry>| {
+            s.durably(|tx| {
+                Store::write_entries_ids(tx, &e)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let since = |s: &mut Store| {
+            s.load(ScoreLedger::new(1u128 << 63, 40))
+                .unwrap()
+                .0
+                .positive_since
+                .get(&m)
+                .copied()
+        };
+        write(
+            &mut s,
+            vec![ehash_entry(m, Path::Federation, EntryKind::Credit, 5, 100)],
+        );
+        assert_eq!(since(&mut s), Some(100));
+        write(
+            &mut s,
+            vec![ehash_entry(m, Path::Upstream, EntryKind::Credit, 5, 200)],
+        );
+        assert_eq!(since(&mut s), Some(100));
+        write(
+            &mut s,
+            vec![
+                ehash_entry(m, Path::Federation, EntryKind::Payout, -5, 300),
+                ehash_entry(m, Path::Upstream, EntryKind::Payout, -5, 300),
+            ],
+        );
+        assert_eq!(since(&mut s), None);
+        write(
+            &mut s,
+            vec![
+                ehash_entry(m, Path::Federation, EntryKind::Credit, 3, 400),
+                ehash_entry(m, Path::Federation, EntryKind::HubFee, -3, 400),
+                ehash_entry(m, Path::Federation, EntryKind::Credit, 1, 401),
+            ],
+        );
+        assert_eq!(since(&mut s), Some(401));
+        let mut map = HashMap::new();
+        next_positive_since(&mut map, &m, 0, 3, 400);
+        next_positive_since(&mut map, &m, 3, 0, 400);
+        next_positive_since(&mut map, &m, 0, 1, 401);
+        assert_eq!(map.get(&m), Some(&401));
+    }
+
+    /// A version-14 database upgrades in place: `ledger_entries` is rebuilt with its rows
+    /// under their ids and takes the new kinds, a binding is mode A, every account above
+    /// zero has a `positive_since`; a database from a newer build is refused.
+    #[test]
+    fn schema_v14_to_v15_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "hb-store-v15-{}-{}",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.db");
+        let db_str = db.to_str().unwrap();
+        let hub = Key32([0x42; 32]);
+        let m = Key32([0x11; 32]);
+        {
+            let mut s = Store::open(Some(db_str), "normal", hub).unwrap();
+            let _ = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+            s.durably(|tx| {
+                Store::write_entries_ids(
+                    tx,
+                    &[
+                        ehash_entry(m, Path::Federation, EntryKind::Credit, 700, 10),
+                        ehash_entry(m, Path::Federation, EntryKind::HubFee, -7, 10),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO bindings (event_id, npub, payout_script, donation_bps, alias,
+                       created_ms, effective_block, raw_event) VALUES (?1, ?2, x'51', NULL, NULL,
+                       1000, 1, 'null')",
+                    params![&[0xeeu8; 32][..], &m.0[..]],
+                )
+                .unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO binding_state (npub, active_event, pending_event) VALUES (?1, ?2, NULL)",
+                    params![&m.0[..], &[0xeeu8; 32][..]],
+                )
+                .unwrap();
+            // Back to version 14: the old CHECK, no mint tables, no mode.
+            s.conn
+                .execute_batch(
+                    "ALTER TABLE ledger_entries RENAME TO le15;
+                     CREATE TABLE ledger_entries (
+                       id INTEGER PRIMARY KEY, npub BLOB NOT NULL, path TEXT NOT NULL,
+                       kind TEXT NOT NULL CHECK (kind IN ('credit','hub_fee','donation','payout','dust_carry')),
+                       sats INTEGER NOT NULL, block_hash BLOB, snapshot_seq INTEGER, txid BLOB,
+                       created_ms INTEGER NOT NULL, period_day INTEGER);
+                     INSERT INTO ledger_entries SELECT id, npub, path, kind, sats, block_hash,
+                       snapshot_seq, txid, created_ms, period_day FROM le15;
+                     DROP TABLE le15;
+                     DROP TABLE ehash_issuances; DROP TABLE ehash_blinded; DROP TABLE ehash_spent;
+                     DROP TABLE ehash_redemptions; DROP TABLE ehash_keysets;
+                     DROP TABLE account_positive_since;
+                     DROP INDEX bindings_npub_eff;
+                     ALTER TABLE bindings DROP COLUMN payout_mode;
+                     CREATE INDEX IF NOT EXISTS bindings_npub_eff ON bindings (npub, effective_block);
+                     UPDATE hub_meta SET value = '14' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+            assert!(s
+                .conn
+                .execute(
+                    "INSERT INTO ledger_entries (npub, path, kind, sats, created_ms) VALUES (?1, 'federation', 'ehash_mint', 1, 1)",
+                    [&m.0[..]],
+                )
+                .is_err());
+        }
+        let mut s = Store::open(Some(db_str), "normal", hub).unwrap();
+        let ver: String = s
+            .conn
+            .query_row(
+                "SELECT value FROM hub_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "15");
+        let ids: Vec<(i64, i64)> = s
+            .conn
+            .prepare("SELECT id, sats FROM ledger_entries ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, vec![(1, 700), (2, -7)]);
+        let (st, _) = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+        assert_eq!(st.balance(&m), 693);
+        assert!(st.positive_since.contains_key(&m));
+        let b = st.bindings[&m].active.as_ref().unwrap();
+        assert_eq!(b.payout_mode, hubledger::nostr::PayoutMode::A);
+        s.conn
+            .execute(
+                "INSERT INTO ledger_entries (npub, path, kind, sats, created_ms) VALUES (?1, 'federation', 'ehash_mint', 1, 1)",
+                [&m.0[..]],
+            )
+            .unwrap();
+        s.ehash_put_keyset(1, "01bb").unwrap();
+        drop(s);
+        // A newer build's database is refused.
+        {
+            let c = rusqlite::Connection::open(db_str).unwrap();
+            c.execute(
+                "UPDATE hub_meta SET value = '16' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        }
+        let e = Store::open(Some(db_str), "normal", hub)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("16"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn schema_v13_to_v14_migration_and_account_tables() {
         let dir = std::env::temp_dir().join(format!(

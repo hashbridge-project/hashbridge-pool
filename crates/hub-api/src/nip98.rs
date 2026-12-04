@@ -75,15 +75,19 @@ pub enum Named {
     Other,
 }
 
-/// The `hub=` of a query, as a key: `named` says whether it is one of the hub's.
+/// The `hub=` of a query, as a key: `named` says whether it is one of the hub's. A query
+/// naming `hub=` more than once names no hub this one can be sure of: [`Named::Other`].
 pub fn named_hub(query: Option<&str>, ours: impl Fn(&Key32) -> bool) -> Named {
-    let Some(v) = query
+    let mut named = query
         .unwrap_or("")
         .split('&')
-        .find_map(|kv| kv.strip_prefix("hub="))
-    else {
+        .filter_map(|kv| kv.strip_prefix("hub="));
+    let Some(v) = named.next() else {
         return Named::None;
     };
+    if named.next().is_some() {
+        return Named::Other;
+    }
     match hubledger::keys::parse_miner_id(v) {
         Ok(k) if ours(&k) => Named::This,
         _ => Named::Other,
@@ -150,6 +154,48 @@ pub fn verify(
     }
 }
 
+/// The event of a NIP-98 header, unchecked: whom it names as its signer.
+pub fn header_event(header: &str) -> Result<Event, String> {
+    let b64 = header
+        .strip_prefix("Nostr ")
+        .ok_or("Authorization must use the Nostr scheme")?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| "Authorization is not valid base64")?;
+    serde_json::from_slice(&raw).map_err(|_| "Authorization is not a Nostr event".into())
+}
+
+/// [`verify`] for a request with a body, signed by whoever the event names: its
+/// `payload` tag must be the SHA-256 of the exact body (lowercase hex). The checked
+/// event and its signer.
+pub fn verify_with_payload(
+    header: &str,
+    method: &str,
+    public_origin: &str,
+    named: Named,
+    req_path_and_query: &str,
+    now_secs: u64,
+    body: &[u8],
+) -> Result<(Event, Key32), String> {
+    let ev = header_event(header)?;
+    let signer = parse_pubkey(&ev.pubkey).map_err(|e| e.to_string())?;
+    verify(
+        header,
+        &signer,
+        method,
+        public_origin,
+        named,
+        req_path_and_query,
+        now_secs,
+    )?;
+    let want = hex::encode(hubledger::sha256(body));
+    match ev.tag("payload") {
+        Some(p) if p == want => Ok((ev, signer)),
+        Some(_) => Err("payload tag does not match the body".into()),
+        None => Err("missing payload tag (the SHA-256 of the body)".into()),
+    }
+}
+
 /// Build the header value (client side; used by the auditor and hb-miner).
 pub fn auth_header(key: &hubledger::SigningKey, method: &str, url: &str, now_secs: u64) -> String {
     let ev = Event::new_signed(
@@ -173,6 +219,44 @@ mod tests {
     use super::*;
 
     const HUB: &str = "https://hub.example";
+
+    fn with_payload(k: &hubledger::SigningKey, url: &str, body: Option<&[u8]>, at: u64) -> String {
+        let mut tags = vec![
+            vec!["u".to_string(), url.to_string()],
+            vec!["method".to_string(), "POST".to_string()],
+        ];
+        if let Some(b) = body {
+            tags.push(vec!["payload".into(), hex::encode(hubledger::sha256(b))]);
+        }
+        let ev = Event::new_signed(k, kinds::HTTP_AUTH, tags, String::new(), at);
+        format!(
+            "Nostr {}",
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&ev).unwrap())
+        )
+    }
+
+    /// A body's request is signed with its body: another body, or none named, is refused.
+    #[test]
+    fn a_payload_tag_binds_the_body() {
+        let k = hubledger::SigningKey::from_seed("m");
+        let url = "https://hub.example/ehash/blind";
+        let h = with_payload(&k, url, Some(b"{\"a\":1}"), 1000);
+        let none = Named::None;
+        let (ev, who) =
+            verify_with_payload(&h, "POST", HUB, none, "/ehash/blind", 1010, b"{\"a\":1}").unwrap();
+        assert_eq!(who, k.pubkey());
+        assert_eq!(ev.tag("method"), Some("POST"));
+        assert!(
+            verify_with_payload(&h, "POST", HUB, none, "/ehash/blind", 1010, b"{\"a\":2}").is_err()
+        );
+        let bare = with_payload(&k, url, None, 1000);
+        assert!(
+            verify_with_payload(&bare, "POST", HUB, none, "/ehash/blind", 1010, b"{}").is_err()
+        );
+        assert!(
+            verify_with_payload(&h, "GET", HUB, none, "/ehash/blind", 1010, b"{\"a\":1}").is_err()
+        );
+    }
 
     #[test]
     fn round_trip() {
@@ -218,6 +302,15 @@ mod tests {
         );
         assert_eq!(named(&format!("from=0&hub={}", b.hex())), Named::Other);
         assert_eq!(named("hub=junk"), Named::Other);
+        assert_eq!(
+            named(&format!("hub={}&hub={}", a.hex(), b.hex())),
+            Named::Other,
+            "two hub= name no hub for sure"
+        );
+        assert_eq!(
+            named(&format!("hub={}&hub={}", a.hex(), a.hex())),
+            Named::Other
+        );
         assert_eq!(named("from=0"), Named::None);
         assert_eq!(named_hub(None, ours), Named::None);
         // Signed at 192.168.1.5, a hub announcing the loopback default: taken.

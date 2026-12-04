@@ -42,10 +42,15 @@
 #                         auto or the upstream percent 0 to 100; auto on a federated hub,
 #                         100 on a standalone one, where auto is not offered
 #   --node-commit SHA     expected hashbridge-node git commit (or 'any' for a local branch)
+#   --mint                experimental (amendment 54): the hub mints eHash for miners bound
+#                         mode B, and a Cashu mintd runs beside it in the mint profile. It
+#                         writes HB_EXPERIMENTAL_EHASH='1' to .env, config/ehash.seed, an
+#                         [ehash] section and config/mintd.{env,toml}. On mainnet it also
+#                         needs HB_ALLOW_MAINNET_EHASH=1
 #   --no-start            write the configs and stop
 #
 # Environment: HB_STRATUM_PORT, HB_API_PORT, HB_API_BIND, HB_NODE_P2P_PORT, HB_GRAFANA_PORT,
-# HB_PROMETHEUS_PORT, HB_RELAY_PORT, NODE_SRC (the node's source, ../hashbridge-node),
+# HB_PROMETHEUS_PORT, HB_RELAY_PORT, HB_MINTD_PORT, NODE_SRC (the node's source, ../hashbridge-node),
 # NODE_COMMIT (pinned hashbridge-node commit SHA, or 'any'),
 # HB_POOLS_DIR (the vetted pool lists, pools/ by default; for scripts/test-hub-up.sh),
 # HB_ROOTLESS=1 (a rootless container engine the script does not detect).
@@ -65,7 +70,7 @@ NODE_SRC_EXPLICIT=false
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); DNS_SEEDS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
 SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
-POOL_ARGS=(); SPLIT_DEFAULT=""
+POOL_ARGS=(); SPLIT_DEFAULT=""; MINT=false
 # The upstream pools chosen, in order (the primary first), and whether one was entered by hand.
 UP_NAME=(); UP_URL=(); UP_JDS=(); UP_KEY=(); UP_FEE=(); UP_ACCT=(); UP_PROTO=(); UP_CUSTOM=false
 usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
@@ -138,6 +143,7 @@ while [ $# -gt 0 ]; do
     --pool) POOL_ARGS+=("$2"); shift 2 ;;
     --split-default) SPLIT_DEFAULT="$2"; shift 2 ;;
     --node-commit) NODE_COMMIT="$2"; NODE_COMMIT_EXPLICIT=true; shift 2 ;;
+    --mint) MINT=true; shift ;;
     --no-start) START=false; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown option $1" >&2; usage ;;
@@ -341,6 +347,7 @@ wizard() {
   [ "$OWN_RELAY" = false ] || cmd+=(--own-relay)
   for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do [ -z "$r" ] || cmd+=(--relay "$r"); done
   [ "$TLS" = false ] || cmd+=(--tls)
+  [ "$MINT" = false ] || cmd+=(--mint)
   [ "$NODE_COMMIT_EXPLICIT" = false ] && [ "$NODE_COMMIT" = "$DEFAULT_NODE_COMMIT" ] || cmd+=(--node-commit "$NODE_COMMIT")
   SAME="$(printf '%q ' "${cmd[@]}")"
   echo
@@ -402,8 +409,9 @@ for a in "$PROJECT" "$COLD"; do
   [ -z "$a" ] || [[ "$a" =~ ^[A-Za-z0-9]{14,90}$ ]] || die "not a bitcoin address: $a"
 done
 [ -z "$CHALLENGE" ] || [[ "$CHALLENGE" =~ ^[0-9a-fA-F]+$ ]] || die "--signet-challenge is hex"
-for v in HB_STRATUM_PORT HB_API_PORT HB_NODE_P2P_PORT HB_GRAFANA_PORT HB_PROMETHEUS_PORT HB_RELAY_PORT; do
-  [ -z "${!v:-}" ] || [[ "${!v}" =~ ^[0-9]{1,5}$ ]] || die "$v is a port number, not ${!v}"
+for v in HB_STRATUM_PORT HB_API_PORT HB_NODE_P2P_PORT HB_GRAFANA_PORT HB_PROMETHEUS_PORT HB_RELAY_PORT HB_MINTD_PORT; do
+  [ -z "${!v:-}" ] || { [[ "${!v}" =~ ^[0-9]{1,5}$ ]] && [ "${!v}" -ge 1 ] && [ "${!v}" -le 65535 ]; } ||
+    die "$v is a port number, 1 to 65535, not ${!v}"
 done
 [ -z "${HB_API_BIND:-}" ] || [[ "$HB_API_BIND" =~ ^[0-9A-Fa-f.:]+$ ]] || die "HB_API_BIND is an address, not $HB_API_BIND"
 if [ "$NODE_COMMIT" != "any" ]; then
@@ -433,6 +441,15 @@ case "$CHAIN" in
     RPCPORT=8332; NET=bitcoin ;;
   *) echo "--chain must be signet or testnet4" >&2; usage ;;
 esac
+# A hub that minted before mints still: .env says so.
+! grep -q "^HB_EXPERIMENTAL_EHASH='1'" .env 2>/dev/null || MINT=true
+if [ "$MINT" = true ] && [ "$CHAIN" = mainnet ] && [ "${HB_ALLOW_MAINNET_EHASH:-}" != 1 ]; then
+  echo "Mode B eHash is experimental: its mint holds miners' money as unbacked IOUs." >&2
+  echo "Set HB_ALLOW_MAINNET_EHASH=1 (with HB_ALLOW_MAINNET=1) if you mean it on mainnet." >&2
+  exit 1
+fi
+[ "$MINT" = false ] || [ -s scripts/bip39-english.txt ] ||
+  die "--mint needs scripts/bip39-english.txt, the BIP-39 English word list"
 [ -n "$HOST" ] || { echo "--host is required: what miners connect to" >&2; usage; }
 [ -z "$COLD" ] || [ "$BDK" = true ] || { echo "--cold-address needs --bdk-wallet" >&2; exit 1; }
 # The upstream pools: --pool's names in the chain's list, or what the wizard chose.
@@ -606,6 +623,90 @@ WRITER="$(id -u):$(id -g)"
 [ "$ROOTLESS" = false ] || WRITER=0:0
 secret() { [ ! -f "$1" ] || { chmod 600 "$1"; [ "$(id -u)" != 0 ] || chown "$HB_UID:$HB_GID" "$1"; }; }
 
+# 12 BIP-39 English words from 128 random bits and their 4-bit SHA-256 checksum.
+mnemonic() {
+  local ent sum hex bits="" d i j words=()
+  ent="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  sum="$(printf "$(printf '%s' "$ent" | sed 's/../\\x&/g')" | openssl dgst -sha256 | awk '{print $NF}')"
+  hex="$ent${sum:0:1}"
+  for ((j = 0; j < ${#hex}; j++)); do
+    d=$((16#${hex:j:1}))
+    bits+="$(((d >> 3) & 1))$(((d >> 2) & 1))$(((d >> 1) & 1))$((d & 1))"
+  done
+  mapfile -t words < <(tr -d '\r' < scripts/bip39-english.txt)
+  [ ${#words[@]} = 2048 ] || die "scripts/bip39-english.txt is not the 2048-word list"
+  for ((i = 0; i < 12; i++)); do
+    printf '%s' "${words[$((2#${bits:i*11:11}))]}"
+    [ "$i" = 11 ] || printf ' '
+  done
+}
+
+if [ "$MINT" = true ]; then
+  grep -q "^HB_EXPERIMENTAL_EHASH=" .env || printf "HB_EXPERIMENTAL_EHASH='1'\n" >> .env
+  if [ "$CHAIN" = mainnet ] && ! grep -q "^HB_ALLOW_MAINNET_EHASH=" .env; then
+    printf "HB_ALLOW_MAINNET_EHASH='1'\n" >> .env
+  fi
+  if [ -n "${HB_MINTD_PORT:-}" ] && ! grep -q "^HB_MINTD_PORT=" .env; then
+    printf "HB_MINTD_PORT='%s'\n" "$HB_MINTD_PORT" >> .env
+  fi
+  if [ ! -f config/ehash.seed ]; then
+    (umask 077; { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > config/ehash.seed)
+    echo "Wrote the mint's seed to config/ehash.seed. Back it up with config/hub.nsec (docs/operator.md)."
+  fi
+  secret config/ehash.seed
+  if [ ! -f config/mintd.env ]; then
+    M1="$(mnemonic)"; M2="$(mnemonic)"
+    while [ "$M2" = "$M1" ]; do M2="$(mnemonic)"; done
+    (umask 077; {
+      echo "# Written by scripts/hub-up.sh --mint: mintd's secrets. Back them up; never share them."
+      echo "CDK_MINTD_MNEMONIC=$M1"
+      echo "CDK_MINTD_BDK_MNEMONIC=$M2"
+      echo "HB_RPC_PASSWORD=$RPCPASS"
+    } > config/mintd.env)
+    unset M1 M2
+  fi
+  secret config/mintd.env
+  if [ ! -f config/mintd.toml ]; then
+    case "$CHAIN" in mainnet) BDK_NET=bitcoin ;; *) BDK_NET="$CHAIN" ;; esac
+    cat > config/mintd.toml <<CONF
+# Written by scripts/hub-up.sh --mint: a Cashu mint (cdk-mintd) beside the hub, in the
+# mint profile. Its secrets are in config/mintd.env (env: below). Experimental
+# (amendment 54): docs/operator.md.
+payment_backend = []
+
+[info]
+url = "http://$HOST:${HB_MINTD_PORT:-8085}/"
+listen_host = "0.0.0.0"
+listen_port = 8085
+mnemonic = "env:CDK_MINTD_MNEMONIC"
+
+[mint_info]
+name = "HashBridge hub mint ($HOST)"
+description = "Experimental eHash mint of a HashBridge hub (mode B)"
+
+[onchain]
+onchain_backend = "bdk"
+min_mint = 1000
+max_mint = 10000000
+min_melt = 1000
+max_melt = 10000000
+
+[bdk]
+mnemonic = "env:CDK_MINTD_BDK_MNEMONIC"
+network = "$BDK_NET"
+chain_source_type = "bitcoind_rpc"
+bitcoind_rpc_host = "bitcoind"
+bitcoind_rpc_port = $RPCPORT
+bitcoind_rpc_user = "hb"
+bitcoind_rpc_password = "env:HB_RPC_PASSWORD"
+
+[database]
+engine = "sqlite"
+CONF
+    chmod 644 config/mintd.toml
+  fi
+fi
+
 if [ ! -f config/bitcoin.conf ]; then
   {
     echo "# Written by scripts/hub-up.sh."
@@ -646,6 +747,7 @@ compose() {
   [ "$STANDALONE" = true ] || args+=(--profile federation)
   [ "$OWN_RELAY" = false ] || args+=(--profile relay)
   [ "$TLS" = false ] || args+=(--profile tls)
+  [ "$MINT" = false ] || args+=(--profile mint)
   docker compose "${args[@]}" "$@"
 }
 # The password goes in on stdin: on the command line every process list would show it.
@@ -761,6 +863,17 @@ CONF
     fi
   } > config/hub.toml
 fi
+# Mode B (--mint): an [ehash] section, in a new hub.toml or one written before.
+if [ "$MINT" = true ] && [ -f config/hub.toml ] && ! grep -q '^\[ehash\]' config/hub.toml; then
+  cat >> config/hub.toml <<CONF
+
+# Experimental mode B (amendment 54): the hub mints eHash for miners bound mode B. It runs
+# only with HB_EXPERIMENTAL_EHASH=1 in its environment (.env); see docs/operator.md.
+[ehash]
+enabled = true
+seed_file = "/etc/hashbridge/ehash.seed"
+CONF
+fi
 
 if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
   DIAL=""
@@ -823,7 +936,7 @@ CONF
 fi
 # The RPC password and the node's token are in these: yours alone (both the hub and node
 # run as HB_UID), on a first run as on an older install's.
-for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token; do secret "$f"; done
+for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token config/ehash.seed config/mintd.env; do secret "$f"; done
 
 if [ "$START" = false ]; then
   if [ -n "${SAME:-}" ]; then

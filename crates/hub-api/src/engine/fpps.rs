@@ -1412,6 +1412,7 @@ mod tests {
                     created_at: 0,
                     effective_block: 0,
                     raw_event: None,
+                    payout_mode: Default::default(),
                 }),
                 pending: None,
             },

@@ -646,6 +646,8 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
                     max_settle_days: None,
                     max_outage_secs_per_day: None,
                     genesis_share_hash: None,
+                    ehash_wallet_file: None,
+                    max_ehash_hold_days: None,
                     clock: Default::default(),
                 },
                 &src,

@@ -1,4 +1,4 @@
-# Implementation status (v0.1; tables updated 2026-12-02; Amendments 1–49 and Phase 0 folded into `01` and `03`)
+# Implementation status (v0.1; tables updated 2026-12-04; Amendments 1–49 and Phase 0 folded into `01` and `03`)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
@@ -23,8 +23,9 @@ What is built, what is simulated, and what is not started, against the spec
 | Backup upstream pools: failover, failback, the vetted list, every port to the federation in an outage, rule 10's outage cap (TDR 06b, amendment 43) | `hub_api::{sv2_upstream,pools}`, `hubledger::outage`, `auditor::split` | `tests/sv2.rs` (failover, failback, every pool down, `fake_outage`), `tests/fpps.rs` (rules 8 and 9 across a failover), engine unit tests, `scripts/test-hub-up.sh` |
 | Payout bindings (kind 38380): validation, alias first-come, change delay (Phase 1.5) | `hub_api::engine::apply_binding` | `tests/hub.rs` |
 | Mode A distribution with dust carry-forward (§7) | `hub_api::engine::distribute` | devnet: due == received |
-| Auditor: rules 1–11 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U4, amendment 53) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `tests/accounts.rs`, `scripts/devnet-smoke.sh` |
-| Cheating-hub harness, thirteen flags (Phase 1.8, amendment 53) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs`, `skim_account` and `skew_split` (Arrangement 2) in `tests/accounts.rs` |
+| Auditor: rules 1–12 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U4, amendments 53 and 54) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `tests/accounts.rs`, `tests/ehash.rs`, `scripts/devnet-smoke.sh` |
+| Cheating-hub harness, seventeen flags (Phase 1.8, amendments 53 and 54) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs`, `skim_account` and `skew_split` (Arrangement 2) in `tests/accounts.rs`, `ehash_refuse` (rule 5), `ehash_bad_sig`, `ehash_hide_issuance` and `ehash_short_redeem` (rule 12) in `tests/ehash.rs` |
+| Mode B eHash, experimental (`[ehash]`, `HB_EXPERIMENTAL_EHASH=1`, B#8, amendment 54): the hub's own NUT-00/01/02/03/06/07/09/12 mint at `/ehash`, schema v15, rule 12, `hb-miner ehash-*`, `hub-up.sh --mint` and cdk-mintd in the `mint` profile | `hubledger::ehash`, `hub_api::{ehash,engine::ehash,api::ehash}`, `auditor::ehash`, `hb_miner::ehash` | `tests/ehash.rs`, `auditor::mock` (12(a) to 12(d)), store and engine unit tests, `scripts/test-hub-up.sh` (n), `MINT=1 scripts/regtest-smoke.sh` |
 | Arrangement 2 miner-owned pool accounts (`allow_miner_accounts`, TDR 06 step 7, amendment 53): isolated per-account SV2/SV1 links, `AccountReceipt`s, schema v14, `/upstream/accounts/:miner`, Rule 11 | `hubledger::account`, `hub_api::accounts`, `auditor::account` | `fixtures/v1/account-receipt.json` (Rust, `pyledger`, `web/hb.js`), `auditor::mock`, `tests/accounts.rs` |
 | SQLite storage (WAL): crash recovery, retention jobs, load test (Phase 1.10) | `hub_api::store` | `tests/storage.rs` (a hub killed without shutdown reloads exactly what it committed); `tests/load.rs` and `hb-loadtest` (results in `docs/operator.md`) |
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
@@ -67,7 +68,8 @@ counterpart:
 
 Software that could be written and is not:
 
-- Cashu mode B (3.4). Its plan item depends on the legal opinion in 3.8.
+- Mode B for real funds (3.4): the experimental mint (amendment 54) is refused on mainnet
+  without `HB_ALLOW_MAINNET_EHASH=1`, and the plan item still depends on the legal opinion in 3.8.
 - SV2 ingress for miners (spec §4, "optional"): the hub's stratum port is V1. The
   plan's 3.3 is the Job Declaration path, which is built (amendment 18).
 - Published artifacts (3.5): `RELEASING.md` has the policy, and nothing is signed or
@@ -1892,6 +1894,152 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       unreachable `pool_target`, duplicate/recycled `share_hash`, single-source outages, standalone
       upstream arrangement checks, pool renames, epoch isolation, `TemplateCache` concurrency, and
       account retention pruning.
+
+54. **Mode B eHash, experimental: the hub's mint, schema v15, rule 12 (B#8 slice 2b)**
+    (amending spec §7's mode B row, phase plan 3.4, amendments 15, 39 and 53, and the API's
+    `/ehash` stubs; SQLite schema v15; no change to receipt, leaf or snapshot bytes).
+    - **Gates and config (`hub_api::config::EhashCfg`, `deny_unknown_fields`).** `[ehash]`
+      takes `enabled`, `seed_file` (32 raw bytes or 64 hex digits, refused if group or world
+      can read it or if it is the hub's signing key; `hb-hub ehash-init --out FILE [--force]`
+      writes one, `0600`, through a temporary file renamed into place, and refuses to overwrite
+      without `--force`; `hb-hub rotate-key` refuses a new key equal to the seed), `hold_days` (0 to 14, default 7,
+      computed with as whole milliseconds), `redeem_min_sats` (default and floor
+      `[wallet] distribution_min_sats`), `max_outstanding_sats` (1 to 2.1e15, default
+      10,000,000; `redeem_min_sats` may not be below `[wallet] dust_sats`), `max_outputs` (1 to
+      256) and `max_inputs` (1 to 256, so a full request stays inside the 128 KiB body). `hb-hub run`
+      refuses `enabled = true` without `HB_EXPERIMENTAL_EHASH=1`, and on mainnet without
+      `HB_ALLOW_MAINNET_EHASH=1` as well, and logs a WARN banner when it mints;
+      `config-check` prints `# ehash: experimental mode B enabled (...)` and only warns.
+      Disabled, `/hub` publishes `payout_modes: ["A"]` and every `/ehash/*` route answers
+      `501 mode_disabled` as before. Enabled, `/hub` publishes `payout_modes: ["A", "B"]` and
+      `ehash: { experimental, mint_url, unit: "sat", active_keyset, hold_days, redeem_min_sats,
+      max_outstanding_sats }`, and the web UI shows a warning on every page.
+    - **Bindings and the hold.** A kind-38380 binding's `["mode", "B"]` tag is stored
+      (`bindings.payout_mode`, `'A'` for address miners). A change from mode A to mode B waits
+      `payout_change_delay_blocks` as a pending binding, mode A in effect meanwhile, as a script
+      change does, so a thief holding the miner's key cannot turn a mode A balance into bearer
+      tokens at once; a first binding, and a change back to mode A, take effect at once. The mode
+      in effect decides: while a mode A binding with a new script is pending over an active mode
+      B one, mode A is in effect, and a change back to mode B is refused until that binding is
+      active, rather than put the old mode B binding back in effect at once. `account_positive_since` records when each balance went from
+      zero or less to more than zero, and is cleared at zero. `plan_distribution` skips a mode B
+      miner for `hold_ms` from that time while the mint is enabled, so the balance is the
+      miner's to mint; past the hold it is paid on chain by mode A.
+    - **The mint (`hubledger::ehash`, `hub_api::ehash`, `hub_api::engine::ehash`).** One
+      keyset per UTC day, derived from the seed, chain and day, its id NUT-02 v2
+      (`keyset_id_v2`, unit `sat`, amounts `2^0` to `2^31`). Blind signatures carry NUT-12 DLEQ
+      proofs. NUT-10/11/14 secrets are refused. Endpoints: `GET /ehash/v1/{info,keys,keys/:id,
+      keysets}`, `POST /ehash/v1/{swap,checkstate,restore}` (NUT-03, 07, 09), `POST /ehash/blind`
+      (a mint against the ledger: NIP-98 with a `payload` tag over the exact body and a `u` of
+      exactly `/ehash/blind?hub=<this hub's pubkey>`, one `hub=` only, so an event made for one
+      hub cannot be replayed at another; the issuance id `issuance_id(npub, keyset, outputs)`;
+      a retried request answers its stored signatures in the retried outputs' order), `POST /ehash/redeem-onchain` and
+      `GET /ehash/redeem/:id` (a redemption is a payment from the next distribution to
+      `redemption_account(redeem_id)`, its receipt signed), `GET /ehash/:npub` (NIP-98: mode,
+      the miner's signed `binding`, mintable sats, `positive_since_ms`, and the issuances with
+      their `seq`, outputs, signatures, ledger parts by path and the miner's own auth event and
+      body, paged by `after` and `limit` 1 to 500 with `truncated` and `next_after`),
+      `GET /ehash/liabilities` (each keyset's counters, `keys_hash` and the highest `seq` of its
+      issued and spent lists, `max_issued_seq` and `max_spent_seq`, read in one transaction), and
+      `GET /ehash/keysets/:id/{issued,spent}` (public, paged by `after` and `limit` 1 to 500).
+      Bodies are bounded at 128 KiB; signing runs outside the engine lock, two requests at a
+      time. Refusals are NUT errors `{ detail, code }`: 10002 outputs already signed, 10003 a
+      proof that does not verify, 11001 already spent, 11002 unbalanced, 11005 a limit (the cap
+      included), 11006 an amount, 12001 an unknown keyset. A swap's id is
+      `swap_origin(Ys, outputs)`, the tagged hash `hashbridge/ehash-swap` over CompactSize(n) and
+      the inputs' `Y`s sorted, then CompactSize(m) and each output as `amount` (u64 LE) and `B_`,
+      sorted by `B_` and amount; a retried swap answers before the active-keyset and midnight
+      checks. A swap or redemption that would burn more of a keyset than it issued, or redeem
+      more than is outstanding, is refused with 503 and an alert, and changes nothing; the store
+      checks both again in the transaction that writes it (the eHash account's balance against
+      the redemption's sats), and a refusal there alerts too. A redemption
+      shows `status` `queued`, `pending` (its distribution recorded but not sent), or `paid`
+      with the `txid` in display order. `swap_origin`, `ehash_account` and each keyset's
+      `keys_hash` are pinned in `fixtures/v1/ehash.json`, Python and `web/hb.js`.
+    - **Schema v15 and accounting.** New tables `account_positive_since`, `ehash_issuances`
+      (`id` unique: a repeated mint answers with its record), `ehash_blinded` (`B_` unique),
+      `ehash_spent` (`Y` unique), `ehash_redemptions` (its payment read from the redemption
+      account's distribution output, so no `dist_id` or `txid` column) and `ehash_keysets`
+      (issued and burned counters). A paid, confirmed redemption account with nothing left owed
+      is dropped from `pay_scripts`. `ledger_entries.kind` gains `ehash_mint` and `ehash_redeem` (the table is
+      rebuilt by id when migrating from v14, and v14 balances above zero start their hold at the
+      migration). A mint moves the miner's balance (federation part first, then upstream) to the
+      `EHASH_ACCOUNT`; a swap burns and issues within it; a redemption moves its sats from it to
+      the redemption account. Each is one durable transaction; a conflict changes nothing; a
+      database error stops the hub. At startup the hub refuses to start (it fails closed) unless
+      each stored keyset's id is the one its seed derives for its day, each keyset's issued and
+      spent lists sum to its counters, and the eHash account's balance equals the keysets'
+      issued less burned.
+    - **Rule 12 (`auditor::ehash`).** The miner is in mode B by its own signed binding, which
+      `GET /ehash/:npub` serves, or by an issuance that passes (a) and (b); the auditor pages the
+      issuances (at most 200 pages). (a) Every issuance of the miner's carries its own NIP-98
+      event, by its key, `POST` to exactly `/ehash/blind` naming this hub alone in `hub=`, whose
+      `payload` is the body listed, which asks for at least one output, each `B_` once, each
+      amount a power of two within the keyset, each `id` the issuance's keyset, and names
+      exactly the issuance's keyset and outputs (its id recomputed), and the ledger debited
+      their sum; no issuance id, auth event or `B_` appears twice in the listing, and one that
+      does counts once. (b) Each output's amount and keyset id agree in the issuance, the
+      restore request and its signature, the restored `C_` and DLEQ are the listed ones, and
+      the DLEQ proof holds against the key for that amount that `/ehash/v1/keys/:id` publishes,
+      the id recomputed from them (amounts `2^0` to `2^31`, each once, no input fee). (c) Runs
+      with or without the miner's key, and when `/hub` no longer names a mint while the last
+      run kept an outstanding balance. Every output of the miner's is in its keyset's public
+      issued list with its amount and `C_`; each list's `seq` rises and stops at the
+      liabilities' `max_issued_seq` or `max_spent_seq`, its points are valid, its amounts
+      powers of two, no `B_` or `Y` twice, and it sums (checked, never overflowing) to the
+      signed counters; no keyset is listed twice nor burned more than it issued; the eHash
+      account holds issued less burned, `outstanding_sats` is that figure and within the cap;
+      and no counter ran backwards nor keyset changed its keys since the last run (`[rules] state_file` format
+      2 gains `ehash`, with the lowest hold seen). (d) Each redemption in `[miner]
+      ehash_wallet_file` (`--ehash-wallet`) has a receipt the hub signed for its inputs and
+      script, dated no more than 2 h before the miner asked (`created_ms`, which the wallet records
+      and itself checks) nor after the auditor's clock, and once due (the hub's interval and
+      `grace_blocks` after it was queued, read against the chain's median time past with a 2 h
+      margin) confirmed outputs to its script paying at least its sats. Redemptions to one script
+      take their sats from the outputs paying it, the latest due first, each sat counted once,
+      so one output may pay several redemptions merged into it; what is left of an output counts
+      for rule 5. A signed answer in `pending_redeems` with another `redeem_id`, script or
+      date, or promising less, also fails. Its payments come from
+      `Sources::payments_since` from the first block whose median time past reaches the
+      receipt's date less 2 h, found by a binary search that starts at `payments_from_height`
+      when that block is old enough and at 0 otherwise (`payments_from_height` is a hint, not
+      a floor). The node and Esplora sources read a script other than the payout script from
+      the blocks since then; the payout script's they take from their scan from
+      `payments_from_height` up and read the blocks below it, so a redemption to the miner's
+      own address paid before the scan's first block still counts. Either reads at most 4,032
+      blocks (`MAX_SCRIPT_SCAN_BLOCKS`). Each script's payments are read once, from the oldest
+      due redemption to it that can be read: one too old leaves a note, not a failure, and the
+      newer ones to that script are still judged. A refused receipt in `pending_redeems` is
+      checked even once `/hub` no longer names a mint. Rule 5 counts a mode B miner's issuances
+      that passed (a) and (b) as received (both paths' parts on a federation audit of a hub with
+      `[upstream]`, which counts both paths' dues), leaves out the outputs (d) counted, and waits the
+      hub's hold (at most `[rules] max_ehash_hold_days`, 0 to 30, default 14) before it counts a
+      block's due.
+    - **Cheats.** `ehash_refuse` (mints refused and mode B balances never paid: rule 5),
+      `ehash_bad_sig` (signed with keys the hub does not publish: 12(b)),
+      `ehash_hide_issuance` (outputs left out of the public list, one-output mints included: 12(c),
+      for any miner's audit),
+      `ehash_short_redeem` (a redemption paid 90%: 12(d)).
+    - **Deployment.** `docker-compose.yml` passes `HB_EXPERIMENTAL_EHASH` and
+      `HB_ALLOW_MAINNET_EHASH` to the hub, and a `mint` profile runs
+      `cashubtc/mintd:0.18.4` (pinned by digest), whose first start imports `config/mintd.toml`
+      (`config init --new-mint`) and later ones apply it (`config apply`, without
+      `--allow-new-bdk-wallet`, so a mint whose wallet database is lost stops rather than starts
+      a new wallet), on
+      `127.0.0.1:${HB_MINTD_PORT:-8085}`. `scripts/hub-up.sh --mint` writes
+      `HB_EXPERIMENTAL_EHASH='1'` to `.env`, `config/ehash.seed`, the `[ehash]` section,
+      `config/mintd.env` (two distinct 12-word BIP-39 mnemonics from
+      `scripts/bip39-english.txt` and the RPC password, `0600`) and `config/mintd.toml`, checks
+      `HB_MINTD_PORT` as it checks every port (1 to 65535), and is refused on mainnet unless
+      `HB_ALLOW_MAINNET_EHASH` is `1`, as the hub reads it.
+    - **Tests.** `tests/ehash.rs` (two mode B miners mint, send, receive, redeem, restore a lost
+      answer and a txid, refusals 11001, 10002 and NUT-10, rules 1 to 5 and 12 pass; a balance
+      left unminted is paid after the hold, and the cap refuses with 11005; each cheat caught
+      alone; the redemption's txid in display order), `auditor::mock` (12(a) to 12(d), and a
+      hostile hub's duplicate issuances, a denomination signed short, an issuance authorized for
+      another hub or path, bad spent lists, merged and dated redemptions, upstream eHash on a
+      federation audit), store migration and engine unit tests,
+      `scripts/test-hub-up.sh` case (n), and `MINT=1 scripts/regtest-smoke.sh`.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

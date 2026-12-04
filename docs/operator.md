@@ -307,6 +307,45 @@ else is built until it comes back. Sign it with `hb-hub sign-psbt --wallet signe
 recorded, every input and every output to the satoshi, before it records and sends it; one that is
 not is refused, alerted, and renamed `.rejected`. Public descriptors without `psbt_dir` are refused.
 
+## Mode B eHash (experimental)
+
+Amendment 54. A hub can mint eHash, Cashu tokens in sats, for the miners whose binding
+says mode B: each mints its settled balance at `/ehash/blind`, passes tokens on, and
+redeems them on chain from your next distribution. It is an experiment and not for real
+funds: eHash is your IOU, the legal questions of phase plan 3.8 are open, and mainnet is
+refused unless you set `HB_ALLOW_MAINNET_EHASH=1` (exactly `1`) beside `HB_ALLOW_MAINNET=1`.
+
+`scripts/hub-up.sh --mint` turns it on: it writes `HB_EXPERIMENTAL_EHASH='1'` to `.env`
+(without it `hb-hub run` refuses `[ehash] enabled`), a fresh `config/ehash.seed`
+(`0600`; `hb-hub ehash-init --out FILE` makes one by hand, and `--force` replaces one), the `[ehash]` section of
+`config/hub.toml` (every key in `examples/hub.toml`), and starts the `mint` profile: a
+`cdk-mintd` (pinned `cashubtc/mintd:0.18.4`) on `127.0.0.1:${HB_MINTD_PORT:-8085}`, set up
+from `config/mintd.toml` with its two BIP-39 mnemonics and the RPC password in
+`config/mintd.env` (`0600`). Only its first start may create its BDK wallet: if its wallet
+database is lost later, it stops rather than start an empty wallet; restore the volume. The hub's own mint does not need it. Run on an existing
+install, `--mint` adds the section and keeps every file already written. Back up
+`config/ehash.seed` and `config/mintd.env` with the hub key: a lost seed cannot be made
+again, and the tokens it signed could no longer be checked or redeemed.
+
+What to watch:
+- `/ehash/liabilities` lists, per daily keyset, what was issued and burned, and the eHash
+  account's balance, which must equal their difference. The hub checks this at startup,
+  with each keyset's id against its seed and its public lists against its counters, and
+  refuses to start if any differ: it fails closed rather than mint on books that do not add
+  up. Auditors check the same as rule 12(c). A swap or redemption that would burn more of a
+  keyset than it issued is refused with 503 and logged as an alert.
+- `max_outstanding_sats` (default 10,000,000) bounds what can be outstanding at once:
+  past it, mints are refused (NUT error 11005). Keep it no larger than you could redeem.
+- A redemption is paid by the next distribution, from the wallet that pays mode A: keep
+  the wallet funded for `outstanding_sats` as well as the balances you owe.
+- `hold_days` (default 7, at most 14) is how long a mode B balance waits to be minted;
+  past it, mode A pays it on chain. Auditors wait the same before rule 5 counts it.
+
+To wind down, set `max_outstanding_sats = 1` and restart: new mints are refused while
+swaps and redemptions go on. Once `/ehash/liabilities` shows nothing outstanding, set
+`enabled = false`: `/ehash/*` then answers `501`, and every mode B balance is paid by mode
+A. Disabled earlier, the tokens still out cannot be redeemed until the mint is back.
+
 ## Keys
 
 | Secret | Where | If it leaks |
@@ -315,6 +354,8 @@ not is refused, alerted, and renamed `.rejected`. Public descriptors without `ps
 | Bitcoin wallet | `bitcoind`'s `hub` wallet | Your miners' balances are spendable by the thief. Keep only a window's worth in it |
 | RPC password | `.env` and `config/` | Whoever reaches the port controls your node's wallet |
 | Node link token | `config/hub-ipc-token` | Someone could mine through your node, from inside your network |
+| Mint seed (mode B) | `config/ehash.seed` | Someone can sign eHash as your mint, and redeem it against your wallet. Stop minting; there is no rotation yet |
+| mintd mnemonics (mode B) | `config/mintd.env` | The cdk-mintd beside the hub, and its BDK wallet, are the thief's |
 
 The hub key signs; it holds no money. The payout address's key stays in Bitcoin Core,
 and changing the payout address is delayed by `payout_change_delay_blocks`, published

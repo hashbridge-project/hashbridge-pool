@@ -335,6 +335,10 @@ pub struct NodeSources {
     clock: Clock,
 }
 
+/// The most blocks [`NodeSources`] reads for the payments to a script other than the
+/// payout script (a redemption's, rule 12(d)): four weeks.
+pub const MAX_SCRIPT_SCAN_BLOCKS: u32 = 4_032;
+
 fn other(e: impl std::fmt::Display) -> SourceError {
     SourceError::Other(e.to_string())
 }
@@ -365,6 +369,42 @@ impl NodeSources {
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Non-coinbase outputs to `script` in blocks `from..=to` (to the tip at most), read
+    /// from the node: at most [`MAX_SCRIPT_SCAN_BLOCKS`] blocks.
+    fn read_payments(
+        &self,
+        script: &[u8],
+        from: u32,
+        to: u32,
+    ) -> Result<Vec<Payment>, SourceError> {
+        let to = to.min(self.tip()?);
+        if to.saturating_sub(from) > MAX_SCRIPT_SCAN_BLOCKS {
+            return Err(other(format!(
+                "payments to {} since height {from}: more than {MAX_SCRIPT_SCAN_BLOCKS} \
+                 blocks to read",
+                hex::encode(script)
+            )));
+        }
+        let mut payments = Vec::new();
+        for height in from..=to {
+            let hash = self.block_hash_at(height)?;
+            let txs = self.rpc.block_txs(&hash).map_err(other)?;
+            for tx in txs.iter().skip(1) {
+                for (vout, o) in tx.outputs.iter().enumerate() {
+                    if o.script == script {
+                        payments.push(Payment {
+                            txid: Key32(tx.txid),
+                            vout: vout as u32,
+                            sats: o.value,
+                            height,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(payments)
     }
 
     /// Keep what this audit reads in `file`, and start from what is there.
@@ -900,6 +940,18 @@ impl Sources for NodeSources {
         hub_get(&self.hub_api, path, auth)
     }
 
+    fn mint_get(&self, path: &str) -> Result<serde_json::Value, SourceError> {
+        crate::sources::mint_get(&self.hub_api, path)
+    }
+
+    fn mint_post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, SourceError> {
+        crate::sources::mint_post(&self.hub_api, path, body)
+    }
+
     fn share_chain_genesis(&self) -> Result<Option<String>, SourceError> {
         let Some(fed) = &self.fed else {
             return Ok(None);
@@ -1059,6 +1111,30 @@ impl Sources for NodeSources {
             .iter()
             .flat_map(|b| b.payments.iter().cloned())
             .collect())
+    }
+
+    /// The payout script's from the scan, from [`Sources::payments_from_height`] up, and
+    /// below it from the node's blocks; any other (a redemption's, rule 12(d)) read from
+    /// the node's blocks since `from_height`. Either reads at most
+    /// [`MAX_SCRIPT_SCAN_BLOCKS`] blocks itself.
+    fn payments_since(&self, script: &[u8], from_height: u32) -> Result<Vec<Payment>, SourceError> {
+        if self.miner_script.as_deref() == Some(script) {
+            let kept = self.payments_from_height();
+            let mut payments = if from_height < kept {
+                // A redemption to the payout script paid before the scan's first block.
+                self.read_payments(script, from_height, kept - 1)?
+            } else {
+                Vec::new()
+            };
+            payments.extend(
+                self.chain_payments(script)?
+                    .into_iter()
+                    .filter(|p| p.height >= from_height.max(kept)),
+            );
+            return Ok(payments);
+        }
+        let tip = self.tip()?;
+        self.read_payments(script, from_height, tip)
     }
 
     fn share_payees(&self, share: &Key32) -> Option<Vec<fed_sidecar::payee::Payee>> {
@@ -1291,6 +1367,91 @@ impl Sources for NodeSources {
 mod tests {
     use super::*;
     use hubledger::types::{Path, SnapshotHeader};
+
+    /// A redemption to the payout script below the scan's first block is read from the
+    /// node's blocks below it, and the scan's own payments above it are not read again.
+    #[test]
+    fn payments_to_the_payout_script_below_the_scan_are_read() {
+        use std::sync::{Arc, Mutex};
+        struct Recorded(Blocks, Arc<Mutex<Vec<u32>>>);
+        impl BlockReader for Recorded {
+            fn tip(&self) -> anyhow::Result<u32> {
+                self.0.tip()
+            }
+            fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+                self.0.block_hash(height)
+            }
+            fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+                self.1.lock().unwrap().push(u32::from(hash.0[0]));
+                self.0.block_txs(hash)
+            }
+        }
+        let script = vec![0x51, 0x52];
+        let pay = |h: u8| btc::BlockTx {
+            txid: [h; 32],
+            outputs: vec![TxOut {
+                value: 1_000 + u64::from(h),
+                script: script.clone(),
+            }],
+        };
+        let coinbase = btc::BlockTx {
+            txid: [0xcc; 32],
+            outputs: vec![],
+        };
+        let blocks = Blocks(
+            (0..20u8)
+                .map(|h| {
+                    let mut txs = vec![coinbase.clone()];
+                    if h == 5 || h == 12 {
+                        txs.push(pay(h));
+                    }
+                    (Key32([h; 32]), txs)
+                })
+                .collect(),
+        );
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let src = NodeSources::new(
+            "http://127.0.0.1:1".into(),
+            Recorded(blocks, read.clone()),
+            Some(script.clone()),
+            10,
+        );
+        assert_eq!(src.payments_from_height(), 10);
+        // What the scan collected from height 10 up.
+        src.scan.lock().unwrap().blocks.push(Scanned {
+            height: 12,
+            hash: Key32([12; 32]),
+            coinbase: vec![],
+            payments: vec![Payment {
+                txid: Key32([12; 32]),
+                vout: 0,
+                sats: 1_012,
+                height: 12,
+            }],
+            seq: None,
+            upstream: false,
+            parts: None,
+            listed_paid: BTreeMap::new(),
+            left_out: false,
+            unexplained: false,
+        });
+        let heights = |p: Vec<Payment>| p.iter().map(|p| p.height).collect::<Vec<_>>();
+        assert_eq!(
+            heights(src.payments_since(&script, 3).unwrap()),
+            vec![5, 12]
+        );
+        assert_eq!(*read.lock().unwrap(), (3..10).collect::<Vec<u32>>());
+        read.lock().unwrap().clear();
+        assert_eq!(heights(src.payments_since(&script, 11).unwrap()), vec![12]);
+        assert_eq!(
+            heights(src.payments_since(&script, 13).unwrap()),
+            Vec::<u32>::new()
+        );
+        assert!(
+            read.lock().unwrap().is_empty(),
+            "the scan's blocks are not read again"
+        );
+    }
 
     /// Blocks by height, each its hash and transactions.
     struct Blocks(Vec<(Key32, Vec<btc::BlockTx>)>);

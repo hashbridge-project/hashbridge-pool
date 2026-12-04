@@ -165,6 +165,11 @@
       store.set(pinKey, body.pubkey);
     }
     hub = body;
+    // Mode B (amendment 54) is experimental: say so on every page while the hub mints.
+    const eb = $('ehash-banner');
+    const ehashText = HB.ehashBanner(hub);
+    eb.hidden = !ehashText;
+    eb.textContent = ehashText || '';
     const s = $('hub-strip');
     s.hidden = false;
     s.innerHTML = [
@@ -172,6 +177,7 @@
       ['chain', esc(hub.chain)],
       ['mode', esc(hub.mode)],
       ['payout mode', esc(hub.payout_mode)],
+      ...(Array.isArray(hub.payout_modes) ? [['payout modes', esc(hub.payout_modes.join(', '))]] : []),
       ['fee', bps(hub.fee_bps)],
       ['donation default', bps(hub.donation_bps)],
       ['distribution', `${Number(hub.distribution.interval_days) > 0 ? `every ${esc(hub.distribution.interval_days)} d or ` : ''}≥ ${sats(hub.distribution.min_sats)}`],

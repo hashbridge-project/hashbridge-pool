@@ -76,6 +76,10 @@ pub mod tags {
     pub const REDEEM_ID: &str = "hashbridge/ehash-redeem-id";
     /// The ledger account a redemption credits, from its id.
     pub const REDEMPTION_ACCOUNT: &str = "hashbridge/ehash-redeem";
+    /// The hub's eHash pseudo-account: what its outstanding tokens are worth.
+    pub const EHASH_ACCOUNT: &str = "hashbridge/ehash-account";
+    /// A swap's origin, by content: the burned proofs' `Y`s and the outputs signed.
+    pub const SWAP: &str = "hashbridge/ehash-swap";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -211,11 +215,12 @@ pub fn unblind_signature(
 
 /// The mint's check of a proof: `a·hash_to_curve(secret) == C`.
 pub fn verify_proof(a: &SecretKey, secret: &[u8], c: &PublicKey) -> bool {
-    hash_to_curve(secret)
-        .and_then(|y| {
-            y.mul_tweak(SECP256K1, &Scalar::from(*a))
-                .map_err(|_| EhashError::Infinity)
-        })
+    hash_to_curve(secret).is_ok_and(|y| verify_y(a, &y, c))
+}
+
+/// [`verify_proof`] on a secret's `Y` already mapped to the curve: `C == a·Y`.
+pub fn verify_y(a: &SecretKey, y: &PublicKey, c: &PublicKey) -> bool {
+    y.mul_tweak(SECP256K1, &Scalar::from(*a))
         .is_ok_and(|ay| ay == *c)
 }
 
@@ -1046,9 +1051,54 @@ pub fn redeem_id(ys: &[[u8; 33]], script: &[u8]) -> Key32 {
     Key32(tagged_hash(tags::REDEEM_ID, &body))
 }
 
+/// A swap's origin, by content so the same swap sent again finds the first:
+/// `tagged_hash("hashbridge/ehash-swap", CompactSize(n) || Y… || CompactSize(m) ||`
+/// `(u64le(amount) || B_)…)`, the `Y`s sorted and the outputs sorted by `B_`, then amount.
+pub fn swap_origin(ys: &[[u8; 33]], outputs: &[(u64, [u8; 33])]) -> Key32 {
+    let mut ys = ys.to_vec();
+    ys.sort();
+    let mut outs = outputs.to_vec();
+    outs.sort_by(|x, y| (x.1, x.0).cmp(&(y.1, y.0)));
+    let mut body = Vec::with_capacity(6 + ys.len() * 33 + outs.len() * 41);
+    write_compact_size(ys.len() as u64, &mut body);
+    for y in &ys {
+        body.extend_from_slice(y);
+    }
+    write_compact_size(outs.len() as u64, &mut body);
+    for (amount, b) in &outs {
+        body.extend_from_slice(&amount.to_le_bytes());
+        body.extend_from_slice(b);
+    }
+    Key32(tagged_hash(tags::SWAP, &body))
+}
+
 /// The ledger account a redemption credits: `tagged_hash("hashbridge/ehash-redeem", redeem_id)`.
 pub fn redemption_account(redeem_id: &Key32) -> Key32 {
     Key32(tagged_hash(tags::REDEMPTION_ACCOUNT, &redeem_id.0))
+}
+
+/// The hub's eHash pseudo-account, `tagged_hash("hashbridge/ehash-account", "v1")`: a mint
+/// moves a miner's balance here and a redemption moves it out, so its balance is what
+/// the outstanding tokens are worth. No distribution ever pays it.
+pub fn ehash_account() -> Key32 {
+    Key32(tagged_hash(tags::EHASH_ACCOUNT, b"v1"))
+}
+
+/// A keyset's published keys as `/ehash/liabilities` commits them: SHA-256 of
+/// `"amount:pubkey_hex,…"` by amount (the keyset id's preimage without its unit), so an
+/// auditor sees a keyset's keys never change.
+pub fn keys_hash(keys: &[(u64, PublicKey)]) -> [u8; 32] {
+    let pre = sorted_keys(keys)
+        .iter()
+        .map(|(a, p)| format!("{a}:{}", hex::encode(p.serialize())))
+        .collect::<Vec<_>>()
+        .join(",");
+    sha256(pre.as_bytes())
+}
+
+/// The UTC day of a time in milliseconds: the day whose keyset is active then.
+pub fn utc_day(ms: u64) -> u32 {
+    u32::try_from(ms / 86_400_000).unwrap_or(u32::MAX)
 }
 
 // ---------------------------------------------------------------- published vectors

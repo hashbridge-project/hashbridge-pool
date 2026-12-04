@@ -142,6 +142,29 @@ pub trait Sources {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Payments to `script` confirmed at `from_height` or later, coinbase outputs left out:
+    /// rule 12(d)'s redemptions, which may pay any script of the miner's. By default what
+    /// [`Sources::chain_payments`] reads.
+    fn payments_since(&self, script: &[u8], from_height: u32) -> Result<Vec<Payment>, SourceError> {
+        Ok(self
+            .chain_payments(script)?
+            .into_iter()
+            .filter(|p| p.height >= from_height)
+            .collect())
+    }
+    /// GET one of the hub's mint endpoints (`/ehash/v1/...`, NUT-01/02), which answer
+    /// unsigned JSON (rule 12).
+    fn mint_get(&self, _path: &str) -> Result<serde_json::Value, SourceError> {
+        Err(SourceError::Other("this source reads no mint".into()))
+    }
+    /// POST to one (`/ehash/v1/restore`, NUT-09).
+    fn mint_post(
+        &self,
+        _path: &str,
+        _body: &serde_json::Value,
+    ) -> Result<serde_json::Value, SourceError> {
+        Err(SourceError::Other("this source reads no mint".into()))
+    }
 }
 
 /// One block as the devnet's `/chain/header/:height` serves it.
@@ -310,6 +333,28 @@ pub fn hub_post(base: &str, path: &str, body: &serde_json::Value) -> Result<Enve
     .map_err(|e| e.hub(false))
 }
 
+/// GET one of the hub's mint endpoints under `base`: unsigned JSON (NUT-01/02).
+pub fn mint_get(base: &str, path: &str) -> Result<serde_json::Value, SourceError> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    get_json(&url, None).map_err(|e| e.hub(false))
+}
+
+/// POST to one of the hub's mint endpoints under `base` (NUT-09's restore).
+pub fn mint_post(
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, SourceError> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    retrying(&url, || {
+        hub_api::http()
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(60))
+            .send_json(body)
+    })
+    .map_err(|e| e.hub(false))
+}
+
 /// GET a signed hub endpoint under `base`; `auth` signs a NIP-98 header.
 pub fn hub_get(base: &str, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
@@ -326,6 +371,18 @@ fn net_get<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, SourceError> 
 impl Sources for HttpSources {
     fn hub_get(&self, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
         hub_get(&self.hub_api, path, auth)
+    }
+
+    fn mint_get(&self, path: &str) -> Result<serde_json::Value, SourceError> {
+        mint_get(&self.hub_api, path)
+    }
+
+    fn mint_post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, SourceError> {
+        mint_post(&self.hub_api, path, body)
     }
 
     fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {

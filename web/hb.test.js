@@ -169,6 +169,20 @@ test('pacer: n requests at once are spread over n / rate seconds', () => {
   assert.deepStrictEqual(slept, []);
 });
 
+test('ehashBanner: a minting hub warns, any other does not', () => {
+  assert.strictEqual(HB.ehashBanner({ payout_modes: ['A'] }), null);
+  assert.strictEqual(HB.ehashBanner({}), null);
+  assert.strictEqual(HB.ehashBanner(null), null);
+  assert.strictEqual(HB.ehashBanner({ payout_modes: ['A'], ehash: { hold_days: 7 } }), null);
+  const t = HB.ehashBanner({
+    payout_modes: ['A', 'B'],
+    ehash: { experimental: true, hold_days: 7, max_outstanding_sats: 10000000 },
+  });
+  assert(t.startsWith('Experimental: this hub mints eHash'), t);
+  assert(t.includes('at most 10000000 sats outstanding'), t);
+  assert(t.includes('unminted 7 days'), t);
+});
+
 test('upstreamPool: the active pool, its label, and which backup', () => {
   const pools = [{ name: 'a', label: 'vetted' }, { name: 'b', label: 'custom' }];
   assert.strictEqual(HB.upstreamPool({ active_pool: 'a', pools }), 'a (vetted)');
@@ -351,6 +365,12 @@ test('ehash: issuance and redemption ids, structured secrets, binding mode', () 
     assert.strictEqual(HB.hex(rid), v.id);
     assert.strictEqual(HB.hex(HB.redemptionAccount(rid)), v.account);
   }
+  for (const v of ehash.swap_origins) {
+    const outs = v.outputs.map((o) => ({ amount: o.amount, B_: HB.unhex(o.B_) }));
+    assert.strictEqual(HB.hex(HB.swapOrigin(v.ys.map(HB.unhex), outs)), v.origin);
+  }
+  assert.strictEqual(HB.hex(HB.ehashAccount()), ehash.ehash_account);
+  for (const v of ehash.keysets) assert.strictEqual(HB.hex(HB.keysHash(v.keys)), v.keys_hash);
   for (const v of ehash.structured_secrets) assert.strictEqual(HB.isStructuredSecret(v.secret), v.structured, JSON.stringify(v.secret));
   for (const v of ehash.binding_modes) assert.strictEqual(HB.bindingMode(v.tags), v.error ? null : v.mode, JSON.stringify(v.tags));
 });

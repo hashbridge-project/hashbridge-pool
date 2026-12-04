@@ -21,6 +21,10 @@
 # leaf is replaced (a payment spending another's change is bumped in its place), so the run
 # holds the leaves alone, and with BDK=1 it sets no cold sweep, which would spend the
 # distribution's change; BDK=1 without RBF=1 checks the sweep.
+# With MINT=1 the hub mints eHash (mode B, amendment 54, HB_EXPERIMENTAL_EHASH=1): the
+# miner binds mode B, mints its whole balance into a wallet once the blocks mature, redeems
+# it to another address of its own, which the hub's next distribution pays, and the audit
+# passes rules 5 and 12 with the wallet file.
 set -euo pipefail
 VER="${BITCOIN_VERSION:-28.1}"
 BIN="${BIN:-/target/debug}"
@@ -63,6 +67,9 @@ else
   HUB_ADDR=$($CLI -rpcwallet=hub getnewaddress "" bech32)
 fi
 MINER_ADDR=$($CLI -rpcwallet=miner getnewaddress "" bech32)
+# Where the distributions land: the miner's address, or with MINT=1 its redemption's.
+PAY_ADDR="$MINER_ADDR"
+[ -z "${MINT:-}" ] || PAY_ADDR=$($CLI -rpcwallet=miner getnewaddress "" bech32)
 $CLI generatetoaddress 101 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # leave IBD
 START=$($CLI getblockcount)
 
@@ -104,12 +111,22 @@ if [ -n "${BDK:-}" ]; then
   [ -n "${RBF:-}" ] || sed -i "/^fallback_fee_sat_vb/a cold_sweep_address = \"$COLD_ADDR\"\ncold_sweep_min_sats = 100000\ncold_keep_sats = 100000" "$WORK/hub.toml"
 fi
 [ -z "${RBF:-}" ] || sed -i "/^\[wallet\]/a rbf_after_blocks = 1" "$WORK/hub.toml"
+MODE=a
+if [ -n "${MINT:-}" ]; then
+  MODE=b
+  (umask 077; { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > "$WORK/ehash.seed")
+  # A regtest block pays 50 BTC: no cap short of all the money.
+  printf '[ehash]\nenabled = true\nseed_file = "%s"\nhold_days = 7.0\nmax_outstanding_sats = 2100000000000000\n' \
+    "$WORK/ehash.seed" >> "$WORK/hub.toml"
+  sed -i '/^\[api\]/a public_base_url = "http://127.0.0.1:8080"' "$WORK/hub.toml"
+  export HB_EXPERIMENTAL_EHASH=1
+fi
 "$BIN/hb-hub" --config "$WORK/hub.toml" config-check | tail -2
 "$BIN/hb-hub" --config "$WORK/hub.toml" run > "$WORK/hub.log" 2>&1 &
 for _ in $(seq 1 50); do curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && break; sleep 0.2; done
 
 "$BIN/hb-miner" init --hub-api http://127.0.0.1:8080 --payout-address "$MINER_ADDR" \
-  --donation-bps 0 --key-file "$WORK/miner.nsec" --worker cpu0 | tee "$WORK/init.txt" | sed -n '1,8p'
+  --donation-bps 0 --key-file "$WORK/miner.nsec" --worker cpu0 --mode "$MODE" | tee "$WORK/init.txt" | sed -n '1,8p'
 NPUB=$(grep '^Your npub' "$WORK/init.txt" | awk '{print $3}')
 timeout 20 "$BIN/hb-miner" mine --url 127.0.0.1:3333 --user "$NPUB.cpu0" --threads 1 > "$WORK/miner.log" 2>&1 || true
 
@@ -163,8 +180,21 @@ PY
     || { echo "no merge in the mempool"; exit 1; }
   $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm the merges
 fi
+if [ -n "${MINT:-}" ]; then
+  # The balance is the miner's to mint (the hub holds it seven days): all of it, once the
+  # hub has read the matured blocks, then redeemed on chain.
+  EW="$WORK/ehash.json"
+  for _ in $(seq 1 60); do
+    "$BIN/hb-miner" ehash-mint --hub-api http://127.0.0.1:8080 --key-file "$WORK/miner.nsec" \
+      --wallet "$EW" --all > "$WORK/mint.txt" 2>&1 && break
+    sleep 1
+  done
+  cat "$WORK/mint.txt"
+  "$BIN/hb-miner" ehash-balance --wallet "$EW" --offline | tail -3
+  "$BIN/hb-miner" ehash-redeem --wallet "$EW" --address "$PAY_ADDR" | tee "$WORK/redeem.txt"
+fi
 for _ in $(seq 1 60); do
-  R=$($CLI -rpcwallet=miner getreceivedbyaddress "$MINER_ADDR" 0)
+  R=$($CLI -rpcwallet=miner getreceivedbyaddress "$PAY_ADDR" 0)
   [ "$R" != "0.00000000" ] && break; sleep 1
 done
 echo "miner received (unconfirmed ok): $R BTC"
@@ -264,7 +294,7 @@ done
 $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm any race-edge send
 if [ -z "${BDK:-}" ]; then
   # Signed by Core's wallet and sent by the hub, each distribution is that wallet's own.
-  TXIDS=$($CLI -rpcwallet=miner listreceivedbyaddress 0 false false "$MINER_ADDR" \
+  TXIDS=$($CLI -rpcwallet=miner listreceivedbyaddress 0 false false "$PAY_ADDR" \
     | python3 -c 'import json, sys; print(*[t for a in json.load(sys.stdin) for t in a["txids"]])')
   [ -n "$TXIDS" ] || { echo "the miner received no distribution"; exit 1; }
   for T in $TXIDS; do
@@ -301,6 +331,15 @@ from_height = $START
 [rules]
 grace_blocks = 0
 EOF
+if [ -n "${MINT:-}" ]; then
+  # The redemption's txid, from the hub; rule 12(d) reads the wallet, and rule 5 counts
+  # the minted eHash at once rather than after the hold.
+  "$BIN/hb-miner" ehash-restore --wallet "$EW" | tail -3
+  python3 -c 'import json, sys; w = json.load(open(sys.argv[1])); sys.exit(not all(r.get("txid") for r in w["redemptions"]) or not w["redemptions"])' "$EW" \
+    || { echo "the redemption has no txid after ehash-restore"; exit 1; }
+  sed -i "/^chain = \"regtest\"/a ehash_wallet_file = \"$EW\"" "$WORK/auditor.toml"
+  echo "max_ehash_hold_days = 0.0" >> "$WORK/auditor.toml"
+fi
 set +e
 "$BIN/auditor" --config "$WORK/auditor.toml" run > "$WORK/audit.txt"
 RC=$?
@@ -316,4 +355,8 @@ fi
 grep -q "rule 3: pass" "$WORK/audit.txt" && grep -q "rule 5: pass" "$WORK/audit.txt" \
   || { echo "audit did not check rules 3 and 5"; exit 1; }
 [ -z "${RBF:-}" ] || echo "REGTEST RBF OK: a held distribution was bumped, confirmed and audited"
+if [ -n "${MINT:-}" ]; then
+  grep -q "rule 12: pass" "$WORK/audit.txt" || { echo "audit did not pass rule 12"; exit 1; }
+  echo "REGTEST MINT OK: minted, redeemed on chain and audited by rule 12"
+fi
 echo "REGTEST SMOKE OK"

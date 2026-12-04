@@ -44,6 +44,9 @@ pub struct Binding {
     pub created_at: u64,
     pub effective_block: u32,
     pub raw_event: Option<Event>,
+    /// Mode A or B (B#8), from the event's `mode` tag: an address binding is A.
+    #[serde(default)]
+    pub payout_mode: hubledger::nostr::PayoutMode,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -171,6 +174,10 @@ pub enum EntryKind {
     Donation,
     Payout,
     DustCarry,
+    /// Mode B (B#8): a mint moves this much of a miner's balance to the eHash account.
+    EhashMint,
+    /// Mode B: a redemption moves this much out of the eHash account.
+    EhashRedeem,
 }
 
 /// One movement of a miner's balance. Credits, fees and donations carry the
@@ -428,6 +435,24 @@ impl PathLedger {
     }
 }
 
+/// How one entry moves an account's `positive_since` (B#8): a balance rising from zero
+/// or less starts it at the entry's time, one falling to zero or less clears it, and
+/// anything else (a partial mint, a credit to a positive balance) leaves it. The store
+/// applies the same rule entry by entry ([`crate::store::Store`]).
+pub fn next_positive_since(
+    map: &mut std::collections::HashMap<Key32, u64>,
+    npub: &Key32,
+    before: i64,
+    after: i64,
+    at_ms: u64,
+) {
+    if after <= 0 {
+        map.remove(npub);
+    } else if before <= 0 {
+        map.insert(*npub, at_ms);
+    }
+}
+
 /// Maximum number of recent [`LedgerEntry`] rows kept in RAM on [`HubState`].
 /// Current balances always live in [`HubState::balances`] (backed durably by
 /// SQLite `account_balances`), and per-account/per-block history queries read
@@ -457,6 +482,11 @@ pub struct HubState {
     pub standalone_blocks: Vec<StandaloneBlock>,
     /// Latest committed payout script per miner (from the leaf of the last paid snapshot).
     pub pay_scripts: BTreeMap<Key32, ScriptHex>,
+    /// Since when each account's balance (both paths) has been above zero (B#8): set
+    /// when it rises from zero or less, cleared when it falls back to zero or less.
+    /// Durable in SQLite `account_positive_since`, written with the entries.
+    #[serde(skip)]
+    pub positive_since: std::collections::HashMap<Key32, u64>,
     pub last_distribution_ms: u64,
     pub next_template_id: u64,
 }
@@ -479,6 +509,7 @@ impl HubState {
             distributions: Vec::new(),
             standalone_blocks: Vec::new(),
             pay_scripts: BTreeMap::new(),
+            positive_since: Default::default(),
             last_distribution_ms: 0,
             next_template_id: 1,
         }
@@ -514,7 +545,16 @@ impl HubState {
     /// Append ledger entries and update the per-account balances.
     pub fn push_entries(&mut self, entries: impl IntoIterator<Item = LedgerEntry>) {
         for e in entries {
+            let before = self.balance(&e.npub);
             *self.balances.entry((e.npub, e.path)).or_default() += e.sats;
+            let after = self.balance(&e.npub);
+            next_positive_since(
+                &mut self.positive_since,
+                &e.npub,
+                before,
+                after,
+                e.created_ms,
+            );
             self.push_recent_entry(e);
         }
     }

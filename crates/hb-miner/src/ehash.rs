@@ -367,7 +367,15 @@ pub struct Redemption {
     /// The paying transaction, once the hub reports it (display hex).
     #[serde(default)]
     pub txid: Option<String>,
+    /// When this wallet first asked (its own clock): no payment from before it counts
+    /// for the redemption, whatever `queued_ms` the hub signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
 }
+
+/// How far a receipt's `queued_ms` may be from this wallet's clock: before the request
+/// was first made, or after now.
+pub const MAX_RECEIPT_SKEW_MS: u64 = 2 * 3_600_000;
 
 /// The wallet file (see the module documentation).
 #[derive(Clone, Serialize, Deserialize)]
@@ -2034,6 +2042,16 @@ impl Session {
         let queued_ms = b["queued_ms"]
             .as_u64()
             .ok_or_else(|| anyhow!("the hub's receipt has no queued_ms"))?;
+        // A receipt dated before the request was made, or in the future, would let the
+        // hub count an older payment for it, or put it off for ever.
+        let now = now_ms();
+        ensure!(
+            queued_ms.saturating_add(MAX_RECEIPT_SKEW_MS) >= pr.created_ms
+                && queued_ms <= now.saturating_add(MAX_RECEIPT_SKEW_MS),
+            "the hub dates the redemption {queued_ms} ms, and it was asked for at {} ms, now is \
+             {now} ms",
+            pr.created_ms
+        );
         Ok(Redemption {
             redeem_id: pr.id.clone(),
             sats,
@@ -2043,6 +2061,7 @@ impl Session {
             ys: ys_hex(&pr.inputs)?,
             envelope: env,
             txid: None,
+            created_ms: Some(pr.created_ms),
         })
     }
 

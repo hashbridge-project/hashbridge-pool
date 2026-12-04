@@ -166,3 +166,15 @@ retention_shares = "max(2 windows, 24h)"   # Reference schemas retention.shares
 receipts_days_after_maturity = 30    # published; auditors depend on it (see docs/operator.md)
 # hub_share_days = 90                        # hub-shares and proofs, kept for auditors. 0 keeps them; at least 30
 
+# Experimental payout mode B (amendment 54): the hub mints eHash (Cashu, unit sat) for
+# miners whose binding says mode B, against their settled balance, at <public_base_url>/ehash.
+# Runs only with HB_EXPERIMENTAL_EHASH=1 in hb-hub's environment, and on mainnet also
+# HB_ALLOW_MAINNET_EHASH=1. scripts/hub-up.sh --mint writes this section. docs/operator.md.
+# [ehash]
+# enabled = true
+# seed_file = "/etc/hashbridge/ehash.seed"   # 32 bytes or 64 hex, 0600; hb-hub ehash-init --out FILE
+# hold_days = 7.0                    # 0 to 14: a mode B balance left unminted this long is paid on chain
+# redeem_min_sats = 50000            # least one redemption pays; default and floor [wallet] distribution_min_sats
+# max_outstanding_sats = 10000000    # mints refused past this much outstanding eHash (at most 2.1e15)
+# max_outputs = 64                   # outputs per mint, swap or restore (1 to 256)
+# max_inputs = 256                   # inputs per swap, redemption or state check (1 to 256)

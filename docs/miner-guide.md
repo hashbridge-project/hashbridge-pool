@@ -64,6 +64,30 @@ The binding goes to the hub and to its relays (add your own with `--relay`), and
 hub also picks up bindings from its relays. A change of payout address takes effect
 after the hub's published delay, so a stolen key cannot redirect your earnings at once.
 
+### Experimental: paid in eHash (mode B)
+
+A hub whose `GET /hub` lists `payout_modes: ["A", "B"]` (and an `ehash` object) runs a
+Cashu mint, and its web pages say so in an orange banner. Bound mode B, your settled
+balance is yours to mint as eHash, tokens in sats you can send to anyone with a Cashu
+wallet that speaks to this hub's mint, and redeem on chain whenever you like. It is an
+experiment (amendment 54): eHash is an IOU of this one hub, not bitcoin, and a hub that
+fails or cheats can leave it unpaid. Hold little and redeem often.
+
+```bash
+hb-miner init --hub-api https://hub.example --payout-address bc1q... --key-file miner.nsec --mode b
+hb-miner ehash-mint   --hub-api https://hub.example --key-file miner.nsec --wallet ehash.json --all
+hb-miner ehash-send   --wallet ehash.json --amount 5000          # prints a cashuB token
+hb-miner ehash-receive --wallet ehash.json                       # reads a token on stdin
+hb-miner ehash-redeem --wallet ehash.json --address bc1q...      # paid by the next distribution
+hb-miner ehash-restore --wallet ehash.json                       # finishes anything interrupted
+```
+
+The wallet file holds your tokens' secrets: keep it `0600` and back it up. A mode B
+balance you leave unminted for the hub's `hold_days` (at most 14) is paid on chain as in
+mode A. Your payout address still matters: it receives that fallback. Point the auditor
+at the wallet (`[miner] ehash_wallet_file`, or `--ehash-wallet`) and rule 12 checks your
+redemptions were paid, as well as every issuance and the mint's public lists.
+
 ## See what you earn
 
 The hub serves a web page at `/ui/`, with four tabs: **Workers**, **Earnings**,
@@ -242,6 +266,12 @@ since then.
 | 8 | Keep one history of its upstream terms, changes 24 h in advance, none backdated past your last audit | upstream |
 | 9 | Owe you each settled day's FPPS, recomputed from your receipts and the chain | upstream |
 | 10 | Split your work as your password says, day by day | federation, with `split` set |
+| 11 | Deliver your work to your own pool account (Arrangement 2) | upstream, with `account` set |
+| 12 | Mint only what you asked for, sign with the keys it publishes, list every token it issued and burned and hold their sum, and pay each redemption on chain (mode B) | a hub that mints eHash |
+
+For a mode B miner, rule 5 counts the eHash you minted (once rule 12 has checked it) as
+paid, and waits the hub's `hold_days` (no longer than `[rules] max_ehash_hold_days`,
+14 by default) before it expects a block's due on chain.
 
 `n/a` means a rule had nothing to judge yet: rule 9 before a day settles, or rule 5
 before a block matures. A rule failing on history from before you joined is possible

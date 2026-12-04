@@ -70,6 +70,7 @@ use std::sync::Arc;
 use sv2_link::client::{ChannelInfo, Event as Sv2Event, JobRequest, JobStage};
 
 pub mod bindings;
+pub mod ehash;
 pub mod fpps;
 pub mod relay;
 pub mod split_auto;
@@ -772,6 +773,13 @@ pub struct Engine {
     share_batcher: Option<crate::stratum::ShareBatcher>,
     /// Base58check version-1 SV2 Noise authority public key, when configured.
     pub(crate) sv2_authority_pubkey: Option<String>,
+    /// The mode B mint, with `[ehash] enabled` (amendment 54).
+    pub(crate) mint: Option<Arc<crate::ehash::Mint>>,
+    /// Every keyset the mint has listed, by UTC day.
+    pub(crate) ehash_days: BTreeMap<u32, String>,
+    /// The redemptions' accounts still in `pay_scripts`: each leaves once its payment
+    /// has confirmed and its balance is zero.
+    pub(crate) ehash_redeeming: std::collections::BTreeSet<Key32>,
 }
 
 /// The chain tip as the engine last read it: its height (the last one read, if the
@@ -1045,6 +1053,23 @@ impl Engine {
         {
             tracing::warn!("{w}");
         }
+        let mint = if cfg.ehash.enabled {
+            let file = cfg
+                .ehash
+                .seed_file
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("[ehash] enabled needs seed_file"))?;
+            let seed = crate::config::load_ehash_seed(file)?;
+            if *seed == key.secret_bytes() {
+                anyhow::bail!(
+                    "[ehash] seed_file {file} holds the hub's own secret key: the mint's seed \
+                     must be its own (hb-hub ehash-init)"
+                );
+            }
+            Some(Arc::new(crate::ehash::Mint::new(seed, &cfg.network.chain)))
+        } else {
+            None
+        };
         let mut tip_seen = TipSeen::default();
         let _ = tip_seen.read(&*chain, clock.now_ms());
         let mut engine = Self {
@@ -1109,9 +1134,13 @@ impl Engine {
             tip_seen,
             share_batcher: None,
             sv2_authority_pubkey,
+            mint,
+            ehash_days: BTreeMap::new(),
+            ehash_redeeming: std::collections::BTreeSet::new(),
             cfg,
         };
         engine.load_upstream_accounting()?;
+        engine.ehash_start()?;
         engine.auto.latest = engine.store.split_auto_latest()?;
         engine.load_binding_guard();
         // Today's outages count toward the routing balance's cap after a restart.
@@ -2150,6 +2179,7 @@ impl Engine {
                 .or_else(|| self.chain.tip().ok())
                 .map_or(0, |t| t.0),
             raw_event: None,
+            payout_mode: Default::default(),
         };
         let row = self.state.miners.get(&miner).cloned().unwrap_or(MinerRow {
             alias: None,
@@ -3012,6 +3042,7 @@ impl Engine {
                             .or_else(|| self.chain.tip().ok())
                             .map_or(0, |t| t.0),
                         raw_event: None,
+                        payout_mode: Default::default(),
                     };
                     let row = self.state.miners.get(&npub).cloned().unwrap_or(MinerRow {
                         alias: None,
@@ -3304,6 +3335,7 @@ impl Engine {
                         .or_else(|| self.chain.tip().ok())
                         .map_or(0, |t| t.0),
                     raw_event: None,
+                    payout_mode: Default::default(),
                 };
                 let row = self.state.miners.get(&npub).cloned().unwrap_or(MinerRow {
                     alias: None,
@@ -4838,6 +4870,9 @@ impl Engine {
         if self.storage_error.is_some() {
             return None;
         }
+        if !self.ehash_redeeming.is_empty() {
+            self.ehash_prune_paid();
+        }
         let now = self.now();
         let interval_ms = (self.cfg.wallet.distribution_interval_days * 86_400_000.0) as u64;
         let interval_due = now.saturating_sub(self.state.last_distribution_ms) >= interval_ms;
@@ -4849,6 +4884,10 @@ impl Engine {
             }
             if btc::script_to_address(&script.0, &self.cfg.network.chain).is_err() {
                 unpayable.push((*npub, script.0.clone()));
+                continue;
+            }
+            // A mode B balance is the miner's to mint until it has been held its days.
+            if self.ehash_holds(npub, now) {
                 continue;
             }
             let bal = self.state.balance(npub);
@@ -5588,6 +5627,9 @@ impl Engine {
             }
             None => None,
         };
+        // Mode B (amendment 54) is taken whether or not this hub mints: a hub without
+        // `[ehash]` pays every balance by mode A, and holds none.
+        let payout_mode = hubledger::nostr::PayoutMode::from_tags(&ev.tags)?;
         let alias = ev.tag("alias").map(|a| a.to_lowercase());
         if let Some(a) = &alias {
             let ok = (3..=24).contains(&a.len())
@@ -5623,20 +5665,46 @@ impl Engine {
             .active
             .as_ref()
             .is_some_and(|a| a.payout_script != script);
+        // Mode A to mode B waits as a new script does: a mode B balance can be minted
+        // into bearer tokens and redeemed to any address, so a thief with the miner's
+        // key must not turn a mode A balance into them at once. A first binding, and
+        // mode B to mode A, take effect at once. The mode in effect is what counts: a
+        // pending mode A binding is in effect over an active mode B one.
+        use hubledger::nostr::PayoutMode;
+        let to_mode_b = payout_mode == PayoutMode::B
+            && existing.active.is_some()
+            && self.payout_mode(&npub) == PayoutMode::A;
+        if let (true, Some(p)) = (
+            to_mode_b
+                && existing
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.payout_mode == PayoutMode::B),
+            existing.pending.as_ref(),
+        ) {
+            // Replacing that pending binding would put the active mode B one back in
+            // effect at once: back to mode B waits until the mode A one is active.
+            return Err(format!(
+                "mode A is pending with a new payout script until block {}: a change back \
+                 to mode B waits until then",
+                p.effective_block
+            ));
+        }
+        let delayed = script_changes || to_mode_b;
         let tip = match self.tip_seen.height {
             Some(h) => h,
             // A change counted from block 0 would take effect at once, and the delay
             // is what slows a thief with the miner's key.
-            None if script_changes => {
+            None if delayed => {
                 return Err(
                     "the hub has not read the chain's tip yet, which a change of payout \
-                     script waits from: try again in a minute"
+                     script or to mode B waits from: try again in a minute"
                         .into(),
                 )
             }
             None => 0,
         };
-        let effective_block = if script_changes {
+        let effective_block = if delayed {
             tip + self.cfg.identity.payout_change_delay_blocks
         } else {
             tip
@@ -5650,6 +5718,7 @@ impl Engine {
             created_at: ev.created_at,
             effective_block,
             raw_event: Some(ev.clone()),
+            payout_mode,
         };
         // A new alias takes the old one's place, which stays the miner's a while
         // (`ALIAS_HOLD_MS`): its rigs still using it go on crediting it, and no one
@@ -5675,7 +5744,7 @@ impl Engine {
         m.last_seen_ms = now;
         let miner = m.clone();
         let st = self.state.bindings.entry(npub).or_default();
-        if script_changes {
+        if delayed {
             st.pending = Some(b.clone());
         } else {
             st.active = Some(b.clone());
@@ -5748,7 +5817,9 @@ impl Engine {
             "project_script": self.project_script.as_ref().map(hex::encode),
             "project_address": self.project_script.as_ref().and_then(|s| btc::script_to_address(s, &self.cfg.network.chain).ok()),
             "donation_owed_sats": self.state.balance(&PROJECT_ACCOUNT).max(0),
+            // The default mode; with `[ehash]` a miner may bind mode B (amendment 54).
             "payout_mode": "A",
+            "payout_modes": if self.mint.is_some() { json!(["A", "B"]) } else { json!(["A"]) },
             "payout_script": hex::encode(&self.payout_script),
             "distribution": {
                 "interval_days": self.cfg.wallet.distribution_interval_days,
@@ -5775,7 +5846,8 @@ impl Engine {
             // The origin a NIP-98 token without `hub=` must name (`nip98`).
             "public_base_url": self.cfg.api.public_base_url,
             "seeds": [],
-            "mint_url": null,
+            "mint_url": self.ehash_hub_json().map(|e| e["mint_url"].clone()),
+            "ehash": self.ehash_hub_json(),
             "receipts_retention_days": self.cfg.storage.receipts_days_after_maturity,
             "alpha_fp": self.state.federation.ledger.alpha_fp.to_string(),
             "rescale_log2_threshold": self.state.federation.ledger.rescale_log2_threshold,
@@ -8697,6 +8769,74 @@ mod tests {
         assert!(err.contains("tip"), "{err}");
         let b = &e.state.bindings[&miner.pubkey()];
         assert!(b.pending.is_none());
+
+        // Mode A to mode B waits its delay too, mode A in effect meanwhile: a thief
+        // with the key must not turn a mode A balance into bearer tokens at once.
+        use hubledger::nostr::PayoutMode;
+        let moded = |key: &SigningKey, mode: &str, at: u64| {
+            Event::new_signed(
+                key,
+                kinds::PAYOUT_BINDING,
+                vec![
+                    vec!["d".into(), "any".into()],
+                    vec!["script".into(), format!("0014{}", "01".repeat(20))],
+                    vec!["mode".into(), mode.into()],
+                ],
+                String::new(),
+                at,
+            )
+        };
+        let err = e.apply_binding(&moded(&miner, "B", at)).unwrap_err();
+        assert!(err.contains("tip"), "{err}");
+        e.tip_seen.height = Some(100);
+        e.apply_binding(&moded(&miner, "B", at)).unwrap();
+        let npub = miner.pubkey();
+        assert_eq!(e.payout_mode(&npub), PayoutMode::A, "waits");
+        let p = e.state.bindings[&npub].pending.clone().unwrap();
+        assert_eq!(
+            p.effective_block,
+            100 + e.cfg.identity.payout_change_delay_blocks
+        );
+        // Back to mode A: at once.
+        e.apply_binding(&moded(&miner, "A", at + 1)).unwrap();
+        assert_eq!(e.payout_mode(&npub), PayoutMode::A);
+        assert!(e.state.bindings[&npub].pending.is_none());
+        // A first binding as mode B takes effect at once, and so does mode B to A.
+        let other = SigningKey::from_seed("binding miner b");
+        e.apply_binding(&moded(&other, "B", at)).unwrap();
+        assert_eq!(e.payout_mode(&other.pubkey()), PayoutMode::B);
+        e.apply_binding(&moded(&other, "A", at + 1)).unwrap();
+        assert_eq!(e.payout_mode(&other.pubkey()), PayoutMode::A);
+
+        // Mode B to mode A with a new script: mode A at once, the script pending. Back to
+        // mode B, on either script, waits for that binding: the active mode B one does
+        // not come back into effect.
+        let third = SigningKey::from_seed("binding miner c");
+        let scripted = |mode: &str, script: u8, at: u64| {
+            Event::new_signed(
+                &third,
+                kinds::PAYOUT_BINDING,
+                vec![
+                    vec!["d".into(), "any".into()],
+                    vec![
+                        "script".into(),
+                        format!("0014{}", hex::encode([script; 20])),
+                    ],
+                    vec!["mode".into(), mode.into()],
+                ],
+                String::new(),
+                at,
+            )
+        };
+        let npub = third.pubkey();
+        e.apply_binding(&scripted("B", 1, at)).unwrap();
+        e.apply_binding(&scripted("A", 2, at + 1)).unwrap();
+        assert_eq!(e.payout_mode(&npub), PayoutMode::A);
+        for (script, t) in [(1, at + 2), (2, at + 3)] {
+            let err = e.apply_binding(&scripted("B", script, t)).unwrap_err();
+            assert!(err.contains("mode A is pending"), "{err}");
+            assert_eq!(e.payout_mode(&npub), PayoutMode::A);
+        }
     }
 
     /// Two jobs are one header space when only what a miner rolls, or what

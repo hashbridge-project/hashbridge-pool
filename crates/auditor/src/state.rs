@@ -40,6 +40,27 @@ pub struct Memory {
     /// counts once the hub's retention has deleted that day's receipts.
     #[serde(default)]
     pub upstream_dues: Option<KeptDues>,
+    /// The hub's mode B mint as this auditor last read it (rule 12): its hold, and
+    /// each keyset's counters and keys, which may grow and never change otherwise.
+    #[serde(default)]
+    pub ehash: Option<EhashSeen>,
+}
+
+/// What rule 12 keeps of a hub's mint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EhashSeen {
+    /// The hold first seen (the lowest since), in ms: rule 5 waits no longer.
+    pub hold_ms: u64,
+    /// By keyset id.
+    pub keysets: std::collections::BTreeMap<String, KeysetSeen>,
+}
+
+/// One keyset as rule 12 last read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysetSeen {
+    pub issued_sats: u64,
+    pub burned_sats: u64,
+    pub keys_hash: String,
 }
 
 impl Memory {

@@ -77,6 +77,16 @@ enum Cmd {
         #[arg(long)]
         out: std::path::PathBuf,
     },
+    /// Write a fresh mode B mint seed (`[ehash] seed_file`): 32 random bytes as 64 hex
+    /// characters, mode 0600 on Unix. An existing file is kept unless `--force`.
+    EhashInit {
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Replace an existing seed: every token its keysets signed becomes worthless
+        /// to this hub.
+        #[arg(long)]
+        force: bool,
+    },
     /// Run the hub (default).
     Run,
     /// Validate the config and print it resolved, its passwords and tokens blanked.
@@ -140,6 +150,9 @@ async fn main() -> Result<()> {
         Some(Cmd::Sv2Key { out }) => {
             return sv2_key(out);
         }
+        Some(Cmd::EhashInit { out, force }) => {
+            return ehash_init(out, *force);
+        }
         _ => {}
     }
     let cfg = HubConfig::from_toml(&std::fs::read_to_string(&cli.config)?)?;
@@ -151,6 +164,17 @@ async fn main() -> Result<()> {
             println!("# payout script: {}", hex::encode(cfg.payout_script()?));
             if let Some(sv2_kp) = cfg.sv2_authority_key()? {
                 println!("# sv2 authority pubkey: {}", sv2_kp.encode_pubkey());
+            }
+            if let Some(line) = hub_api::config::ehash_summary(&cfg) {
+                let file = cfg.ehash.seed_file.as_deref().unwrap_or_default();
+                let seed = hub_api::config::load_ehash_seed(file)?;
+                if *seed == key.secret_bytes() {
+                    anyhow::bail!("[ehash] seed_file {file} holds the hub's own secret key");
+                }
+                println!("# {line}");
+                if let Err(e) = hub_api::config::ehash_gate(&cfg, |k| std::env::var(k).ok()) {
+                    println!("# warning: {e}");
+                }
             }
             if let Some(u) = &cfg.upstream {
                 let list = hub_api::pools::PoolList::builtin(&cfg.network.chain);
@@ -182,7 +206,8 @@ async fn main() -> Result<()> {
         Cmd::NewWallet { .. }
         | Cmd::EncryptWallet { .. }
         | Cmd::SignPsbt { .. }
-        | Cmd::Sv2Key { .. } => {
+        | Cmd::Sv2Key { .. }
+        | Cmd::EhashInit { .. } => {
             unreachable!("handled above")
         }
         Cmd::Run => run(cfg).await,
@@ -204,6 +229,17 @@ fn rotate_key(cfg: &HubConfig, new_key_file: &std::path::Path) -> Result<()> {
         println!("Wrote a new key to {}", new_key_file.display());
         key
     };
+    // The new key must not be the mint's seed: the hub would refuse to start with both.
+    if cfg.ehash.enabled {
+        let file = cfg.ehash.seed_file.as_deref().unwrap_or_default();
+        let seed = hub_api::config::load_ehash_seed(file)?;
+        if *seed == new.secret_bytes() {
+            anyhow::bail!(
+                "the new key is [ehash] seed_file {file}'s seed: the hub's key and the mint's \
+                 seed must differ"
+            );
+        }
+    }
     let mut store = Store::open(Some(db), &cfg.storage.synchronous, old.pubkey())?;
     // A running hub would keep signing with the old key past the line drawn here. It
     // takes a snapshot every refresh, which shows from any container or machine.
@@ -326,6 +362,31 @@ fn sv2_key(out: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn ehash_init(out: &std::path::Path, force: bool) -> Result<()> {
+    if out.exists() && !force {
+        anyhow::bail!(
+            "{} exists: a mint's seed is never replaced by accident (--force replaces it, \
+             and every token its keysets signed with it)",
+            out.display()
+        );
+    }
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+    let text = zeroize::Zeroizing::new(format!("{}\n", hex::encode(&seed[..])));
+    // Written beside it and renamed over it: a full disk leaves the old seed, or none.
+    let mut tmp = out.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = std::path::PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    write_secret(&tmp, &text)?;
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    println!("Wrote a mode B mint seed to {}", out.display());
+    Ok(())
+}
+
 fn write_secret(path: &std::path::Path, secret: &str) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -335,12 +396,22 @@ fn write_secret(path: &std::path::Path, secret: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(secret.as_bytes())?;
+    let mut f = options.open(path)?;
+    f.write_all(secret.as_bytes())?;
+    f.sync_all()?;
     Ok(())
 }
 
 async fn run(cfg: HubConfig) -> Result<()> {
+    hub_api::config::ehash_gate(&cfg, |k| std::env::var(k).ok())?;
     let key = cfg.hub_key()?;
+    if cfg.ehash.enabled {
+        tracing::warn!(
+            chain = %cfg.network.chain,
+            "EXPERIMENTAL MODE B eHash ENABLED: this hub is a Cashu mint for its mode B miners \
+             (amendment 54); tokens are claims on this hub alone"
+        );
+    }
     let sv2_authority = cfg.sv2_authority_key()?;
     let chain = Arc::new(BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?);
     tracing::info!(npub = %key.npub(), chain = %cfg.network.chain, "starting hub");

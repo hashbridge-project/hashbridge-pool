@@ -14,6 +14,10 @@ path = "src/main.rs"
 hubledger.workspace = true
 fed-sidecar.workspace = true
 hub-api.workspace = true
+# Rule 12 reads the miner's eHash wallet file (`[miner] ehash_wallet_file`) as
+# hb-miner writes it, and checks DLEQ proofs on its curve points.
+hb-miner.workspace = true
+secp256k1.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

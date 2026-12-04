@@ -43,6 +43,10 @@ struct Cli {
     /// mismatch checks (`L1`); overrides `[miner] account_since_ms`.
     #[arg(long, global = true)]
     account_since: Option<String>,
+    /// Your mode B eHash wallet (hb-miner's `--wallet` file), whose redemptions rule
+    /// 12(d) checks; overrides `[miner] ehash_wallet_file`.
+    #[arg(long, global = true)]
+    ehash_wallet: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -119,6 +123,9 @@ struct MinerCfg {
     /// mismatch checks so switching between Arrangement 1 and 2 does not fail on
     /// historical receipts.
     account_since_ms: Option<u64>,
+    /// Your mode B eHash wallet file (hb-miner's `--wallet`): rule 12(d) checks that
+    /// each redemption in it was paid on chain as the hub's receipt promised.
+    ehash_wallet_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -223,6 +230,9 @@ struct RulesCfg {
     /// The most of a UTC day's outage time, as the hub lists it, that rule 10
     /// leaves out (default 21,600 s, 6 h): work in outage time past it counts.
     max_outage_secs_per_day: Option<u64>,
+    /// The longest rule 5 waits a mode B miner's eHash hold before it counts a block's
+    /// due, whatever the hub publishes (default 14 days, at most 30).
+    max_ehash_hold_days: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -340,6 +350,7 @@ fn load(
     account: Option<&str>,
     pool_days_file: Option<&str>,
     account_since: Option<&str>,
+    ehash_wallet: Option<&str>,
 ) -> Result<Loaded> {
     let f: FileCfg =
         toml::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?)?;
@@ -404,6 +415,15 @@ fn load(
         (None, Some(script)) => address_miner_id(script),
         (None, None) => bail!("set miner.npub, or miner.payout_address for an address miner"),
     };
+    if let Some(d) = f.rules.max_ehash_hold_days {
+        if !d.is_finite() || !(0.0..=30.0).contains(&d) {
+            bail!("rules.max_ehash_hold_days must be 0 to 30, not {d}");
+        }
+    }
+    let ehash_wallet_file = ehash_wallet
+        .map(str::to_string)
+        .or(f.miner.ehash_wallet_file.clone())
+        .map(|p| std::path::PathBuf::from(expand(&p)));
     let chain = f.miner.chain.clone();
     let (relays, publish) = (f.sources.relays, f.evidence.publish);
     let state_file = f.rules.state_file.as_deref().map(expand);
@@ -503,6 +523,8 @@ fn load(
             max_outage_secs_per_day: f.rules.max_outage_secs_per_day,
             genesis_share_hash: network.map(|n| n.1),
             clock: Default::default(),
+            ehash_wallet_file,
+            max_ehash_hold_days: f.rules.max_ehash_hold_days,
         },
         src: sources,
         alerts: f.alerts,
@@ -723,6 +745,7 @@ fn main() -> Result<()> {
             cli.account.as_deref(),
             cli.pool_days_file.as_deref(),
             cli.account_since.as_deref(),
+            cli.ehash_wallet.as_deref(),
         )
     };
     let Loaded {

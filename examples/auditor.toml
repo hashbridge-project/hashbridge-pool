@@ -11,6 +11,9 @@ path = "federation"                      # or upstream: rules 1-5, 8 and 9 on th
 # work against it (auto: 1 - f recomputed from the share chain and the hub's terms, which
 # needs p2pool_api below), leaving out the outages the hub lists.
 # split = 50
+# Mode B (amendment 54): your eHash wallet, as hb-miner writes it (or --ehash-wallet). Rule 12(d)
+# checks each redemption in it was paid on chain as the hub's signed receipt says.
+# ehash_wallet_file = "~/.hashbridge/ehash.json"
 
 [hub]
 api_base = "https://hub.example"
@@ -56,6 +59,8 @@ grace_blocks = 1152                      # after maturity: the hub's distributio
 # max_settle_days = 7                    # the latest after an upstream day its terms may settle it (rule 5)
 # max_outage_secs_per_day = 21600        # the most of a day's listed upstream outage rule 10 leaves out:
 #                                        # work in outage time past it counts toward your split
+# max_ehash_hold_days = 14.0             # mode B: the longest rule 5 waits the hub's hold before a block's
+#                                        # due must be minted or paid (0 to 30)
 # network_file = "~/.hashbridge/network.toml"  # your copy of networks/<chain>.toml: a hub on another federation is refused
 # terms_file = "~/.hashbridge/terms.json"  # the hub's upstream terms chain, kept between runs (rule 8)
 

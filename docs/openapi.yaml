@@ -282,16 +282,123 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Signed" }
         "400": { $ref: "#/components/responses/Error" }
-  /ehash/{miner}:
+  # Mode B eHash (experimental, amendment 54). With [ehash] disabled every /ehash route
+  # answers 501 mode_disabled. The NUT routes (/ehash/v1/*) answer unsigned JSON and refuse
+  # with 400 { detail, code } (NUT error codes); the others are signed envelopes.
+  /ehash/v1/info:
     get:
-      summary: Not implemented. Mode B needs a mint (phase plan 3.4)
+      summary: NUT-06 mint info. Not signed
+      responses:
+        "200": { description: Mint info, content: { application/json: { schema: { type: object } } } }
+        "501": { $ref: "#/components/responses/Error" }
+  /ehash/v1/keys:
+    get:
+      summary: NUT-01 the active keyset (today's, UTC), unit sat. Not signed
+      responses:
+        "200": { description: "{ keysets: [{ id, unit, active, input_fee_ppk, keys }] }", content: { application/json: { schema: { type: object } } } }
+        "501": { $ref: "#/components/responses/Error" }
+  /ehash/v1/keys/{id}:
+    get:
+      summary: NUT-01 a keyset by id (NUT-02 v2). Not signed
       parameters:
-        - { $ref: "#/components/parameters/miner" }
-      responses: { "501": { $ref: "#/components/responses/Error" } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "{ keysets: [{ id, unit, active, input_fee_ppk, keys }] }", content: { application/json: { schema: { type: object } } } }
+        "400": { description: "NUT error 12001: unknown keyset", content: { application/json: { schema: { $ref: "#/components/schemas/NutError" } } } }
+  /ehash/v1/keysets:
+    get:
+      summary: NUT-02 every keyset the mint has issued on. Not signed
+      responses:
+        "200": { description: "{ keysets: [{ id, unit, active, input_fee_ppk }] }", content: { application/json: { schema: { type: object } } } }
+  /ehash/v1/swap:
+    post:
+      summary: NUT-03 swap proofs for new blind signatures (at most 128 KiB). Not signed
+      description: Refused with 11001 (spent), 10002 (an output signed already), 10003 (a proof that does not verify, NUT-10/11/14 secrets included), 11002 (unbalanced), 11005 (a limit), 11006 (an amount), 12001 (an unknown keyset). A refusal changes nothing.
+      responses:
+        "200": { description: "{ signatures }", content: { application/json: { schema: { type: object } } } }
+        "400": { description: NUT error, content: { application/json: { schema: { $ref: "#/components/schemas/NutError" } } } }
+  /ehash/v1/checkstate:
+    post:
+      summary: "NUT-07 { Ys } to { states: [{ Y, state: SPENT | UNSPENT, witness }] }. Not signed"
+      responses:
+        "200": { description: States, content: { application/json: { schema: { type: object } } } }
+        "400": { description: NUT error, content: { application/json: { schema: { $ref: "#/components/schemas/NutError" } } } }
+  /ehash/v1/restore:
+    post:
+      summary: "NUT-09 { outputs } to { outputs, signatures, promises }: the signatures of those the mint signed. Not signed"
+      responses:
+        "200": { description: Restored signatures, content: { application/json: { schema: { type: object } } } }
+        "400": { description: NUT error, content: { application/json: { schema: { $ref: "#/components/schemas/NutError" } } } }
   /ehash/blind:
     post:
-      summary: Not implemented. Mode B needs a mint (phase plan 3.4)
-      responses: { "501": { $ref: "#/components/responses/Error" } }
+      summary: Mint eHash against the miner's settled balance (mode B binding)
+      description: |
+        Body `{ keyset, outputs }` (the active keyset), at most 128 KiB. The NIP-98 token's
+        `payload` tag is the SHA-256 of the exact body; the hub keeps the event and body as
+        the miner's authorization, which rule 12(a) checks. The issuance id is
+        `issuance_id(npub, keyset, outputs)`: sending the same body again answers the same
+        record. Refused past the balance, a mode A binding, or the hub's
+        `max_outstanding_sats` (11005). The token's `u` is exactly `/ehash/blind?hub=<this
+        hub's pubkey>`, one `hub=` only (401 otherwise).
+      parameters:
+        - { name: hub, in: query, required: true, schema: { type: string } }
+      security: [{ nip98: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "400": { description: NUT error, content: { application/json: { schema: { $ref: "#/components/schemas/NutError" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+  /ehash/redeem-onchain:
+    post:
+      summary: Redeem proofs on chain from the hub's next distribution
+      description: "Body `{ inputs, address }`, at least `redeem_min_sats`. Answers a signed receipt `{ redeem_id, sats, script, queued_ms }`; a repeated redemption answers its record."
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "400": { description: NUT error, content: { application/json: { schema: { $ref: "#/components/schemas/NutError" } } } }
+  /ehash/redeem/{id}:
+    get:
+      summary: "A redemption: its receipt, status (queued, pending or paid), txid (display order) and whether it is confirmed"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "404": { $ref: "#/components/responses/Error" }
+  /ehash/liabilities:
+    get:
+      summary: Each keyset's issued and burned sats, keys hash and highest issued and spent seq, and the eHash account's balance (rule 12(c))
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+  /ehash/keysets/{id}/issued:
+    get:
+      summary: Every blind signature on a keyset, in order (rule 12(c))
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: after, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+  /ehash/keysets/{id}/spent:
+    get:
+      summary: Every proof burned on a keyset, by Y, in order (rule 12(c))
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: after, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+  /ehash/{miner}:
+    get:
+      summary: A miner's mode, binding, mintable sats and issuances with their signatures and authorization
+      description: NIP-98 always, by the miner's key (a token naming `hub=`). Paged by `seq`; `truncated` and `next_after` say whether more follow.
+      parameters:
+        - { $ref: "#/components/parameters/miner" }
+        - { name: after, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      security: [{ nip98: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/Signed" }
+        "401": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
   /health:
     get:
       summary: Liveness and what the hub is connected to. Not signed
@@ -351,6 +458,12 @@ components:
                   code: { type: string }
                   message: { type: string }
   schemas:
+    NutError:
+      type: object
+      description: A Cashu NUT error (mode B mint routes)
+      properties:
+        detail: { type: string }
+        code: { type: integer }
     Envelope:
       type: object
       required: [hub_npub, api_version, signed_at_ms, body, sig]

@@ -338,6 +338,8 @@ impl Hub {
                     max_settle_days: None,
                     max_outage_secs_per_day: None,
                     genesis_share_hash: None,
+                    ehash_wallet_file: None,
+                    max_ehash_hold_days: None,
                     // The hub's clock, which these tests move across UTC days,
                     // unless a test audits from a later one.
                     clock,

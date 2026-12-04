@@ -1256,6 +1256,23 @@ def redemption_account(rid: bytes) -> bytes:
     return tagged_hash("hashbridge/ehash-redeem", rid)
 
 
+def swap_origin(ys, outputs) -> bytes:
+    ys = sorted(ys)
+    outs = sorted((b, a) for a, b in outputs)
+    body = compact_size(len(ys)) + b"".join(ys) + compact_size(len(outs))
+    body += b"".join(le(a, 8) + b for b, a in outs)
+    return tagged_hash("hashbridge/ehash-swap", body)
+
+
+def ehash_account() -> bytes:
+    return tagged_hash("hashbridge/ehash-account", b"v1")
+
+
+def keys_hash(keys) -> bytes:
+    """hubledger::ehash::keys_hash: SHA-256 of "amount:pubkey_hex,..." by amount."""
+    return sha256(",".join(f"{a}:{keys[a]}" for a in sorted(keys, key=int)).encode())
+
+
 def is_structured_secret(s: str) -> bool:
     return s.lstrip(" \t\n\r\x0c").startswith("[")
 
@@ -1675,6 +1692,7 @@ def check_ehash(f):
         keys, kid = derive_keyset(H(v["seed"]), v["chain"], v["day"])
         check(kid == v["id"], f"ehash keyset {i} id")
         check({str(a): ec_compressed(_mul(G, k)).hex() for a, k in keys} == v["keys"], f"ehash keyset {i} keys")
+        check(keys_hash(v["keys"]).hex() == v["keys_hash"], f"ehash keyset {i} keys_hash")
         secrets[kid] = dict(keys)
     for i, v in enumerate(f["flows"]):
         k = secrets[v["keyset"]][v["amount"]]
@@ -1710,6 +1728,10 @@ def check_ehash(f):
         rid = redeem_id([H(y) for y in v["ys"]], H(v["script"]))
         check(rid.hex() == v["id"], f"ehash redeem id {i}")
         check(redemption_account(rid).hex() == v["account"], f"ehash redemption account {i}")
+    for i, v in enumerate(f["swap_origins"]):
+        outs = [(o["amount"], H(o["B_"])) for o in v["outputs"]]
+        check(swap_origin([H(y) for y in v["ys"]], outs).hex() == v["origin"], f"ehash swap origin {i}")
+    check(ehash_account().hex() == f["ehash_account"], "ehash account")
     for v in f["structured_secrets"]:
         check(is_structured_secret(v["secret"]) == v["structured"], f"ehash structured {v['secret']!r}")
     for v in f["binding_modes"]:

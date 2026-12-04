@@ -45,6 +45,8 @@ struct Knobs {
     checkstate_pending: bool,
     /// `/v1/checkstate` answers without a states list.
     checkstate_broken: bool,
+    /// The `queued_ms` a redemption's receipt names (now, by default).
+    redeem_queued_ms: Option<u64>,
 }
 
 struct Hub {
@@ -406,8 +408,12 @@ impl Hub {
                 } else {
                     hex::encode(&script)
                 };
+                let queued_ms = match self.knobs.redeem_queued_ms {
+                    Some(q) => q,
+                    None => hubledger::util::now_ms(),
+                };
                 let b = json!({ "redeem_id": named, "sats": sats, "script": paid,
-                                "queued_ms": 1_700_000_000_000u64 });
+                                "queued_ms": queued_ms });
                 self.redemptions.insert(rid, b.clone());
                 if self.knobs.redeem_500_after_commit {
                     self.knobs.redeem_500_after_commit = false;
@@ -1480,6 +1486,33 @@ fn a_tampered_redeem_id_or_script_is_refused() {
         let p = &w.pending_redeems[0];
         assert!(p.error.as_deref().unwrap().contains(want));
         assert!(p.answer.is_some(), "the signed answer is kept as evidence");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A receipt dated long before the redemption was asked for (so an older payment would
+/// count for it) or far in the future (so it would never be due) is refused, and kept.
+#[test]
+fn a_receipt_dated_out_of_bounds_is_refused() {
+    let now = hubledger::util::now_ms();
+    for (name, queued) in [("backdated", 0u64), ("future", now + 30 * 86_400_000)] {
+        let m = Mock::start();
+        let dir = tmp(name);
+        let a = miner(&m, &dir, "a", "b", 32);
+        minted(&m, &a, "all");
+        m.hub().knobs.redeem_queued_ms = Some(queued);
+        let e = fails(&[
+            "ehash-redeem",
+            "--wallet",
+            s(&a.wallet),
+            "--address",
+            &address(4),
+        ]);
+        assert!(e.contains("dates the redemption"), "{e}");
+        let w = wallet(&a.wallet);
+        assert!(w.redemptions.is_empty());
+        assert_eq!(w.pending_redeems.len(), 1);
+        assert!(w.pending_redeems[0].answer.is_some(), "kept as evidence");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

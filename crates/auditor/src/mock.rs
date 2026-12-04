@@ -58,6 +58,9 @@ pub struct MockHub {
     pub chain: MemChain,
     /// The first height whose payments count (`Sources::payments_from_height`).
     pub payments_from: u32,
+    /// How far back from the tip `payments_since` reads, as a node or explorer source
+    /// reads a redemption's script; unbounded when `None`.
+    pub scan_limit: Option<u32>,
 }
 
 impl MockHub {
@@ -109,6 +112,33 @@ impl Sources for MockHub {
     }
     fn payments_from_height(&self) -> u32 {
         self.payments_from
+    }
+    fn payments_since(&self, script: &[u8], from_height: u32) -> Result<Vec<Payment>, SourceError> {
+        if let Some(n) = self.scan_limit {
+            if self.chain_tip()?.saturating_sub(from_height) > n {
+                return Err(SourceError::Other(format!(
+                    "since height {from_height}: more than {n} blocks to read"
+                )));
+            }
+        }
+        Ok(self
+            .chain_payments(script)?
+            .into_iter()
+            .filter(|p| p.height >= from_height)
+            .collect())
+    }
+    /// A mint route's body, unsigned.
+    fn mint_get(&self, path: &str) -> Result<Value, SourceError> {
+        self.routes
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| SourceError::NotFound(path.into()))
+    }
+    /// The body set for `POST <path>`, whatever is posted.
+    fn mint_post(&self, path: &str, _body: &Value) -> Result<Value, SourceError> {
+        self.mint_get(&format!("POST {path}"))
     }
 }
 
@@ -302,6 +332,7 @@ pub fn world() -> World {
         }],
         chain: MemChain::default(),
         payments_from: 0,
+        scan_limit: None,
     };
     hub.set("/key/rotations", json!({ "rotations": [] }));
     hub.set("/hub", hub_info(&key));
@@ -333,6 +364,8 @@ pub fn world() -> World {
         max_settle_days: None,
         max_outage_secs_per_day: None,
         genesis_share_hash: None,
+        ehash_wallet_file: None,
+        max_ehash_hold_days: None,
         clock: Default::default(),
     };
     World {
@@ -494,6 +527,7 @@ fn a_hub_that_will_not_answer_is_named() {
         payments: vec![],
         chain: MemChain::default(),
         payments_from: 0,
+        scan_limit: None,
     };
     let e = audit(&w.cfg, &imposter).unwrap_err();
     assert!(hub_fault(&e), "{e:#}");
@@ -1233,14 +1267,16 @@ fn rule_10_judges_a_day_once_it_is_over() {
         "{:?}",
         c.report.notes
     );
-    // The last millisecond of the day, and a receipt dated past the clock: still not.
+    // The last moments of the day, and a receipt dated past the clock: still not. (The
+    // clock runs on from where it starts: two seconds before midnight, so a loaded test
+    // machine does not carry it past.)
     let mut ahead = fed.clone();
     ahead.push(Receipt {
         unix_ms: (day + 1) * DAY_MS + 1_000,
         ..w.receipts[0].clone()
     });
     let cfg = AuditConfig {
-        clock: Clock::starting_at((day + 1) * DAY_MS - 1),
+        clock: Clock::starting_at((day + 1) * DAY_MS - 2_000),
         ..w.cfg.clone()
     };
     let c = split::check(
@@ -3337,4 +3373,749 @@ fn m6_l1_l2_l6_standalone_arrangement_missing_endpoints_rename_and_reverse_check
         let r_auth = audit(&w.cfg, &AuthDenyAccounts(&w.hub)).unwrap();
         assert_eq!(r_auth.failed_rules(), vec![11], "{:?}", r_auth.failures);
     }
+}
+
+// ---- rule 12: mode B eHash (amendment 54) ----
+
+/// [`world`], miner 1 bound mode B at a hub that mints: it minted two outputs on
+/// today's keyset, both listed and restorable; a block's worth is paid on chain
+/// beside them, so rule 5 holds whatever rule 12 decides.
+struct EhashWorld {
+    w: World,
+    miner: SigningKey,
+    keyset: hubledger::ehash::Keyset,
+    other: hubledger::ehash::Keyset,
+    outputs: Vec<Value>,
+    issuance: Value,
+    /// Listed after it in `GET /ehash/:npub`.
+    extra: Vec<Value>,
+    issued: Value,
+    spent: Value,
+    /// The miner's signed mode B binding, as `GET /ehash/:npub` serves it.
+    binding: Value,
+    /// `/ehash/liabilities`' burned figure, and the eHash account less it.
+    burned: u64,
+}
+
+/// The miner's NIP-98 event for `POST` to `u` with `body`.
+fn blind_auth(miner: &SigningKey, u: &str, body: &str) -> Event {
+    Event::new_signed(
+        miner,
+        hubledger::nostr::kinds::HTTP_AUTH,
+        vec![
+            vec!["u".into(), u.into()],
+            vec!["method".into(), "POST".into()],
+            vec![
+                "payload".into(),
+                hex::encode(hubledger::sha256(body.as_bytes())),
+            ],
+        ],
+        String::new(),
+        hubledger::util::now_ms() / 1000,
+    )
+}
+
+fn ehash_world() -> EhashWorld {
+    ehash_world_in(world(), (192, 0))
+}
+
+/// [`ehash_world`] in `w`, the issuance's 192 sats taken from the miner's
+/// `(federation, upstream)` balances by `parts`.
+fn ehash_world_in(mut w: World, parts: (u64, u64)) -> EhashWorld {
+    use hubledger::ehash as cashu;
+    let miner = SigningKey::from_seed("miner 1");
+    assert_eq!(miner.pubkey(), w.cfg.miner_npub);
+    w.cfg.miner_key = Some(miner.clone());
+    let hub = w.hub.key.pubkey();
+    let seed = [7u8; 32];
+    let day = cashu::utc_day(hubledger::util::now_ms());
+    let keyset = cashu::derive_keyset(&seed, "regtest", day);
+    let other = cashu::derive_keyset(&seed, "regtest", day + 1);
+    let outs = hb_miner::ehash::new_outputs(&[64, 128]).unwrap();
+    let mut outputs = Vec::new();
+    let mut pairs = Vec::new();
+    for o in &outs {
+        let b = cashu::parse_point_hex(&o.b).unwrap();
+        let (c, d) = cashu::sign_blinded(&keyset.key(o.amount).unwrap().secret, &b).unwrap();
+        outputs.push(json!({
+            "amount": o.amount,
+            "id": keyset.id,
+            "B_": o.b,
+            "C_": hex::encode(c.serialize()),
+            "dleq": { "e": hex::encode(d.e), "s": hex::encode(d.s) },
+        }));
+        pairs.push((o.amount, b.serialize()));
+    }
+    let body = json!({
+        "keyset": keyset.id,
+        "outputs": outs.iter().map(|o| json!({ "amount": o.amount, "id": keyset.id, "B_": o.b }))
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
+    let ev = blind_auth(
+        &miner,
+        &format!("http://hub.example/ehash/blind?hub={}", hub.hex()),
+        &body,
+    );
+    let issuance = json!({
+        "issuance_id": cashu::issuance_id(&miner.pubkey(), &keyset.id, &pairs).hex(),
+        "keyset": keyset.id,
+        "sats": 192,
+        "parts": { "federation": parts.0, "upstream": parts.1 },
+        "outputs": outputs,
+        "auth_event": ev,
+        "auth_body": body,
+    });
+    let mut info = w
+        .hub
+        .routes
+        .lock()
+        .unwrap()
+        .get("/hub")
+        .cloned()
+        .unwrap_or_else(|| hub_info(&w.hub.key));
+    info["ehash"] = json!({
+        "experimental": true, "unit": "sat", "active_keyset": keyset.id,
+        "hold_days": 0.0, "redeem_min_sats": 1000, "max_outstanding_sats": 1_000_000,
+    });
+    w.hub.set("/hub", info);
+    let issued = json!({ "items": outputs.iter().enumerate()
+        .map(|(i, o)| json!({ "seq": i + 1, "amount": o["amount"], "B_": o["B_"], "C_": o["C_"] }))
+        .collect::<Vec<_>>() });
+    let binding = serde_json::to_value(Event::new_signed(
+        &miner,
+        kinds::PAYOUT_BINDING,
+        vec![
+            tag("d", "any"),
+            tag("script", hex::encode(script(1))),
+            tag("mode", "B"),
+        ],
+        String::new(),
+        1,
+    ))
+    .unwrap();
+    let mut e = EhashWorld {
+        w,
+        miner,
+        keyset,
+        other,
+        outputs,
+        issuance,
+        extra: Vec::new(),
+        issued,
+        spent: json!({ "items": [] }),
+        binding,
+        burned: 0,
+    };
+    e.serve();
+    e
+}
+
+impl EhashWorld {
+    /// Serve the issuance, the keyset, the lists and the liabilities as they stand.
+    fn serve(&mut self) {
+        let hub = &self.w.hub;
+        let id = self.keyset.id.clone();
+        let mut all = vec![self.issuance.clone()];
+        all.extend(self.extra.iter().cloned());
+        hub.set(
+            &format!(
+                "/ehash/{}?hub={}&after=0&limit=500",
+                self.miner.pubkey().hex(),
+                hub.key.pubkey().hex()
+            ),
+            json!({ "mode": "B", "binding": self.binding, "issuances": all, "truncated": false }),
+        );
+        let keys: serde_json::Map<String, Value> = self
+            .keyset
+            .public_keys()
+            .iter()
+            .map(|(a, p)| (a.to_string(), json!(hex::encode(p.serialize()))))
+            .collect();
+        hub.set(
+            &format!("/ehash/v1/keys/{id}"),
+            json!({ "keysets": [{ "id": id, "unit": "sat", "keys": keys }] }),
+        );
+        hub.set(
+            "POST /ehash/v1/restore",
+            json!({
+                "outputs": self.outputs.iter().map(|o| json!({ "amount": o["amount"], "id": id, "B_": o["B_"] })).collect::<Vec<_>>(),
+                "signatures": self.outputs.iter().map(|o| json!({ "amount": o["amount"], "id": id, "C_": o["C_"], "dleq": o["dleq"] })).collect::<Vec<_>>(),
+            }),
+        );
+        let issued: u64 = self.issued["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["amount"].as_u64().unwrap())
+            .sum();
+        hub.set(
+            &format!("/ehash/keysets/{id}/issued?after=0&limit=500"),
+            self.issued.clone(),
+        );
+        hub.set(
+            &format!("/ehash/keysets/{id}/spent?after=0&limit=500"),
+            self.spent.clone(),
+        );
+        let burned = self.burned;
+        hub.set(
+            "/ehash/liabilities",
+            json!({
+                "keysets": [{
+                    "id": id, "issued_sats": 192, "burned_sats": burned,
+                    "keys_hash": hex::encode(hubledger::ehash::keys_hash(&self.keyset.public_keys())),
+                    "max_issued_seq": 1_000, "max_spent_seq": 1_000,
+                }],
+                "total_issued_sats": 192, "total_burned_sats": burned,
+                "outstanding_sats": 192u64.saturating_sub(burned),
+                "ehash_account_balance_sats": issued as i64 - burned as i64,
+            }),
+        );
+    }
+
+    fn audit(&self) -> Report {
+        audit(&self.w.cfg, &self.w.hub).unwrap()
+    }
+}
+
+fn rule_12(r: &Report, part: &str) -> bool {
+    r.failures
+        .iter()
+        .any(|f| f.rule == 12 && f.detail.starts_with(part))
+}
+
+#[test]
+fn an_honest_mint_passes_rule_12() {
+    let e = ehash_world();
+    let r = e.audit();
+    assert!(r.ok(), "{:?}", r.failures);
+    assert_eq!(r.rules[&12], Status::Pass);
+    assert_eq!(r.rules[&5], Status::Pass);
+    let kept = r.memory.ehash.as_ref().expect("the mint is kept");
+    assert_eq!(kept.keysets[&e.keyset.id].issued_sats, 192);
+}
+
+#[test]
+fn an_issuance_the_miner_did_not_ask_for_fails_rule_12a() {
+    let mut e = ehash_world();
+    // The hub lists 192 sats of outputs and debited 1,192.
+    e.issuance["parts"]["federation"] = json!(1_192);
+    e.issuance["sats"] = json!(1_192);
+    e.serve();
+    let r = e.audit();
+    assert!(rule_12(&r, "12(a)"), "{:?}", r.failures);
+    // An auth body other than the one the event signs.
+    let mut e = ehash_world();
+    e.issuance["auth_body"] = json!("{}");
+    e.serve();
+    assert!(rule_12(&e.audit(), "12(a)"));
+}
+
+#[test]
+fn a_signature_under_unpublished_keys_fails_rule_12b() {
+    use hubledger::ehash as cashu;
+    let mut e = ehash_world();
+    let b = cashu::parse_point_hex(e.outputs[0]["B_"].as_str().unwrap()).unwrap();
+    let (c, d) = cashu::sign_blinded(&e.other.key(64).unwrap().secret, &b).unwrap();
+    for v in [&mut e.outputs[0], &mut e.issuance["outputs"][0]] {
+        v["C_"] = json!(hex::encode(c.serialize()));
+        v["dleq"] = json!({ "e": hex::encode(d.e), "s": hex::encode(d.s) });
+    }
+    e.serve();
+    let r = e.audit();
+    assert!(rule_12(&r, "12(b)"), "{:?}", r.failures);
+}
+
+#[test]
+fn an_unlisted_output_fails_rule_12c() {
+    let mut e = ehash_world();
+    e.issued["items"].as_array_mut().unwrap().pop();
+    e.serve();
+    let r = e.audit();
+    assert!(rule_12(&r, "12(c)"), "{:?}", r.failures);
+    // Counters that ran backwards since the last run fail too.
+    let e = ehash_world();
+    let first = e.audit();
+    let mut kept = first.memory.ehash.clone().unwrap();
+    kept.keysets.get_mut(&e.keyset.id).unwrap().issued_sats = 10_000;
+    let mut mem = first.memory.clone();
+    mem.ehash = Some(kept);
+    let r = audit_with(&e.w.cfg, &e.w.hub, &mem).unwrap();
+    assert!(rule_12(&r, "12(c)"), "{:?}", r.failures);
+}
+
+#[test]
+fn an_unpaid_redemption_fails_rule_12d() {
+    use hubledger::ehash as cashu;
+    let e = ehash_world();
+    let hub = &e.w.hub;
+    let script = script(9);
+    let ys = vec![[2u8; 33], [3u8; 33]];
+    let rid = cashu::redeem_id(&ys, &script).hex();
+    let sats = 5 * BLOCK_SATS;
+    let receipt = Envelope::sign(
+        &hub.key,
+        json!({ "redeem_id": rid, "script": hex::encode(&script), "sats": sats, "queued_ms": 1_000u64 }),
+        hub.signed_at_ms,
+    );
+    let mut wallet = hb_miner::ehash::Wallet {
+        hub_npub: Some(hub.key.pubkey()),
+        ..Default::default()
+    };
+    wallet.redemptions.push(hb_miner::ehash::Redemption {
+        redeem_id: rid,
+        sats,
+        address: "bcrt1q".into(),
+        script: hex::encode(&script),
+        queued_ms: 1_000,
+        ys: ys.iter().map(hex::encode).collect(),
+        envelope: receipt,
+        txid: None,
+        created_ms: None,
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "hb-auditor-ehash-{}-{}",
+        std::process::id(),
+        hubledger::util::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("wallet.json");
+    wallet.save(&file).unwrap();
+    let mut cfg = e.w.cfg.clone();
+    cfg.ehash_wallet_file = Some(file);
+    // No output pays it.
+    let r = audit(&cfg, hub).unwrap();
+    assert!(rule_12(&r, "12(d)"), "{:?}", r.failures);
+    // Paid in full, it passes, and rule 5 does not count that output for the miner.
+    let mut e2 = ehash_world();
+    e2.w.hub.payments.push(Payment {
+        txid: Key32([8; 32]),
+        vout: 1,
+        sats,
+        height: 130,
+    });
+    let r = audit(&cfg, &e2.w.hub).unwrap();
+    assert!(!rule_12(&r, "12(d)"), "{:?}", r.failures);
+    assert_eq!(r.rules[&5], Status::Pass, "{:?}", r.failures);
+}
+
+/// Rule 12's findings past (a) to (d), and rule 5's figure, for the honest world.
+fn honest_received() -> u64 {
+    let r = ehash_world().audit();
+    assert!(r.ok(), "{:?}", r.failures);
+    r.received_sats
+}
+
+#[test]
+fn an_issuance_listed_twice_fails_rule_12a_and_counts_once() {
+    let honest = honest_received();
+    // The same issuance again: the same id, event and outputs.
+    let mut e = ehash_world();
+    e.extra.push(e.issuance.clone());
+    e.serve();
+    let r = e.audit();
+    assert!(rule_12(&r, "12(a)"), "{:?}", r.failures);
+    assert_eq!(r.received_sats, honest, "counted once");
+    // Another issuance repeating one of the first's outputs under its own id.
+    let mut e = ehash_world();
+    let mut again = e.issuance.clone();
+    again["issuance_id"] = json!("ab".repeat(32));
+    again["auth_event"]["id"] = json!("cd".repeat(32));
+    e.extra.push(again);
+    e.serve();
+    let r = e.audit();
+    assert!(rule_12(&r, "12(a)"), "{:?}", r.failures);
+    assert!(r.received_sats <= honest, "{} > {honest}", r.received_sats);
+}
+
+#[test]
+fn a_body_asking_for_nothing_or_off_its_keyset_fails_rule_12a() {
+    for body in [
+        json!({ "keyset": "00", "outputs": [] }).to_string(),
+        "{\"keyset\":\"00\"}".to_string(),
+    ] {
+        let mut e = ehash_world();
+        let hub = e.w.hub.key.pubkey();
+        e.issuance["auth_body"] = json!(body);
+        e.issuance["auth_event"] = serde_json::to_value(blind_auth(
+            &e.miner,
+            &format!("http://hub.example/ehash/blind?hub={}", hub.hex()),
+            &body,
+        ))
+        .unwrap();
+        e.serve();
+        let r = e.audit();
+        assert!(rule_12(&r, "12(a)"), "{:?}", r.failures);
+    }
+}
+
+/// The hub signs the 64-sat output the miner asked for with its 1-sat key, and lists,
+/// restores and counts it as 1 sat: the miner's wallet holds 1 sat, and rule 5 must
+/// not credit the 64.
+#[test]
+fn a_denomination_signed_short_fails_rule_12_and_is_not_credited() {
+    use hubledger::ehash as cashu;
+    let honest = honest_received();
+    let mut e = ehash_world();
+    let id = e.keyset.id.clone();
+    let b = cashu::parse_point_hex(e.outputs[0]["B_"].as_str().unwrap()).unwrap();
+    let (c, d) = cashu::sign_blinded(&e.keyset.key(1).unwrap().secret, &b).unwrap();
+    let c = hex::encode(c.serialize());
+    let dleq = json!({ "e": hex::encode(d.e), "s": hex::encode(d.s) });
+    for v in [&mut e.outputs[0], &mut e.issuance["outputs"][0]] {
+        v["C_"] = json!(c);
+        v["dleq"] = dleq.clone();
+    }
+    e.issued["items"][0]["amount"] = json!(1);
+    e.issued["items"][0]["C_"] = json!(c);
+    e.serve();
+    // Restored as 1 sat, the DLEQ proof holding against the 1-sat key.
+    let mut outs: Vec<Value> = Vec::new();
+    let mut sigs: Vec<Value> = Vec::new();
+    for (i, o) in e.outputs.iter().enumerate() {
+        let amount = if i == 0 {
+            json!(1)
+        } else {
+            o["amount"].clone()
+        };
+        outs.push(json!({ "amount": amount, "id": id, "B_": o["B_"] }));
+        sigs.push(json!({ "amount": amount, "id": id, "C_": o["C_"], "dleq": o["dleq"] }));
+    }
+    e.w.hub.set(
+        "POST /ehash/v1/restore",
+        json!({ "outputs": outs, "signatures": sigs }),
+    );
+    let r = e.audit();
+    assert!(rule_12(&r, "12(b)"), "{:?}", r.failures);
+    assert!(rule_12(&r, "12(c)"), "{:?}", r.failures);
+    assert_eq!(
+        r.received_sats,
+        honest - 192,
+        "the issuance is not credited"
+    );
+}
+
+/// The miner's NIP-98 event for another hub, or for another path, copied onto this
+/// hub's lists: neither is this hub's issuance.
+#[test]
+fn an_issuance_authorized_for_another_hub_fails_rule_12a() {
+    let honest = honest_received();
+    let other = SigningKey::from_seed("another hub").pubkey();
+    let e0 = ehash_world();
+    let this = e0.w.hub.key.pubkey();
+    for u in [
+        format!("http://hub.example/ehash/blind?hub={}", other.hex()),
+        format!(
+            "http://hub.example/ehash/blind?hub={}&hub={}",
+            this.hex(),
+            other.hex()
+        ),
+        format!("http://hub.example/other/ehash/blind?hub={}", this.hex()),
+        "http://hub.example/ehash/blind".to_string(),
+    ] {
+        let mut e = ehash_world();
+        let body = e.issuance["auth_body"].as_str().unwrap().to_string();
+        e.issuance["auth_event"] = serde_json::to_value(blind_auth(&e.miner, &u, &body)).unwrap();
+        e.serve();
+        let r = e.audit();
+        assert!(rule_12(&r, "12(a)"), "{u}: {:?}", r.failures);
+        assert_eq!(r.received_sats, honest - 192, "{u}: not credited");
+    }
+}
+
+#[test]
+fn a_spent_list_repeating_a_y_or_burning_past_issued_fails_rule_12c() {
+    use hubledger::ehash as cashu;
+    let y = hex::encode(cashu::secret_y("a").unwrap());
+    let mut e = ehash_world();
+    e.burned = 128;
+    e.spent = json!({ "items": [
+        { "seq": 1, "amount": 64, "Y": y },
+        { "seq": 2, "amount": 64, "Y": y },
+    ] });
+    e.serve();
+    let r = e.audit();
+    assert!(
+        r.failures
+            .iter()
+            .any(|f| f.rule == 12 && f.detail.contains("listed twice")),
+        "{:?}",
+        r.failures
+    );
+    // Seqs that do not advance, and a key that is not a point.
+    for items in [
+        json!([{ "seq": 2, "amount": 64, "Y": y }, { "seq": 2, "amount": 64, "Y": hex::encode(cashu::secret_y("b").unwrap()) }]),
+        json!([{ "seq": 1, "amount": 128, "Y": format!("02{}", "00".repeat(32)) }]),
+    ] {
+        let mut e = ehash_world();
+        e.burned = 128;
+        e.spent = json!({ "items": items });
+        e.serve();
+        assert!(rule_12(&e.audit(), "12(c)"));
+    }
+    // More burned than issued.
+    let mut e = ehash_world();
+    e.burned = 500;
+    e.serve();
+    let r = e.audit();
+    assert!(
+        r.failures
+            .iter()
+            .any(|f| f.rule == 12 && f.detail.contains("burned 500 sats of the 192")),
+        "{:?}",
+        r.failures
+    );
+}
+
+/// What \`GET /ehash/:npub\` says of the miner's mode is the miner's own binding's.
+#[test]
+fn mode_b_needs_the_miners_signed_binding() {
+    let mut e = ehash_world();
+    e.binding = Value::Null;
+    e.issuance["auth_body"] = json!("{}");
+    e.serve();
+    let r = e.audit();
+    assert!(
+        r.notes.iter().any(|n| n.contains("serves no binding")),
+        "{:?}",
+        r.notes
+    );
+    // Rule 12(c) runs without the miner's key.
+    let mut e = ehash_world();
+    e.issued["items"].as_array_mut().unwrap().pop();
+    e.serve();
+    e.w.cfg.miner_key = None;
+    let r = e.audit();
+    assert!(rule_12(&r, "12(c)"), "{:?}", r.failures);
+}
+
+/// A redemption receipt, as the hub signs it, in a wallet of this hub's.
+fn redemption_of(
+    hub: &MockHub,
+    script: &[u8],
+    ys: &[[u8; 33]],
+    sats: u64,
+    queued_ms: u64,
+) -> hb_miner::ehash::Redemption {
+    use hubledger::ehash as cashu;
+    let rid = cashu::redeem_id(ys, script).hex();
+    let receipt = Envelope::sign(
+        &hub.key,
+        json!({ "redeem_id": rid, "script": hex::encode(script), "sats": sats, "queued_ms": queued_ms }),
+        hub.signed_at_ms,
+    );
+    hb_miner::ehash::Redemption {
+        redeem_id: rid,
+        sats,
+        address: "bcrt1q".into(),
+        script: hex::encode(script),
+        queued_ms,
+        ys: ys.iter().map(hex::encode).collect(),
+        envelope: receipt,
+        txid: None,
+        created_ms: None,
+    }
+}
+
+fn wallet_file(
+    hub: &MockHub,
+    rs: Vec<hb_miner::ehash::Redemption>,
+    name: &str,
+) -> std::path::PathBuf {
+    let mut wallet = hb_miner::ehash::Wallet {
+        hub_npub: Some(hub.key.pubkey()),
+        ..Default::default()
+    };
+    wallet.redemptions = rs;
+    let dir = std::env::temp_dir().join(format!(
+        "hb-auditor-ehash-{name}-{}-{}",
+        std::process::id(),
+        hubledger::util::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("wallet.json");
+    wallet.save(&file).unwrap();
+    file
+}
+
+/// Bitcoin Core merges a round's outputs to one address: two redemptions to one
+/// script are paid by one output of their sum, which pays each once; one output of
+/// one redemption's sats pays only one of them.
+#[test]
+fn redemptions_merged_into_one_output_are_paid_once_each() {
+    let e = ehash_world();
+    let s = script(9);
+    let sats = 2 * BLOCK_SATS;
+    let rs = vec![
+        redemption_of(&e.w.hub, &s, &[[2u8; 33]], sats, 1_000),
+        redemption_of(&e.w.hub, &s, &[[3u8; 33]], sats, 1_000),
+    ];
+    let mut cfg = e.w.cfg.clone();
+    cfg.ehash_wallet_file = Some(wallet_file(&e.w.hub, rs, "merged"));
+    let honest = honest_received();
+    let mut e2 = ehash_world();
+    e2.w.hub.payments.push(Payment {
+        txid: Key32([8; 32]),
+        vout: 1,
+        sats: 2 * sats,
+        height: 130,
+    });
+    let r = audit(&cfg, &e2.w.hub).unwrap();
+    assert!(!rule_12(&r, "12(d)"), "{:?}", r.failures);
+    assert_eq!(r.received_sats, honest, "neither counts for the miner");
+    // One output of one redemption's sats: the other is unpaid.
+    let mut e3 = ehash_world();
+    e3.w.hub.payments.push(Payment {
+        txid: Key32([8; 32]),
+        vout: 1,
+        sats,
+        height: 130,
+    });
+    let r = audit(&cfg, &e3.w.hub).unwrap();
+    assert_eq!(
+        r.failures
+            .iter()
+            .filter(|f| f.rule == 12 && f.detail.starts_with("12(d)"))
+            .count(),
+        1,
+        "{:?}",
+        r.failures
+    );
+    // A redemption and more beside it in one output: the rest counts for rule 5.
+    let rs = vec![redemption_of(&e.w.hub, &s, &[[2u8; 33]], sats, 1_000)];
+    cfg.ehash_wallet_file = Some(wallet_file(&e.w.hub, rs, "rest"));
+    let mut e4 = ehash_world();
+    e4.w.hub.payments.push(Payment {
+        txid: Key32([8; 32]),
+        vout: 1,
+        sats: sats + 5_000,
+        height: 130,
+    });
+    let r = audit(&cfg, &e4.w.hub).unwrap();
+    assert!(!rule_12(&r, "12(d)"), "{:?}", r.failures);
+    assert_eq!(r.received_sats, honest + 5_000);
+}
+
+#[test]
+fn a_receipt_dated_ahead_or_before_the_request_fails_rule_12d() {
+    let e = ehash_world();
+    let s = script(9);
+    let now = hubledger::util::now_ms();
+    let ahead = redemption_of(&e.w.hub, &s, &[[2u8; 33]], BLOCK_SATS, now + 30 * DAY_MS);
+    let mut before = redemption_of(&e.w.hub, &s, &[[3u8; 33]], BLOCK_SATS, 1_000);
+    before.created_ms = Some(now);
+    let mut cfg = e.w.cfg.clone();
+    cfg.ehash_wallet_file = Some(wallet_file(&e.w.hub, vec![ahead, before], "dated"));
+    let r = audit(&cfg, &e.w.hub).unwrap();
+    for why in ["in the future", "before the miner"] {
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| f.rule == 12 && f.detail.contains(why)),
+            "{why}: {:?}",
+            r.failures
+        );
+    }
+}
+
+/// A split miner's upstream balance minted as eHash is paid: the federation audit,
+/// which counts both paths' dues, counts both paths' eHash.
+#[test]
+fn a_federation_audit_counts_upstream_ehash() {
+    let (mut w, _) = upstream_world(DONATION_BPS);
+    federation_audit_of(&mut w);
+    let before = audit(&w.cfg, &w.hub).unwrap().received_sats;
+    let e = ehash_world_in(w, (0, 192));
+    let r = e.audit();
+    assert!(!rule_12(&r, "12("), "{:?}", r.failures);
+    assert_eq!(r.received_sats, before + 192, "{:?}", r.notes);
+}
+
+/// A redemption too old for the source to read back to leaves a note; a newer one to the
+/// same script, unpaid, still fails 12(d).
+#[test]
+fn an_old_redemption_does_not_hide_a_newer_unpaid_one_to_its_script() {
+    let mut e = ehash_world();
+    let now_s = hubledger::util::now_ms() / 1000;
+    let times: Vec<(u32, u32, u64, u64)> = (0..5_000u64)
+        .map(|h| ((now_s - (4_999 - h) * 600) as u32, T1, 312_500_000, 0))
+        .collect();
+    e.w.hub.chain = MemChain::from_times(&times);
+    e.w.hub.scan_limit = Some(crate::node::MAX_SCRIPT_SCAN_BLOCKS);
+    let at = |h: usize| u64::from(times[h].0) * 1000;
+    let s = script(9);
+    let old = redemption_of(&e.w.hub, &s, &[[2u8; 33]], BLOCK_SATS, at(100));
+    let new = redemption_of(&e.w.hub, &s, &[[3u8; 33]], BLOCK_SATS, at(4_500));
+    let (old_id, new_id) = (
+        old.redeem_id[..16].to_string(),
+        new.redeem_id[..16].to_string(),
+    );
+    let mut cfg = e.w.cfg.clone();
+    cfg.ehash_wallet_file = Some(wallet_file(&e.w.hub, vec![old, new], "old-and-new"));
+    let r = audit(&cfg, &e.w.hub).unwrap();
+    let d: Vec<_> = r
+        .failures
+        .iter()
+        .filter(|f| f.rule == 12 && f.detail.starts_with("12(d)"))
+        .collect();
+    assert_eq!(d.len(), 1, "{:?}", r.failures);
+    assert!(d[0].detail.contains(&new_id), "{:?}", d[0]);
+    assert!(r.notes.iter().any(|n| n.contains(&old_id)), "{:?}", r.notes);
+    // Paid, the newer one passes; the older one is still only a note.
+    e.w.hub.payments.push(Payment {
+        txid: Key32([8; 32]),
+        vout: 1,
+        sats: BLOCK_SATS,
+        height: 4_700,
+    });
+    let r = audit(&cfg, &e.w.hub).unwrap();
+    assert!(!rule_12(&r, "12(d)"), "{:?}", r.failures);
+}
+
+/// A receipt the miner's wallet refused stays evidence after the hub stops minting.
+#[test]
+fn a_refused_receipt_fails_rule_12d_after_the_mint_is_gone() {
+    let e = ehash_world();
+    let hub = &e.w.hub;
+    let s = script(9);
+    let ys = [[2u8; 33]];
+    let rid = hubledger::ehash::redeem_id(&ys, &s).hex();
+    let now = hubledger::util::now_ms();
+    // The hub promised 1,000 sats of 5,000.
+    let answer = Envelope::sign(
+        &hub.key,
+        json!({ "redeem_id": rid, "script": hex::encode(&s), "sats": 1_000, "queued_ms": now }),
+        hub.signed_at_ms,
+    );
+    let mut wallet = hb_miner::ehash::Wallet {
+        hub_npub: Some(hub.key.pubkey()),
+        ..Default::default()
+    };
+    wallet.pending_redeems.push(hb_miner::ehash::PendingRedeem {
+        id: rid,
+        address: "bcrt1q".into(),
+        script: hex::encode(&s),
+        sats: 5_000,
+        inputs: Vec::new(),
+        body: String::new(),
+        created_ms: now,
+        error: Some("the hub's receipt is for 1000 sats".into()),
+        answer: Some(serde_json::to_value(&answer).unwrap()),
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "hb-auditor-ehash-refused-{}-{now}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("wallet.json");
+    wallet.save(&file).unwrap();
+    let mut cfg = e.w.cfg.clone();
+    cfg.ehash_wallet_file = Some(file);
+    assert!(rule_12(&audit(&cfg, hub).unwrap(), "12(d)"));
+    // The hub turns its mint off.
+    let mut info = hub.body("/hub");
+    info["ehash"] = Value::Null;
+    hub.set("/hub", info);
+    let r = audit(&cfg, hub).unwrap();
+    assert!(rule_12(&r, "12(d)"), "{:?}", r.failures);
 }

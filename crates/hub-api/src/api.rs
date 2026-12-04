@@ -11,6 +11,8 @@
 //! `[api] trusted_proxies`, the address the proxy says it heard from
 //! (`X-Forwarded-For`), an IPv6 client by its /64.
 
+mod ehash;
+
 use crate::engine::bindings::MAX_BINDING_BYTES;
 use crate::nip98;
 use crate::store::Store;
@@ -751,12 +753,6 @@ async fn key_rotations(State(s): State<ApiState>) -> ApiResult {
     signed(&s.engine, body)
 }
 
-async fn ehash() -> ApiResult {
-    Err(ApiError::ModeDisabled(
-        "this hub pays in mode A; eHash (mode B) is not enabled".into(),
-    ))
-}
-
 async fn health(State(s): State<ApiState>) -> Response {
     public_cors(Json(s.engine.lock().unwrap().health_body()))
 }
@@ -932,8 +928,7 @@ pub fn router(engine: SharedEngine) -> Router {
             "/binding",
             post(binding).layer(DefaultBodyLimit::max(4 * MAX_BINDING_BYTES)),
         )
-        .route("/ehash/blind", post(ehash))
-        .route("/ehash/:npub", get(ehash))
+        .merge(ehash::routes())
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))

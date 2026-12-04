@@ -1033,7 +1033,8 @@ fn b64url(b: &[u8]) -> String {
 /// 4231 HMAC, two hub keysets, a mint-unblind-verify flow on one with its DLEQ
 /// proofs and tampered copies, tokens every implementation parses (and the V4
 /// bytes it re-encodes them to) or refuses, the issuance and redemption ids, and
-/// the binding's payout mode tag.
+/// the binding's payout mode tag, the swap origins, the eHash account and each keyset's
+/// `keys_hash`.
 fn ehash() -> Value {
     use hubledger::ehash::{self as eh, vectors as v, Point, Proof, ProofDleq, Token};
     use hubledger::nostr::PayoutMode;
@@ -1075,6 +1076,7 @@ fn ehash() -> Value {
                 "day": k.day,
                 "id": k.id,
                 "keys": Value::Object(k.keys.iter().map(|m| (m.amount.to_string(), json!(hx(&m.public)))).collect()),
+                "keys_hash": hex::encode(eh::keys_hash(&k.public_keys())),
             })
         })
         .collect();
@@ -1583,6 +1585,20 @@ fn ehash() -> Value {
         redeem(&ys[..1], &p2wpkh)
     ]);
 
+    let swap = |ys: &[[u8; 33]], o: &[(u64, [u8; 33])]| {
+        json!({
+            "ys": ys.iter().map(hex::encode).collect::<Vec<_>>(),
+            "outputs": o.iter().map(|(a, b)| json!({ "amount": a, "B_": hex::encode(b) })).collect::<Vec<_>>(),
+            "origin": eh::swap_origin(ys, o).hex(),
+        })
+    };
+    let swap_origins = json!([
+        swap(&ys, &outputs),
+        swap(&ys_rev, &rev),
+        swap(&ys[..1], &outputs),
+        swap(&ys, &outputs[..1]),
+    ]);
+
     let structured: Vec<Value> = [
         "[\"P2PK\",{}]",
         " [",
@@ -1633,6 +1649,8 @@ fn ehash() -> Value {
         "tokens": { "valid": valid, "invalid": invalid },
         "issuance_ids": issuance_ids,
         "redeem_ids": redeem_ids,
+        "swap_origins": swap_origins,
+        "ehash_account": eh::ehash_account().hex(),
         "structured_secrets": structured,
         "binding_modes": modes,
     })

@@ -73,6 +73,7 @@
 //! mines only upstream is owed.
 
 pub mod account;
+mod ehash;
 pub mod esplora;
 #[cfg(test)]
 mod mock;
@@ -262,6 +263,12 @@ pub struct AuditConfig {
     /// What time it is: the system's clock, which tests move across UTC days as
     /// they move the hub's.
     pub clock: Clock,
+    /// `[miner] ehash_wallet_file` (`--ehash-wallet`): the miner's mode B wallet as
+    /// hb-miner writes it (format 1), whose redemptions rule 12(d) checks.
+    pub ehash_wallet_file: Option<std::path::PathBuf>,
+    /// `[rules] max_ehash_hold_days`: the longest rule 5 waits a mode B miner's hold,
+    /// whatever the hub publishes (0 to 30). `None`: 14.
+    pub max_ehash_hold_days: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1613,12 +1620,53 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         cx.report.account = Some(c.report);
     }
 
+    // ---- rule 12: mode B eHash (amendment 54) ----
+    let eh = {
+        let g = ehash::Given {
+            keys: &keys,
+            info: &info,
+            kept: memory.ehash.as_ref(),
+            interval_ms: policy.interval_s.saturating_mul(1000),
+            tip: src.chain_tip()?,
+        };
+        ehash::check(cfg, src, &g)?
+    };
+    cx.report.notes.extend(eh.notes.iter().cloned());
+    if let Some(s) = &eh.seen {
+        memory.ehash = Some(s.clone());
+    }
+    if eh.ran {
+        for f in &eh.findings {
+            cx.fail(12, None, f.clone());
+        }
+        if eh.findings.is_empty() {
+            cx.pass(12);
+        } else {
+            emit_evidence(
+                cfg,
+                &mut cx,
+                12,
+                0,
+                None,
+                json!({
+                    "findings": eh.findings,
+                    "issuances_checked": eh.issuances_checked,
+                    "redemptions_checked": eh.redemptions_checked,
+                    "note": "mode B eHash: issuances, signatures, liabilities and redemptions (rule 12)",
+                }),
+                src,
+            );
+        }
+    }
+    // A mode B balance is the miner's to mint for the hub's hold: rule 5 waits it out.
+    let hold_ms = if eh.mode_b { eh.hold_ms } else { 0 };
+
     // ---- rules 8 and 9: upstream terms and obligations (TDR 06 step 5) ----
     // On the upstream path for themselves; on the federation path for the
     // upstream dues rule 5 adds to the federation's.
     let ctx = upstream::Given {
         keys: &keys,
-        interval_s: policy.interval_s,
+        interval_s: policy.interval_s.saturating_add(hold_ms / 1000),
         max_settle_days: cfg.max_settle_days.unwrap_or(MAX_SETTLE_DAYS),
         rates,
         listed: listed.as_deref(),
@@ -1737,12 +1785,24 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         let mut late: HashMap<u32, Option<SnapView>> = HashMap::new();
         let mut unserved: BTreeMap<u32, usize> = BTreeMap::new();
         let mut foreign: BTreeMap<u32, usize> = BTreeMap::new();
+        // A mode B miner's due counts once the hold has passed since grace ended: the
+        // last height whose block is that old (by its header's time, else by ten
+        // minutes a block).
+        let held_to: Option<u32> = if hold_ms == 0 {
+            Some(tip)
+        } else {
+            let before = cfg.clock.now_ms().saturating_sub(hold_ms) / 1000;
+            match ehash::last_height_by(src, tip, before) {
+                Some(h) => h,
+                None => tip.checked_sub(u32::try_from(hold_ms / 600_000).unwrap_or(u32::MAX)),
+            }
+        };
         for b in blocks.iter().filter(|b| {
-            b.matured
-                && b.height
-                    .saturating_add(maturity)
-                    .saturating_add(cfg.grace_blocks)
-                    <= tip
+            let at = b
+                .height
+                .saturating_add(maturity)
+                .saturating_add(cfg.grace_blocks);
+            b.matured && at <= tip && held_to.is_some_and(|h| at <= h)
         }) {
             let Some(hp) = b.hubs.iter().find(|h| &h.hub_npub == hub) else {
                 continue;
@@ -1839,10 +1899,20 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         let (up_due, up_days) = up.as_ref().map_or((0, 0), |u| (u.dues_sats, u.days_due));
         expected = expected.saturating_add(up_due);
         cx.report.upstream_due_sats = up_due;
-        let received = src
-            .chain_payments(script)?
-            .iter()
-            .fold(0u64, |a, p| a.saturating_add(p.sats));
+        // What the chain paid the script (less the outputs rule 12(d) counted as
+        // redemptions) and the eHash the miner was verifiably issued.
+        // The federation audit counts both paths' dues when the hub has an upstream, so
+        // both paths' eHash too: what a mint took from the upstream balance was paid.
+        // The parts are the hub's own account; the federation audit's sum holds it to it.
+        let minted = match (fed, up.is_some()) {
+            (true, true) => eh.verified.0.saturating_add(eh.verified.1),
+            (true, false) => eh.verified.0,
+            (false, _) => eh.verified.1,
+        };
+        let received = src.chain_payments(script)?.iter().fold(minted, |a, p| {
+            let used = eh.used.get(&(p.txid, p.vout)).copied().unwrap_or(0);
+            a.saturating_add(p.sats.saturating_sub(used))
+        });
         cx.report.expected_sats = expected;
         cx.report.received_sats = received;
         if cx.report.blocks_checked > 0 || up_days > 0 {
@@ -1880,8 +1950,9 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
 fn finish(mut cx: Ctx, memory: Memory) -> Report {
     // Rules 6 and 7 are the share chain's; 8 and 9 the upstream path's; 10
     // the federation audit's, for a miner that declares its split; 11 for a
-    // miner that declares an Arrangement 2 pool account.
-    for rule in 1..=11u8 {
+    // miner that declares an Arrangement 2 pool account; 12 for a hub that mints
+    // eHash (mode B).
+    for rule in 1..=12u8 {
         let st = match cx.touched.get(&rule) {
             Some(true) => Status::Pass,
             Some(false) => Status::Fail,

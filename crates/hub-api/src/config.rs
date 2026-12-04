@@ -113,6 +113,10 @@ pub struct HubConfig {
     pub api: ApiCfg,
     #[serde(default)]
     pub storage: StorageCfg,
+    /// Experimental mode B eHash (B#8, amendment 54): the hub as a Cashu mint for its
+    /// mode B miners. Off unless `enabled`, and then only with `HB_EXPERIMENTAL_EHASH=1`.
+    #[serde(default)]
+    pub ehash: EhashCfg,
     /// Fault injection for the cheating-hub harness. Never set in production.
     #[serde(default)]
     pub cheats: CheatFlags,
@@ -1029,6 +1033,181 @@ impl Default for WalletCfg {
     }
 }
 
+/// `[ehash]` (B#8, blueprint §1.4, amendment 54): the hub's experimental mode B mint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EhashCfg {
+    /// Also needs `HB_EXPERIMENTAL_EHASH=1` in the environment of `hb-hub run` (and
+    /// `HB_ALLOW_MAINNET_EHASH=1` on mainnet), else the hub refuses to start.
+    pub enabled: bool,
+    /// The mint's own 32-byte secret: 32 raw bytes, or 64 hex characters. Refused if
+    /// group or world can read it, or if it is the hub's signing key. `hb-hub ehash-init`
+    /// writes one.
+    pub seed_file: Option<String>,
+    /// A mode B balance left unminted this long is paid on chain by mode A (0 to 14).
+    pub hold_days: f64,
+    /// The least one on-chain redemption pays; at least `wallet.distribution_min_sats`,
+    /// its default.
+    pub redeem_min_sats: Option<u64>,
+    /// Mints are refused past this much outstanding: the experiment's exposure bound.
+    pub max_outstanding_sats: u64,
+    /// Outputs one mint, swap or restore request may carry (1 to 256).
+    pub max_outputs: usize,
+    /// Inputs one swap, redemption or state check may carry (1 to 256: what a request
+    /// body of at most 128 KiB holds, DLEQ proofs and all).
+    pub max_inputs: usize,
+}
+
+/// The most sats that will ever exist: no eHash bound may go past it.
+pub const MAX_MONEY_SATS: u64 = 2_100_000_000_000_000;
+/// The most inputs one eHash request may carry: 256 proofs with secrets and DLEQ proofs
+/// are some 100 KiB, under the mint's 128 KiB body limit.
+pub const MAX_EHASH_INPUTS: usize = 256;
+
+impl Default for EhashCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            seed_file: None,
+            hold_days: 7.0,
+            redeem_min_sats: None,
+            max_outstanding_sats: 10_000_000,
+            max_outputs: 64,
+            max_inputs: 256,
+        }
+    }
+}
+
+impl EhashCfg {
+    /// `hold_days` in whole milliseconds, the one figure the engine computes with.
+    pub fn hold_ms(&self) -> u64 {
+        if !self.hold_days.is_finite() || self.hold_days <= 0.0 {
+            return 0;
+        }
+        (self.hold_days.min(14.0) * 86_400_000.0).round() as u64
+    }
+
+    /// The least a redemption pays: `redeem_min_sats`, else the distribution minimum.
+    pub fn redeem_min(&self, wallet: &WalletCfg) -> u64 {
+        self.redeem_min_sats.unwrap_or(wallet.distribution_min_sats)
+    }
+
+    pub fn validate(&self, wallet: &WalletCfg) -> Result<()> {
+        if !self.hold_days.is_finite() || !(0.0..=14.0).contains(&self.hold_days) {
+            bail!("ehash.hold_days must be 0 to 14, not {}", self.hold_days);
+        }
+        if let Some(m) = self.redeem_min_sats {
+            if m < wallet.distribution_min_sats {
+                bail!(
+                    "ehash.redeem_min_sats ({m}) is under wallet.distribution_min_sats ({}): a \
+                     redemption is paid by a distribution, which pays no less",
+                    wallet.distribution_min_sats
+                );
+            }
+        }
+        if self.enabled && self.redeem_min(wallet) < wallet.dust_sats {
+            bail!(
+                "the least a redemption pays ({} sats: ehash.redeem_min_sats, else \
+                 wallet.distribution_min_sats) is under wallet.dust_sats ({}): a redemption \
+                 below dust would never be paid",
+                self.redeem_min(wallet),
+                wallet.dust_sats
+            );
+        }
+        if self.max_outstanding_sats == 0 || self.max_outstanding_sats > MAX_MONEY_SATS {
+            bail!("ehash.max_outstanding_sats must be 1 to {MAX_MONEY_SATS}");
+        }
+        if !(1..=256).contains(&self.max_outputs) {
+            bail!("ehash.max_outputs must be 1 to 256");
+        }
+        if !(1..=MAX_EHASH_INPUTS).contains(&self.max_inputs) {
+            bail!("ehash.max_inputs must be 1 to {MAX_EHASH_INPUTS}: a request is at most 128 KiB");
+        }
+        if self.enabled && self.seed_file.as_deref().is_none_or(str::is_empty) {
+            bail!(
+                "ehash.enabled needs ehash.seed_file (create one with `hb-hub ehash-init --out <FILE>`)"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The largest seed file read: 64 hex characters and a line ending, with room to spare.
+const MAX_SEED_FILE_BYTES: u64 = 1024;
+
+/// The environment `hb-hub run` needs for `[ehash] enabled`: `HB_EXPERIMENTAL_EHASH=1`,
+/// and on mainnet `HB_ALLOW_MAINNET_EHASH=1` too. `env` reads a variable.
+pub fn ehash_gate(cfg: &HubConfig, env: impl Fn(&str) -> Option<String>) -> Result<()> {
+    if !cfg.ehash.enabled {
+        return Ok(());
+    }
+    let set = |k: &str| env(k).is_some_and(|v| v.trim() == "1");
+    if !set("HB_EXPERIMENTAL_EHASH") {
+        bail!(
+            "[ehash] enabled is experimental (mode B eHash, amendment 54): set \
+             HB_EXPERIMENTAL_EHASH=1 to run it, or turn it off"
+        );
+    }
+    if cfg.network.chain == "mainnet" && !set("HB_ALLOW_MAINNET_EHASH") {
+        bail!(
+            "[ehash] enabled on mainnet: the mint is experimental and its tokens are worth only \
+             what this hub pays; set HB_ALLOW_MAINNET_EHASH=1 as well to run it"
+        );
+    }
+    Ok(())
+}
+
+/// `config-check`'s line for `[ehash]`.
+pub fn ehash_summary(cfg: &HubConfig) -> Option<String> {
+    let e = &cfg.ehash;
+    e.enabled.then(|| {
+        format!(
+            "ehash: experimental mode B enabled (hold_days {}, redeem_min_sats {}, \
+             max_outstanding_sats {}, max_outputs {}, max_inputs {})",
+            e.hold_days,
+            e.redeem_min(&cfg.wallet),
+            e.max_outstanding_sats,
+            e.max_outputs,
+            e.max_inputs
+        )
+    })
+}
+
+/// Read an eHash seed file: 32 raw bytes, or 64 hex characters (surrounding whitespace
+/// trimmed). On Unix a file group or others can read is refused.
+pub fn load_ehash_seed(path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).with_context(|| format!("reading ehash.seed_file {path}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = f.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "ehash.seed_file {path} is readable by group or others (mode {:o}): chmod 600 it",
+                mode & 0o777
+            );
+        }
+    }
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    f.take(MAX_SEED_FILE_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SEED_FILE_BYTES {
+        bail!("ehash.seed_file {path} is too large to be a seed");
+    }
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    if raw.len() == 32 {
+        seed.copy_from_slice(&raw);
+        return Ok(seed);
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| anyhow::anyhow!("ehash.seed_file {path}: 32 raw bytes or 64 hex characters"))?
+        .trim();
+    if text.len() != 64 || hex::decode_to_slice(text, &mut seed[..]).is_err() {
+        bail!("ehash.seed_file {path}: 32 raw bytes or 64 hex characters");
+    }
+    Ok(seed)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApiCfg {
@@ -1190,6 +1369,17 @@ pub struct CheatFlags {
     /// share instead of forwarding it on the miner's account link, while still
     /// signing `sent = true` and recording it as accepted.
     pub skim_account: bool,
+    /// Mode B (B#8, rule 5): refuse every mint, and leave mode B balances out of
+    /// distribution even after `hold_days`.
+    pub ehash_refuse: bool,
+    /// Mode B (rule 12 (b)): sign blinded messages with a key other than the one the
+    /// keyset publishes for their amount.
+    pub ehash_bad_sig: bool,
+    /// Mode B (rule 12 (c)): leave every second signature of a mint out of the issued
+    /// list and the keyset's `issued_sats`.
+    pub ehash_hide_issuance: bool,
+    /// Mode B (rule 12 (d)): receipt a redemption in full and queue 90% of it.
+    pub ehash_short_redeem: bool,
 }
 
 impl CheatFlags {
@@ -1210,6 +1400,10 @@ impl CheatFlags {
             || self.fake_fallback
             || self.fake_outage
             || self.skim_account
+            || self.ehash_refuse
+            || self.ehash_bad_sig
+            || self.ehash_hide_issuance
+            || self.ehash_short_redeem
     }
 }
 
@@ -1391,6 +1585,7 @@ impl HubConfig {
         if self.sidecar.node_url.is_some() && self.sidecar.node_token.is_none() {
             bail!("sidecar.node_url needs sidecar.node_token, the token in the node's [hub_ipc]");
         }
+        self.ehash.validate(&self.wallet)?;
         self.alpha_fp()?;
         self.payout_script()?;
         if !["full", "normal"].contains(&self.storage.synchronous.as_str()) {
@@ -1540,6 +1735,101 @@ impl HubConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_ehash(chain: &str, ehash: &str) -> Result<HubConfig> {
+        HubConfig::from_toml(&format!(
+            r#"
+            [identity]
+            hub_nsec = "0000000000000000000000000000000000000000000000000000000000000003"
+            payout_script = "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+            [network]
+            chain = "{chain}"
+            [ehash]
+            {ehash}
+            "#
+        ))
+        .and_then(|c| c.validate().map(|()| c))
+    }
+
+    /// `[ehash]`'s bounds, its defaults, and the environment `run` needs.
+    #[test]
+    fn ehash_settings_and_gates() {
+        let off = with_ehash("regtest", "").unwrap();
+        assert!(!off.ehash.enabled);
+        assert!(ehash_summary(&off).is_none());
+        ehash_gate(&off, |_| None).unwrap();
+        let on = with_ehash(
+            "regtest",
+            "enabled = true\nseed_file = \"/s\"\nhold_days = 2.5",
+        )
+        .unwrap();
+        assert_eq!(on.ehash.hold_ms(), 216_000_000);
+        assert_eq!(
+            on.ehash.redeem_min(&on.wallet),
+            on.wallet.distribution_min_sats
+        );
+        assert!(ehash_summary(&on)
+            .unwrap()
+            .contains("experimental mode B enabled"));
+        let env = |vars: &'static [&'static str]| {
+            move |k: &str| vars.contains(&k).then(|| "1".to_string())
+        };
+        assert!(ehash_gate(&on, env(&[])).is_err());
+        ehash_gate(&on, env(&["HB_EXPERIMENTAL_EHASH"])).unwrap();
+        let main = with_ehash("mainnet", "enabled = true\nseed_file = \"/s\"").unwrap();
+        let e = ehash_gate(&main, env(&["HB_EXPERIMENTAL_EHASH"])).unwrap_err();
+        assert!(e.to_string().contains("HB_ALLOW_MAINNET_EHASH"), "{e}");
+        ehash_gate(
+            &main,
+            env(&["HB_EXPERIMENTAL_EHASH", "HB_ALLOW_MAINNET_EHASH"]),
+        )
+        .unwrap();
+        for bad in [
+            "enabled = true",
+            "enabled = true\nseed_file = \"/s\"\nhold_days = 15.0",
+            "enabled = true\nseed_file = \"/s\"\nhold_days = -1.0",
+            "enabled = true\nseed_file = \"/s\"\nmax_outputs = 0",
+            "enabled = true\nseed_file = \"/s\"\nmax_outputs = 257",
+            "enabled = true\nseed_file = \"/s\"\nmax_inputs = 1025",
+            "enabled = true\nseed_file = \"/s\"\nmax_outstanding_sats = 0",
+            "enabled = true\nseed_file = \"/s\"\nredeem_min_sats = 1",
+            "enabled = true\nseed_file = \"/s\"\nmint_url = \"x\"",
+        ] {
+            assert!(with_ehash("regtest", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_ehash_seed_file_is_read_and_checked() {
+        let dir = std::env::temp_dir().join(format!("hb-seed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            p.to_string_lossy().into_owned()
+        };
+        let hexs = format!("{}\n", "ab".repeat(32));
+        assert_eq!(
+            *load_ehash_seed(&write("hex", hexs.as_bytes())).unwrap(),
+            [0xab; 32]
+        );
+        assert_eq!(*load_ehash_seed(&write("raw", &[7; 32])).unwrap(), [7; 32]);
+        assert!(load_ehash_seed(&write("short", b"abcd")).is_err());
+        assert!(load_ehash_seed(&write("big", &[b'a'; 4096])).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = write("open", hexs.as_bytes());
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_ehash_seed(&p).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn minimal_config_parses() {
@@ -2381,5 +2671,32 @@ mod example_tests {
         );
         assert_eq!((u.failover_secs, u.failback_secs), (60, 300));
         assert_eq!(u, super::UpstreamCfg { ..u.clone() });
+    }
+
+    /// The commented `[ehash]` example (amendment 54) parses and validates once
+    /// uncommented.
+    #[test]
+    fn example_ehash_section_parses() {
+        let mut text = String::new();
+        let mut section = false;
+        for line in include_str!("../../../examples/hub.toml").lines() {
+            let l = line.trim_end_matches('\r');
+            section = (section && !l.is_empty()) || l == "# [ehash]";
+            match l.strip_prefix("# ") {
+                Some(rest) if section => text.push_str(rest),
+                _ => text.push_str(l),
+            }
+            text.push('\n');
+        }
+        let c = super::HubConfig::from_toml(&text).unwrap();
+        let e = &c.ehash;
+        assert!(e.enabled);
+        assert_eq!(e.seed_file.as_deref(), Some("/etc/hashbridge/ehash.seed"));
+        assert_eq!(e.hold_ms(), 7 * 86_400_000);
+        assert_eq!(e.redeem_min(&c.wallet), 50_000);
+        assert_eq!(
+            (e.max_outstanding_sats, e.max_outputs, e.max_inputs),
+            (10_000_000, 64, 256)
+        );
     }
 }
