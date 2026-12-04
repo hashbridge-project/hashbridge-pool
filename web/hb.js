@@ -2,7 +2,7 @@
 // bech32 npub/nsec, the hubledger byte formats, canonical JSON and the signed
 // API envelope. Everything is synchronous and dependency-free so it works in an
 // insecure context (crypto.subtle is unavailable over plain http on a LAN IP).
-// Must match crates/hubledger: canon.rs, hash.rs, keys.rs, merkle.rs, types.rs, nostr.rs, ehash.rs.
+// Must match crates/hubledger: canon.rs, hash.rs, keys.rs, merkle.rs, types.rs, nostr.rs, ehash.rs, account.rs.
 (function (root) {
   'use strict';
 
@@ -113,6 +113,8 @@
     LEAF: 'hubledger/leaf',
     ROOT: 'hubledger/root',
     API: 'hubledger/api',
+    ACCOUNT_RECEIPT: 'hubledger/account-receipt',
+    POOL_ACCOUNT: 'hashbridge/pool-account',
   };
 
   // ---- secp256k1 / BIP-340 ----
@@ -466,6 +468,224 @@
     rc.digest = taggedHash(TAGS.RECEIPT, body);
     rc.sig = b.subarray(RECEIPT_BODY_LEN);
     return rc;
+  }
+
+  // ---- arrangement 2 accounts (B#6, account.rs, fpps.rs arrangements_problem) ----
+
+  const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+  /**
+   * bech32 0.11's segwit::decode: { hrp, version, program } or null. At most 90
+   * characters, one case, v0 with the bech32 checksum and v1 to v16 with bech32m,
+   * zero padding of at most 4 bits, programs of 2 to 40 bytes and 20 or 32 for v0.
+   * Unlike addressToScript it trims nothing and refuses mixed case.
+   */
+  function segwitDecode(s) {
+    if (typeof s !== 'string' || s.length > 90 || /[^\x00-\x7f]/.test(s)) return null;
+    if (s !== s.toLowerCase() && s !== s.toUpperCase()) return null;
+    s = s.toLowerCase();
+    const pos = s.lastIndexOf('1');
+    if (pos < 1 || pos > 83) return null;
+    const hrp = s.slice(0, pos);
+    for (const c of hrp) {
+      const o = c.charCodeAt(0);
+      if (o < 33 || o > 126) return null;
+    }
+    const data = [...s.slice(pos + 1)].map((c) => CHARSET.indexOf(c));
+    if (data.length < 7 || data.includes(-1) || data[0] > 16) return null;
+    if (polymod(hrpExpand(hrp).concat(data)) !== (data[0] === 0 ? 1 : BECH32M)) return null;
+    let acc = 0;
+    let bits = 0;
+    const prog = [];
+    for (const v of data.slice(1, -6)) {
+      acc = ((acc << 5) | v) & 0xfff;
+      bits += 5;
+      if (bits >= 8) {
+        bits -= 8;
+        prog.push((acc >> bits) & 0xff);
+      }
+    }
+    if (bits > 4 || acc & ((1 << bits) - 1)) return null;
+    if (prog.length < 2 || prog.length > 40 || (data[0] === 0 && prog.length !== 20 && prog.length !== 32)) return null;
+    return { hrp, version: data[0], program: new Uint8Array(prog) };
+  }
+
+  /** btc.rs from_base58check: the payload, or null (over 50 characters, outside the alphabet, bad checksum). */
+  function fromBase58check(s) {
+    if (typeof s !== 'string' || s.length > 50) return null;
+    let n = 0n;
+    for (const c of s) {
+      const i = B58.indexOf(c);
+      if (i < 0) return null;
+      n = n * 58n + BigInt(i);
+    }
+    let zeros = 0;
+    while (zeros < s.length && s[zeros] === '1') zeros++;
+    let h = n === 0n ? '' : n.toString(16);
+    if (h.length % 2) h = '0' + h;
+    const data = concat(new Uint8Array(zeros), unhex(h));
+    if (data.length < 4) return null;
+    const payload = data.subarray(0, data.length - 4);
+    return eq(sha256d(payload).subarray(0, 4), data.subarray(data.length - 4)) ? payload : null;
+  }
+
+  /** btc.rs any_address_to_script succeeds: an address on any network, segwit first, then base58. */
+  function isBitcoinAddress(s) {
+    const seg = segwitDecode(s);
+    if (seg) return ['bc', 'tb', 'bcrt'].includes(seg.hrp);
+    const p = fromBase58check(s);
+    return !!p && p.length === 21 && [0x00, 0x05, 0x6f, 0xc4].includes(p[0]);
+  }
+
+  /** account.rs valid_pool_user: 1 to 64 bytes of [A-Za-z0-9._-], the first alphanumeric, and no address. */
+  const validPoolUser = (s) => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s) && !isBitcoinAddress(s);
+
+  /** account.rs pool_account_id: TaggedHash("hashbridge/pool-account", pool_name || 0x00 || pool_user). */
+  const poolAccountId = (poolName, poolUser) => taggedHash(TAGS.POOL_ACCOUNT, concat(utf8(poolName), new Uint8Array([0]), utf8(poolUser)));
+
+  const ACCOUNT_RECEIPT = { V1: 1, BODY_LEN: 1 + 32 + 32 + 32 + 4 + 32 + 4 + 1 + 8, LEN: 1 + 32 + 32 + 32 + 4 + 32 + 4 + 1 + 8 + 64 };
+
+  function leBytes(v, n) {
+    const out = new Uint8Array(n);
+    let x = BigInt(v);
+    for (let i = 0; i < n; i++) {
+      out[i] = Number(x & 0xffn);
+      x >>= 8n;
+    }
+    return out;
+  }
+
+  // A u64 as a Number when it is one exactly, else a BigInt.
+  const u64Value = (n) => (n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n);
+
+  /** AccountReceipt::body_bytes from its JSON fields. */
+  function accountReceiptBody(f) {
+    return concat(
+      new Uint8Array([f.version]), unhex(f.hub_npub), unhex(f.miner_npub), unhex(f.share_hash),
+      leBytes(f.local_target, 4), unhex(f.account_id), leBytes(f.pool_target, 4),
+      new Uint8Array([f.sent ? 1 : 0]), leBytes(f.unix_ms, 8),
+    );
+  }
+
+  /**
+   * AccountReceipt::from_bytes: { fields, digest, sig }, fields as the receipt's
+   * JSON has them. Throws on anything but 210 bytes of version 1 with sent 0 or 1.
+   */
+  function decodeAccountReceipt(b) {
+    if (!(b instanceof Uint8Array) || b.length !== ACCOUNT_RECEIPT.LEN) throw new Error('account receipt has the wrong length');
+    const r = new Reader(b);
+    const version = r.u8();
+    if (version !== ACCOUNT_RECEIPT.V1) throw new Error('invalid account receipt version');
+    const f = {
+      version,
+      hub_npub: hex(r.take(32)),
+      miner_npub: hex(r.take(32)),
+      share_hash: hex(r.take(32)),
+      local_target: Number(r.int(4)),
+      account_id: hex(r.take(32)),
+      pool_target: Number(r.int(4)),
+    };
+    const sent = r.u8();
+    if (sent > 1) throw new Error('invalid account receipt sent');
+    f.sent = sent === 1;
+    f.unix_ms = u64Value(r.int(8));
+    f.sig = hex(r.take(64));
+    r.finish();
+    return { fields: f, digest: taggedHash(TAGS.ACCOUNT_RECEIPT, b.subarray(0, ACCOUNT_RECEIPT.BODY_LEN)), sig: b.subarray(ACCOUNT_RECEIPT.BODY_LEN) };
+  }
+
+  /** AccountReceipt::verify over its JSON fields. */
+  function verifyAccountReceipt(f) {
+    if (f.version !== ACCOUNT_RECEIPT.V1) return false;
+    return schnorrVerify(unhex(f.hub_npub), taggedHash(TAGS.ACCOUNT_RECEIPT, accountReceiptBody(f)), unhex(f.sig));
+  }
+
+  const ACCOUNT_RECEIPT_HEX = { hub_npub: 32, miner_npub: 32, share_hash: 32, account_id: 32, sig: 64 };
+  const ACCOUNT_RECEIPT_INTS = { version: 0xffn, local_target: 0xffffffffn, pool_target: 0xffffffffn, unix_ms: (1n << 64n) - 1n };
+
+  /**
+   * serde_json::from_str::<AccountReceipt>: every field once and no other, the
+   * version 1, sent a boolean, integers in range, hex of the right length.
+   * Returns the fields as decodeAccountReceipt does; throws otherwise.
+   */
+  function accountReceiptFromJson(text) {
+    const bad = (m) => {
+      throw new Error('account receipt JSON: ' + m);
+    };
+    const tree = parseRaw(text);
+    jsonStringsValid(tree);
+    if (tree.t !== 'o') bad('expected an object');
+    const known = [...Object.keys(ACCOUNT_RECEIPT_HEX), ...Object.keys(ACCOUNT_RECEIPT_INTS), 'sent'];
+    const node = Object.create(null);
+    for (const [k, , v] of tree.entries) {
+      if (!known.includes(k)) bad('unknown field ' + k);
+      if (k in node) bad('duplicate field ' + k);
+      node[k] = v;
+    }
+    const out = {};
+    for (const k of known) {
+      const v = node[k];
+      if (!v) bad('missing field ' + k);
+      if (k in ACCOUNT_RECEIPT_HEX) {
+        if (v.t !== 's' || v.raw[0] !== '"') bad(k);
+        const s = JSON.parse(v.raw);
+        if (s.length !== 2 * ACCOUNT_RECEIPT_HEX[k] || /[^0-9a-fA-F]/.test(s)) bad(k);
+        out[k] = s.toLowerCase();
+      } else if (k === 'sent') {
+        if (v.t !== 's' || (v.raw !== 'true' && v.raw !== 'false')) bad(k);
+        out.sent = v.raw === 'true';
+      } else {
+        if (v.t !== 's' || !/^(?:0|[1-9]\d*)$/.test(v.raw)) bad(k);
+        const n = BigInt(v.raw);
+        if (n > ACCOUNT_RECEIPT_INTS[k]) bad(k);
+        out[k] = u64Value(n);
+      }
+    }
+    if (out.version !== ACCOUNT_RECEIPT.V1) bad('version');
+    return out;
+  }
+
+  /** target.rs from_compact_checked: null for a negative target or one past 256 bits. */
+  function fromCompactChecked(bits) {
+    const size = bits >>> 24;
+    let word = bits & 0x7fffff;
+    let shift = 0;
+    if (size <= 3) word >>>= 8 * (3 - size);
+    else shift = 8 * (size - 3);
+    if (word === 0) return 0n;
+    if (bits & 0x800000 || word.toString(2).length + shift > 256) return null;
+    return BigInt(word) << BigInt(shift);
+  }
+
+  const usableTarget = (bits) => {
+    const t = fromCompactChecked(bits);
+    return t ? t : null;
+  };
+
+  /** AccountReceipt::meets_pool_target: the share hash read little-endian; null for an unusable pool target. */
+  function accountMeetsPoolTarget(f) {
+    const t = usableTarget(f.pool_target);
+    return t === null ? null : leInt(unhex(f.share_hash)) <= t;
+  }
+
+  const DIFF1 = 0xffffn << 208n;
+  const U64_MAX = (1n << 64n) - 1n;
+
+  /** AccountReceipt::share_weight as a BigInt; null for an unusable local target. */
+  function accountShareWeight(f) {
+    const t = usableTarget(f.local_target);
+    if (t === null) return null;
+    const w = (DIFF1 << 16n) / t;
+    return w > U64_MAX ? U64_MAX : w;
+  }
+
+  /** fpps.rs arrangements_problem: a terms version lists [1] or [1, 2]; else why not. */
+  function arrangementsProblem(a) {
+    if (!Array.isArray(a) || a.length === 0) return 'lists no arrangements';
+    for (const x of a) if (x !== 1 && x !== 2) return 'lists unknown arrangement ' + x;
+    for (let i = 1; i < a.length; i++) if (a[i - 1] >= a[i]) return 'lists arrangements out of order or twice';
+    if (a[0] !== 1) return 'does not list arrangement 1';
+    return null;
   }
 
   /** `hub_ledger_root = TaggedHash("hubledger/root", header_bytes)`: audit rule 3's hash side. */
@@ -1359,6 +1579,9 @@
     bech32Encode, bech32Decode, parsePubkey, parseSecret, npubEncode,
     looksLikeAddress, addressToScript, addressMinerId,
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
+    segwitDecode, fromBase58check, isBitcoinAddress, validPoolUser, poolAccountId, ACCOUNT_RECEIPT,
+    accountReceiptBody, decodeAccountReceipt, verifyAccountReceipt, accountReceiptFromJson,
+    fromCompactChecked, accountMeetsPoolTarget, accountShareWeight, arrangementsProblem,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
     tomlString, pacer, poolProtocol, upstreamPool, parsePeerOrigins, extractPeersQuery, compareFederationPeers,

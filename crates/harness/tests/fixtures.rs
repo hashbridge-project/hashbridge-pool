@@ -29,6 +29,7 @@ fn fixtures_are_current() {
         "key-rotation.json",
         "network-params.json",
         "ehash.json",
+        "account-receipt.json",
     ] {
         let want = std::fs::read(repo.join(name)).unwrap_or_default();
         let got = std::fs::read(dir.join(name)).unwrap();

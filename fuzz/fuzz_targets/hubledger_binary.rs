@@ -3,6 +3,7 @@
 //! Every decoder must answer arbitrary bytes with an error, never a panic.
 #![no_main]
 
+use hubledger::account::{pool_account_id, valid_pool_user, AccountReceipt, POOL_USER_MAX};
 use hubledger::btc;
 use hubledger::canon::{canonical_json, Envelope};
 use hubledger::types::{leaves_from_bytes, LedgerLeaf, Receipt, Rescale, SnapshotHeader};
@@ -16,6 +17,18 @@ fuzz_target!(|data: &[u8]| {
     let _ = LedgerLeaf::from_bytes(data, 2);
     let _ = leaves_from_bytes(data, 1);
     let _ = leaves_from_bytes(data, 2);
+    // Arrangement 2 receipts (B#6): what decodes re-encodes to the same bytes,
+    // and its JSON reads back to the same receipt.
+    if let Ok(r) = AccountReceipt::from_bytes(data) {
+        assert_eq!(&r.to_bytes()[..], data, "an account receipt round-trips");
+        let _ = r.verify();
+        let _ = r.meets_pool_target();
+        let _ = r.share_weight();
+        let json = serde_json::to_string(&r).expect("an account receipt serializes");
+        let back: AccountReceipt =
+            serde_json::from_str(&json).expect("an account receipt's JSON parses back");
+        assert_eq!(back, r, "an account receipt's JSON round-trips");
+    }
     // Any other version byte must be refused, not misread.
     if let Some(&v) = data.first() {
         let _ = LedgerLeaf::from_bytes(&data[1..], v);
@@ -40,6 +53,30 @@ fuzz_target!(|data: &[u8]| {
     // text the hub signed, or signatures over float-bearing bodies break.
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = btc::prevhash_from_stratum(text);
+        if valid_pool_user(text) {
+            assert!(text.len() <= POOL_USER_MAX, "a pool user fits");
+            assert!(
+                text.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "a pool user is in its charset"
+            );
+            assert!(
+                btc::any_address_to_script(text).is_err(),
+                "a pool user is no address"
+            );
+            let _ = pool_account_id("pool.example", text);
+        }
+        if let Ok(r) = serde_json::from_str::<AccountReceipt>(text) {
+            let b = r.to_bytes();
+            assert_eq!(
+                AccountReceipt::from_bytes(&b).expect("a parsed receipt's bytes decode"),
+                r,
+                "an account receipt read from JSON round-trips through its bytes"
+            );
+            let _ = r.verify();
+            let _ = r.meets_pool_target();
+            let _ = r.share_weight();
+        }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
             let c = canonical_json(&v);
             let back: serde_json::Value =

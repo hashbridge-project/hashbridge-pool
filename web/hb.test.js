@@ -355,4 +355,72 @@ test('ehash: issuance and redemption ids, structured secrets, binding mode', () 
   for (const v of ehash.binding_modes) assert.strictEqual(HB.bindingMode(v.tags), v.error ? null : v.mode, JSON.stringify(v.tags));
 });
 
+// ---- arrangement 2 accounts (B#6): fixtures/v1/account-receipt.json and the terms' arrangements ----
+
+const acct = fx('account-receipt.json');
+
+test('account: pool account ids keep case', () => {
+  for (const v of acct.account_ids) {
+    assert.strictEqual(HB.hex(HB.poolAccountId(v.pool_name, v.pool_user)), v.account_id);
+    assert(HB.validPoolUser(v.pool_user), v.pool_user);
+  }
+  assert.strictEqual(new Set(acct.account_ids.map((v) => v.account_id)).size, acct.account_ids.length);
+});
+
+test('account: pool users, addresses on every network refused', () => {
+  for (const u of acct.pool_users.valid) assert.strictEqual(HB.validPoolUser(u), true, JSON.stringify(u));
+  for (const u of acct.pool_users.invalid) {
+    assert.strictEqual(HB.validPoolUser(u.user), false, JSON.stringify(u));
+    if (u.why === 'a Bitcoin address') assert.strictEqual(HB.isBitcoinAddress(u.user), true, u.user);
+  }
+  assert.strictEqual(HB.validPoolUser(undefined), false);
+  assert.strictEqual(HB.validPoolUser('alice\n'), false);
+  // keys.json's address miners are addresses too.
+  for (const a of fx('keys.json').address_miners) assert.strictEqual(HB.isBitcoinAddress(a.address), true);
+});
+
+test('account: receipts, bytes, signature, JSON, pool target and weight', () => {
+  const k = fx('keys.json');
+  assert.strictEqual(acct.hub, k.hub.pubkey);
+  for (const r of acct.receipts) {
+    const body = HB.accountReceiptBody(r.fields);
+    assert.strictEqual(body.length, HB.ACCOUNT_RECEIPT.BODY_LEN);
+    assert.strictEqual(HB.hex(body), r.body_hex, r.why);
+    const d = HB.decodeAccountReceipt(HB.unhex(r.hex));
+    assert.deepStrictEqual(d.fields, r.fields, r.why);
+    assert.strictEqual(HB.hex(d.digest), r.digest);
+    assert.strictEqual(HB.hex(d.sig), r.sig);
+    assert.strictEqual(HB.hex(HB.schnorrSign(HB.unhex(k.hub.secret), d.digest, zero)), r.sig);
+    assert(HB.verifyAccountReceipt(d.fields), r.why);
+    assert.deepStrictEqual(HB.accountReceiptFromJson(JSON.stringify(r.fields)), r.fields, r.why);
+    assert.strictEqual(HB.accountMeetsPoolTarget(r.fields), r.meets_pool_target, r.why);
+    const w = HB.accountShareWeight(r.fields);
+    assert.strictEqual(w, r.share_weight === null ? null : BigInt(r.share_weight), r.why);
+  }
+  for (const t of acct.tampered) {
+    const d = HB.decodeAccountReceipt(HB.unhex(t.hex));
+    assert.strictEqual(HB.verifyAccountReceipt(d.fields), false, t.why);
+  }
+  for (const t of acct.refused_bytes) assert.throws(() => HB.decodeAccountReceipt(HB.unhex(t.hex)), /account receipt/, t.why);
+  for (const t of acct.refused_json) assert.throws(() => HB.accountReceiptFromJson(t.json), /JSON/, t.why);
+  // A struct holding another version never verifies.
+  assert.strictEqual(HB.verifyAccountReceipt({ ...acct.receipts[0].fields, version: 2 }), false);
+});
+
+test('upstream-fpps.json: arrangements [1] and [1, 2], and lists no version may hold', () => {
+  const arr = fx('upstream-fpps.json').terms.arrangements;
+  const lists = arr.events.map((ev) => {
+    assert(HB.verifyEvent(ev));
+    return JSON.parse(ev.content).arrangements;
+  });
+  assert.deepStrictEqual(lists, [[1], [1, 2]]);
+  for (const a of lists) assert.strictEqual(HB.arrangementsProblem(a), null);
+  for (const ev of fx('upstream-fpps.json').terms.events) assert.strictEqual(HB.arrangementsProblem(JSON.parse(ev.content).arrangements), null);
+  for (const c of arr.invalid) {
+    assert(HB.verifyEvent(c.event));
+    assert.deepStrictEqual(JSON.parse(c.event.content).arrangements, c.arrangements);
+    assert.strictEqual(HB.arrangementsProblem(c.arrangements), c.problems[0].why, JSON.stringify(c.arrangements));
+  }
+});
+
 console.log(`${n} passed`);

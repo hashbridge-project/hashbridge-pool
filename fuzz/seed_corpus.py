@@ -9,7 +9,9 @@ fuzz session. Seeds:
   hubledger_binary        a spread of the hex strings in fixtures/v1/*.json
                           (headers, leaves, coinbases, blocks), whole signed
                           receipts and rescales (body || sig), and JSON
-                          objects as text
+                          objects as text; from account-receipt.json, every
+                          account receipt's bytes and JSON, the bytes and
+                          JSON it refuses, and every pool user
   ipc_and_payees          mode 0: version-1 sidecar IPC frames built here (and
                           the node's v3 frames, which it must refuse); mode 1:
                           the node IPC v3 frame bodies; modes 2 and 3:
@@ -262,6 +264,17 @@ def main(fixtures, out):
         seed("ehash_wire", b"\x04" + noise(v["secret"].encode(), 32) + H(v["B_"]))
     for v in eh["dleq"]:
         seed("ehash_wire", b"\x03" + H(v["A"]) + H(v["B_"]) + H(v["C_"]) + H(v["e"]) + H(v["s"]))
+    with open(os.path.join(v1, "account-receipt.json"), encoding="utf-8") as f:
+        ac = json.load(f)
+    for r in ac["receipts"]:
+        seed("hubledger_binary", bytes.fromhex(r["hex"]))
+        seed("hubledger_binary", json.dumps(r["fields"], separators=(",", ":")).encode())
+    for t in ac["tampered"] + ac["refused_bytes"]:
+        seed("hubledger_binary", bytes.fromhex(t["hex"]))
+    for t in ac["refused_json"]:
+        seed("hubledger_binary", t["json"].encode())
+    for u in ac["pool_users"]["valid"] + [u["user"] for u in ac["pool_users"]["invalid"]]:
+        seed("hubledger_binary", u.encode())
     regressions = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
     if os.path.isdir(regressions):
         for target in sorted(os.listdir(regressions)):

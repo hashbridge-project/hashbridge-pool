@@ -653,8 +653,25 @@ def check_terms_chain(hub_hex, events):
         why = split_problem(t["split"]) if t.get("split") is not None else None
         if why:
             problems.append((t["seq"], "has split terms that cannot be used: " + why))
+        why = arrangements_problem(t["arrangements"])
+        if why:
+            problems.append((t["seq"], why))
         versions.append((ev, t))
     return versions, problems
+
+
+def arrangements_problem(a):
+    """hubledger::fpps::arrangements_problem: [1] or [1, 2]."""
+    if not a:
+        return "lists no arrangements"
+    for x in a:
+        if x not in (1, 2):
+            return f"lists unknown arrangement {x}"
+    if any(x >= y for x, y in zip(a, a[1:])):
+        return "lists arrangements out of order or twice"
+    if a[0] != 1:
+        return "does not list arrangement 1"
+    return None
 
 
 def pool_problem(p, index=0, is_primary=False):
@@ -810,6 +827,19 @@ def check_upstream(f, hub_sk):
         _, probs = check_terms_chain(hub_hex, [c["event"]])
         check(probs == [(p["seq"], p["why"]) for p in c["problems"]] and probs,
               f"fpps sv1 invalid terms refused: {c['case']}")
+    arr = f["terms"]["arrangements"]
+    for ev in arr["events"] + [c["event"] for c in arr["invalid"]]:
+        content = json.loads(ev["content"])
+        check(json.dumps(content, separators=(",", ":"), ensure_ascii=False) == ev["content"],
+              f"arrangements terms {ev['id'][:8]} canonical content")
+        check(schnorr_sign(H(ev["id"]), hub_sk).hex() == ev["sig"], f"arrangements terms {ev['id'][:8]} signature")
+    arr_versions, arr_problems = check_terms_chain(hub_hex, arr["events"])
+    check(arr_problems == [] and [v[1]["arrangements"] for v in arr_versions] == [[1], [1, 2]],
+          "fpps terms chain turning arrangement 2 on")
+    for c in arr["invalid"]:
+        _, probs = check_terms_chain(hub_hex, [c["event"]])
+        check(probs == [(p["seq"], p["why"]) for p in c["problems"]] and len(probs) == 1,
+              f"fpps terms arrangements {c['arrangements']} refused")
     work, early = {}, 0
     for r in f["receipts"]:
         t = in_force(versions, r["unix_ms"])
@@ -1668,6 +1698,198 @@ def check_ehash(f):
     return len(f["flows"]), len(f["tokens"]["valid"]), len(f["tokens"]["invalid"])
 
 
+# ---------------------------------------------------------------- arrangement 2 accounts (B#6)
+
+POOL_USER_MAX = 64
+ACCOUNT_RECEIPT_V1 = 1
+ACCOUNT_RECEIPT_BODY_LEN = 1 + 32 + 32 + 32 + 4 + 32 + 4 + 1 + 8
+ACCOUNT_RECEIPT_LEN = ACCOUNT_RECEIPT_BODY_LEN + 64
+_POOL_USER_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+_ALNUM = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+
+def segwit_decode(s):
+    """bech32 0.11's segwit::decode: (hrp, version, program) or None. At most 90
+    characters, one case, v0 with the bech32 checksum and v1 to v16 with bech32m,
+    zero padding of at most 4 bits, programs of 2 to 40 bytes and 20 or 32 for v0."""
+    if len(s) > 90 or not s.isascii() or (s != s.lower() and s != s.upper()):
+        return None
+    s = s.lower()
+    pos = s.rfind("1")
+    if pos < 1 or pos > 83 or not all(33 <= ord(c) <= 126 for c in s[:pos]):
+        return None
+    hrp = s[:pos]
+    data = [_CHARSET.find(c) for c in s[pos + 1:]]
+    if not data or -1 in data or data[0] > 16 or len(data) < 7:
+        return None
+    exp = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    if _polymod(exp + data) != (1 if data[0] == 0 else _BECH32M):
+        return None
+    acc, bits, prog = 0, 0, []
+    for v in data[1:-6]:
+        acc = (acc << 5) | v
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            prog.append((acc >> bits) & 0xFF)
+    if bits > 4 or (acc & ((1 << bits) - 1)):
+        return None
+    if not 2 <= len(prog) <= 40 or (data[0] == 0 and len(prog) not in (20, 32)):
+        return None
+    return hrp, data[0], bytes(prog)
+
+
+def from_base58check(s):
+    """btc.rs from_base58check: the payload, or None (more than 50 characters,
+    a character outside the alphabet, or a bad checksum)."""
+    if len(s) > 50:
+        return None
+    n = 0
+    for c in s:
+        i = _B58.find(c)
+        if i < 0:
+            return None
+        n = n * 58 + i
+    data = b"\0" * (len(s) - len(s.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+    if len(data) < 4:
+        return None
+    payload, chk = data[:-4], data[-4:]
+    return payload if sha256d(payload)[:4] == chk else None
+
+
+def is_bitcoin_address(s):
+    """btc.rs any_address_to_script succeeds: rust-bitcoin's Address::from_str on
+    any network, segwit first and then base58."""
+    seg = segwit_decode(s)
+    if seg is not None:
+        return seg[0] in ("bc", "tb", "bcrt")
+    p = from_base58check(s)
+    return p is not None and len(p) == 21 and p[0] in (0x00, 0x05, 0x6F, 0xC4)
+
+
+def valid_pool_user(s):
+    """hubledger::account::valid_pool_user."""
+    b = s.encode("utf-8")
+    return (1 <= len(b) <= POOL_USER_MAX and b[0] in _ALNUM
+            and all(c in _POOL_USER_BYTES for c in b) and not is_bitcoin_address(s))
+
+
+def pool_account_id(pool_name, pool_user):
+    return tagged_hash("hashbridge/pool-account", pool_name.encode() + b"\0" + pool_user.encode())
+
+
+def account_receipt_body(f) -> bytes:
+    return (bytes([f["version"]]) + H(f["hub_npub"]) + H(f["miner_npub"]) + H(f["share_hash"])
+            + le(f["local_target"], 4) + H(f["account_id"]) + le(f["pool_target"], 4)
+            + bytes([1 if f["sent"] else 0]) + le(f["unix_ms"], 8))
+
+
+def decode_account_receipt(b):
+    """AccountReceipt::from_bytes: the fields as its JSON has them, or None."""
+    if len(b) != ACCOUNT_RECEIPT_LEN or b[0] != ACCOUNT_RECEIPT_V1 or b[137] > 1:
+        return None
+    i = lambda a, n: int.from_bytes(b[a:a + n], "little")
+    return {"version": b[0], "hub_npub": b[1:33].hex(), "miner_npub": b[33:65].hex(),
+            "share_hash": b[65:97].hex(), "local_target": i(97, 4), "account_id": b[101:133].hex(),
+            "pool_target": i(133, 4), "sent": b[137] == 1, "unix_ms": i(138, 8),
+            "sig": b[ACCOUNT_RECEIPT_BODY_LEN:].hex()}
+
+
+ACCOUNT_RECEIPT_HEX = {"hub_npub": 32, "miner_npub": 32, "share_hash": 32, "account_id": 32, "sig": 64}
+ACCOUNT_RECEIPT_INTS = {"version": 0xFF, "local_target": 0xFFFF_FFFF, "pool_target": 0xFFFF_FFFF, "unix_ms": U64}
+
+
+def account_receipt_from_json(raw):
+    """serde_json::from_str::<AccountReceipt>: every field once, no other, the
+    version 1; or None."""
+    try:
+        f = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
+    except Exception:
+        return None
+    if not isinstance(f, dict) or set(f) != set(ACCOUNT_RECEIPT_HEX) | set(ACCOUNT_RECEIPT_INTS) | {"sent"}:
+        return None
+    for k, n in ACCOUNT_RECEIPT_HEX.items():
+        v = f[k]
+        if not (isinstance(v, str) and len(v) == 2 * n and all(c in "0123456789abcdefABCDEF" for c in v)):
+            return None
+        f[k] = v.lower()
+    if not all(_is_uint(f[k], hi) for k, hi in ACCOUNT_RECEIPT_INTS.items()):
+        return None
+    if type(f["sent"]) is not bool or f["version"] != ACCOUNT_RECEIPT_V1:
+        return None
+    return f
+
+
+def from_compact_checked(bits):
+    """target::from_compact_checked: None for a negative target or one past 256 bits."""
+    size, word = bits >> 24, bits & 0x7FFFFF
+    if size <= 3:
+        word, shift = word >> (8 * (3 - size)), 0
+    else:
+        shift = 8 * (size - 3)
+    if word == 0:
+        return 0
+    if bits & 0x800000 or word.bit_length() + shift > 256:
+        return None
+    return word << shift
+
+
+def usable_target(bits):
+    t = from_compact_checked(bits)
+    return t if t else None
+
+
+def account_meets_pool_target(f):
+    """AccountReceipt::meets_pool_target: the share hash read little-endian."""
+    t = usable_target(f["pool_target"])
+    return None if t is None else int.from_bytes(H(f["share_hash"]), "little") <= t
+
+
+def account_share_weight(f):
+    return None if usable_target(f["local_target"]) is None else share_weight(f["local_target"])
+
+
+def check_account_receipts(f, hub_sk):
+    """fixtures/v1/account-receipt.json (B#6)."""
+    hub = pubkey(hub_sk)
+    check(hub.hex() == f["hub"], "account hub key")
+    for v in f["account_ids"]:
+        check(pool_account_id(v["pool_name"], v["pool_user"]).hex() == v["account_id"],
+              f"account id {v['pool_name']}/{v['pool_user']}")
+        check(valid_pool_user(v["pool_user"]), f"account id user {v['pool_user']} valid")
+    check(len({v["account_id"] for v in f["account_ids"]}) == len(f["account_ids"]), "account ids distinct")
+    for u in f["pool_users"]["valid"]:
+        check(valid_pool_user(u), f"pool user {u!r} taken")
+    for u in f["pool_users"]["invalid"]:
+        check(not valid_pool_user(u["user"]), f"pool user {u['user']!r} refused ({u['why']})")
+        if u["why"] == "a Bitcoin address":
+            check(is_bitcoin_address(u["user"]), f"pool user {u['user']!r} is an address")
+    for i, r in enumerate(f["receipts"]):
+        fl = r["fields"]
+        body = account_receipt_body(fl)
+        check(body.hex() == r["body_hex"] and len(body) == ACCOUNT_RECEIPT_BODY_LEN, f"account receipt {i} body")
+        dg = tagged_hash("hubledger/account-receipt", body)
+        check(dg.hex() == r["digest"], f"account receipt {i} digest")
+        check(schnorr_sign(dg, hub_sk).hex() == r["sig"] == fl["sig"], f"account receipt {i} signature")
+        check(schnorr_verify(dg, hub, H(r["sig"])), f"account receipt {i} verify")
+        check((body + H(r["sig"])).hex() == r["hex"], f"account receipt {i} wire bytes")
+        check(decode_account_receipt(H(r["hex"])) == fl, f"account receipt {i} decode")
+        text = json.dumps(fl, separators=(",", ":"))
+        check(account_receipt_from_json(text) == fl, f"account receipt {i} JSON")
+        check(account_meets_pool_target(fl) == r["meets_pool_target"], f"account receipt {i} meets pool target")
+        check(account_share_weight(fl) == r["share_weight"], f"account receipt {i} share weight")
+    for t in f["tampered"]:
+        fl = decode_account_receipt(H(t["hex"]))
+        ok = fl is not None and schnorr_verify(
+            tagged_hash("hubledger/account-receipt", account_receipt_body(fl)), H(fl["hub_npub"]), H(fl["sig"]))
+        check(fl is not None and not ok, f"account receipt tampered: {t['why']}")
+    for t in f["refused_bytes"]:
+        check(decode_account_receipt(H(t["hex"])) is None, f"account receipt bytes refused: {t['why']}")
+    for t in f["refused_json"]:
+        check(account_receipt_from_json(t["json"]) is None, f"account receipt JSON refused: {t['why']}")
+    return len(f["receipts"]), len(f["pool_users"]["valid"]) + len(f["pool_users"]["invalid"])
+
+
 def check(cond, what):
     if not cond:
         FAILS.append(what)
@@ -1822,6 +2044,7 @@ def main(d):
     check_key_rotation(load("key-rotation.json"))
     check_network_params(load("network-params.json"))
     n_flows, n_tokens, n_refused = check_ehash(load("ehash.json"))
+    n_account_receipts, n_pool_users = check_account_receipts(load("account-receipt.json"), hub_sk)
 
     if FAILS:
         print(f"FAIL: {len(FAILS)} mismatches")
@@ -1835,7 +2058,8 @@ def main(d):
           f"{len(lab['cases'])} P2Poolv2 lab coinbases, an upstream terms chain, "
           f"{n_rates} daily FPPS rates, {n_obligations} upstream obligations, {n_auto_days} split=auto days"
           f", {n_auto_fractions} auto fractions, {n_auto_filters} Bitcoin-target filters, eHash (NUT-00/02/12 vectors, "
-          f"{n_flows} mint flows, {n_tokens} tokens parsed and {n_refused} refused) reproduced bit-for-bit")
+          f"{n_flows} mint flows, {n_tokens} tokens parsed and {n_refused} refused), "
+          f"{n_account_receipts} account receipts and {n_pool_users} pool users (B#6) reproduced bit-for-bit")
     return 0
 
 

@@ -13,6 +13,10 @@ pub mod tags {
     pub const SHARE_COMMIT: &str = "hashbridge/share-commit";
     /// The ledger id of a miner that mines as its payout address (ADR-006 §6).
     pub const ADDRESS_MINER: &str = "hashbridge/address-miner";
+    /// An arrangement 2 receipt (B#6, `crate::account::AccountReceipt`).
+    pub const ACCOUNT_RECEIPT: &str = "hubledger/account-receipt";
+    /// A miner's own account at a pool: pool name, 0x00, pool user (B#6).
+    pub const POOL_ACCOUNT: &str = "hashbridge/pool-account";
 }
 
 pub fn sha256(data: &[u8]) -> Hash32 {

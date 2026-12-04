@@ -8,6 +8,7 @@
 //!
 //! `tools/pyledger` is the second implementation; `fixtures/v1` pins both.
 
+pub mod account;
 pub mod btc;
 pub mod canon;
 pub mod due;
@@ -26,6 +27,7 @@ pub mod target;
 pub mod types;
 pub mod util;
 
+pub use account::{pool_account_id, valid_pool_user, AccountReceipt};
 pub use hash::{sha256, sha256d, tagged_hash, Hash32};
 pub use keys::{parse_pubkey, verify_digest, SigningKey};
 pub use types::{LedgerLeaf, Path, Receipt, Rescale, SnapshotHeader, SNAPSHOT_V1, SNAPSHOT_V2};

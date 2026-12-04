@@ -163,6 +163,34 @@ impl PoolTerms {
     }
 }
 
+/// Arrangement 1 (TDR 06 §5.5): the hub's own pool account, paid by FPPS
+/// through the hub. Every terms version lists it.
+pub const ARRANGEMENT_HUB: u8 = 1;
+/// Arrangement 2 (B#6): the miner's own account at the primary pool, paid by
+/// the pool, with no hub fee and no hub obligation.
+pub const ARRANGEMENT_ACCOUNT: u8 = 2;
+
+/// Why a terms version's `arrangements` cannot be used, or `None`: they must be
+/// `[1]` or `[1, 2]`, ascending, each listed once, and arrangement 1 always.
+pub fn arrangements_problem(a: &[u8]) -> Option<String> {
+    if a.is_empty() {
+        return Some("lists no arrangements".into());
+    }
+    if let Some(x) = a
+        .iter()
+        .find(|x| ![ARRANGEMENT_HUB, ARRANGEMENT_ACCOUNT].contains(x))
+    {
+        return Some(format!("lists unknown arrangement {x}"));
+    }
+    if a.windows(2).any(|w| w[0] >= w[1]) {
+        return Some("lists arrangements out of order or twice".into());
+    }
+    if a[0] != ARRANGEMENT_HUB {
+        return Some("does not list arrangement 1".into());
+    }
+    None
+}
+
 /// A terms version: the content of its kind-1383 event, as canonical JSON in
 /// this field order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +226,12 @@ impl Terms {
             ..t.clone()
         };
         strip(self) == strip(o)
+    }
+
+    /// Whether the version offers arrangement 2: miners mining into their own
+    /// account at the primary pool (`upstream=` in the password, B#6).
+    pub fn allows_miner_accounts(&self) -> bool {
+        self.arrangements.contains(&ARRANGEMENT_ACCOUNT)
     }
 
     /// The primary pool's fee.
@@ -343,6 +377,9 @@ pub fn check_terms_chain_by(
         }
         if let Some(why) = t.split.as_ref().and_then(|s| s.problem()) {
             problems.push((t.seq, format!("has split terms that cannot be used: {why}")));
+        }
+        if let Some(why) = arrangements_problem(&t.arrangements) {
+            problems.push((t.seq, why));
         }
         versions.push(TermsVersion {
             event: ev.clone(),
@@ -930,6 +967,46 @@ mod tests {
             payout_address: "bcrt1q".into(),
             split: None,
         }
+    }
+
+    #[test]
+    fn arrangements_are_one_or_one_and_two() {
+        assert_eq!(arrangements_problem(&[1]), None);
+        assert_eq!(arrangements_problem(&[1, 2]), None);
+        for (a, why) in [
+            (&[][..], "lists no arrangements"),
+            (&[3], "lists unknown arrangement 3"),
+            (&[0], "lists unknown arrangement 0"),
+            (&[1, 3], "lists unknown arrangement 3"),
+            (&[1, 1], "lists arrangements out of order or twice"),
+            (&[2, 1], "lists arrangements out of order or twice"),
+            (&[2], "does not list arrangement 1"),
+        ] {
+            assert_eq!(arrangements_problem(a).as_deref(), Some(why), "{a:?}");
+        }
+        let k = SigningKey::from_seed("terms");
+        let t0 = 1_800_000_000u64;
+        let v1 = terms(1, None, t0, 200).to_event(&k, t0, "regtest");
+        let on = Terms {
+            arrangements: vec![1, 2],
+            ..terms(2, Some(&v1), t0 + 100 + DAY_S, 200)
+        };
+        assert!(on.allows_miner_accounts() && !terms(1, None, t0, 200).allows_miner_accounts());
+        assert!(!on.same_policy(&terms(2, Some(&v1), t0 + 100 + DAY_S, 200)));
+        let v2 = on.to_event(&k, t0 + 100, "regtest");
+        let (_, problems) = check_terms_chain(&k.pubkey(), &[v1.clone(), v2]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let bad = Terms {
+            arrangements: vec![2],
+            ..terms(1, None, t0, 200)
+        }
+        .to_event(&k, t0, "regtest");
+        let (vs, problems) = check_terms_chain(&k.pubkey(), &[bad]);
+        assert_eq!(vs.len(), 1);
+        assert_eq!(
+            problems,
+            vec![(1, "does not list arrangement 1".to_string())]
+        );
     }
 
     #[test]
