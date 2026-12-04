@@ -450,6 +450,17 @@ for ((i = 0; i < ${#UP_NAME[@]}; i++)); do
   [[ "$SEEN" != *" ${UP_NAME[i]} "* && "$SEEN" != *" ${UP_URL[i]} "* ]] || die "a pool is given twice: ${UP_NAME[i]}"
   SEEN="$SEEN${UP_NAME[i]} ${UP_URL[i]} "
 done
+if [ ! -f config/hub.toml ] && [ ${#UP_NAME[@]} -gt 1 ]; then
+  MAX_UP_FEE=$((10#${UP_FEE[0]}))
+  for ((i = 1; i < ${#UP_NAME[@]}; i++)); do
+    [ $((10#${UP_FEE[i]})) -le "$MAX_UP_FEE" ] || MAX_UP_FEE=$((10#${UP_FEE[i]}))
+  done
+  for ((i = 1; i < ${#UP_NAME[@]}; i++)); do
+    if [ $((10#${UP_FEE[i]})) -gt $((10#${UP_FEE[0]})) ]; then
+      echo "Note: backup ${UP_NAME[i]} charges $((10#${UP_FEE[i]})) bps, above primary ${UP_NAME[0]} ($((10#${UP_FEE[0]})) bps): while on ${UP_NAME[i]} the hub absorbs $(( 10#${UP_FEE[i]} - 10#${UP_FEE[0]} )) bps (set upstream.pool_fee_bps = $MAX_UP_FEE to carry zero failover spread)." >&2
+    fi
+  done
+fi
 # With a pool, port 3333 splits each worker's work by its password; [split] default is the
 # split of one whose password names none. split=auto reads the node's share chain.
 STRATUM_PATH=federation

@@ -617,6 +617,35 @@ impl UpstreamCfg {
         })
     }
 
+    /// Non-blocking warnings for any backup whose `pool_fee_bps` exceeds the
+    /// primary's: `hb-fpps-1` prices miner obligations off the primary's fee,
+    /// so the hub absorbs the spread while failed over to a dearer backup.
+    pub fn backup_fee_warnings(&self) -> Vec<String> {
+        let primary = self.pool_fee_bps;
+        let max_fee = self
+            .backup
+            .iter()
+            .map(|b| b.pool_fee_bps)
+            .max()
+            .unwrap_or(primary);
+        self.backup
+            .iter()
+            .filter(|b| b.pool_fee_bps > primary)
+            .map(|b| {
+                format!(
+                    "upstream backup {} charges {} bps, above primary {} bps: while on {} \
+                     the hub absorbs {} bps of miners' upstream FPPS \
+                     (set upstream.pool_fee_bps = {max_fee} to carry zero failover spread)",
+                    b.name,
+                    b.pool_fee_bps,
+                    primary,
+                    b.name,
+                    b.pool_fee_bps - primary,
+                )
+            })
+            .collect()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(name) = &self.name {
             if !valid_pool_name(name) {
@@ -1888,6 +1917,49 @@ mod tests {
         );
         let e = parse("group_commit_ms = 51").unwrap_err().to_string();
         assert!(e.contains("group_commit_ms"), "{e}");
+    }
+
+    #[test]
+    fn backup_fee_warnings_flags_only_dearer_backups() {
+        let mk_backup = |name: &str, fee: u16| PoolCfg {
+            name: name.into(),
+            pool: format!("{name}.example:3333"),
+            jds: String::new(),
+            authority_pubkey: String::new(),
+            user_identity: "hub1".into(),
+            protocol: "sv1".into(),
+            agent: "auto".into(),
+            password: "x".into(),
+            scheme: "fpps".into(),
+            pool_fee_bps: fee,
+        };
+        let u = UpstreamCfg {
+            name: Some("primary".into()),
+            pool: "primary.example:3333".into(),
+            protocol: "sv1".into(),
+            user_identity: "hub1".into(),
+            pool_fee_bps: 200,
+            backup: vec![
+                mk_backup("cheaper", 150),
+                mk_backup("equal", 200),
+                mk_backup("dearer1", 250),
+                mk_backup("dearer2", 325),
+            ],
+            ..UpstreamCfg::default()
+        };
+        let warnings = u.backup_fee_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("dearer1 charges 250 bps, above primary 200 bps"));
+        assert!(warnings[0].contains("absorbs 50 bps"));
+        assert!(warnings[0].contains("upstream.pool_fee_bps = 325"));
+        assert!(warnings[1].contains("dearer2 charges 325 bps, above primary 200 bps"));
+        assert!(warnings[1].contains("absorbs 125 bps"));
+
+        let none_dearer = UpstreamCfg {
+            pool_fee_bps: 325,
+            ..u
+        };
+        assert!(none_dearer.backup_fee_warnings().is_empty());
     }
 }
 

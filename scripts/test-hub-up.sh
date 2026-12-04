@@ -187,6 +187,8 @@ count 2 'user_identity = "hubacct"'
 check
 checked '^# upstream pool 0 mypool: '
 checked '^# upstream pool 1 vetB: '
+said 'Note: backup vetB charges 300 bps, above primary mypool (150 bps)'
+checked '^# warning: upstream backup vetB charges 300 bps, above primary 150 bps'
 echo "ok b: the wizard, a custom pool and a vetted backup"
 
 # (c) A backup by flag.
@@ -198,6 +200,8 @@ backup_named 1 'name = "vetB"'
 check
 checked '^# upstream pool 0 vetA: '
 checked '^# upstream pool 1 vetB: '
+said 'Note: backup vetB charges 300 bps, above primary vetA (250 bps)'
+checked '^# warning: upstream backup vetB charges 300 bps, above primary 250 bps'
 echo "ok c: a backup by flag"
 
 # (d) The wizard on a chain with no vetted pool, choosing none: the config as without pools.

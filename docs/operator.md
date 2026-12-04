@@ -171,7 +171,9 @@ its endpoints and key.
 pool pays the one `payout_address`: set it in every pool account. Adding, removing or
 reordering a pool, or changing a key or fee, publishes a terms version in force 24 h later;
 the hub mines with the new list at once. What miners are owed reads the primary's fee
-whichever pool the hub is on: a dearer backup costs you the difference.
+whichever pool the hub is on: a dearer backup costs you the difference (and the hub logs a
+warning at start and in `config-check`; set `[upstream] pool_fee_bps` to the highest fee among
+your pools, or list the dearest pool first, to carry zero failover spread).
 
 **Failover and failback.** When the active pool has taken no custom job for `failover_secs`
 (60) since its trouble began, the hub moves to the next pool. From a backup it probes the

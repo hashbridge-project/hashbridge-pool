@@ -546,6 +546,9 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
     if let Some(w) = up.failover_warning() {
         tracing::warn!("{w}");
     }
+    for w in up.backup_fee_warnings() {
+        tracing::warn!("{w}");
+    }
     if !up.backup.is_empty() {
         tokio::spawn(probe_loop(engine.clone()));
     }

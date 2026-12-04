@@ -157,6 +157,9 @@ async fn main() -> Result<()> {
                 if let Some(w) = u.failover_warning() {
                     println!("# warning: {w}");
                 }
+                for w in u.backup_fee_warnings() {
+                    println!("# warning: {w}");
+                }
             }
             Ok(())
         }
