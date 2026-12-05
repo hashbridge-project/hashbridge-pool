@@ -61,7 +61,7 @@ the whole coinbase. A per-hub or per-miner rate cannot be expressed in it. So:
 - The fee cut (upstream's node-operator fee) is not used either. The hub fee
   stays a per-miner deduction at distribution, as today.
 - **Consensus enforcement (Amendment 55):** On the HashBridge sharechain
-  (`hashbridge-node` `291ca61ef8ab6844be18fdfb6d26ca4f0c3f7428`), all non-zero
+  (`hashbridge-node` `35fe06826ec2b52b3b756251531759432bdaa54f`), all non-zero
   share-header `donation*`/`fee*` finder cuts are consensus-forbidden (`0` bps)
   and rejected in share validation and config; in lockstep,
   `fed_sidecar::p2pool::attribute` rejects any coinbase with non-zero outputs
@@ -99,7 +99,7 @@ the whole coinbase. A per-hub or per-miner rate cannot be expressed in it. So:
 - **No bound on header cuts** (TDR 01 §4): `donation`/`fee` above 10,000 bps
   underflow `include_address_and_cut`. This rule refuses them. Since Amendment
   55 the node refuses any header cut in share validation and subtracts with a
-  check (`hashbridge-node` `291ca61e`); see "Consensus enforcement" above.
+  check (`hashbridge-node` `35fe0682`); see "Consensus enforcement" above.
 
 ## Rejected
 

@@ -217,7 +217,7 @@ above 10,000 makes `total_amount - div_amount` underflow in
 it should be raised upstream.
 
 *Update, 2026-12-04 (Amendment 55):* it was not guarded. `hashbridge-node`
-`291ca61e` refuses any share whose header sets these fields and subtracts with
+`35fe0682` refuses any share whose header sets these fields and subtracts with
 a check. This repository does not record it having been raised upstream.
 
 ## 5. Validation of a peer's share

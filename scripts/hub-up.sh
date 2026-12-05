@@ -57,7 +57,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="787f0e69bc8af4356ad85d4b8fadf89a5fc1e73a"
+DEFAULT_NODE_COMMIT="c486108202240c32d64ad3d8e6e8331c837b2cab"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true

@@ -2042,7 +2042,7 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
 55. **Lockstep finder's-cut prohibition and Rule 7 tightening** (no change to receipt, leaf,
     snapshot, or Nostr formats).
     - **Share-header cut prohibition and node pin (`fed_sidecar::p2pool`, `auditor::node`,
-      `scripts/hub-up.sh`).** `hashbridge-node` commit `291ca61ef8ab6844be18fdfb6d26ca4f0c3f7428`
+      `scripts/hub-up.sh`).** `hashbridge-node` commit `35fe06826ec2b52b3b756251531759432bdaa54f`
       (pinned as `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh`) rejects all non-zero
       `donation*`/`fee*` share-header cuts in consensus validation and config. In lockstep,
       `fed_sidecar::p2pool::attribute` sums the coinbase with checked arithmetic
