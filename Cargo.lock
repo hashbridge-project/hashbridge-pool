@@ -145,7 +145,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auditor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -767,7 +767,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fed-sidecar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ciborium",
  "hex",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "auditor",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "hb-miner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1070,7 +1070,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hub-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "hubledger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -2064,7 +2064,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sv1-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "primitive-types 0.12.2",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "sv2-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "binary_sv2",
  "bitcoin",
