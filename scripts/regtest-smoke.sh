@@ -181,6 +181,12 @@ PY
   $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm the merges
 fi
 if [ -n "${MINT:-}" ]; then
+  WANT_H=$($CLI getblockcount)
+  for _ in $(seq 1 80); do
+    GOT_H=$(curl -s http://127.0.0.1:8080/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["bitcoind"]["height"])' 2>/dev/null || echo 0)
+    [ "$GOT_H" -ge "$WANT_H" ] && break
+    sleep 0.25
+  done
   # The balance is the miner's to mint (the hub holds it seven days): all of it, once the
   # hub has read the matured blocks, then redeemed on chain.
   EW="$WORK/ehash.json"

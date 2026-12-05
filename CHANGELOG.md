@@ -5,7 +5,30 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ## Unreleased
 
+## 0.2.0-rc1 - 2026-12-04
+
 ### Added
+
+- **Share-header finder's-cut prohibition and tightened Rule 7** (amendment 55). `fed-sidecar::p2pool::attribute`
+  verifies that the full block coinbase pays no unaccounted share-header `donation*`/`fee*` scripts (`0` bps),
+  `auditor` Rule 6 fails proof-only `own` malformed blocks while isolating third-party sharechain blocks as
+  `unexplained`, and Rule 7 tightens its multi-hub window reconciliation to pairwise `lo` with a `U512`
+  `2% + 5.5σ` compound-Poisson weight-space bound and bracketed off-chain weights.
+- **Experimental Cashu / eHash Mode B** (amendment 54). Opt-in `[ehash]` behind `HB_EXPERIMENTAL_EHASH=1`
+  (`scripts/hub-up.sh --mint` with digest-pinned `cashubtc/mintd:0.18.4`, mainnet gated off unless
+  `HB_ALLOW_MAINNET_EHASH=1`), NUT-00..03/06/07/09/12 + DLEQ proofs in `hubledger::cashu`, `hb-miner` eHash
+  wallet commands (`ehash-mint`, `ehash-balance`, `ehash-redeem`, `ehash-send`, `ehash-receive`, `ehash-restore`),
+  `hold_days` Mode A fallback, `ehash_wire` fuzz target, and Auditor Rule 12(a)–(d). Database schema 15.
+- **Arrangement 2 per-miner upstream accounts** (amendment 53). `[upstream] allow_miner_accounts` lets miners
+  route `upstream=<pool_user>` over isolated per-account upstream links with zero hub custody and two-sided
+  Auditor Rule 11 verification. Database schema 14.
+- **Native downstream Stratum V2 Noise ingress** (amendment 52). `[[stratum]] protocol = "sv2"` (`hb-hub sv2-key`)
+  accepts Standard and Extended SV2 mining channels over Noise NX (`sv2_ingress` fuzz target).
+- **Pre-warmed make-before-break forward failover** (amendment 51). Upstream switches `primary -> backup`
+  activate a committed job on the backup before cutting over, eliminating gap outages on forward failover.
+- **Upstream Stratum V1 client (`crates/sv1-link`) and `scripts/join.sh`** (amendments 49–50). Supports
+  `btcpool`/`btcagent` `0x7F` multiplexing and standard SV1 (`extranonce2 >= 8`), plus one-command Testnet4/Signet
+  federation onboarding (`scripts/join.sh`) and whitepaper (`docs/whitepaper.md`, `docs/whitepaper.pdf`, CC BY 4.0).
 
 - **Fee bumps, many miners, and wallet custody** (amendment 47). Every payment signals BIP-125, and
   one no block has after `[wallet] rbf_after_blocks` is replaced by one paying the same outputs at a
