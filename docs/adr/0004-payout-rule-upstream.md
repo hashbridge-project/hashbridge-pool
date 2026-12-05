@@ -97,7 +97,9 @@ the whole coinbase. A per-hub or per-miner rate cannot be expressed in it. So:
   outputs. A node with a 10,000 bps donation or fee would build shares its
   peers reject. This rule follows the validator.
 - **No bound on header cuts** (TDR 01 §4): `donation`/`fee` above 10,000 bps
-  underflow `include_address_and_cut`. This rule refuses them.
+  underflow `include_address_and_cut`. This rule refuses them. Since Amendment
+  55 the node refuses any header cut in share validation and subtracts with a
+  check (`hashbridge-node` `291ca61e`); see "Consensus enforcement" above.
 
 ## Rejected
 

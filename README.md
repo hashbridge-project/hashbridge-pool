@@ -15,7 +15,7 @@ A miner points any Stratum V1 ASIC at a hub, with its bitcoin address as the use
 gets a signed receipt. Each job commits a snapshot of the hub's ledger in its coinbase, so the hub
 cannot change what it owes after the fact. A block pays miners directly in its coinbase, by the share
 chain's window. The miner's auditor recomputes all of it from the chain and the hub's signed answers,
-under ten rules, and a rule that fails produces evidence anyone can re-check.
+under twelve rules, and a rule that fails produces evidence anyone can re-check.
 
 A hub can also send part of each worker's work to an ordinary Stratum V2 pool, declaring its own
 templates and owing its miners FPPS on what that pool pays. A worker's password says how its work
@@ -80,4 +80,5 @@ The federation node, a fork of P2Poolv2, is a separate repository under MIT or A
 
 ## Licence
 
-AGPL-3.0-only (spec §1, ADR-001).
+AGPL-3.0-only (spec §1, ADR-001). The whitepaper, `docs/whitepaper.md` and its PDF, is the
+one exception: it is licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).

@@ -36,7 +36,7 @@ The pool must let a 1 TH/s Bitaxe and a 1 PH/s farm mine the same federation on 
 
 - Block templates are always built on the hub's own validating Bitcoin node (or the miner's own node when self-hosting) on **both** the federation path and the upstream SV2 Job Declaration path.
 - Participation from ~1 TH/s upward by aggregating small miners behind a hub, while paying miners above dust directly in federation coinbases via per-share payee lists (ADR-006).
-- Hub operator custody is bounded to folded sub-dust outputs, hub fees, and arrangement-1 upstream FPPS obligations between settlement and distribution, and every payout and routing obligation is provable against signed receipts, committed snapshots, and the chain (Audit Rules 1–10).
+- Hub operator custody is bounded to folded sub-dust outputs, hub fees, arrangement-1 upstream FPPS obligations between settlement and distribution, and (where the experimental Mode B is enabled) outstanding eHash, and every payout and routing obligation is provable against signed receipts, committed snapshots, and the chain (Audit Rules 1–12).
 - Zero-setup onboarding (`<segwit_address>[.worker]` with password `x` for `split=auto`) alongside optional Nostr `npub` bindings for privacy, aliases, and custom donation rates.
 - Self-hostable via one script (`scripts/hub-up.sh`) and Docker Compose.
 
@@ -72,7 +72,7 @@ Below ~1–2 EH/s the federation alone cannot pay on a budgetable schedule. Sect
 
 **Constraint 3 — custody and the coinbase output cap.** Without covenants, trustless payouts require coinbase outputs. With per-share payee lists (`max_payees = 256` per share, `max_outputs = 500` total payout-script outputs per coinbase before folding the smallest payee-only scripts, `dust_sats = 10,000` on mainnet), up to `500` total payout outputs (hub fallback scripts, which count toward the cap and never fold, plus the largest payee-only scripts above dust) are paid directly by the coinbase with zero hub custody. Sub-dust payees and payee-only scripts folded when total outputs exceed `500` fold into their hub's fallback script and are credited to the hub's Mode A ledger. Upstream arrangement-1 FPPS earnings are also held by the hub from pool payment until distribution. Custody is therefore minimised and strictly bounded, not eliminated for small miners or upstream arrangement 1.
 
-**Constraint 4 — the remote-node problem is the hub problem.** Whenever a third party runs the sharechain node, that operator could cheat by dropping shares, inventing phantom miners, skewing the upstream/federation split, or underpaying folded balances. Signed share receipts, committed snapshots, payee-list verification, work conservation, and deterministic FPPS/split checks (Audit Rules 1–10, Section 6) convert every hub cheat into a signed, publishable contradiction.
+**Constraint 4 — the remote-node problem is the hub problem.** Whenever a third party runs the sharechain node, that operator could cheat by dropping shares, inventing phantom miners, skewing the upstream/federation split, or underpaying folded balances. Signed share receipts, committed snapshots, payee-list verification, work conservation, and deterministic FPPS/split checks (Audit Rules 1–12, Section 6) convert every hub cheat into a signed, publishable contradiction.
 
 **Constraint 5 — bandwidth and storage.** A share body with up to 256 payee entries and a 500-output coinbase is at most ~33 KB (well inside the 200 KiB body limit), or up to ~285 MB/day per peer link in the worst case at 8,640 shares/day; the sharechain does not grow with hashrate because ASERT absorbs hashrate into difficulty. On the hub, however, SQLite storage grows with the *local share rate* (Section 4, Sizing).
 
@@ -323,7 +323,7 @@ struct Rescale {                // 121 bytes total (57-byte body + 64-byte sig)
 
 **Address miner identity (ADR-006 §6, Amendment 12):** A miner connecting as `<segwit_address>[.worker]` (P2WPKH, P2WSH, or P2TR on the hub's chain) is identified everywhere in receipts, leaves, and API paths by `miner_id = TaggedHash("hashbridge/address-miner", scriptPubKey)`. Its payout script is bound to `scriptPubKey` by construction (no Nostr event required). API paths accept `npub1...`, 64-hex ids, or Bitcoin addresses directly.
 
-**Audit Rules 1–11** (run per path by `auditor`: **federation path** runs Rules 1–7, plus Rule 10 when `[miner] split` / `--split` is configured; **upstream path** runs Rules 1–5, 8, and 9; **Rule 11** runs on either path when `[miner] account` / `--account` is configured for Arrangement 2; Rule 5 counts upstream dues on both paths and Rule 8 violations also fail a federation audit):
+**Audit Rules 1–12** (run per path by `auditor`: **federation path** runs Rules 1–7, plus Rule 10 when `[miner] split` / `--split` is configured; **upstream path** runs Rules 1–5, 8, and 9; **Rule 11** runs on either path when `[miner] account` / `--account` is configured for Arrangement 2; **Rule 12** runs when `/hub` publishes `ehash` (Mode B); Rule 5 counts upstream dues on both paths and Rule 8 violations also fail a federation audit):
 
 1. **Share recorded:** For every audited snapshot *S*, `S.scale_gen` must equal the newest published `Rescale.scale_gen_new` with `at_snapshot_seq <= S.snapshot_seq` (`0` if none). Every receipt with `snapshot_seq < S.snapshot_seq` is lifted across any intervening rescales via `apply_rescale(score, factor_fp)` (failing if it cannot be lifted) and must satisfy `leaf.stored_score >= lifted_receipt_score`.
 2. **Share counted correctly:** Every receipt signature verifies under `HubKeys::key_at(path, receipt.snapshot_seq)`, `d_fp_after > 0`, `unix_ms` is no more than 24 h past the earlier of the hub's signed timestamp and the auditor's clock, `d_fp_after` never rises within one `scale_gen`, and consecutive receipts differ by `credit = floor((w << 64) / d_fp_after)` within `credit_tolerance_ppm` (the first receipt served is checked only for under-credit because retention prunes older receipts). Every Arrangement 2 `AccountReceipt` also verifies (BIP-340 signature under hub keys, `miner_npub`, valid `local_target`, PoW `share_hash <= from_compact(local_target)`, and clock slack). When `--accepted` is provided, total receipts across **both** paths plus `AccountReceipt`s must match the miner's locally observed accepted share count.
@@ -375,7 +375,7 @@ sequenceDiagram
     end
 ```
 
-*Rendered legacy sequence: `diagrams/sequence-audit.png` (this inline Mermaid reflects Rules 1–10, Node REST API, key rotations, and upstream verification).*
+*Rendered legacy sequence: `diagrams/sequence-audit.png` (this inline Mermaid reflects Rules 1–10, Node REST API, key rotations, and upstream verification; Rules 11 and 12 are not drawn).*
 
 **Auditor state pinning, key rotation, Esplora verification, and exit codes (Amendments 22, 23, 39):**
 
@@ -467,7 +467,7 @@ Under arrangement 1 (the built mode), the hub mines into its own account at its 
 | Workers | Per worker: online status, last share time, estimated 5m/1h/24h hashrates (summed across paths + `by_path`), accepted/stale/rejected, best diff, active `path`, `split`, `switches`, `work_today` per path | `GET /miner/:miner` |
 | Earnings & Payouts | Stored & real score per path, `share_of_hub_ppm`, pending Mode A balance (`by_path`, `by_block`), confirmed payout txids (display byte order) + `vout` + `confirmed_height`, daily FPPS statements | `GET /miner/:miner`, `GET /upstream/days/:miner`, `GET /upstream/statements` |
 | Split & Federation | Live `split=auto` `f_bps`/`upstream_bps`, active upstream pool & vetted/custom label, expected time to next federation block (never smoothed as daily income), recent outages & fallbacks | `GET /hub`, `GET /split/auto`, `GET /upstream/pools`, `GET /federation/fallbacks` |
-| Audit | Signature verification, receipt parity, key rotation status, Rules 1–10 results from `auditor` CLI | `web/hb.js` + `auditor` |
+| Audit | Signature verification, receipt parity, key rotation status, Rules 1–12 results from `auditor` CLI | `web/hb.js` + `auditor` |
 | Operator Ops | Prometheus `/metrics` + Grafana dashboard + alert rules (`docker/monitoring/`) | `GET /metrics`, `GET /health` |
 
 ## 9. Protocol and message definitions
@@ -598,14 +598,14 @@ Replaces fixed per-stage ratios with a continuous, auditable daily formula recom
 - **Non-committing full job-declaring primary probes (Amendment 48):** While mining on a backup, `probe_loop` does not stop at Noise handshake and channel open: after obtaining its first token, it reads a fresh `Template` off the engine lock (`Engine::chain_backend`), builds a non-committing `JobSet` (`root = None`), sends `DeclareMiningJob` and `SetCustomMiningJob`, and waits (bounded by `declare_timeout + custom_job_timeout`, redeclaring once on channel change) for `Event::JobActive` before closing the probe session—rejecting primaries whose JDS or `bitcoind` is wedged (`stale-chain-tip`, `invalid-mining-job-token`).
 - **Make-before-break zero-outage primary failback (Amendment 48):** Once primary probes pass for `failback_secs` (or the current backoff `Probe::wait_ms`) and a new Bitcoin tip arrives (`upstream_failback_due`), the backup session keeps mining uninterrupted while `run_standby` opens a standby primary session, freezes an upstream snapshot (`upstream_standby_prepare`), declares, and waits (`wait_job_active`, bounded by `declare_timeout + custom_job_timeout`) for the primary's first committed custom job to activate (`Event::JobActive`). Only upon activation (with unchanged channel extranonce/outputs and an unmoved `cached_tip`) does `Engine::upstream_failback_cutover` atomically cut `Engine` over to the primary session, close the backup `upstream_pool_periods` row and open the primary row at the exact same timestamp (zero `upstream_outages` gap), publish the new primary `JobNotify`, drain remaining backup outbox shares/solutions (`upstream_finish_backup_out`), and close the old backup `Sv2Handle`. Post-cutover regular shares on superseded backup jobs are rejected as `Stale` (`sv2_superseded`), while late block-level shares still submit to `bitcoind` first and attribute `pool_shares.pool` from `Sv2Job::pool`. Standby failures before activation leave the backup uninterrupted and double `Probe::wait_ms` from `failback_secs` up to `FAILBACK_MAX_WAIT_MS` (6 h, generation-gated against stale in-flight probes), and a post-cutover failover within the rapid-flap detection window `FAILBACK_FLAP_MS` (1 h) likewise doubles the next failback wait up to `FAILBACK_MAX_WAIT_MS` (resetting after `FAILBACK_RESET_MS`, 24 h); fail-stopped hubs (`storage_error`) skip probing and failback.
 - **Stratum V1 pools (Amendment 50):** A pool with `protocol = "sv1"` (primary or backup, alone or mixed with SV2 pools) is mined through `sv1-link`: `mining.configure` (BIP 310), `subscribe`, `authorize` (`user_identity`, the secret `password`), and with `agent = "auto"` (default) or `"btcagent"` the `btcpool` `agent.get_capabilities` probe for `0x7F` binary submissions, falling back to plain SV1 under `auto`. The pool's jobs are issued as upstream jobs (`pool_template`, an upstream snapshot frozen first; no root reaches the pool's coinbase), miners filling the pool's extranonce2 with their 4-byte extranonce1 (a recycled 16-bit slot, the `btcagent` session id) and 4-byte extranonce2. Shares meeting the pool's (or a `btcagent` session's) target go to the pool before local accounting; block-level shares are the pool's to submit. A session with no job, or whose jobs stay behind the hub's tip, for `declare_timeout_secs + custom_job_timeout_secs` ends, and `failover_secs` later the hub moves on; the SV1 primary is probed for a fresh job and failed back to make-before-break. `hb-fpps-1`, `hb-auto-1` and rules 1 to 10 are unchanged.
-- **Upstream payout arrangements (ADR-006 §5.3):** Arrangement 1 (hub account, `hb-fpps-1` daily FPPS) is **built**; Arrangement 2 (per-miner pool account via `upstream=<user>`, `allow_miner_accounts`) and PPLNS pass-through are deferred; Arrangement 3 (per-channel direct pool payout) depends on upstream pool adoption.
+- **Upstream payout arrangements (ADR-006 §5.3):** Arrangement 1 (hub account, `hb-fpps-1` daily FPPS) is **built**; Arrangement 2 (per-miner pool account via `upstream=<pool_user>`, `allow_miner_accounts`) is **built** and opt-in (Amendment 53, Rule 11); PPLNS pass-through is deferred; Arrangement 3 (per-channel direct pool payout) depends on upstream pool adoption.
 
 ## 12. Build plan
 
 ```mermaid
 flowchart LR
     P0["Phase 0 · Complete<br/>Code reading TDRs 00-02<br/>ADR-004 payout · ADR-006 fork"]
-    P1["Phase 1 · Complete<br/>hubledger · SQLite v13 · API<br/>Auditor Rules 1-10 · BDK/RBF · UI · Relays"]
+    P1["Phase 1 · Complete<br/>hubledger · SQLite v15 · API<br/>Auditor Rules 1-12 · BDK/RBF · UI · Relays"]
     P2["Phase 2 · Complete<br/>hashbridge-node IPC v3 · payee lists<br/>SV2 JDC + make-before-break · FPPS · split=auto<br/>S21 + 2-hub chaos lab passing"]
     P3["Phase 3 · Pre-Mainnet Gates<br/>External security review · legal opinion<br/>Public Testnet4 (>=5 hubs, 1 block)<br/>Vetted SV2 pools · signed releases"]
     P4["Phase 4 · Mainnet Stage 0<br/>HB_ALLOW_MAINNET lift<br/>Live SV2 pools · Mode B/C optional"]
@@ -619,7 +619,7 @@ flowchart LR
 - Zero-I/O `hubledger` (formats, v1/v2 snapshots, Q64.64 scoring, `hb-fpps-1`, `hb-auto-1`, `outage`, `keyrot`, `nostr`), pinned across Rust, `fixtures/v1/`, Python `pyledger`, and JS `web/hb.js`.
 - `hashbridge-node` P2Poolv2 fork with Hub IPC v3 (`fixtures/node-ipc-v3.txt`), payee lists (`fixtures/v1/payout-lists.json`), dust fold, output cap, multi-batch DAG header sync, PEX/DNS seeds, and read REST API (`:46884`).
 - `hb-hub` with single-port split routing, one-difficulty-per-header-space Stratum V1, SQLite v13 `synchronous = "full"` group-commit batching and ancient retention pruning (Amendment 46), `sv2-link` full-template JDC with job-declaring probes, make-before-break failback, and `split=auto` midnight carry (Amendment 48), `fedwatch` reorg-safe attribution, pruned-node support, `bitcoind` raw-tx + BDK wallets with pre-broadcast `synchronous = FULL`, BIP-125 RBF fee bumping, 6-block `payment_watch`, multi-tx batching, UTXO consolidation, `HBENC1` encrypted descriptors, and watch-only `psbt_dir` signing (Amendment 47), Nostr relays, key rotation, `/ui/` web app, and `scripts/hub-up.sh`.
-- `auditor` Rules 1–10, state pinning (`state_file` v2), Esplora PoW/anchor/merkle verification, 15 `CheatFlags` verified caught, coverage-guided `cargo-fuzz` targets in both repos, digest-pinned containers + lockstep release workflows, private signet end-to-end tests with an Antminer S21 (`split=auto` + SRI `pool_sv2:v0.8.0`) and two-hub chaos lab (`lab/two-hubs/chaos.sh`).
+- `auditor` Rules 1–12, state pinning (`state_file` v2), Esplora PoW/anchor/merkle verification, 20 `CheatFlags` verified caught, coverage-guided `cargo-fuzz` targets in both repos, digest-pinned containers + lockstep release workflows, private signet end-to-end tests with an Antminer S21 (`split=auto` + SRI `pool_sv2:v0.8.0`) and two-hub chaos lab (`lab/two-hubs/chaos.sh`).
 
 **Remaining pre-mainnet gates (`docs/02 - Phase Plan.md`):**
 
@@ -627,7 +627,7 @@ flowchart LR
 - Legal review of Mode A custody and Mode B eHash minting (Phase 3.8).
 - Vetting production SV2 JD FPPS pools into `pools/<chain>.toml` (Phase 4.2; all shipped lists are currently empty).
 - Public Testnet4 soak with ≥ 5 external operators and 1 end-to-end block drill (Phase 3.1, 3.2, 3.9), plus 72-hour 3-hub chaos soak and multi-ASIC 48-hour soak.
-- Lockstep signed release publication (`v0.2.0-rc1`+ via `RELEASING.md`, Phase 3.5) and optional Mode B (`cdk-mintd`) and Arrangement 2 (`allow_miner_accounts`).
+- Lockstep signed release publication (`v0.2.0-rc1`+ via `RELEASING.md`, Phase 3.5). Mode B (experimental, Amendment 54) and Arrangement 2 (`allow_miner_accounts`, Amendment 53) are built and opt-in; Mode B for real funds waits on the legal review above.
 
 ## 13. Open questions and upstream dependencies
 
@@ -645,9 +645,9 @@ flowchart LR
 
 - [ ] **Vetted production SV2 JD upstreams:** Verify mainnet and Testnet4 pools (e.g., Braiins, DMND) against full-template JDS, `hb-fpps-1` payout parity over 7 days, and authenticated authority keys (`pools/README.md`).
 - [ ] **External security review & public Testnet4 soak:** Complete independent audit of consensus/wallet/Stratum/auditor paths and public multi-operator Testnet4 testing before lifting `HB_ALLOW_MAINNET=1`.
-- [ ] **Legal review:** Determine custody/money-transmission classification for Mode A community hubs and Mode B (`cdk-mintd`) eHash mints across jurisdictions.
+- [ ] **Legal review:** Determine custody/money-transmission classification for Mode A community hubs and Mode B eHash mints across jurisdictions.
 - [ ] **Donation receiving entity:** Finalise maintainer 2-of-3 multisig vs non-profit/fiscal sponsor and publish the mainnet `project_address` before launch.
-- [ ] **Mode B (Cashu CDK) & Arrangement 2 / 3 upstream:** Confirm `cdk-mintd` custom-unit support if Mode B proceeds after legal review; evaluate per-channel pool payouts with upstream operators.
+- [ ] **Mode B for real funds & Arrangement 3 upstream:** Mode B is built as the hub's own mint (Amendment 54) and stays experimental until the legal review; Arrangement 2 is built (Amendment 53); evaluate per-channel pool payouts (Arrangement 3) with upstream operators.
 
 ## 14. Glossary
 
