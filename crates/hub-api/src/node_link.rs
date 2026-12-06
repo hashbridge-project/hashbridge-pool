@@ -43,6 +43,10 @@ pub struct NodeLinkCfg {
 const HELLO_ID: u64 = 1;
 const FIRST_REQUEST_ID: u64 = 100;
 const AGENT: &str = concat!("hashbridge-hub/", env!("CARGO_PKG_VERSION"));
+/// Bound every outbound IPC write so a wedged peer cannot freeze the link.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Outbound frames buffered while the dedicated writer task drains TCP.
+const WRITE_QUEUE_CAP: usize = 256;
 
 /// Keep the link up for as long as the hub runs, giving up on a silent node after
 /// three template refreshes, and no sooner than its 30 s for a share's verdict allows.
@@ -87,8 +91,31 @@ pub async fn run_with_limit(
 }
 
 async fn send<W: AsyncWrite + Unpin>(w: &mut W, id: u64, msg: Msg) -> Result<()> {
-    w.write_all(&node_ipc::encode(id, msg)).await?;
+    send_with_timeout(w, id, msg, WRITE_TIMEOUT).await
+}
+
+async fn send_with_timeout<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    id: u64,
+    msg: Msg,
+    limit: Duration,
+) -> Result<()> {
+    tokio::time::timeout(limit, w.write_all(&node_ipc::encode(id, msg)))
+        .await
+        .context("node write timed out")??;
     Ok(())
+}
+
+fn enqueue(out_tx: &tokio::sync::mpsc::Sender<(u64, Msg)>, id: u64, msg: Msg) -> Result<()> {
+    match out_tx.try_send((id, msg)) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            bail!("node send queue full ({WRITE_QUEUE_CAP} frames pending)")
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            bail!("node writer stopped")
+        }
+    }
 }
 
 /// The next frame, or `None` when the node closed between frames.
@@ -180,6 +207,21 @@ async fn session(
     });
     let _reader = AbortOnDrop(reader);
 
+    // Outbound frames write on their own task with a per-frame timeout so TCP
+    // backpressure can never stall `frames.recv()` or the silence watchdog and
+    // trigger a bidirectional send/recv buffer deadlock.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<(u64, Msg)>(WRITE_QUEUE_CAP);
+    let (writer_err_tx, mut writer_err_rx) = tokio::sync::oneshot::channel::<anyhow::Error>();
+    let writer = tokio::spawn(async move {
+        while let Some((id, msg)) = out_rx.recv().await {
+            if let Err(e) = send(&mut w, id, msg).await {
+                let _ = writer_err_tx.send(e);
+                return;
+            }
+        }
+    });
+    let _writer = AbortOnDrop(writer);
+
     let mut next_id = FIRST_REQUEST_ID;
     let mut in_flight: HashMap<u64, Key32> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -187,6 +229,12 @@ async fn session(
     let mut has_work = false;
     loop {
         tokio::select! {
+            err = &mut writer_err_rx => {
+                match err {
+                    Ok(e) => return Err(e),
+                    Err(_) => bail!("node writer task ended"),
+                }
+            }
             frame = frames.recv() => {
                 let Some(frame) = frame else { return Ok(()) };
                 let Some(env) = frame? else { return Ok(()) };
@@ -239,7 +287,7 @@ async fn session(
                         tracing::debug!(snapshot_seq, root = %root.short(), payees = list.len(), "sending the node a root");
                         let payees = list.iter().map(node_ipc::IpcPayee::from).collect();
                         let msg = Msg::SetRoot { snapshot_seq, root: root.hex(), payees };
-                        send(&mut w, next_id, msg).await?;
+                        enqueue(&out_tx, next_id, msg)?;
                         next_id += 1;
                     }
                     Ok(None) => {}
@@ -256,7 +304,7 @@ async fn session(
                         nonce: format!("{:08x}", s.nonce),
                         version: format!("{:08x}", s.version & version_mask),
                     };
-                    send(&mut w, next_id, msg).await?;
+                    enqueue(&out_tx, next_id, msg)?;
                     next_id += 1;
                 }
             }
@@ -279,4 +327,44 @@ async fn publish(
         Err(e) => tracing::warn!("node work not served: {e:#}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_times_out_when_peer_stops_reading() {
+        // Tiny duplex buffer that fills immediately when the peer does not drain it.
+        let (mut writer, _stuck_reader) = tokio::io::duplex(8);
+        let msg = Msg::SetRoot {
+            snapshot_seq: 1,
+            root: "00".repeat(32),
+            payees: Vec::new(),
+        };
+        let err = send_with_timeout(&mut writer, 1, msg, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected write timeout, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn enqueue_fails_fast_when_writer_queue_is_full() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<(u64, Msg)>(2);
+        let mk = |seq| Msg::SetRoot {
+            snapshot_seq: seq,
+            root: "00".repeat(32),
+            payees: Vec::new(),
+        };
+        enqueue(&tx, 1, mk(1)).unwrap();
+        enqueue(&tx, 2, mk(2)).unwrap();
+        let err = enqueue(&tx, 3, mk(3)).unwrap_err();
+        assert!(
+            err.to_string().contains("send queue full"),
+            "expected queue-full error, got: {err:#}"
+        );
+    }
 }
