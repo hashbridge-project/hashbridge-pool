@@ -4357,6 +4357,20 @@ impl Store {
     }
 
     /// A miner's payouts, oldest first.
+    /// Count of blocks that paid this hub, the highest paid block height, and total sats paid.
+    pub fn block_stats(&self) -> Result<(u64, Option<u64>, u64)> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT COUNT(*), MAX(height), COALESCE(SUM(total_sats), 0) FROM window_payouts",
+        )?;
+        let row = q.query_row([], |r| {
+            let count = r.get::<_, i64>(0)?.max(0) as u64;
+            let last_h = r.get::<_, Option<i64>>(1)?.map(|h| h.max(0) as u64);
+            let sats = r.get::<_, i64>(2)?.max(0) as u64;
+            Ok((count, last_h, sats))
+        })?;
+        Ok(row)
+    }
+
     pub fn miner_payouts(&self, npub: &Key32) -> Result<Vec<MinerPayout>> {
         let mut q = self.conn.prepare_cached(
             "SELECT o.txid, o.vout, o.sats, d.confirmed_height FROM distribution_outputs o

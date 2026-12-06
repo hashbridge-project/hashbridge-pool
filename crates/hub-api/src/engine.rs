@@ -6300,6 +6300,7 @@ impl Engine {
             "total_miners": total_miners.len(),
             "online_workers": online_workers,
             "total_workers": by_worker.len(),
+            "blocks_found": self.metrics.blocks_found,
         })
     }
 

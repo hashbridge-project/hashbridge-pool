@@ -771,7 +771,16 @@ async fn health(State(s): State<ApiState>) -> Response {
 const FED_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn stats(State(s): State<ApiState>) -> Response {
-    let hub = s.engine.lock().unwrap().hub_stats();
+    let mut hub = s.engine.lock().unwrap().hub_stats();
+    if let Ok(Ok((blocks_paid, last_block_height, total_paid_sats))) =
+        read_store(&s, |st| st.block_stats()).await
+    {
+        if let Some(obj) = hub.as_object_mut() {
+            obj.insert("blocks_paid".into(), json!(blocks_paid));
+            obj.insert("last_block_height".into(), json!(last_block_height));
+            obj.insert("total_paid_sats".into(), json!(total_paid_sats));
+        }
+    }
     let cached = {
         let g = s.fed_stats.lock().unwrap_or_else(|p| p.into_inner());
         g.as_ref()
