@@ -12,5 +12,5 @@ dust_sats = 546
 floor_bits = "1b384bd7"
 genesis_time = 1796198400
 genesis_share_hash = "90e2b7d6bc805f33247c18b2ae5ad3d0e33ca3f0eab647c2c3d895f2c3dd2e26"
-seeds = []
-# dns_seeds = []
+seeds = ["/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]
+dns_seeds = ["seed.testnet4.hashbridge.io:6884"]

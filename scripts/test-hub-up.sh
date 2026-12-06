@@ -382,17 +382,17 @@ run_join l_solo "$T/pools" --no-start --host h.example --standalone
 said "--standalone"
 
 # Refuses when both params seeds/dns_seeds and CLI --peer/--dns-seed are empty.
-run_join l_noseeds "$T/pools" --no-start --host h.example
+run_join l_noseeds "$T/pools" --no-start --chain signet --host h.example
 [ "$RC" != 0 ] || fail "join.sh succeeded with no seeds or peers"
 said "Pass --peer"
 [ ! -f "$D/config/hub.toml" ] || fail "hub.toml written when no seeds existed"
 
-# Succeeds with default chain testnet4 + --peer + --dns-seed.
+# Succeeds with default chain testnet4 (uses networks/testnet4.toml seeds + CLI --peer/--dns-seed).
 run_join l_ok "$T/pools" --no-start --host h.example --peer /dns4/t4.example/tcp/6884 --dns-seed t4dns.example:6884
 written
 has 'chain = "testnet4"' 'params_file = "/etc/hashbridge/network.toml"'
-grep -qxF 'dial_peers = ["/dns4/t4.example/tcp/6884"]' "$D/config/node.toml" || fail "join.sh missing dial_peers"
-grep -qxF 'dns_seeds = ["t4dns.example:6884"]' "$D/config/node.toml" || fail "join.sh missing dns_seeds"
+grep -qxF 'dial_peers = ["/dns4/t4.example/tcp/6884", "/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]' "$D/config/node.toml" || fail "join.sh missing dial_peers"
+grep -qxF 'dns_seeds = ["t4dns.example:6884", "seed.testnet4.hashbridge.io:6884"]' "$D/config/node.toml" || fail "join.sh missing dns_seeds"
 said '/ui/#/federation'
 check
 
