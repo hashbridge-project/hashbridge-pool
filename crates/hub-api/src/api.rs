@@ -76,6 +76,15 @@ impl IntoResponse for ApiError {
 }
 
 #[derive(Clone)]
+struct NodeApiCfg {
+    url: String,
+    user: Option<String>,
+    password: Option<String>,
+    chain: String,
+    share_interval_secs: u64,
+}
+
+#[derive(Clone)]
 pub struct ApiState {
     pub engine: SharedEngine,
     /// The API's own connection to the hub's database. `None` for one in memory,
@@ -85,6 +94,8 @@ pub struct ApiState {
     /// `[api] rate_limit_rps`, read once: the limit never waits on the engine.
     rps: u32,
     proxies: Arc<Proxies>,
+    node_api: Option<NodeApiCfg>,
+    fed_stats: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
 }
 
 type ApiResult = Result<Response, ApiError>;
@@ -757,6 +768,44 @@ async fn health(State(s): State<ApiState>) -> Response {
     public_cors(Json(s.engine.lock().unwrap().health_body()))
 }
 
+const FED_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn stats(State(s): State<ApiState>) -> Response {
+    let hub = s.engine.lock().unwrap().hub_stats();
+    let cached = {
+        let g = s.fed_stats.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_ref()
+            .and_then(|(at, v)| (at.elapsed() < FED_STATS_TTL).then(|| v.clone()))
+    };
+    let federation = match (cached, s.node_api.clone()) {
+        (Some(v), _) => Some(v),
+        (None, Some(cfg)) => {
+            let fresh = tokio::task::spawn_blocking(move || {
+                let api = crate::p2pool_api::NodeApi::new(
+                    &cfg.url,
+                    cfg.user.as_deref(),
+                    cfg.password.as_deref(),
+                    &cfg.chain,
+                );
+                api.federation_stats(cfg.share_interval_secs)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+            if let Some(ref v) = fresh {
+                *s.fed_stats.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((std::time::Instant::now(), v.clone()));
+            }
+            fresh
+        }
+        (None, None) => None,
+    };
+    public_cors(Json(json!({
+        "hub": hub,
+        "federation": federation,
+    })))
+}
+
 async fn metrics(State(s): State<ApiState>) -> Response {
     s.engine.lock().unwrap().metrics_text().into_response()
 }
@@ -857,7 +906,7 @@ async fn ui_file(file: Option<AxPath<String>>) -> Response {
 }
 
 pub fn router(engine: SharedEngine) -> Router {
-    let (rps, proxies, db) = {
+    let (rps, proxies, db, node_api) = {
         let e = engine.lock().unwrap();
         let db = e
             .cfg
@@ -865,10 +914,18 @@ pub fn router(engine: SharedEngine) -> Router {
             .db_path
             .clone()
             .map(|p| (p, e.store().keys().current()));
+        let node_api = e.cfg.sidecar.api_url.clone().map(|url| NodeApiCfg {
+            url,
+            user: e.cfg.sidecar.api_user.clone(),
+            password: e.cfg.sidecar.api_password.clone(),
+            chain: e.cfg.network.chain.clone(),
+            share_interval_secs: e.cfg.split.auto_share_interval_secs.max(1) as u64,
+        });
         (
             e.cfg.api.rate_limit_rps,
             Proxies::new(&e.cfg.api.trusted_proxies),
             db,
+            node_api,
         )
     };
     let reader = db.and_then(|(path, hub)| match Store::open_reader(&path, hub) {
@@ -893,6 +950,8 @@ pub fn router(engine: SharedEngine) -> Router {
         limiter: Arc::new(Mutex::new(HashMap::new())),
         rps,
         proxies,
+        node_api,
+        fed_stats: Arc::new(Mutex::new(None)),
     };
     Router::new()
         .route("/hub", get(hub))
@@ -930,6 +989,7 @@ pub fn router(engine: SharedEngine) -> Router {
         )
         .merge(ehash::routes())
         .route("/health", get(health))
+        .route("/stats", get(stats))
         .route("/metrics", get(metrics))
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
         .route("/ui/", get(ui_file))

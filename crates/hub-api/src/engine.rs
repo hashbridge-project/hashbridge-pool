@@ -6252,6 +6252,57 @@ impl Engine {
     }
 
     /// The miner's page. Both ledgers, every worker and the balance by path;
+    /// Aggregate hub hashrate and miner/worker counts from in-memory worker stats.
+    pub fn hub_stats(&self) -> Value {
+        let now = self.now();
+        let expected = (2 * self.cfg.stratum[0].vardiff_target_secs * 1000).min(600_000);
+        let online_window = expected.max(60_000);
+        let rate = |w: &WorkerStats, secs: u64| {
+            let cutoff = now.saturating_sub(secs * 1000);
+            let work: f64 = w
+                .recent
+                .iter()
+                .filter(|(t, _)| *t >= cutoff)
+                .map(|(_, wt)| *wt as f64 / 65536.0)
+                .sum();
+            work * 4_294_967_296.0 / secs as f64
+        };
+
+        // Group split-port rows so a worker mining both paths counts once.
+        let mut by_worker: HashMap<(Key32, &str), u64> = HashMap::new();
+        let mut h5m = 0.0_f64;
+        let mut h1h = 0.0_f64;
+        let mut h24h = 0.0_f64;
+        for (k, w) in &self.state.workers {
+            h5m += rate(w, 300);
+            h1h += rate(w, 3600);
+            h24h += rate(w, 86_400);
+            let entry = by_worker.entry((k.npub, k.name.as_str())).or_insert(0);
+            if w.last_share_ms > *entry {
+                *entry = w.last_share_ms;
+            }
+        }
+        let mut total_miners: std::collections::HashSet<Key32> = std::collections::HashSet::new();
+        let mut active_miners: std::collections::HashSet<Key32> = std::collections::HashSet::new();
+        let mut online_workers = 0u64;
+        for ((npub, _), last_ms) in &by_worker {
+            total_miners.insert(*npub);
+            if now.saturating_sub(*last_ms) <= online_window {
+                online_workers += 1;
+                active_miners.insert(*npub);
+            }
+        }
+        json!({
+            "hashrate_5m": h5m,
+            "hashrate_1h": h1h,
+            "hashrate_24h": h24h,
+            "active_miners": active_miners.len(),
+            "total_miners": total_miners.len(),
+            "online_workers": online_workers,
+            "total_workers": by_worker.len(),
+        })
+    }
+
     /// `receipts_recent` are on `path`.
     pub fn miner_body(&self, path: Path, npub: &Key32) -> Value {
         let now = self.now();

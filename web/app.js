@@ -101,22 +101,25 @@
   }
 
   /** GET /health as unauthenticated runtime health JSON (never increments BIP-340 counts). */
-  async function fetchPlainHealth() {
+  async function fetchPlainJson(path) {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
     try {
-      const res = await fetch('/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+      const res = await fetch(path, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
       const text = await res.text();
       if (!res.ok) throw new ApiError(res.status, 'http_' + res.status, text || `HTTP ${res.status}`);
       const data = JSON.parse(text);
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        throw new Error('/health returned invalid JSON object');
+        throw new Error(`${path} returned invalid JSON object`);
       }
       return data;
     } finally {
       if (timer) clearTimeout(timer);
     }
   }
+
+  function fetchPlainHealth() { return fetchPlainJson('/health'); }
+  function fetchPlainStats() { return fetchPlainJson('/stats'); }
 
   function badge() {
     const b = $('verify-badge');
@@ -765,16 +768,22 @@ auditor -c auditor.toml evidence</pre>
 
   async function pageFederation() {
     await loadHub();
-    const [healthRes, autoRes] = await Promise.all([
+    const [healthRes, autoRes, statsRes] = await Promise.all([
       fetchPlainHealth()
         .then((data) => ({ data, error: null }))
         .catch((e) => ({ data: null, error: e.message })),
       api('/split/auto')
         .then((r) => ({ data: r.body, error: null }))
         .catch((e) => ({ data: null, error: e.status === 404 ? null : e.message, status: e.status })),
+      fetchPlainStats()
+        .then((data) => ({ data, error: null }))
+        .catch((e) => ({ data: null, error: e.message })),
     ]);
     const health = healthRes.data && typeof healthRes.data === 'object' ? healthRes.data : null;
     const auto = autoRes.data && typeof autoRes.data === 'object' ? autoRes.data : null;
+    const stats = statsRes.data && typeof statsRes.data === 'object' ? statsRes.data : null;
+    const hubStats = stats && stats.hub && typeof stats.hub === 'object' ? stats.hub : null;
+    const fedStats = stats && stats.federation && typeof stats.federation === 'object' ? stats.federation : null;
 
     const sc = (health && health.sidecar && typeof health.sidecar === 'object') ? health.sidecar : {};
     const bc = (health && health.bitcoind && typeof health.bitcoind === 'object') ? health.bitcoind : {};
@@ -814,6 +823,13 @@ auditor -c auditor.toml evidence</pre>
     );
 
     return `
+      ${hubStats || fedStats ? `
+      <div class="stats">
+        ${stat('Hub hashrate (1 h)', hubStats ? hashrate(hubStats.hashrate_1h) : '—', hubStats ? `5 m ${hashrate(hubStats.hashrate_5m)} · 24 h ${hashrate(hubStats.hashrate_24h)}` : 'estimate from accepted shares')}
+        ${stat('Hub miners / workers', hubStats ? `${num(hubStats.active_miners)} / ${num(hubStats.online_workers)}` : '—', hubStats ? `online now (${num(hubStats.total_miners)} miners · ${num(hubStats.total_workers)} workers seen)` : '')}
+        ${stat('Federation hashrate', fedStats ? hashrate(fedStats.hashrate) : '—', fedStats ? `from last ${num(fedStats.sample_shares)} shares · height ${num(fedStats.height)}` : 'sharechain API not configured')}
+        ${stat('Federation hubs / miners', fedStats ? `${num(fedStats.active_hubs)} / ${num(fedStats.active_miners)}` : '—', fedStats ? `active in last ${num(fedStats.sample_shares)} shares · ${num(fedStats.peers)} P2P peers` : '')}
+      </div>` : ''}
       <div class="stats">
         ${stat('Runtime health', health ? (health.ok ? '<span class="ok">ok</span>' : '<span class="bad">degraded</span>') : '<span class="bad">unreachable</span>', healthRes.error ? esc(healthRes.error) : `unauthenticated · uptime ${duration(Number(health.uptime_ms || 0) / 1000)}`)}
         ${stat('Mode', esc(hub.mode), sc.configured ? (sc.standalone_fallback ? '<span class="warn">standalone fallback</span>' : 'sidecar connected') : 'standalone')}

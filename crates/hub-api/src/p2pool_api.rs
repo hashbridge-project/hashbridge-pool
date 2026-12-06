@@ -163,6 +163,71 @@ impl NodeApi {
         Ok(v["chain_tip_height"].as_u64().map(|h| h as u32))
     }
 
+    /// Summary statistics from the sharechain node: tip height, peer count,
+    /// estimated federation hashrate from recent share difficulties, and
+    /// distinct active hubs / miners in the recent share sample.
+    pub fn federation_stats(&self, share_interval_secs: u64) -> Result<Value> {
+        let info = self.get("/chain_info")?;
+        let height = info["chain_tip_height"].as_u64().unwrap_or(0);
+        let peers = self
+            .get("/peers")
+            .ok()
+            .and_then(|v| v.as_array().map(|a| a.len()))
+            .unwrap_or(0);
+        let sample = self.get("/shares?num=60")?;
+        let shares = sample["shares"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut hubs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut miners: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut diff_sum = 0.0_f64;
+        let mut diff_n = 0u64;
+        for s in shares {
+            if let Ok(bits) = num(&s["bits"], "bits") {
+                let target = hubledger::target::from_compact(bits as u32);
+                let d = hubledger::target::difficulty_from_target(target);
+                if d.is_finite() && d > 0.0 {
+                    diff_sum += d;
+                    diff_n += 1;
+                }
+            }
+            let hub_addr = s["miner_bitcoin_address"].as_str().unwrap_or("");
+            if !hub_addr.is_empty() {
+                hubs.insert(hub_addr.to_string());
+            }
+            let mut counted_payee = false;
+            if let Some(arr) = s["payees"].as_array() {
+                for p in arr {
+                    if let Some(script) = p["script"].as_str() {
+                        if !script.is_empty() {
+                            miners.insert(script.to_string());
+                            counted_payee = true;
+                        }
+                    }
+                }
+            }
+            if !counted_payee && !hub_addr.is_empty() {
+                miners.insert(hub_addr.to_string());
+            }
+        }
+        let interval = share_interval_secs.max(1) as f64;
+        let hashrate = if diff_n > 0 {
+            (diff_sum / diff_n as f64) * 4_294_967_296.0 / interval
+        } else {
+            0.0
+        };
+        Ok(serde_json::json!({
+            "height": height,
+            "peers": peers,
+            "hashrate": hashrate,
+            "active_hubs": hubs.len(),
+            "active_miners": miners.len(),
+            "sample_shares": shares.len(),
+        }))
+    }
+
     fn btc_hash(h: &Value) -> Result<Key32> {
         let version = h["version"]
             .as_i64()
