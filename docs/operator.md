@@ -11,14 +11,27 @@ before real funds (3.7), and `scripts/hub-up.sh` refuses mainnet without
 also holds their money between blocks, so read `01 - Build Spec.md` §10 first and
 take advice on custody where you are (3.8).
 
-You need Docker with Compose, about 4 cores and 8 GB RAM, disk for a validating node and
-the hub's database, and the HashBridge node's source next to this repository, at
-`../hashbridge-node` or wherever `NODE_SRC` says. The node may be pruned: the full mainnet
-chain is over 700 GB to download once, but a pruned node keeps only the UTXO set (about
-12 GB) and its newest blocks, so `prune=10000` comes to about 25 GB. The database grows
-with the share rate, not the chain: about 30 GB for 500 workers at the default 15 s per
-share, and 1.4 TB for 25,000 (Sizing, below). So 60 GB of SSD covers a pruned node and a
-hub of a few hundred workers, and no more.
+You need Docker with Compose, disk for a validating Bitcoin Core node and the hub's
+database, and the HashBridge node's source next to this repository, at `../hashbridge-node`
+or wherever `NODE_SRC` says.
+
+### Hardware & VPS sizing
+
+| Profile | CPU | RAM | SSD / NVMe | Monthly Transfer | Bitcoin Core (`--prune`) |
+| --- | --- | --- | --- | --- | --- |
+| **Testnet4 / Signet** (test or seed hub) | 2 vCPU | 4 GB *(+ 2 GB swap)* | 60–90 GB | 2–5 TB | Optional (full Testnet4 is small) |
+| **Mainnet — Small public hub** *(up to ~500 workers)* | 4 vCPU | 8 GB | 100 GB *(60 GB min)* | ≥ 2 TB | `--prune 10000` (~25 GB on disk) |
+| **Mainnet — Medium public hub** *(~2,000 workers)* | 4–8 vCPU | 8–16 GB | 250–500 GB | ≥ 3 TB | `--prune 10000` (~25 GB on disk) |
+| **Mainnet — Full archival hub** *(unpruned, up to ~2,000 workers)* | 4–8 vCPU | 8–16 GB | 2 TB | ≥ 5 TB | `0` (unpruned, > 750 GB & growing) |
+| **Mainnet — Large hub** *(~10k–25k workers)* | 8+ vCPU | 16–32 GB | 2 TB+ *(~150 GB w/ `--private-farm`)* | 5–10 TB | `--prune 10000` (~25 GB on disk) |
+
+- **Pruned nodes still download the full chain once:** Mainnet IBD pulls > 700 GB over the
+  network even with `--prune 10000`, then keeps only the UTXO set (~12 GB) plus the newest
+  ~6 weeks of blocks (~25 GB total).
+- **Use local SSD/NVMe, not slow network storage:** The hub writes SQLite in WAL mode with
+  `synchronous = FULL`, so fsync latency sets the ceiling on share throughput. The
+  `hashbridge-node` RocksDB sharechain store itself only needs a few GB; hub disk usage
+  scales with worker count and share rate (see [Sizing](#sizing) for the per-table math).
 
 ## Install
 
