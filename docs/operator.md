@@ -17,13 +17,15 @@ or wherever `NODE_SRC` says.
 
 ### Hardware & VPS sizing
 
+Mainnet profiles below apply only after the pre-mainnet security and legal reviews are signed off.
+
 | Profile | CPU | RAM | SSD / NVMe | Monthly Transfer | Bitcoin Core (`--prune`) |
 | --- | --- | --- | --- | --- | --- |
 | **Testnet4 / Signet** (test or seed hub) | 2 vCPU | 4 GB *(+ 2 GB swap)* | 60–90 GB | 2–5 TB | Optional (full Testnet4 is small) |
 | **Mainnet — Small public hub** *(up to ~500 workers)* | 4 vCPU | 8 GB | 100 GB *(60 GB min)* | ≥ 2 TB | `--prune 10000` (~25 GB on disk) |
 | **Mainnet — Medium public hub** *(~2,000 workers)* | 4–8 vCPU | 8–16 GB | 250–500 GB | ≥ 3 TB | `--prune 10000` (~25 GB on disk) |
 | **Mainnet — Full archival hub** *(unpruned, up to ~2,000 workers)* | 4–8 vCPU | 8–16 GB | 2 TB | ≥ 5 TB | `0` (unpruned, > 750 GB & growing) |
-| **Mainnet — Large hub** *(~10k–25k workers)* | 8+ vCPU | 16–32 GB | 2 TB+ *(~150 GB w/ `--private-farm`)* | 5–10 TB | `--prune 10000` (~25 GB on disk) |
+| **Mainnet — Large hub** *(~10k–25k workers, untested > ~110 shares/s)* | 8+ vCPU | 16–32 GB | 2 TB+ *(~150–370 GB w/ `--private-farm` + snapshots)* | 5–10 TB | `--prune 10000` (~25 GB on disk) |
 
 - **Pruned nodes still download the full chain once:** Mainnet IBD pulls > 700 GB over the
   network even with `--prune 10000`, then keeps only the UTXO set (~12 GB) plus the newest

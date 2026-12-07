@@ -4356,7 +4356,6 @@ impl Store {
         Ok(())
     }
 
-    /// A miner's payouts, oldest first.
     /// Count of blocks that paid this hub, the highest paid block height, and total sats paid.
     pub fn block_stats(&self) -> Result<(u64, Option<u64>, u64)> {
         let mut q = self.conn.prepare_cached(
@@ -4371,6 +4370,7 @@ impl Store {
         Ok(row)
     }
 
+    /// A miner's payouts, oldest first.
     pub fn miner_payouts(&self, npub: &Key32) -> Result<Vec<MinerPayout>> {
         let mut q = self.conn.prepare_cached(
             "SELECT o.txid, o.vout, o.sats, d.confirmed_height FROM distribution_outputs o

@@ -5,6 +5,26 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ## Unreleased
 
+## 0.2.0-rc2 - 2026-12-06
+
+### Added
+
+- **Public Testnet4 seeds (`networks/testnet4.toml`).** Added live public Testnet4 federation
+  seeds (`hub1.testnet4.hashbridge.io:6884`, `hub2.testnet4.hashbridge.io:6884`) and DNS seed
+  (`seed.testnet4.hashbridge.io:6884`) for zero-flag `scripts/join.sh --chain testnet4`.
+- **Public `GET /stats` endpoint and branded Hub UI (`web/`).** Added cached in-memory hub
+  hashrate/miner/worker/block stats and single-flight short-timeout sharechain federation stats
+  (CORS `*`), rendered on `/ui/#/federation` with the `hashbridge.io` dark/light design system.
+- **Operator hardware & VPS sizing table (`docs/operator.md`).** Added quick-reference CPU,
+  RAM, SSD/NVMe, transfer, and `--prune` guidance for Testnet4 and Mainnet tiers.
+
+### Fixed
+
+- **Hub <-> Node IPC bidirectional TCP write deadlock (`crates/hub-api/src/node_link.rs`).**
+  Moved outbound `SetRoot` and `Submit` writes onto a dedicated writer task with a bounded
+  `256`-frame queue and `10s` per-frame write timeout so TCP write backpressure can never stall
+  incoming `Work` reads or the silence watchdog.
+
 ## 0.2.0-rc1 - 2026-12-04
 
 ### Added

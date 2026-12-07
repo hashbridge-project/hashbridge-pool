@@ -829,7 +829,7 @@ auditor -c auditor.toml evidence</pre>
         ${stat('Hub miners / workers', hubStats ? `${num(hubStats.active_miners)} / ${num(hubStats.online_workers)}` : '—', hubStats ? `online now (${num(hubStats.total_miners)} miners · ${num(hubStats.total_workers)} workers seen)` : '')}
         ${stat('Federation hashrate', fedStats ? hashrate(fedStats.hashrate) : '—', fedStats ? `from last ${num(fedStats.sample_shares)} shares · height ${num(fedStats.height)}` : 'sharechain API not configured')}
         ${stat('Federation hubs / miners', fedStats ? `${num(fedStats.active_hubs)} / ${num(fedStats.active_miners)}` : '—', fedStats ? `active in last ${num(fedStats.sample_shares)} shares · ${num(fedStats.peers)} P2P peers` : '')}
-        ${stat('Blocks paid / found', hubStats ? `${num(hubStats.blocks_paid || 0)} / ${num(hubStats.blocks_found || 0)}` : '—', hubStats && hubStats.last_block_height ? `last block #${num(hubStats.last_block_height)} · ${sats(hubStats.total_paid_sats || 0)} paid` : 'no blocks yet')}
+        ${stat('Fed. blocks paid / found (session)', hubStats ? `${num(hubStats.blocks_paid || 0)} / ${num(hubStats.blocks_found || 0)}` : '—', hubStats && hubStats.last_block_height ? `last block #${num(hubStats.last_block_height)} · ${sats(hubStats.total_paid_sats || 0)} paid` : 'no blocks yet')}
       </div>` : ''}
       <div class="stats">
         ${stat('Runtime health', health ? (health.ok ? '<span class="ok">ok</span>' : '<span class="bad">degraded</span>') : '<span class="bad">unreachable</span>', healthRes.error ? esc(healthRes.error) : `unauthenticated · uptime ${duration(Number(health.uptime_ms || 0) / 1000)}`)}

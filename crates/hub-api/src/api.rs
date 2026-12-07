@@ -84,6 +84,9 @@ struct NodeApiCfg {
     share_interval_secs: u64,
 }
 
+type CachedHubStats = Arc<Mutex<Option<(std::time::Instant, Value)>>>;
+type CachedFedStats = Arc<Mutex<Option<(std::time::Instant, Option<Value>)>>>;
+
 #[derive(Clone)]
 pub struct ApiState {
     pub engine: SharedEngine,
@@ -95,7 +98,9 @@ pub struct ApiState {
     rps: u32,
     proxies: Arc<Proxies>,
     node_api: Option<NodeApiCfg>,
-    fed_stats: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
+    hub_stats: CachedHubStats,
+    fed_stats: CachedFedStats,
+    fed_refreshing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type ApiResult = Result<Response, ApiError>;
@@ -768,44 +773,71 @@ async fn health(State(s): State<ApiState>) -> Response {
     public_cors(Json(s.engine.lock().unwrap().health_body()))
 }
 
+const HUB_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 const FED_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn stats(State(s): State<ApiState>) -> Response {
-    let mut hub = s.engine.lock().unwrap().hub_stats();
-    if let Ok(Ok((blocks_paid, last_block_height, total_paid_sats))) =
-        read_store(&s, |st| st.block_stats()).await
-    {
-        if let Some(obj) = hub.as_object_mut() {
-            obj.insert("blocks_paid".into(), json!(blocks_paid));
-            obj.insert("last_block_height".into(), json!(last_block_height));
-            obj.insert("total_paid_sats".into(), json!(total_paid_sats));
-        }
-    }
-    let cached = {
-        let g = s.fed_stats.lock().unwrap_or_else(|p| p.into_inner());
+    let cached_hub = {
+        let g = s.hub_stats.lock().unwrap_or_else(|p| p.into_inner());
         g.as_ref()
-            .and_then(|(at, v)| (at.elapsed() < FED_STATS_TTL).then(|| v.clone()))
+            .and_then(|(at, v)| (at.elapsed() < HUB_STATS_TTL).then(|| v.clone()))
     };
-    let federation = match (cached, s.node_api.clone()) {
-        (Some(v), _) => Some(v),
-        (None, Some(cfg)) => {
-            let fresh = tokio::task::spawn_blocking(move || {
-                let api = crate::p2pool_api::NodeApi::new(
-                    &cfg.url,
-                    cfg.user.as_deref(),
-                    cfg.password.as_deref(),
-                    &cfg.chain,
-                );
-                api.federation_stats(cfg.share_interval_secs)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok());
-            if let Some(ref v) = fresh {
-                *s.fed_stats.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some((std::time::Instant::now(), v.clone()));
+    let hub = match cached_hub {
+        Some(v) => v,
+        None => {
+            let mut h = s.engine.lock().unwrap().hub_stats();
+            if let Ok(Ok((blocks_paid, last_block_height, total_paid_sats))) =
+                read_store(&s, |st| st.block_stats()).await
+            {
+                if let Some(obj) = h.as_object_mut() {
+                    obj.insert("blocks_paid".into(), json!(blocks_paid));
+                    obj.insert("last_block_height".into(), json!(last_block_height));
+                    obj.insert("total_paid_sats".into(), json!(total_paid_sats));
+                }
             }
-            fresh
+            *s.hub_stats.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((std::time::Instant::now(), h.clone()));
+            h
+        }
+    };
+
+    // Single-flight cached federation stats (also caches errors for FED_STATS_TTL)
+    // so concurrent requests can never stampede the blocking thread pool.
+    let (cached_fed, stale_fed) = {
+        let g = s.fed_stats.lock().unwrap_or_else(|p| p.into_inner());
+        match g.as_ref() {
+            Some((at, v)) if at.elapsed() < FED_STATS_TTL => (Some(v.clone()), None),
+            Some((_, v)) => (None, v.clone()),
+            None => (None, None),
+        }
+    };
+    let federation = match (cached_fed, s.node_api.clone()) {
+        (Some(v), _) => v,
+        (None, Some(cfg)) => {
+            use std::sync::atomic::Ordering;
+            if s.fed_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let fresh = tokio::task::spawn_blocking(move || {
+                    let api = crate::p2pool_api::NodeApi::new(
+                        &cfg.url,
+                        cfg.user.as_deref(),
+                        cfg.password.as_deref(),
+                        &cfg.chain,
+                    );
+                    api.federation_stats(cfg.share_interval_secs)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                *s.fed_stats.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((std::time::Instant::now(), fresh.clone()));
+                s.fed_refreshing.store(false, Ordering::Release);
+                fresh
+            } else {
+                stale_fed
+            }
         }
         (None, None) => None,
     };
@@ -960,7 +992,9 @@ pub fn router(engine: SharedEngine) -> Router {
         rps,
         proxies,
         node_api,
+        hub_stats: Arc::new(Mutex::new(None)),
         fed_stats: Arc::new(Mutex::new(None)),
+        fed_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     Router::new()
         .route("/hub", get(hub))

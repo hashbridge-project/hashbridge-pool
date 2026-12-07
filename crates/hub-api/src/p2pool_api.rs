@@ -164,17 +164,33 @@ impl NodeApi {
     }
 
     /// Summary statistics from the sharechain node: tip height, peer count,
-    /// estimated federation hashrate from recent share difficulties, and
-    /// distinct active hubs / miners in the recent share sample.
+    /// estimated federation hashrate from recent share difficulties and elapsed
+    /// timestamps, and distinct active hubs / payees in the recent share sample.
+    /// Uses a short-timeout HTTP agent so a slow node never parks API threads.
     pub fn federation_stats(&self, share_interval_secs: u64) -> Result<Value> {
-        let info = self.get("/chain_info")?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(3))
+            .timeout_read(std::time::Duration::from_secs(5))
+            .build();
+        let get_short = |path: &str| -> Result<Value> {
+            let mut req = agent.get(&format!("{}{path}", self.base));
+            if let Some(a) = &self.auth {
+                req = req.set("Authorization", a);
+            }
+            match req.call() {
+                Ok(r) => Ok(r.into_json()?),
+                Err(ureq::Error::Status(404, _)) => Ok(Value::Null),
+                Err(e) => Err(anyhow!("p2pool api {path}: {e}")),
+            }
+        };
+
+        let info = get_short("/chain_info")?;
         let height = info["chain_tip_height"].as_u64().unwrap_or(0);
-        let peers = self
-            .get("/peers")
+        let peers = get_short("/peers")
             .ok()
             .and_then(|v| v.as_array().map(|a| a.len()))
             .unwrap_or(0);
-        let sample = self.get("/shares?num=60")?;
+        let sample = get_short("/shares?num=60")?;
         let shares = sample["shares"]
             .as_array()
             .map(Vec::as_slice)
@@ -184,6 +200,8 @@ impl NodeApi {
         let mut miners: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut diff_sum = 0.0_f64;
         let mut diff_n = 0u64;
+        let mut min_ts = u64::MAX;
+        let mut max_ts = 0u64;
         for s in shares {
             if let Ok(bits) = num(&s["bits"], "bits") {
                 let target = hubledger::target::from_compact(bits as u32);
@@ -192,6 +210,10 @@ impl NodeApi {
                     diff_sum += d;
                     diff_n += 1;
                 }
+            }
+            if let Some(ts) = s["timestamp"].as_u64() {
+                min_ts = min_ts.min(ts);
+                max_ts = max_ts.max(ts);
             }
             let hub_addr = s["miner_bitcoin_address"].as_str().unwrap_or("");
             if !hub_addr.is_empty() {
@@ -212,9 +234,12 @@ impl NodeApi {
                 miners.insert(hub_addr.to_string());
             }
         }
-        let interval = share_interval_secs.max(1) as f64;
-        let hashrate = if diff_n > 0 {
-            (diff_sum / diff_n as f64) * 4_294_967_296.0 / interval
+        // Use actual elapsed timestamps when >= 2 shares span > 0 s so low-hash
+        // floor networks are not inflated by assuming exact target spacing.
+        let hashrate = if diff_n >= 2 && max_ts > min_ts {
+            diff_sum * 4_294_967_296.0 / (max_ts - min_ts) as f64
+        } else if diff_n > 0 {
+            (diff_sum / diff_n as f64) * 4_294_967_296.0 / share_interval_secs.max(1) as f64
         } else {
             0.0
         };

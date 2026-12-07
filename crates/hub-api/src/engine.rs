@@ -6255,28 +6255,39 @@ impl Engine {
     /// Aggregate hub hashrate and miner/worker counts from in-memory worker stats.
     pub fn hub_stats(&self) -> Value {
         let now = self.now();
-        let expected = (2 * self.cfg.stratum[0].vardiff_target_secs * 1000).min(600_000);
+        let max_vardiff = self
+            .cfg
+            .stratum
+            .iter()
+            .map(|s| s.vardiff_target_secs)
+            .max()
+            .unwrap_or(15);
+        let expected = max_vardiff
+            .saturating_mul(2)
+            .saturating_mul(1000)
+            .min(600_000);
         let online_window = expected.max(60_000);
-        let rate = |w: &WorkerStats, secs: u64| {
-            let cutoff = now.saturating_sub(secs * 1000);
-            let work: f64 = w
-                .recent
-                .iter()
-                .filter(|(t, _)| *t >= cutoff)
-                .map(|(_, wt)| *wt as f64 / 65536.0)
-                .sum();
-            work * 4_294_967_296.0 / secs as f64
-        };
+        let cut_5m = now.saturating_sub(300_000);
+        let cut_1h = now.saturating_sub(3_600_000);
+        let cut_24h = now.saturating_sub(86_400_000);
 
-        // Group split-port rows so a worker mining both paths counts once.
+        // Single pass over workers; group split-port rows so a worker counts once.
         let mut by_worker: HashMap<(Key32, &str), u64> = HashMap::new();
-        let mut h5m = 0.0_f64;
-        let mut h1h = 0.0_f64;
-        let mut h24h = 0.0_f64;
+        let mut w5m = 0.0_f64;
+        let mut w1h = 0.0_f64;
+        let mut w24h = 0.0_f64;
         for (k, w) in &self.state.workers {
-            h5m += rate(w, 300);
-            h1h += rate(w, 3600);
-            h24h += rate(w, 86_400);
+            let start = w.recent.partition_point(|(t, _)| *t < cut_24h);
+            for &(t, wt) in w.recent.range(start..) {
+                let d = wt as f64 / 65536.0;
+                w24h += d;
+                if t >= cut_1h {
+                    w1h += d;
+                    if t >= cut_5m {
+                        w5m += d;
+                    }
+                }
+            }
             let entry = by_worker.entry((k.npub, k.name.as_str())).or_insert(0);
             if w.last_share_ms > *entry {
                 *entry = w.last_share_ms;
@@ -6293,9 +6304,9 @@ impl Engine {
             }
         }
         json!({
-            "hashrate_5m": h5m,
-            "hashrate_1h": h1h,
-            "hashrate_24h": h24h,
+            "hashrate_5m": w5m * 4_294_967_296.0 / 300.0,
+            "hashrate_1h": w1h * 4_294_967_296.0 / 3600.0,
+            "hashrate_24h": w24h * 4_294_967_296.0 / 86_400.0,
             "active_miners": active_miners.len(),
             "total_miners": total_miners.len(),
             "online_workers": online_workers,
@@ -6304,7 +6315,7 @@ impl Engine {
         })
     }
 
-    /// `receipts_recent` are on `path`.
+    /// The miner's page. Both ledgers, every worker's stats, and `receipts_recent` on `path`.
     pub fn miner_body(&self, path: Path, npub: &Key32) -> Value {
         let now = self.now();
         let binding = self.state.bindings.get(npub).cloned().unwrap_or_default();
