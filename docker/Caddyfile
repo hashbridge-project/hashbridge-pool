@@ -1,0 +1,11 @@
+{$HB_HOST:hub.example} {
+	# Keep unauthenticated Prometheus metrics off the public reverse proxy.
+	respond /metrics 403
+
+	# Optional public Nostr relay endpoint when --own-relay is enabled.
+	handle_path /relay* {
+		reverse_proxy relay:8080
+	}
+
+	reverse_proxy hub:8080
+}

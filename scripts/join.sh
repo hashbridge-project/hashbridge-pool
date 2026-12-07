@@ -115,7 +115,7 @@ done
 case "$CHAIN" in
   signet|testnet4) ;;
   mainnet)
-    [ -n "${HB_ALLOW_MAINNET:-}" ] || die "mainnet is not enabled without HB_ALLOW_MAINNET=1" ;;
+    [ "${HB_ALLOW_MAINNET:-}" = 1 ] || die "mainnet is not enabled without HB_ALLOW_MAINNET=1" ;;
   *) die "--chain must be testnet4 or signet (got $CHAIN)" ;;
 esac
 
@@ -236,7 +236,7 @@ Federation join verification ($CHAIN):
        curl -sf http://127.0.0.1:$API_PORT/health
   2. Open the public federation status page:
        $UI_URL
-  3. Verify independently with the auditor (Rules 1-10):
-       docker compose --profile hub exec hub auditor --config /etc/hashbridge/auditor.toml run
+  3. Verify independently with the auditor (Rules 1-12):
+       docker compose --profile hub exec hub auditor run --hub http://127.0.0.1:$API_PORT --node http://node:46884
      (or see docs/operator.md to run auditor against your own Bitcoin node & node API).
 EOF

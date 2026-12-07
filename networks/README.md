@@ -9,6 +9,12 @@ The node compiles these values in. `genesis_time` and `floor_bits` are build arg
 rest are constants in its source, listed here so that a change to them is a visible change
 to the federation. The genesis hash commits only the time and the floor.
 
+> **Important:** Passing `HASHBRIDGE_SHARE_FLOOR_BITS` explicitly at Docker build time changes
+> the compiled genesis hash, even if you pass the default floor value for that network. On
+> public **Testnet4** (and any network using the default compiled floor), pass **only**
+> `HASHBRIDGE_GENESIS_TIME` and leave `HASHBRIDGE_SHARE_FLOOR_BITS` unset (only pass it for
+> private/custom networks created with `scripts/new-network.sh`).
+
 None of these chains has launched. `genesis_time` is what the node's source says until
 someone starts the network: a chain started later mines at its floor until its height
 catches up, one share for every 10 seconds of the gap. `scripts/new-network.sh` starts one

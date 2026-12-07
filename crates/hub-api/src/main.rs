@@ -210,7 +210,17 @@ async fn main() -> Result<()> {
         | Cmd::EhashInit { .. } => {
             unreachable!("handled above")
         }
-        Cmd::Run => run(cfg).await,
+        Cmd::Run => {
+            if cfg.network.chain == "mainnet"
+                && std::env::var("HB_ALLOW_MAINNET").as_deref() != Ok("1")
+            {
+                anyhow::bail!(
+                    "mainnet is not enabled without HB_ALLOW_MAINNET=1 \
+                     (no release has been audited for real funds)"
+                );
+            }
+            run(cfg).await
+        }
     }
 }
 

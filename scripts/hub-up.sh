@@ -57,7 +57,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="eb1bb34009c32d35e7d7031210afa0f82446a939"
+DEFAULT_NODE_COMMIT="66ff081d0ff662b9cdf0ccc866114801b9db0470"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true
@@ -433,7 +433,7 @@ case "$CHAIN" in
   signet) RPCPORT=38332; NET=signet ;;
   testnet4) RPCPORT=48332; NET=testnet4 ;;
   mainnet)
-    [ -n "${HB_ALLOW_MAINNET:-}" ] || {
+    [ "${HB_ALLOW_MAINNET:-}" = 1 ] || {
       echo "No release has been reviewed for real funds (phase plan 3.7, phase 4)." >&2
       echo "Set HB_ALLOW_MAINNET=1 if you mean it." >&2
       exit 1
@@ -719,6 +719,8 @@ server=1
 txindex=0
 fallbackfee=0.0001
 listen=1
+# Leave ~100k WU of headroom for up to 500 P2TR federation coinbase payout outputs.
+blockmaxweight=3900000
 CONF
     [ -z "$PRUNE" ] || echo "prune=$PRUNE"
     [ "$CHAIN" = mainnet ] || echo "[$CHAIN]"
@@ -772,11 +774,18 @@ if [ ! -f config/hub.toml ]; then
     echo "Wrote the hub's wallet to config/wallet.desc. Back it up with the database (docs/operator.md)."
   else
     ADDR="$(cli -rpcwallet=hub getnewaddress hub bech32)"
+    echo "Created Bitcoin Core wallet 'hub' inside bitcoind. Back it up with bitcoin-cli -rpcwallet=hub backupwallet (docs/operator.md)."
   fi
   API_URL="http://$HOST:${HB_API_PORT:-8080}"
   [ "$TLS" = false ] || API_URL="https://$HOST"
   ALL_RELAYS=("${RELAYS[@]+"${RELAYS[@]}"}")
-  [ "$OWN_RELAY" = false ] || ALL_RELAYS+=("ws://relay:8080")
+  if [ "$OWN_RELAY" = true ]; then
+    if [ "$TLS" = true ]; then
+      ALL_RELAYS+=("wss://$HOST/relay")
+    else
+      ALL_RELAYS+=("ws://$HOST:${HB_RELAY_PORT:-7777}")
+    fi
+  fi
   (umask 077; : > config/hub.toml)
   {
     cat <<CONF
@@ -964,5 +973,5 @@ The hub is starting on $CHAIN. Bitcoin Core has to sync first; docker compose lo
   Stratum:    stratum+tcp://$HOST:${HB_STRATUM_PORT:-3333}
   Web UI:     http://127.0.0.1:$API_PORT/ui/
   Grafana:    http://127.0.0.1:${HB_GRAFANA_PORT:-3000}/ (admin, password in .env)
-Tell your miners: docs/miner-guide.md. Back up config/hub.nsec and the database: docs/operator.md.
+Tell your miners: docs/miner-guide.md. Back up config/hub.nsec, the wallet (config/wallet.desc or bitcoind 'hub' wallet), and the database: docs/operator.md.
 MSG

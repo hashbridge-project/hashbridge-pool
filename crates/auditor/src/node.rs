@@ -1038,7 +1038,7 @@ impl Sources for NodeSources {
         let (script, fed_shares) = {
             let mut scan = self.scan.lock().unwrap();
             self.attribute_fed(hub, &mut scan)?;
-            let mut fed_shares: Vec<(Key32, u32, Key32, u32)> = Vec::new();
+            let mut fed_shares: Vec<(Key32, u32, Key32, u32, u64)> = Vec::new();
             if let Some(fed) = &self.fed {
                 let fed = fed.lock().unwrap();
                 let mut seen = HashSet::new();
@@ -1046,7 +1046,11 @@ impl Sources for NodeSources {
                     for (share, _) in b.parts.iter().flatten() {
                         if seen.insert(*share) {
                             let (seq, root) = fed.proven[share];
-                            fed_shares.push((*share, seq, root, b.height));
+                            let time_ms = fed
+                                .index
+                                .by_btc_hash(share)
+                                .map_or(0, |s| u64::from(s.time) * 1000);
+                            fed_shares.push((*share, seq, root, b.height, time_ms));
                         }
                     }
                 }
@@ -1055,7 +1059,7 @@ impl Sources for NodeSources {
         };
         let federated: Vec<ShareBlock> = fed_shares
             .into_iter()
-            .map(|(share, seq, root, height)| ShareBlock {
+            .map(|(share, seq, root, height, received_ms)| ShareBlock {
                 index: 0,
                 share_hash: share,
                 prev_share: Key32([0; 32]),
@@ -1067,7 +1071,7 @@ impl Sources for NodeSources {
                 weight: 0,
                 height,
                 is_block: false,
-                received_ms: 0,
+                received_ms,
             })
             .collect();
         Ok(blocks

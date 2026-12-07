@@ -2108,10 +2108,17 @@ impl Engine {
     /// on the hub's chain and pay a standard script a payee list can carry. No
     /// alias parses as an address ([`Engine::apply_binding`] refuses them).
     pub fn resolve_username(&self, user: &str) -> Result<Username, String> {
+        const MAX_WORKER_NAME_LEN: usize = 64;
         let (id, worker) = match user.split_once('.') {
             Some((a, b)) => (a, b.to_string()),
             None => (user, "default".to_string()),
         };
+        if worker.len() > MAX_WORKER_NAME_LEN {
+            return Err(format!(
+                "worker name too long ({} bytes; max {MAX_WORKER_NAME_LEN})",
+                worker.len()
+            ));
+        }
         let found = |miner, address_script| Username {
             miner,
             worker: worker.clone(),
@@ -4970,7 +4977,8 @@ impl Engine {
     }
 
     /// Record a distribution, its ledger entries and the transaction it is, before it is sent.
-    /// Whether it was written: if not, the hub has stopped, and the ledger is as it was.
+    /// Whether it was written: if not, the hub has stopped or a concurrent debit (such as an
+    /// interleaved Mode B eHash mint) invalidated the plan, and the ledger is as it was.
     fn record_distribution(
         &mut self,
         plan: DistributionPlan,
@@ -4978,6 +4986,31 @@ impl Engine {
         signed: DistributionTx<'_>,
         candidate: Option<CandidateMeta>,
     ) -> bool {
+        if self.storage_error.is_some() {
+            return false;
+        }
+        // Re-check every planned payout against live balances under the engine lock: the wallet
+        // builds and signs transactions off-lock, so a concurrent debit (for example a Mode B
+        // eHash mint) can reduce a miner's balance between `plan_distribution` and here.
+        let now = self.now();
+        for planned in &plan.outs {
+            let planned_total: i64 = planned.parts.iter().map(|(_, s)| *s).sum();
+            let live_total = self.state.balance(&planned.npub);
+            let path_short = planned
+                .parts
+                .iter()
+                .any(|(p, s)| *s > 0 && self.state.path_balance(&planned.npub, *p) < *s);
+            if self.ehash_holds(&planned.npub, now) || live_total < planned_total || path_short {
+                tracing::warn!(
+                    txid = %hubledger::btc::display_hex(&txid.0),
+                    miner = %npub_encode(&planned.npub),
+                    planned = planned_total,
+                    live = live_total,
+                    "aborting distribution before broadcast: balance changed while signing"
+                );
+                return false;
+            }
+        }
         let (mut d, entries) = self.distribution_rows(plan, txid);
         // `bitcoind`'s wallet orders the outputs its own way and puts the change anywhere:
         // each output's index is where its script is. Two miners on one script share one
@@ -6487,7 +6520,7 @@ impl Engine {
         json!({
             "ok": reachable && !self.jobs.is_empty() && self.storage_error.is_none(),
             "bitcoind": { "reachable": reachable, "height": t.height, "read_ms_ago": now.saturating_sub(t.at_ms) },
-            "sidecar": { "configured": self.sidecar.is_some(), "standalone_fallback": self.standalone_fallback, "missed_refreshes": self.missed_refreshes },
+            "sidecar": { "configured": self.sidecar.is_some() || self.node_configured(), "standalone_fallback": self.standalone_fallback, "missed_refreshes": self.missed_refreshes },
             "last_snapshot_ms": self.last_snapshot_ms,
             "last_hub_share_ms": self.last_hub_share_ms,
             "uptime_ms": now.saturating_sub(self.started_ms),

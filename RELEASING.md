@@ -201,8 +201,18 @@ Repeat with `hashbridge-node` for the node container image.
 
 ## Rolling a Hub Forward
 
-Back up the database and key (`docs/operator.md`), then `docker compose up -d --build hub`. Stratum
-drops for the restart: miners reconnect by themselves, and their firmware's backup pool covers the
+Back up the database, wallet, and hub key (`docs/operator.md`), then rebuild or pull **both** `hub`
+and `node` (a node fix is not deployed by rebuilding `hub` alone):
+
+```bash
+# Source build:
+docker compose --profile hub --profile federation up -d --build hub node
+# Or prebuilt release images:
+docker compose --profile hub --profile federation pull hub node
+docker compose --profile hub --profile federation up -d --no-deps hub node
+```
+
+Stratum drops for the restart: miners reconnect by themselves, and their firmware's backup pool covers the
 gap. A hub restarts with its ledger exactly as committed. To roll back, restore the backup: an older
 build refuses a newer schema, and shares mined since then would be lost, which auditors report as
 withheld receipts.

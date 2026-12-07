@@ -1306,9 +1306,22 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     }
 
     // ---- rule 7: work conserved (F2) ----
+    // Rule 1 freshness: hub-shares mined after a miner receipt must commit a
+    // current snapshot (within JOBS_KEPT = 8 job lag), preventing a hub from
+    // freezing on an old ledger root to exclude newer miners.
     if fed {
+        check_snapshot_freshness(&hub_shares, &receipts, &mut cx);
         let fallbacks = fallbacks(hub, src)?;
-        work_conserved(hub, &hub_shares, &snaps, &fallbacks, src, &mut cx);
+        work_conserved(
+            hub,
+            &hub_shares,
+            &snaps,
+            &fallbacks,
+            &factors,
+            &receipts,
+            src,
+            &mut cx,
+        );
         cx.report.fallbacks = fallbacks;
     }
 
@@ -2590,11 +2603,54 @@ fn bracket_for(brackets: &[OffChainBracket], seq: u32) -> Option<(U256, u64)> {
 /// show hub-shares on. A span ends before such work and the next begins after
 /// it. A hub-share the share chain shows committing one of them contradicts the
 /// declaration, and fails the rule.
+/// Maximum snapshot lag allowed for a hub-share mined after a receipt (`JOBS_KEPT = 8`).
+const MAX_FRESHNESS_JOB_LAG: u32 = 8;
+/// Sharechain clock skew tolerance (2 minutes) when ordering hub-shares after receipts.
+const FRESHNESS_CLOCK_SKEW_MS: u64 = 120_000;
+
+/// Fail Rule 1 if a hub-share mined strictly after a miner receipt commits a
+/// stale snapshot older than `receipt.snapshot_seq - MAX_FRESHNESS_JOB_LAG`.
+fn check_snapshot_freshness(hub_shares: &[ShareBlock], receipts: &[(u64, Receipt)], cx: &mut Ctx) {
+    if receipts.is_empty() {
+        return;
+    }
+    for s in hub_shares
+        .iter()
+        .filter(|s| !s.is_block && s.received_ms > 0)
+    {
+        let max_prior_seq = receipts
+            .iter()
+            .filter(|(_, r)| r.unix_ms.saturating_add(FRESHNESS_CLOCK_SKEW_MS) < s.received_ms)
+            .map(|(_, r)| r.snapshot_seq)
+            .max();
+        if let Some(prior_seq) = max_prior_seq {
+            if s.snapshot_seq.saturating_add(MAX_FRESHNESS_JOB_LAG) < prior_seq {
+                cx.fail(
+                    1,
+                    Some(s.snapshot_seq),
+                    format!(
+                        "hub-share {} (time {} ms) commits stale snapshot {} after miner receipt at snapshot {} (lag > {})",
+                        s.share_hash.short(),
+                        s.received_ms,
+                        s.snapshot_seq,
+                        prior_seq,
+                        MAX_FRESHNESS_JOB_LAG
+                    ),
+                );
+                return;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn work_conserved(
     hub: &Key32,
     hub_shares: &[ShareBlock],
     snaps: &HashMap<u32, SnapView>,
     fallbacks: &[Fallback],
+    factors: &HashMap<u16, u128>,
+    receipts: &[(u64, Receipt)],
     src: &dyn Sources,
     cx: &mut Ctx,
 ) {
@@ -2643,21 +2699,57 @@ fn work_conserved(
                 max_weight: w,
             });
     }
-    // Spans of committed snapshots within one scale generation.
     let mut seqs: Vec<u32> = proven
         .keys()
         .copied()
         .filter(|q| snaps.contains_key(q))
         .collect();
     seqs.sort();
+
+    // Cross-check each committed snapshot header's `d_at_snapshot` against the
+    // miner's own signed receipts in the same scale generation so a hub cannot
+    // understate `D` in headers to shrink credited work.
+    for &seq in &seqs {
+        let h = &snaps[&seq].header;
+        for (_, r) in receipts.iter().filter(|(_, r)| r.scale_gen == h.scale_gen) {
+            if r.snapshot_seq >= seq && h.d_at_snapshot < r.d_fp_after {
+                cx.fail(
+                    7,
+                    Some(seq),
+                    format!(
+                        "snapshot {seq} header states d_at_snapshot={} below later/same-snapshot receipt d_fp_after={} (scale_gen {})",
+                        h.d_at_snapshot, r.d_fp_after, h.scale_gen
+                    ),
+                );
+                return;
+            }
+            if r.snapshot_seq < seq && h.d_at_snapshot > r.d_fp_after {
+                cx.fail(
+                    7,
+                    Some(seq),
+                    format!(
+                        "snapshot {seq} header states d_at_snapshot={} above earlier receipt d_fp_after={} (scale_gen {})",
+                        h.d_at_snapshot, r.d_fp_after, h.scale_gen
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    // Track excluded fallback intervals so decoy fallbacks cannot switch Rule 7 off.
+    let total_intervals = seqs.len().saturating_sub(1);
+    let mut skipped_fallback_intervals = 0usize;
+    let mut judged_intervals = 0usize;
+
     let mut start = 0;
     while start < seqs.len() {
-        let gen = snaps[&seqs[start]].header.scale_gen;
         let mut end = start;
-        while end + 1 < seqs.len()
-            && snaps[&seqs[end + 1]].header.scale_gen == gen
-            && !fallbacks.iter().any(|f| f.within(seqs[end], seqs[end + 1]))
-        {
+        while end + 1 < seqs.len() {
+            if fallbacks.iter().any(|f| f.within(seqs[end], seqs[end + 1])) {
+                skipped_fallback_intervals += 1;
+                break;
+            }
             end += 1;
         }
         let span = &seqs[start..=end];
@@ -2681,9 +2773,36 @@ fn work_conserved(
         for pair in span.windows(2) {
             let (q0, q1) = (pair[0], pair[1]);
             let (h0, h1) = (&snaps[&q0].header, &snaps[&q1].header);
-            let delta = U256::from(h1.total_stored.saturating_sub(h0.total_stored));
+            let (base_stored, d_upper) = if h1.scale_gen == h0.scale_gen {
+                (h0.total_stored, h0.d_at_snapshot)
+            } else if h1.scale_gen > h0.scale_gen {
+                let Some(lifted) = lift(factors, h0.total_stored, h0.scale_gen, h1.scale_gen)
+                else {
+                    cx.fail(
+                        7,
+                        Some(q1),
+                        format!(
+                            "snapshot {q1} (scale_gen {}) cannot lift snapshot {q0} (scale_gen {}) without published rescale factors",
+                            h1.scale_gen, h0.scale_gen
+                        ),
+                    );
+                    return;
+                };
+                (lifted, hubledger::scoring::ONE_FP)
+            } else {
+                cx.fail(
+                    7,
+                    Some(q1),
+                    format!(
+                        "snapshot {q1} scale_gen {} decreased below snapshot {q0} scale_gen {}",
+                        h1.scale_gen, h0.scale_gen
+                    ),
+                );
+                return;
+            };
+            let delta = U256::from(h1.total_stored.saturating_sub(base_stored));
             let d_lo = (delta * U256::from(h1.d_at_snapshot)) >> 64;
-            let d_hi = (delta * U256::from(h0.d_at_snapshot)) >> 64;
+            let d_hi = (delta * U256::from(d_upper)) >> 64;
             lo_u256 = lo_u256.saturating_add(d_lo);
             hi_u256 = hi_u256.saturating_add(d_hi);
             let (p0, p1) = (&proven[&q0], &proven[&q1]);
@@ -2696,6 +2815,7 @@ fn work_conserved(
                 target: p0.easiest_target.max(p1.easiest_target),
                 weight: p0.min_weight.min(p1.min_weight),
             });
+            judged_intervals += 1;
         }
         let (refused, refused_work) = off_chain_proven(
             hub,
@@ -2753,6 +2873,18 @@ fn work_conserved(
             WorkVerdict::Pass => cx.pass(7),
             WorkVerdict::NotJudged => {}
         }
+    }
+    if skipped_fallback_intervals > 0
+        && (judged_intervals == 0
+            || (total_intervals >= 4 && skipped_fallback_intervals * 2 > total_intervals))
+    {
+        cx.fail(
+            7,
+            None,
+            format!(
+                "declared fallbacks excluded {skipped_fallback_intervals} of {total_intervals} committed snapshot intervals from Rule 7 ({judged_intervals} judged)"
+            ),
+        );
     }
 }
 
@@ -3619,7 +3751,16 @@ mod tests {
             headers: HashMap::new(),
         };
         let mut cx = test_ctx(hub);
-        work_conserved(&hub, &hub_shares, &snaps, &[], &src, &mut cx);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &[],
+            &HashMap::new(),
+            &[],
+            &src,
+            &mut cx,
+        );
         assert!(cx.report.failures.is_empty(), "{:?}", cx.report.failures);
         assert_eq!(cx.touched.get(&7), Some(&true));
     }
@@ -3708,7 +3849,16 @@ mod tests {
         assert_eq!(refused_work, 100 * u128::from(w_easy));
 
         let mut cx = test_ctx(hub);
-        work_conserved(&hub, &hub_shares, &snaps, &[], &src, &mut cx);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &[],
+            &HashMap::new(),
+            &[],
+            &src,
+            &mut cx,
+        );
         assert!(
             cx.report.failures.iter().any(|f| f.rule == 7),
             "expected Rule 7 TooFew failure, got {:?}",
@@ -3776,8 +3926,178 @@ mod tests {
             headers: headers_map,
         };
         let mut cx = test_ctx(hub);
-        work_conserved(&hub, &hub_shares, &snaps, &[], &src, &mut cx);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &[],
+            &HashMap::new(),
+            &[],
+            &src,
+            &mut cx,
+        );
         assert!(cx.report.failures.is_empty(), "{:?}", cx.report.failures);
         assert_eq!(cx.touched.get(&7), Some(&true));
+    }
+
+    #[test]
+    fn rule_7_catches_decoy_fallback_exclusion() {
+        let key = SigningKey::from_seed("decoy fb hub");
+        let hub = key.pubkey();
+        let bits = 0x1e00ffffu32;
+        let w = share_weight(bits);
+        let mut hub_shares = Vec::new();
+        let mut snaps = HashMap::new();
+        let mut bits_map = HashMap::new();
+        let mut headers_map = HashMap::new();
+        for (i, seq) in [1u32, 3, 5, 7].into_iter().enumerate() {
+            let h = Key32([seq as u8; 32]);
+            bits_map.insert(h, bits);
+            hub_shares.push(share_block(hub, h, seq));
+            let mut hdr = header(
+                seq,
+                hubledger::scoring::ONE_FP,
+                u128::from(w) * (i as u128 + 1) * 10,
+            );
+            hdr.hub_npub = hub;
+            snaps.insert(
+                seq,
+                SnapView {
+                    header: hdr.clone(),
+                    header_hex: hex::encode(hdr.to_bytes()),
+                    leaf: None,
+                },
+            );
+            headers_map.insert(seq, hdr);
+        }
+        let src = WorkTestSrc {
+            key,
+            bits: bits_map,
+            off_chain: Vec::new(),
+            headers: headers_map,
+        };
+        // Decoy standalone fallbacks inserted between every committed snapshot.
+        let fbs = vec![Fallback {
+            start_ms: 1_000_000,
+            end_ms: Some(1_040_000),
+            reason: "decoy".into(),
+            snapshots: vec![[2, 2], [4, 4], [6, 6]],
+        }];
+        let mut cx = test_ctx(hub);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &fbs,
+            &HashMap::new(),
+            &[],
+            &src,
+            &mut cx,
+        );
+        assert!(
+            cx.report
+                .failures
+                .iter()
+                .any(|f| f.rule == 7 && f.detail.contains("excluded")),
+            "expected Rule 7 fallback-exclusion failure, got {:?}",
+            cx.report.failures
+        );
+    }
+
+    #[test]
+    fn rule_7_catches_deflated_header_d() {
+        let key = SigningKey::from_seed("deflate d hub");
+        let hub = key.pubkey();
+        let bits = 0x1e00ffffu32;
+        let w = share_weight(bits);
+        let h1 = Key32([1; 32]);
+        let mut bits_map = HashMap::new();
+        bits_map.insert(h1, bits);
+        let hub_shares = vec![share_block(hub, h1, 1)];
+        // Deflated 10x below receipt d_fp_after!
+        let mut hdr = header(1, hubledger::scoring::ONE_FP / 10, u128::from(w) * 100);
+        hdr.hub_npub = hub;
+        let mut snaps = HashMap::new();
+        let mut headers_map = HashMap::new();
+        snaps.insert(
+            1,
+            SnapView {
+                header: hdr.clone(),
+                header_hex: hex::encode(hdr.to_bytes()),
+                leaf: None,
+            },
+        );
+        headers_map.insert(1, hdr);
+        let src = WorkTestSrc {
+            key,
+            bits: bits_map,
+            off_chain: Vec::new(),
+            headers: headers_map,
+        };
+        let receipt = Receipt {
+            hub_npub: hub,
+            path: Path::Federation,
+            miner_npub: Key32([9; 32]),
+            share_hash: Key32([8; 32]),
+            local_target: bits,
+            snapshot_seq: 1,
+            scale_gen: 0,
+            d_fp_after: hubledger::scoring::ONE_FP,
+            stored_score_after: 10,
+            total_stored_after: 10,
+            unix_ms: 1_000_000,
+            sig: [0; 64],
+        };
+        let mut cx = test_ctx(hub);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &[],
+            &HashMap::new(),
+            &[(1, receipt)],
+            &src,
+            &mut cx,
+        );
+        assert!(
+            cx.report
+                .failures
+                .iter()
+                .any(|f| f.rule == 7 && f.detail.contains("d_at_snapshot")),
+            "expected Rule 7 deflated-D failure, got {:?}",
+            cx.report.failures
+        );
+    }
+
+    #[test]
+    fn rule_1_catches_stale_committed_snapshot() {
+        let hub = Key32([1; 32]);
+        let mut sb = share_block(hub, Key32([2; 32]), 1);
+        sb.received_ms = 2_000_000;
+        let hub_shares = vec![sb];
+        let receipt = Receipt {
+            hub_npub: hub,
+            path: Path::Federation,
+            miner_npub: Key32([9; 32]),
+            share_hash: Key32([8; 32]),
+            local_target: 0x1e00ffff,
+            snapshot_seq: 25,
+            scale_gen: 0,
+            d_fp_after: hubledger::scoring::ONE_FP,
+            stored_score_after: 10,
+            total_stored_after: 10,
+            unix_ms: 1_500_000,
+            sig: [0; 64],
+        };
+        let mut cx = test_ctx(hub);
+        check_snapshot_freshness(&hub_shares, &[(1, receipt)], &mut cx);
+        assert!(
+            cx.report
+                .failures
+                .iter()
+                .any(|f| f.rule == 1 && f.detail.contains("stale snapshot")),
+            "expected Rule 1 stale-snapshot failure, got {:?}",
+            cx.report.failures
+        );
     }
 }

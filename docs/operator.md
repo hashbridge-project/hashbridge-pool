@@ -617,8 +617,22 @@ receipts_days_after_maturity = 30
 
 ### Backup
 
-The database plus the hub's nsec are the whole hub. Back up the database with
-SQLite's online backup, which is safe while the hub runs:
+Three things hold the hub's identity, funds, and accounting: `config/hub.nsec`,
+the hub's wallet, and the SQLite database.
+
+- **Hub wallet (required to spend swept/folded funds):**
+  - **Default Bitcoin Core `hub` wallet:** lives inside bitcoind's Docker volume
+    (`bitcoin`). Back it up online with `backupwallet` (or export descriptors via
+    `listdescriptors true`) and store the backup encrypted off-host:
+    ```bash
+    docker compose --profile hub exec -T bitcoind \
+      bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcwallet=hub \
+      backupwallet /home/bitcoin/.bitcoin/hub-wallet.bak
+    ```
+  - **BDK descriptor wallet (`--bdk-wallet`):** back up `config/wallet.desc`
+    (or its encrypted form + passphrase).
+- **SQLite database:** back up online with SQLite's `.backup`, which is safe
+  while the hub runs:
 
 ```bash
 sqlite3 /data/hub/hub.sqlite ".backup /backup/hub-$(date +%F).sqlite"
