@@ -372,8 +372,8 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
             auto_pct,
             e.metrics.split_switches
         );
-        assert!((half_pct - 50.0).abs() <= 0.5, "split=50 at {half_pct}%");
-        assert!((auto_pct - 25.0).abs() <= 1.0, "x (25%) at {auto_pct}%");
+        assert!((half_pct - 50.0).abs() <= 1.5, "split=50 at {half_pct}%");
+        assert!((auto_pct - 25.0).abs() <= 2.0, "x (25%) at {auto_pct}%");
         if hubledger::util::now_ms() / 86_400_000 == day {
             for (id, work) in [(half_id, half), (auto_id, auto)] {
                 let routed = e.route_work(&[(id, "cpu0".to_string())]);

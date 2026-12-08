@@ -201,13 +201,19 @@ Repeat with `hashbridge-node` for the node container image.
 
 ## Rolling a Hub Forward
 
-Back up the database, wallet, and hub key (`docs/operator.md`), then rebuild or pull **both** `hub`
-and `node` (a node fix is not deployed by rebuilding `hub` alone):
+Back up the database, wallet, and hub key (`docs/operator.md`). If upgrading from a release before
+`v0.2.0-rc3`, ensure `blockmaxweight=3900000` is present at the top of `config/bitcoin.conf` (and
+restart `bitcoind`) so Bitcoin Core reserves headroom for 500-output federation coinbases.
+
+Then rebuild or pull **both** `hub` and `node` (re-running `scripts/hub-up.sh` does not rebuild
+already-tagged images, and rebuilding `hub` alone leaves `node` on the old image):
 
 ```bash
-# Source build:
+# Source build (check out both repos at the matching tag/commit first):
+git pull --ff-only && git -C ../hashbridge-node pull --ff-only
 docker compose --profile hub --profile federation up -d --build hub node
-# Or prebuilt release images:
+
+# Prebuilt GHCR images (requires HB_IMAGE and HB_NODE_IMAGE set in .env to ghcr.io/hashbridge-project/...):
 docker compose --profile hub --profile federation pull hub node
 docker compose --profile hub --profile federation up -d --no-deps hub node
 ```

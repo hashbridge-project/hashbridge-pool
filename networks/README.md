@@ -15,10 +15,9 @@ to the federation. The genesis hash commits only the time and the floor.
 > `HASHBRIDGE_GENESIS_TIME` and leave `HASHBRIDGE_SHARE_FLOOR_BITS` unset (only pass it for
 > private/custom networks created with `scripts/new-network.sh`).
 
-None of these chains has launched. `genesis_time` is what the node's source says until
-someone starts the network: a chain started later mines at its floor until its height
-catches up, one share for every 10 seconds of the gap. `scripts/new-network.sh` starts one
-at the current time and writes its file. `seeds` (libp2p multiaddrs) and `dns_seeds`
-(`host:port` endpoints resolved asynchronously by the node for peer discovery) stay empty
-until someone runs a seed; both are excluded from `federation_id` so seeds can be added or
+Public **Testnet4** (`networks/testnet4.toml`) is live and carries active federation seeds and
+a DNS seed. **Mainnet** has not launched (`HB_ALLOW_MAINNET=1` is required to opt in).
+`scripts/new-network.sh` starts a private/custom network at the current time and writes its
+file. `seeds` (libp2p multiaddrs) and `dns_seeds` (`host:port` endpoints resolved asynchronously
+by the node for peer discovery) are excluded from `federation_id` so seeds can be added or
 rotated without changing the federation.

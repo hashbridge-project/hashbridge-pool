@@ -57,7 +57,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="66ff081d0ff662b9cdf0ccc866114801b9db0470"
+DEFAULT_NODE_COMMIT="e0f8dc465acd25b39fee2b4219207b15aa7ce419"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true
@@ -641,6 +641,12 @@ mnemonic() {
   done
 }
 
+if [ "$CHAIN" = mainnet ] && ! grep -q "^HB_ALLOW_MAINNET=" .env; then
+  printf "HB_ALLOW_MAINNET='1'\n" >> .env
+fi
+if [ "$OWN_RELAY" = true ] && [ "$TLS" = false ] && ! grep -q "^HB_RELAY_BIND=" .env; then
+  printf "HB_RELAY_BIND='0.0.0.0'\n" >> .env
+fi
 if [ "$MINT" = true ]; then
   grep -q "^HB_EXPERIMENTAL_EHASH=" .env || printf "HB_EXPERIMENTAL_EHASH='1'\n" >> .env
   if [ "$CHAIN" = mainnet ] && ! grep -q "^HB_ALLOW_MAINNET_EHASH=" .env; then
@@ -743,6 +749,16 @@ secret config/hub.nsec
 if [ "$STANDALONE" = false ] && [ ! -s config/hub-ipc-token ]; then
   (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > config/hub-ipc-token)
 fi
+if [ "$STANDALONE" = false ] && [ ! -s config/node-api-password ]; then
+  (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > config/node-api-password)
+fi
+if [ "$STANDALONE" = false ] && [ ! -s config/node-api-token ]; then
+  NODE_API_PASS="$(cat config/node-api-password)"
+  NODE_API_SALT="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  NODE_API_HMAC="$(printf '%s' "$NODE_API_PASS" | openssl dgst -sha256 -hmac "$NODE_API_SALT" | awk '{print $NF}')"
+  (umask 077; printf '%s$%s\n' "$NODE_API_SALT" "$NODE_API_HMAC" > config/node-api-token)
+  unset NODE_API_PASS NODE_API_SALT NODE_API_HMAC
+fi
 
 compose() {
   local args=(--profile hub)
@@ -841,6 +857,8 @@ CONF
 node_url = "node:7070"
 node_token = "$(cat config/hub-ipc-token)"
 api_url = "node:46884"
+api_user = "hb"
+api_password = "$(cat config/node-api-password)"
 CONF
     fi
     if [ ${#UP_NAME[@]} -gt 0 ]; then
@@ -936,6 +954,8 @@ level = "info"
 [api]
 hostname = "0.0.0.0"
 port = 46884
+auth_user = "hb"
+auth_token = "$(cat config/node-api-token)"
 
 [hub_ipc]
 listen = "tcp://0.0.0.0:7070"
@@ -945,7 +965,7 @@ CONF
 fi
 # The RPC password and the node's token are in these: yours alone (both the hub and node
 # run as HB_UID), on a first run as on an older install's.
-for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token config/ehash.seed config/mintd.env; do secret "$f"; done
+for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token config/node-api-password config/node-api-token config/ehash.seed config/mintd.env; do secret "$f"; done
 
 if [ "$START" = false ]; then
   if [ -n "${SAME:-}" ]; then

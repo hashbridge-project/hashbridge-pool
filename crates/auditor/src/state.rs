@@ -91,6 +91,12 @@ pub struct HubPolicy {
     /// upstream dues may wait for a distribution.
     #[serde(default)]
     pub interval_s: u64,
+    /// `alpha_fp` (Q64.64 PPLNS decay constant) pinned at first sight.
+    #[serde(default)]
+    pub alpha_fp: Option<u128>,
+    /// `rescale_log2_threshold` pinned at first sight.
+    #[serde(default)]
+    pub rescale_log2_threshold: Option<u32>,
 }
 
 /// The terms chain as the hub served it at one read: when the hub signed that

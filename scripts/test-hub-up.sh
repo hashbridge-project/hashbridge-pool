@@ -259,7 +259,8 @@ NODE_HEAD="$(git -C "$T/node-repo" rev-parse HEAD)"
 NODE_SRC="$T/node-repo" run i_mismatch "$T/pools" "${BASE[@]}" --first-node
 [ "$RC" != 0 ] || fail "hub-up.sh accepted mismatched NODE_SRC HEAD"
 said "$NODE_HEAD"
-said "expected eb1bb34009c32d35e7d7031210afa0f82446a939"
+EXPECTED_NODE="$(sed -n 's/^DEFAULT_NODE_COMMIT="\([^"]*\)".*/\1/p' scripts/hub-up.sh)"
+said "expected $EXPECTED_NODE"
 said "NODE_COMMIT=any"
 [ ! -f "$D/config/hub.toml" ] || fail "hub.toml written on NODE_COMMIT mismatch"
 

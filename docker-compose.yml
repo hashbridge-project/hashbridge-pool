@@ -44,6 +44,8 @@ services:
     working_dir: /data/hub
     environment:
       RUST_LOG: info
+      # Mainnet requires explicit opt-in (scripts/hub-up.sh --chain mainnet sets it in .env).
+      HB_ALLOW_MAINNET: ${HB_ALLOW_MAINNET:-}
       # Mode B eHash is experimental: the hub refuses [ehash] enabled without the first,
       # and on mainnet without the second as well (scripts/hub-up.sh --mint sets them).
       HB_EXPERIMENTAL_EHASH: ${HB_EXPERIMENTAL_EHASH:-}

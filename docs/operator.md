@@ -622,12 +622,18 @@ the hub's wallet, and the SQLite database.
 
 - **Hub wallet (required to spend swept/folded funds):**
   - **Default Bitcoin Core `hub` wallet:** lives inside bitcoind's Docker volume
-    (`bitcoin`). Back it up online with `backupwallet` (or export descriptors via
-    `listdescriptors true`) and store the backup encrypted off-host:
+    (`bitcoin`). Back it up online with `backupwallet`, copy the backup **out of
+    the Docker volume** to off-host encrypted storage, and remove the staging
+    copy inside the container:
     ```bash
     docker compose --profile hub exec -T bitcoind \
       bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcwallet=hub \
       backupwallet /home/bitcoin/.bitcoin/hub-wallet.bak
+    docker compose --profile hub cp \
+      bitcoind:/home/bitcoin/.bitcoin/hub-wallet.bak \
+      "./hub-wallet-$(date +%F).bak"
+    docker compose --profile hub exec -T bitcoind \
+      rm -f /home/bitcoin/.bitcoin/hub-wallet.bak
     ```
   - **BDK descriptor wallet (`--bdk-wallet`):** back up `config/wallet.desc`
     (or its encrypted form + passphrase).

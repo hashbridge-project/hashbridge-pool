@@ -678,7 +678,7 @@ fn print(r: &Report) {
 }
 
 fn alert(cfg: &AlertsCfg, r: &Report) {
-    if !cfg.webhook.is_empty() && !r.ok() {
+    if !cfg.webhook.is_empty() && !r.failures.is_empty() {
         let _ = ureq::post(&cfg.webhook).send_json(serde_json::to_value(r).unwrap());
     }
 }
@@ -830,10 +830,25 @@ fn main() -> Result<()> {
                     if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
                         cfg.known_terms = r.terms.clone();
                     }
-                    if r.ok() {
+                    let rule7_judged = r.path != hubledger::types::Path::Federation
+                        || r.rules.get(&7) == Some(&auditor::Status::Pass);
+                    if r.ok() && rule7_judged {
                         eprintln!(
                             "ok: {} receipts, {} snapshots, {} blocks",
                             r.receipts, r.snapshots_checked, r.blocks_checked
+                        );
+                    } else if r.failures.is_empty() {
+                        let r7 = r
+                            .rules
+                            .get(&7)
+                            .map(|s| serde_json::to_string(s).unwrap())
+                            .unwrap_or_else(|| "\"n/a\"".into());
+                        eprintln!(
+                            "not judged (rule 7: {}): {} receipts, {} snapshots, {} blocks",
+                            r7.trim_matches('"'),
+                            r.receipts,
+                            r.snapshots_checked,
+                            r.blocks_checked
                         );
                     } else {
                         print(&r);

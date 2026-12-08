@@ -695,6 +695,7 @@ pub struct Engine {
     upstream_tip: Option<Hash32>,
     upstream_refresh_ms: u64,
     pub alerts: Vec<String>,
+    alert_times_ms: Vec<u64>,
     /// Snapshots a payout named but the hub no longer has, alerted once each:
     /// a P2Poolv2 window pays the same shares block after block.
     missing_snapshots: HashSet<u32>,
@@ -1092,6 +1093,7 @@ impl Engine {
             upstream_tip: None,
             upstream_refresh_ms: 0,
             alerts: Vec::new(),
+            alert_times_ms: Vec::new(),
             missing_snapshots: HashSet::new(),
             distributions_followed_at: None,
             stuck_distributions: HashSet::new(),
@@ -1303,10 +1305,13 @@ impl Engine {
     }
 
     pub fn alert(&mut self, msg: String) {
+        let ts_ms = self.now();
         tracing::warn!("{msg}");
-        self.alerts.push(msg);
+        self.alerts.push(format!("[{}s] {msg}", ts_ms / 1000));
+        self.alert_times_ms.push(ts_ms);
         if self.alerts.len() > 100 {
             self.alerts.remove(0);
+            self.alert_times_ms.remove(0);
         }
     }
 
@@ -5599,7 +5604,7 @@ impl Engine {
 
     /// [`Self::alert`], once for each message in a row: the wallet retries every cycle.
     pub fn alert_once(&mut self, msg: String) {
-        if self.alerts.last() != Some(&msg) {
+        if self.alerts.last().is_none_or(|last| !last.ends_with(&msg)) {
             self.alert(msg);
         }
     }
@@ -6532,7 +6537,15 @@ impl Engine {
             // A distribution due and not signed: the wallet cannot fund it, or waits for its
             // coins to be merged.
             "distribution": self.distribution_failure.as_ref().map(|(since, reason)| json!({ "failing_since_ms": since, "reason": reason })),
-            "alerts": self.alerts.iter().rev().take(10).collect::<Vec<_>>(),
+            "alerts": self
+                .alerts
+                .iter()
+                .zip(self.alert_times_ms.iter())
+                .rev()
+                .filter(|(_, ts)| now.saturating_sub(**ts) <= 86_400_000)
+                .take(10)
+                .map(|(msg, _)| msg)
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -9874,5 +9887,58 @@ mod tests {
         assert_eq!(e.upstream_failover_remaining_ms(), Some(12_750));
         clock.advance_ms(20_000);
         assert_eq!(e.upstream_failover_remaining_ms(), Some(0));
+    }
+
+    /// Finding 5: `apply_distribution` must abort before writing or broadcasting if a
+    /// miner's live balance dropped while the wallet was signing off-lock.
+    #[test]
+    fn apply_distribution_aborts_when_balance_changed_while_signing() {
+        let (mut e, _clock) = pools_engine(0);
+        e.cfg.wallet.distribution_min_sats = 10_000;
+        let miner = Key32([0x42; 32]);
+        let mut script = vec![0x00, 0x14];
+        script.extend_from_slice(&[0x11; 20]);
+        assert!(btc::script_to_address(&script, &e.cfg.network.chain).is_ok());
+        e.state.pay_scripts.insert(miner, ScriptHex(script.clone()));
+        e.state.push_entries(vec![LedgerEntry {
+            npub: miner,
+            path: Path::Federation,
+            kind: EntryKind::Credit,
+            sats: 1_000_000,
+            block_hash: Some(Key32([1; 32])),
+            snapshot_seq: Some(1),
+            txid: None,
+            created_ms: e.now(),
+            period_day: None,
+        }]);
+
+        let plan = e.plan_distribution().expect("plan due");
+        assert_eq!(plan.outs.len(), 1);
+
+        // Simulate an interleaved Mode B eHash mint debiting the miner off-lock.
+        e.state.push_entries(vec![LedgerEntry {
+            npub: miner,
+            path: Path::Federation,
+            kind: EntryKind::EhashMint,
+            sats: -600_000,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms: e.now(),
+            period_day: None,
+        }]);
+
+        let meta = CandidateMeta {
+            fee_sats: Some(1_000),
+            feerate_sat_vb: Some(5.0),
+            created_height: Some(100),
+        };
+        let recorded = e.apply_distribution(plan, Key32([0xaa; 32]), &[0u8; 10], meta);
+        assert!(
+            !recorded,
+            "expected apply_distribution to abort when live balance dropped below planned payout"
+        );
+        assert!(e.state.distributions.is_empty());
+        assert_eq!(e.state.balance(&miner), 400_000);
     }
 }

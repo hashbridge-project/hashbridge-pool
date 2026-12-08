@@ -237,6 +237,7 @@ Federation join verification ($CHAIN):
   2. Open the public federation status page:
        $UI_URL
   3. Verify independently with the auditor (Rules 1-12):
-       docker compose --profile hub exec hub auditor run --hub http://127.0.0.1:$API_PORT --node http://node:46884
-     (or see docs/operator.md to run auditor against your own Bitcoin node & node API).
+       cp examples/auditor.toml config/auditor.toml   # fill in [miner], [hub], [sources]
+       docker compose --profile hub exec hub auditor --config /etc/hashbridge/auditor.toml run
+     (see docs/operator.md to point auditor at your own Bitcoin node & node API).
 EOF

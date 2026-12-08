@@ -5,6 +5,42 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ## Unreleased
 
+## 0.2.0-rc4 - 2026-12-07
+
+### Changed
+
+- **Auditor Rule 7 (`Status::NotJudged`, rescale & decay pinning):** Replaced the `rc3`
+  stretch-count failure (which could falsely fail honest hubs on real node outages) with
+  `Status::NotJudged` (`not_judged`) whenever declared fallbacks exclude credited work (counted
+  by credited work, not stretch count; neither `ok` nor a false failure). Pinned `alpha_fp` and
+  `rescale_log2_threshold` on first sight from `/hub`, enforced `rescale_log2_threshold <= 32`
+  and `factor_fp < 2^32` across rescale crossings, and updated `auditor watch` to print
+  `not judged` instead of `ok` when Rule 7 did not pass.
+- **Auditor Rule 1 (time-anchored freshness):** Anchored snapshot freshness in time
+  (`MAX_FRESHNESS_TIME_LAG_MS = 10 min`) in addition to sequence lag so a hub that stops
+  freezing snapshots altogether fails Rule 1.
+- **Operator & Compose hardening:** Passed `HB_ALLOW_MAINNET` through `docker-compose.yml` and
+  `.env` (when `--chain mainnet`), set `HB_RELAY_BIND=0.0.0.0` in `.env` for `--own-relay`
+  without `--tls`, generated authenticated Node REST API credentials (`hb` + `salt$hmac`) in
+  `scripts/hub-up.sh`, fixed `scripts/join.sh` auditor instructions, stamped and expired `/health`
+  alerts after 24 h, added `docker cp` off-volume wallet backup steps in `docs/operator.md`,
+  and expanded `RELEASING.md` upgrade instructions (`blockmaxweight=3900000` + node checkout).
+
+## 0.2.0-rc3 - 2026-12-07
+
+### Security & Fixed
+
+- **Auditor Rules 1 & 7:** Added `d_at_snapshot` cross-checking against receipts, cross-rescale
+  work lifting, and hub-share snapshot freshness checks (`crates/auditor`).
+- **Coinbase weight headroom:** Added `blockmaxweight=3900000` to generated `config/bitcoin.conf`.
+- **Distribution TOCTOU guard:** Re-verified `storage_error`, Mode B eHash holds, total live
+  balance, and per-path balances under the engine lock in `record_distribution` before SQLite
+  commit or broadcast.
+- **Operational hardening:** Blocked public `/metrics` (`403`) via `docker/Caddyfile`, published
+  public `--own-relay` URLs, fixed `/health` `sidecar.configured`, enforced strict
+  `HB_ALLOW_MAINNET=1` in scripts and `hb-hub run`, capped worker names at 64 bytes, documented
+  Bitcoin Core `hub` wallet backup, and added `SECURITY.md`.
+
 ## 0.2.0-rc2 - 2026-12-06
 
 ### Added
