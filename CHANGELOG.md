@@ -5,6 +5,37 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ## Unreleased
 
+## 0.2.0-rc5 - 2026-12-08
+
+### Fixed
+
+- **Auditor state and webhook against a hostile `alpha_fp` (review of rc4):** a hub serving an
+  `alpha_fp` of 2^64 or more in `/hub` had it pinned, after which `[rules] state_file` could no
+  longer be written (nothing the auditor saw from then on was kept, and with a new state file
+  every run was a first run, holding the hub to nothing it had published) and a failing report
+  panicked before it reached `[alerts] webhook`. A served `alpha_fp` outside `(0, 2^64)` now
+  fails Rule 7 and is not kept, the state file writes it as a decimal string, and the webhook
+  body is written without a JSON tree. The bare number rc4 wrote still reads; rc4 itself does not
+  read the string, so going back to it means taking `alpha_fp` out of the file.
+- **`/health` alerts for faults that persist:** an alert the hub raises every cycle
+  (`alert_once`) now expires a day after it was last raised rather than first raised, and a store
+  failure's alert stays for as long as the hub is stopped. rc4's 24 h expiry removed both while
+  their cause was still there.
+- **Auditor exit code `3` and Rule 7 decoy-fallback bound:** `auditor run` and `evidence` now
+  exit `3` when nothing failed but a rule is `not_judged` (keeping `2` strictly for rule
+  failures and `hub_fault`), `auditor watch` treats `n/a` as `ok`, and Rule 7 fails on excessive
+  decoy-fallback exclusion (`total_intervals >= 4` with `0` judged spans or excluded credited
+  work `> 10x` judged work) as well as excessive rescale factors across fallback stretches.
+- **Rule 1 future receipt clock bound & config validation:** Bounded federation receipt future
+  clock skew to 5 minutes (`MAX_FRESHNESS_FUTURE_SLACK_MS`) for snapshot freshness, capped
+  `bitcoind.template_refresh_secs` at `1..=300` s and `ledger.rescale_log2_threshold` at `<= 32`
+  in `hub-api`, and rejected malformed/`> 32` `rescale_log2_threshold` in `auditor`.
+- **Node API auth upgrade notice & docs:** Added existing-install Basic auth upgrade instructions
+  in `scripts/hub-up.sh`, documented `p2pool_user`/`p2pool_password` in `examples/auditor.toml`,
+  updated `scripts/test-hub-up.sh`, moved `docs/operator.md` wallet backup target to
+  `/backup/hub-wallet-<date>.bak`, fixed `RELEASING.md` tag checkout commands, and restored the
+  `genesis_time` catch-up note in `networks/README.md`.
+
 ## 0.2.0-rc4 - 2026-12-07
 
 ### Changed

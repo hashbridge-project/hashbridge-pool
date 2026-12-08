@@ -1073,8 +1073,8 @@ async fn work_mined_standalone_while_the_node_is_gone_is_not_counted_by_rule_7()
     assert!(on_rule_7.is_empty(), "{on_rule_7:?}");
     assert_eq!(
         report.rules.get(&7).map(|s| format!("{s:?}")),
-        Some("Pass".to_string()),
-        "rule 7 did not judge"
+        Some("NotJudged".to_string()),
+        "rule 7 should be NotJudged (not Fail) when a declared fallback excludes standalone work"
     );
     // The hub said so, and the audit says what it left out.
     assert!(

@@ -5603,8 +5603,14 @@ impl Engine {
     }
 
     /// [`Self::alert`], once for each message in a row: the wallet retries every cycle.
+    /// Raised again, it is still true, so its day in `/health` runs from now.
     pub fn alert_once(&mut self, msg: String) {
-        if self.alerts.last().is_none_or(|last| !last.ends_with(&msg)) {
+        if self.alerts.last().is_some_and(|last| last.ends_with(&msg)) {
+            let now = self.now();
+            if let Some(at) = self.alert_times_ms.last_mut() {
+                *at = now;
+            }
+        } else {
             self.alert(msg);
         }
     }
@@ -6542,7 +6548,13 @@ impl Engine {
                 .iter()
                 .zip(self.alert_times_ms.iter())
                 .rev()
-                .filter(|(_, ts)| now.saturating_sub(**ts) <= 86_400_000)
+                // An alert is gone a day after it was last raised, but for a store
+                // failure's: that stops the hub until it is restarted, and is true for
+                // as long.
+                .filter(|(msg, ts)| {
+                    now.saturating_sub(**ts) <= 86_400_000
+                        || self.storage_error.as_ref().is_some_and(|e| msg.ends_with(e.as_str()))
+                })
                 .take(10)
                 .map(|(msg, _)| msg)
                 .collect::<Vec<_>>(),
@@ -9940,5 +9952,53 @@ mod tests {
         );
         assert!(e.state.distributions.is_empty());
         assert_eq!(e.state.balance(&miner), 400_000);
+    }
+
+    /// The wallet raises the same alert every cycle for as long as its trouble lasts
+    /// (`alert_once`). /health shows it for as long, and for a day after it was last
+    /// raised: counted from the first time, a fault a day old and still there left
+    /// /health clean.
+    #[test]
+    fn an_alert_raised_every_cycle_stays_in_health_until_a_day_after_the_last() {
+        let (mut e, clock) = pools_engine(0);
+        let ours = |a: &str| a.contains("cold sweep not sent");
+        let shown = |e: &Engine| {
+            e.health_body()["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|a| ours(a.as_str().unwrap()))
+                .count()
+        };
+        for _ in 0..30 {
+            e.alert_once("cold sweep not sent: no coins".into());
+            clock.advance_ms(3_600_000);
+        }
+        assert_eq!(
+            e.alerts.iter().filter(|a| ours(a)).count(),
+            1,
+            "one alert, however often it is raised"
+        );
+        assert_eq!(shown(&e), 1, "last raised an hour ago, first 30 hours ago");
+        clock.advance_ms(23 * 3_600_000 + 1);
+        assert_eq!(shown(&e), 0, "a day after it was last raised");
+    }
+
+    /// A failed store write stops the hub until it is restarted, and is alerted once:
+    /// /health goes on saying why for as long as the hub is stopped.
+    #[test]
+    fn a_store_failure_is_still_in_health_days_later() {
+        let (mut e, clock) = pools_engine(0);
+        e.storage_failed("a test write", anyhow::anyhow!("disk full"));
+        clock.advance_ms(3 * 86_400_000);
+        let h = e.health_body();
+        assert!(
+            h["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str().unwrap().contains("disk full")),
+            "{h}"
+        );
     }
 }

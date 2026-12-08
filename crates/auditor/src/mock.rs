@@ -419,6 +419,43 @@ fn an_honest_world_passes() {
     assert!(r.memory.first_seen.is_some());
 }
 
+/// `alpha_fp` is a fraction in Q64.64, so below 2^64, and a hub's own config refuses
+/// any other. One that `/hub` serves outside that fails and is not kept: kept, a
+/// number past u64 stopped this auditor's state from being written at all.
+#[test]
+fn an_alpha_no_ledger_can_have_fails_and_is_not_kept() {
+    for bad in [
+        json!("18446744073709551616"),
+        json!("340282366920938463463374607431768211456"),
+        json!("0"),
+        json!("-1"),
+        json!(7),
+    ] {
+        let w = world();
+        let mut info = hub_info(&w.hub.key);
+        info["alpha_fp"] = bad.clone();
+        w.hub.set("/hub", info);
+        let r = audit(&w.cfg, &w.hub).unwrap();
+        assert!(failed(&r, 7, "alpha_fp"), "{bad}: {:?}", r.failures);
+        assert_eq!(
+            r.memory.first_seen.as_ref().unwrap().alpha_fp,
+            None,
+            "{bad}"
+        );
+    }
+    // What an honest hub serves is kept, and passes.
+    let w = world();
+    let mut info = hub_info(&w.hub.key);
+    info["alpha_fp"] = json!("18446462598732840960");
+    w.hub.set("/hub", info);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(r.ok(), "{:?}", r.failures);
+    assert_eq!(
+        r.memory.first_seen.as_ref().unwrap().alpha_fp,
+        Some(18_446_462_598_732_840_960)
+    );
+}
+
 /// What `/hub` says may not take rule 5 out of reach: a payout minimum past any
 /// due, a maturity no block reaches.
 #[test]

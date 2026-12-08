@@ -199,8 +199,9 @@ docker run --rm -v "$PWD/auditor.toml:/etc/auditor.toml:ro" hashbridge:0.1 audit
 docker run -d --name auditor -v "$PWD/auditor.toml:/etc/auditor.toml:ro" hashbridge:0.1 auditor --config /etc/auditor.toml watch --interval 600
 ```
 
-For an upstream audit add `--path upstream` after `run`. The exit code is `2` when a
-rule fails, for cron or your own alerting, and also when the hub leaves the audit
+For an upstream audit add `--path upstream` after `run`. The exit code is `0` when all judged
+rules pass, `3` when nothing failed but a rule was `not_judged` (e.g., Rule 7 when declared
+fallbacks excluded work), and `2` when a rule fails, for cron or your own alerting, and also when the hub leaves the audit
 unable to run: an answer not signed by its key, one too large or not JSON, a list
 whose pages never end, rate limiting without end, numbers the audit cannot work with.
 Then the webhook gets `{ hub_npub, miner_npub, path, checked_ms, hub_fault }` instead

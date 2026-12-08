@@ -1587,6 +1587,18 @@ impl HubConfig {
         }
         self.ehash.validate(&self.wallet)?;
         self.alpha_fp()?;
+        if self.ledger.rescale_log2_threshold > 32 {
+            bail!(
+                "ledger.rescale_log2_threshold is {}: must be at most 32",
+                self.ledger.rescale_log2_threshold
+            );
+        }
+        if self.bitcoind.template_refresh_secs == 0 || self.bitcoind.template_refresh_secs > 300 {
+            bail!(
+                "bitcoind.template_refresh_secs is {}: must be between 1 and 300 seconds",
+                self.bitcoind.template_refresh_secs
+            );
+        }
         self.payout_script()?;
         if !["full", "normal"].contains(&self.storage.synchronous.as_str()) {
             bail!("storage.synchronous must be full or normal");

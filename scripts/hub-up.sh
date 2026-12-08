@@ -646,6 +646,7 @@ if [ "$CHAIN" = mainnet ] && ! grep -q "^HB_ALLOW_MAINNET=" .env; then
 fi
 if [ "$OWN_RELAY" = true ] && [ "$TLS" = false ] && ! grep -q "^HB_RELAY_BIND=" .env; then
   printf "HB_RELAY_BIND='0.0.0.0'\n" >> .env
+  echo "Note: --own-relay without --tls set HB_RELAY_BIND='0.0.0.0' in .env so miners can reach ws://$HOST:${HB_RELAY_PORT:-7777}." >&2
 fi
 if [ "$MINT" = true ]; then
   grep -q "^HB_EXPERIMENTAL_EHASH=" .env || printf "HB_EXPERIMENTAL_EHASH='1'\n" >> .env
@@ -962,6 +963,11 @@ listen = "tcp://0.0.0.0:7070"
 token = "$(cat config/hub-ipc-token)"
 wait_for_chain_sync = $SYNC
 CONF
+fi
+if [ "$STANDALONE" = false ] && [ -f config/node.toml ] && ! grep -q '^auth_token[[:space:]]*=' config/node.toml; then
+  echo "Note: existing config/node.toml has no [api] auth_token (open node API on the compose network)." >&2
+  echo "To enable Basic auth, add auth_user = \"hb\" and auth_token = \"$(cat config/node-api-token)\" under [api] in config/node.toml," >&2
+  echo "and api_user = \"hb\" and api_password = \"$(cat config/node-api-password)\" under [sidecar] in config/hub.toml, then restart node and hub." >&2
 fi
 # The RPC password and the node's token are in these: yours alone (both the hub and node
 # run as HB_UID), on a first run as on an older install's.

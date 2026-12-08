@@ -631,7 +631,7 @@ the hub's wallet, and the SQLite database.
       backupwallet /home/bitcoin/.bitcoin/hub-wallet.bak
     docker compose --profile hub cp \
       bitcoind:/home/bitcoin/.bitcoin/hub-wallet.bak \
-      "./hub-wallet-$(date +%F).bak"
+      "/backup/hub-wallet-$(date +%F).bak"
     docker compose --profile hub exec -T bitcoind \
       rm -f /home/bitcoin/.bitcoin/hub-wallet.bak
     ```

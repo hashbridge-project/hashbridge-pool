@@ -316,7 +316,7 @@ max_outage_secs_per_day = 21600      # Rule 10 cap on excluded outage time per U
 
 [alerts]
 webhook = ""                         # POSTs report or {hub_npub, miner_npub, path, checked_ms, hub_fault}
-exit_nonzero_on_violation = true     # exit 2 on rule fail or hub_fault; exit 1 on auditor/network error
+exit_nonzero_on_violation = true     # exit 2 on rule fail or hub_fault; exit 3 on not_judged; exit 1 on auditor/network error
 
 [evidence]
 publish = false                      # publish kind 1381 evidence to [sources] relays on failure
@@ -871,7 +871,9 @@ Replaces the draft SQLite auditor cache. Locked via `{file}.lock` (`flock` on Un
       "donation_bps": 100,
       "tolerance_sats": 50000,
       "receipts_retention_days": 30,
-      "interval_s": 604800
+      "interval_s": 604800,
+      "alpha_fp": "18446462598732840960",
+      "rescale_log2_threshold": 32
     },
     "terms_read": { "signed_at_ms": 1761600000000, "ids": ["<event_id>"] },
     "upstream_seen_ms": 1761600000000,

@@ -16,8 +16,9 @@ to the federation. The genesis hash commits only the time and the floor.
 > private/custom networks created with `scripts/new-network.sh`).
 
 Public **Testnet4** (`networks/testnet4.toml`) is live and carries active federation seeds and
-a DNS seed. **Mainnet** has not launched (`HB_ALLOW_MAINNET=1` is required to opt in).
-`scripts/new-network.sh` starts a private/custom network at the current time and writes its
-file. `seeds` (libp2p multiaddrs) and `dns_seeds` (`host:port` endpoints resolved asynchronously
-by the node for peer discovery) are excluded from `federation_id` so seeds can be added or
-rotated without changing the federation.
+a DNS seed. **Mainnet** has not launched (`HB_ALLOW_MAINNET=1` is required to opt in). A new
+chain started after its compiled `genesis_time` mines at its floor until its height catches up,
+one share for every 10 seconds of the gap. `scripts/new-network.sh` starts a private/custom
+network at the current time and writes its file. `seeds` (libp2p multiaddrs) and `dns_seeds`
+(`host:port` endpoints resolved asynchronously by the node for peer discovery) are excluded
+from `federation_id` so seeds can be added or rotated without changing the federation.

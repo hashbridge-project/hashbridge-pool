@@ -354,7 +354,10 @@ pub struct Report {
 
 impl Report {
     pub fn ok(&self) -> bool {
-        self.failures.is_empty() && !self.rules.values().any(|s| *s == Status::NotJudged)
+        self.failures.is_empty() && !self.has_not_judged()
+    }
+    pub fn has_not_judged(&self) -> bool {
+        self.rules.values().any(|s| *s == Status::NotJudged)
     }
     pub fn failed_rules(&self) -> Vec<u8> {
         let mut r: Vec<u8> = self.failures.iter().map(|f| f.rule).collect();
@@ -559,6 +562,25 @@ impl Pages {
                 Ok(Some(c))
             }
             _ => Ok(None),
+        }
+    }
+}
+
+/// `/hub`'s `alpha_fp`: the Q64.64 fraction a ledger's scores decay by, a decimal
+/// string in (0, 2^64), which the hub's own config holds it to. A hub that serves
+/// none has none kept. Anything else is no ledger's: it fails, and none of it is kept.
+fn served_alpha_fp(v: &Value) -> std::result::Result<Option<u128>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    match v.as_str().and_then(|s| s.parse::<u128>().ok()) {
+        Some(alpha) if alpha > 0 && alpha < (1u128 << 64) => Ok(Some(alpha)),
+        _ => {
+            let shown: String = v.to_string().chars().take(48).collect();
+            Err(format!(
+                "the hub advertises alpha_fp={shown}, which no ledger can have: it is a \
+                 decimal string in (0, 2^64)"
+            ))
         }
     }
 }
@@ -780,6 +802,38 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
              interval"
         ));
     }
+    // Anything a hub sends is bounded before it is held.
+    let served_alpha = match served_alpha_fp(&info["alpha_fp"]) {
+        Ok(alpha) => alpha,
+        Err(why) => {
+            cx.fail(7, None, why);
+            None
+        }
+    };
+    let served_rescale_thresh = match &info["rescale_log2_threshold"] {
+        Value::Null => None,
+        v => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(t) if t <= MAX_RESCALE_LOG2_THRESHOLD => Some(t),
+            Some(t) => {
+                cx.fail(
+                    7,
+                    None,
+                    format!(
+                        "the hub advertises rescale_log2_threshold={t} above the maximum {MAX_RESCALE_LOG2_THRESHOLD}"
+                    ),
+                );
+                None
+            }
+            None => {
+                cx.fail(
+                    7,
+                    None,
+                    format!("the hub advertises malformed rescale_log2_threshold={v}"),
+                );
+                None
+            }
+        },
+    };
     let policy = pinned_policy(
         &mut cx,
         &mut memory,
@@ -796,12 +850,8 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
                 * split::DAY_MS as f64
                 / 1000.0)
                 .ceil() as u64,
-            alpha_fp: info["alpha_fp"]
-                .as_str()
-                .and_then(|s| s.parse::<u128>().ok()),
-            rescale_log2_threshold: info["rescale_log2_threshold"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok()),
+            alpha_fp: served_alpha,
+            rescale_log2_threshold: served_rescale_thresh,
         },
     );
     if let Some(thresh) = policy.rescale_log2_threshold {
@@ -1364,7 +1414,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     // current snapshot (within JOBS_KEPT = 8 job lag), preventing a hub from
     // freezing on an old ledger root to exclude newer miners.
     if fed {
-        check_snapshot_freshness(&hub_shares, &receipts, &mut cx);
+        check_snapshot_freshness(&hub_shares, &receipts, cx.report.checked_ms, &mut cx);
         let fallbacks = fallbacks(hub, src)?;
         work_conserved(
             hub,
@@ -2664,19 +2714,48 @@ const FRESHNESS_CLOCK_SKEW_MS: u64 = 120_000;
 /// Maximum time lag (10 minutes) before a receipt must be strictly below a newer hub-share's
 /// committed snapshot (closes the frozen-snapshot attack where snapshot_seq stops advancing).
 const MAX_FRESHNESS_TIME_LAG_MS: u64 = 10 * 60 * 1000;
+/// Maximum future clock skew (5 minutes) allowed on federation receipts for the freshness
+/// check so a hub cannot post-date receipts to defer the 10-minute lag check.
+const MAX_FRESHNESS_FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
 /// Maximum allowed `rescale_log2_threshold` (spec default is 32; prevents high-threshold
 /// rescales such as 2^61 from shrinking Rule 7 spans).
 const MAX_RESCALE_LOG2_THRESHOLD: u32 = 32;
 
 /// Fail Rule 1 if a hub-share mined after a miner receipt commits a stale or frozen snapshot:
+/// 0. Receipt clock bound: no receipt may be post-dated more than `MAX_FRESHNESS_FUTURE_SLACK_MS`
+///    ahead of `now_ms`.
 /// 1. Time-anchored: every receipt older than `MAX_FRESHNESS_TIME_LAG_MS` before the share's
 ///    time must carry `receipt.snapshot_seq < share.snapshot_seq` (so Rule 1 obliges that
 ///    snapshot to include it).
 /// 2. Sequence-anchored: any receipt older than `FRESHNESS_CLOCK_SKEW_MS` before the share
 ///    must not be more than `MAX_FRESHNESS_JOB_LAG` snapshots ahead of `share.snapshot_seq`.
-fn check_snapshot_freshness(hub_shares: &[ShareBlock], receipts: &[(u64, Receipt)], cx: &mut Ctx) {
+fn check_snapshot_freshness(
+    hub_shares: &[ShareBlock],
+    receipts: &[(u64, Receipt)],
+    now_ms: u64,
+    cx: &mut Ctx,
+) {
     if receipts.is_empty() {
         return;
+    }
+    if now_ms > 0 {
+        if let Some((_, future_r)) = receipts
+            .iter()
+            .find(|(_, r)| r.unix_ms > now_ms.saturating_add(MAX_FRESHNESS_FUTURE_SLACK_MS))
+        {
+            cx.fail(
+                1,
+                Some(future_r.snapshot_seq),
+                format!(
+                    "receipt at snapshot {} is post-dated ({} ms) more than {} ms ahead of auditor clock ({} ms)",
+                    future_r.snapshot_seq,
+                    future_r.unix_ms,
+                    MAX_FRESHNESS_FUTURE_SLACK_MS,
+                    now_ms
+                ),
+            );
+            return;
+        }
     }
     for s in hub_shares
         .iter()
@@ -2820,10 +2899,11 @@ fn work_conserved(
     }
 
     // Track excluded fallback stretches by credited work so Rule 7 answers `not_judged`
-    // (neither `ok` nor a false failure on honest outages) whenever fallbacks exclude work.
+    // on honest outages and fails on excessive decoy-fallback exclusion.
     let total_intervals = seqs.len().saturating_sub(1);
     let mut skipped_fallback_intervals = 0usize;
     let mut excluded_work_lo = U256::zero();
+    let mut judged_work_lo = U256::zero();
     let mut judged_spans = 0usize;
 
     let mut start = 0;
@@ -2833,6 +2913,22 @@ fn work_conserved(
             if fallbacks.iter().any(|f| f.within(seqs[end], seqs[end + 1])) {
                 skipped_fallback_intervals += 1;
                 let (h0, h1) = (&snaps[&seqs[end]].header, &snaps[&seqs[end + 1]].header);
+                if h1.scale_gen > h0.scale_gen {
+                    for g in u32::from(h0.scale_gen) + 1..=u32::from(h1.scale_gen) {
+                        if let Some(&fac) = factors.get(&(g as u16)) {
+                            if fac >= (1u128 << MAX_RESCALE_LOG2_THRESHOLD) {
+                                cx.fail(
+                                    7,
+                                    Some(seqs[end + 1]),
+                                    format!(
+                                        "rescale to scale_gen {g} used factor_fp {fac} >= 2^{MAX_RESCALE_LOG2_THRESHOLD} (excessive rescale threshold)"
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
                 let base = if h1.scale_gen == h0.scale_gen {
                     Some(h0.total_stored)
                 } else if h1.scale_gen > h0.scale_gen {
@@ -2982,18 +3078,33 @@ fn work_conserved(
             ),
             WorkVerdict::Pass => {
                 judged_spans += 1;
+                judged_work_lo = judged_work_lo.saturating_add(lo_u256);
                 cx.pass(7);
             }
             WorkVerdict::NotJudged => {}
         }
     }
     if skipped_fallback_intervals > 0 && (excluded_work_lo > U256::zero() || judged_spans == 0) {
-        cx.not_judged(
-            7,
-            format!(
-                "rule 7 not judged: declared fallbacks excluded {skipped_fallback_intervals} of {total_intervals} committed snapshot stretches ({excluded_work_lo} credited work units unverified)"
-            ),
-        );
+        if total_intervals >= 4
+            && excluded_work_lo > U256::zero()
+            && (judged_spans == 0
+                || excluded_work_lo > judged_work_lo.saturating_mul(U256::from(10u64)))
+        {
+            cx.fail(
+                7,
+                None,
+                format!(
+                    "declared fallbacks excluded {skipped_fallback_intervals} of {total_intervals} committed snapshot stretches ({excluded_work_lo} credited work vs {judged_work_lo} judged)"
+                ),
+            );
+        } else {
+            cx.not_judged(
+                7,
+                format!(
+                    "rule 7 not judged: declared fallbacks excluded {skipped_fallback_intervals} of {total_intervals} committed snapshot stretches ({excluded_work_lo} credited work units unverified)"
+                ),
+            );
+        }
     }
 }
 
@@ -4192,8 +4303,9 @@ mod tests {
         }
         let mut sb = share_block(hub, Key32([2; 32]), 5);
         sb.received_ms = 1_000_000 + 360 * 10_000;
+        let received_ms = sb.received_ms;
         let mut cx = test_ctx(hub);
-        check_snapshot_freshness(&[sb], &receipts, &mut cx);
+        check_snapshot_freshness(&[sb], &receipts, received_ms, &mut cx);
         assert!(
             cx.report
                 .failures
@@ -4290,13 +4402,43 @@ mod tests {
             sig: [0; 64],
         };
         let mut cx = test_ctx(hub);
-        check_snapshot_freshness(&hub_shares, &[(1, receipt)], &mut cx);
+        check_snapshot_freshness(&hub_shares, &[(1, receipt)], 2_000_000, &mut cx);
         assert!(
             cx.report
                 .failures
                 .iter()
                 .any(|f| f.rule == 1 && f.detail.contains("stale snapshot")),
             "expected Rule 1 stale-snapshot failure, got {:?}",
+            cx.report.failures
+        );
+    }
+
+    #[test]
+    fn rule_1_catches_post_dated_receipt() {
+        let hub = Key32([1; 32]);
+        let receipt = Receipt {
+            hub_npub: hub,
+            path: Path::Federation,
+            miner_npub: Key32([9; 32]),
+            share_hash: Key32([8; 32]),
+            local_target: 0x1e00ffff,
+            snapshot_seq: 5,
+            scale_gen: 0,
+            d_fp_after: hubledger::scoring::ONE_FP,
+            stored_score_after: 10,
+            total_stored_after: 10,
+            // Post-dated 1 hour ahead of auditor clock.
+            unix_ms: 1_000_000 + 3_600_000,
+            sig: [0; 64],
+        };
+        let mut cx = test_ctx(hub);
+        check_snapshot_freshness(&[], &[(1, receipt)], 1_000_000, &mut cx);
+        assert!(
+            cx.report
+                .failures
+                .iter()
+                .any(|f| f.rule == 1 && f.detail.contains("post-dated")),
+            "expected Rule 1 post-dated receipt failure, got {:?}",
             cx.report.failures
         );
     }

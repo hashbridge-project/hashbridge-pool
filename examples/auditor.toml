@@ -29,6 +29,8 @@ network = "http://127.0.0.1:3339"
 # from_height = 0                            # first height to scan
 # p2pool_api = "http://127.0.0.1:46884"      # a federated hub: a HashBridge node on its sharechain
 #                                            # (also what split=auto's rule 10 reads)
+# p2pool_user = "hb"                         # required if the node's [api] auth_token is set
+# p2pool_password = "..."                    # from config/node-api-password on the node host
 # No node of your own (a community hub): an Esplora API. Each header is checked against
 # its hash, its proof of work, the chain's difficulty rules and the headers around it,
 # each block against its merkle root; the explorer can still hide a block, or report a
@@ -41,6 +43,8 @@ network = "http://127.0.0.1:3339"
 # anchor_height = 0                          # a block you know is on the chain, and its
 # anchor_hash = "..."                        # hash: difficulty after it is held to its
 # p2pool_api = "https://hub.example/node"    # as above
+# p2pool_user = "hb"                         # if the node's [api] requires Basic auth
+# p2pool_password = "..."
 
 # NIP-01 relays (list the hub's, from GET /hub, and your own): rule 3 compares the hub's
 # snapshot headers against what it published there, and evidence goes there.

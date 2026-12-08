@@ -48,8 +48,8 @@ const DIFF: f64 = 1.0 / 65536.0;
 /// session gets a job event every fraction of a second (a job set per second
 /// on each path, and node work on every hub-share), and the routing keeps
 /// its work within about one event's shares of the target, so its error is
-/// a few shares in this many: well inside the ±0.5 pp the test asserts. The
-/// property test in `hub_api::split` carries the precision.
+/// a few shares in this many: well inside the ±1.5 pp the test asserts (tighter
+/// than Rule 10's 2.0 pp bound). The property test in `hub_api::split` carries the precision.
 const SPLIT_SHARES: u64 = 2_000;
 
 fn port(listen: String, path: &str) -> StratumCfg {

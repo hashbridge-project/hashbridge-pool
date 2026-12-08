@@ -217,9 +217,12 @@ echo "ok d: the wizard with an empty list, no pool"
 # (e) A federated hub: split=auto by default, with the node's read API and strict node.toml.
 run e "$T/pools" "${BASE[@]}" --first-node --pool vetA=acct1
 written
-has 'path = "split"' 'default = "auto"' '[sidecar]' 'api_url = "node:46884"' '[upstream]' \
+has 'path = "split"' 'default = "auto"' '[sidecar]' 'api_url = "node:46884"' 'api_user = "hb"' '[upstream]' \
   'params_file = "/etc/hashbridge/network.toml"'
+grep -qE '^api_password = ".+"$' "$D/config/hub.toml" || fail "hub.toml missing api_password"
 [ -f "$D/config/node.toml" ] || fail "no config/node.toml written"
+grep -qxF 'auth_user = "hb"' "$D/config/node.toml" || fail "node.toml missing auth_user"
+grep -qE '^auth_token = "[0-9a-f]+\$[0-9a-f]+"$' "$D/config/node.toml" || fail "node.toml missing salt\$hmac auth_token"
 ! grep -qE '^dns_seed[[:space:]]*=' "$D/config/node.toml" || fail "node.toml contains obsolete dns_seed"
 grep -qxF 'dns_seeds = []' "$D/config/node.toml" || fail "node.toml missing dns_seeds = []"
 check

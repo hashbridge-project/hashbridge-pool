@@ -209,8 +209,9 @@ Then rebuild or pull **both** `hub` and `node` (re-running `scripts/hub-up.sh` d
 already-tagged images, and rebuilding `hub` alone leaves `node` on the old image):
 
 ```bash
-# Source build (check out both repos at the matching tag/commit first):
-git pull --ff-only && git -C ../hashbridge-node pull --ff-only
+# Source build (check out both repos at the matching release tag first):
+git fetch --tags && git checkout <tag>
+git -C ../hashbridge-node fetch --tags && git -C ../hashbridge-node checkout <tag>
 docker compose --profile hub --profile federation up -d --build hub node
 
 # Prebuilt GHCR images (requires HB_IMAGE and HB_NODE_IMAGE set in .env to ghcr.io/hashbridge-project/...):

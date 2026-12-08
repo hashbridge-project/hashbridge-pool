@@ -678,8 +678,18 @@ fn print(r: &Report) {
 }
 
 fn alert(cfg: &AlertsCfg, r: &Report) {
-    if !cfg.webhook.is_empty() && !r.failures.is_empty() {
-        let _ = ureq::post(&cfg.webhook).send_json(serde_json::to_value(r).unwrap());
+    if cfg.webhook.is_empty() || r.failures.is_empty() {
+        return;
+    }
+    // Written straight to text: a JSON tree (`serde_json::Value`) cannot carry every
+    // number a report can hold, and a report that fails is sent whatever it holds.
+    match serde_json::to_string(r) {
+        Ok(body) => {
+            let _ = ureq::post(&cfg.webhook)
+                .set("Content-Type", "application/json")
+                .send_string(&body);
+        }
+        Err(e) => eprintln!("the report could not be written for the webhook: {e}"),
     }
 }
 
@@ -804,8 +814,10 @@ fn main() -> Result<()> {
                 print(&r);
             }
             alert(&alerts, &r);
-            if !r.ok() {
+            if !r.failures.is_empty() {
                 exit(2);
+            } else if r.has_not_judged() {
+                exit(3);
             }
         }
         Cmd::Evidence => {
@@ -820,8 +832,10 @@ fn main() -> Result<()> {
             for e in &r.evidence {
                 println!("{}", serde_json::to_string(e)?);
             }
-            if !r.ok() {
+            if !r.failures.is_empty() {
                 exit(2);
+            } else if r.has_not_judged() {
+                exit(3);
             }
         }
         Cmd::Watch { interval } => loop {
@@ -830,25 +844,15 @@ fn main() -> Result<()> {
                     if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
                         cfg.known_terms = r.terms.clone();
                     }
-                    let rule7_judged = r.path != hubledger::types::Path::Federation
-                        || r.rules.get(&7) == Some(&auditor::Status::Pass);
-                    if r.ok() && rule7_judged {
+                    if r.ok() {
                         eprintln!(
                             "ok: {} receipts, {} snapshots, {} blocks",
                             r.receipts, r.snapshots_checked, r.blocks_checked
                         );
                     } else if r.failures.is_empty() {
-                        let r7 = r
-                            .rules
-                            .get(&7)
-                            .map(|s| serde_json::to_string(s).unwrap())
-                            .unwrap_or_else(|| "\"n/a\"".into());
                         eprintln!(
-                            "not judged (rule 7: {}): {} receipts, {} snapshots, {} blocks",
-                            r7.trim_matches('"'),
-                            r.receipts,
-                            r.snapshots_checked,
-                            r.blocks_checked
+                            "not judged: {} receipts, {} snapshots, {} blocks",
+                            r.receipts, r.snapshots_checked, r.blocks_checked
                         );
                     } else {
                         print(&r);
@@ -868,4 +872,85 @@ fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    /// A webhook that takes one POST and hands its body back.
+    fn webhook() -> (String, std::sync::mpsc::Receiver<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", l.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).unwrap();
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8(body).unwrap());
+        });
+        (url, rx)
+    }
+
+    /// A report that fails goes to the webhook whatever it holds. One that held a
+    /// number a JSON tree cannot carry (a u128 past u64, which a hub's `alpha_fp`
+    /// could put in what the run remembers) panicked here instead, after the report
+    /// was printed and before it was sent: `watch` ended and the miner was never told.
+    #[test]
+    fn a_failing_report_reaches_the_webhook_whatever_it_holds() {
+        let mut r: Report = serde_json::from_value(serde_json::json!({
+            "hub_npub": "11".repeat(32),
+            "miner_npub": "22".repeat(32),
+            "path": "federation",
+            "checked_ms": 1,
+            "rules": {},
+            "failures": [{ "rule": 5, "snapshot_seq": null, "detail": "underpaid" }],
+            "receipts": 0,
+            "snapshots_checked": 0,
+            "blocks_checked": 0,
+            "expected_sats": 0,
+            "received_sats": 0,
+            "blocks_before_retention": 0,
+            "evidence": [],
+        }))
+        .unwrap();
+        r.memory.first_seen = Some(auditor::state::HubPolicy {
+            seen_ms: 1,
+            fee_bps: 100,
+            donation_bps: 0,
+            tolerance_sats: 0,
+            receipts_retention_days: 30,
+            interval_s: 0,
+            alpha_fp: Some(1u128 << 64),
+            rescale_log2_threshold: None,
+        });
+        let (url, got) = webhook();
+        let cfg = AlertsCfg {
+            webhook: url,
+            exit_nonzero_on_violation: false,
+        };
+        alert(&cfg, &r);
+        let body = got
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the webhook was posted to");
+        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent["failures"][0]["rule"], 5);
+        assert_eq!(sent["failures"][0]["detail"], "underpaid");
+    }
 }

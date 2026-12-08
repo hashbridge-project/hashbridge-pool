@@ -92,7 +92,7 @@ pub struct HubPolicy {
     #[serde(default)]
     pub interval_s: u64,
     /// `alpha_fp` (Q64.64 PPLNS decay constant) pinned at first sight.
-    #[serde(default)]
+    #[serde(default, with = "opt_u128_str")]
     pub alpha_fp: Option<u128>,
     /// `rescale_log2_threshold` pinned at first sight.
     #[serde(default)]
@@ -134,6 +134,35 @@ pub struct KeptDue {
     pub net_sats: u64,
     /// The receipts it was recomputed from: fewer later, and the hub has deleted some.
     pub receipts: u32,
+}
+
+/// An optional u128 as a decimal string, as u128 values are written everywhere else:
+/// the file is written through a JSON tree (`serde_json::Value`), which takes no
+/// number past u64, so that one kept bare stopped every write. A bare number, as
+/// 0.2.0-rc4 wrote `alpha_fp`, still reads.
+mod opt_u128_str {
+    use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<u128>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(n) => s.serialize_str(&n.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u128>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Kept {
+            Text(String),
+            Bare(u64),
+        }
+        match Option::<Kept>::deserialize(d)? {
+            None => Ok(None),
+            Some(Kept::Text(s)) => s.parse().map(Some).map_err(D::Error::custom),
+            Some(Kept::Bare(n)) => Ok(Some(u128::from(n))),
+        }
+    }
 }
 
 /// The whole file as JSON; `None` when there is none yet.
@@ -394,5 +423,52 @@ mod tests {
         assert_eq!(read_memory(&file).unwrap().upstream_seen_ms, Some(200));
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(format!("{file}.lock"));
+    }
+
+    fn policy(alpha_fp: Option<u128>) -> HubPolicy {
+        HubPolicy {
+            seen_ms: 1,
+            fee_bps: 100,
+            donation_bps: 50,
+            tolerance_sats: 50_000,
+            receipts_retention_days: 30,
+            interval_s: 86_400,
+            alpha_fp,
+            rescale_log2_threshold: Some(32),
+        }
+    }
+
+    /// What is kept of a hub is written whatever it holds. `alpha_fp` is a u128, and
+    /// one past u64 does not go through a JSON tree as a number: kept as one, it
+    /// stopped every write, so that each run was a first run and held the hub to
+    /// nothing.
+    #[test]
+    fn an_alpha_past_u64_is_written_and_read_back() {
+        let file = temp("alpha");
+        let _ = std::fs::remove_file(&file);
+        let m = Memory {
+            hub: Some(Key32([7; 32])),
+            first_seen: Some(policy(Some(1u128 << 64))),
+            ..Default::default()
+        };
+        write_memory(&file, &m).unwrap();
+        assert_eq!(read_memory(&file).unwrap(), m);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// 0.2.0-rc4 wrote `alpha_fp` as a bare number: its files still read.
+    #[test]
+    fn the_bare_alpha_of_an_rc4_file_still_reads() {
+        let file = temp("alpha-rc4");
+        std::fs::write(
+            &file,
+            r#"{"version":2,"audit":{"hub":null,"first_seen":{"seen_ms":1,"fee_bps":100,"donation_bps":50,"tolerance_sats":50000,"receipts_retention_days":30,"interval_s":86400,"alpha_fp":18446462598732840960,"rescale_log2_threshold":32},"terms_read":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_memory(&file).unwrap().first_seen,
+            Some(policy(Some(18_446_462_598_732_840_960)))
+        );
+        let _ = std::fs::remove_file(&file);
     }
 }
