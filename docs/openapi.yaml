@@ -49,6 +49,12 @@ paths:
         auditor and the web UI send it), its origin may be any; with `hub=` naming another key
         it is refused; without, its origin must be this hub's `public_base_url` (`/hub`) or a
         loopback one.
+
+        Each of `body.payouts` is `{txid, vout, sats, confirmed_height, obligations}`.
+        `obligations`, `{path, id, sats}` each, are what that transaction settled: `id` names what
+        the account was owed from the total settled before it, so two transactions on chain with
+        one `id` paid the same money twice (audit rule 5). Empty for a payment made before
+        schema 16.
       parameters:
         - { $ref: "#/components/parameters/miner" }
         - { $ref: "#/components/parameters/path" }
@@ -402,7 +408,11 @@ paths:
   /health:
     get:
       summary: Liveness and what the hub is connected to. Not signed
-      description: bitcoind's state is as the hub last read it (`read_ms_ago`), not asked anew.
+      description: >-
+        bitcoind's state is as the hub last read it (`read_ms_ago`), not asked anew. `node_fork` is
+        null, or `{reason, since_ms}` while the node cannot follow the federation's share chain.
+        `payments` is `{payments_frozen, ledger_frozen, verified, anchor, waiting}`: why the wallet pays
+        nobody, if it does not.
       responses:
         "200":
           description: Health

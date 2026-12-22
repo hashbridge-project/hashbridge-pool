@@ -53,7 +53,7 @@ scripts/cargo.sh test --workspace
 python -I tools/pyledger/pyledger.py fixtures/v1
 ```
 
-[`docs/README.md`](docs/README.md) has the architecture, [`RELEASING.md`](RELEASING.md) the test commands, and [`lab/README.md`](lab/README.md)
+[the repository invariants](the repository invariants) has the commands and the architecture, and [`lab/README.md`](lab/README.md)
 the miner lab: a private signet with a real ASIC, a real SV2 pool and two real hubs.
 
 ## Layout
@@ -63,7 +63,7 @@ the miner lab: a private signet with a real ASIC, a real SV2 pool and two real h
 | `crates/hubledger` | Audit-critical formats and arithmetic, with no I/O |
 | `crates/fed-sidecar` | Consensus payout rule, node IPC, in-process sharechain for the devnet |
 | `crates/hub-api` | Hub engine, Stratum, HTTP API, node link, relay client; `hb-hub` binary |
-| `crates/auditor` | Audit rules 1 to 12; `auditor` binary |
+| `crates/auditor` | Audit rules 1 to 10; `auditor` binary |
 | `crates/sv2-link` | Stratum V2 Job Declaration client |
 | `crates/hb-miner` | Onboarding and a CPU miner; `hb-miner` binary |
 | `crates/harness` | Simulated chain, pool and relay, the cheat tests; `hb-devnet`, `gen-fixtures` |

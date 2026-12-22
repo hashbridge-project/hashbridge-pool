@@ -137,7 +137,10 @@ pub fn build_job_set(
         .pool_outputs
         .split_first()
         .ok_or_else(|| anyhow!("the JDS gave no coinbase outputs"))?;
-    let rest_value: u64 = rest.iter().map(|o| o.value).sum();
+    let rest_value: u64 = rest
+        .iter()
+        .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+        .ok_or_else(|| anyhow!("the pool's coinbase output values overflow u64"))?;
     let value = t
         .coinbase_value
         .checked_sub(rest_value)
@@ -465,6 +468,9 @@ pub struct LinkState {
     pub day_outages: Vec<hubledger::outage::OutageSpan>,
     /// Pool shares queued or sent and awaiting a verdict, by tag.
     pub pending: std::collections::HashMap<u64, crate::state::PoolShareRow>,
+    /// Of `pending`, those held back until `submitblock` was called for the block they are
+    /// (ADR-0010 §3): never sent, whatever becomes of their session.
+    pub deferred: std::collections::HashSet<u64>,
     pub outbox: Vec<Outgoing>,
     pub next_tag: u64,
     /// The last 100 verdicts (true: accepted), for the rejection alert.
@@ -1648,7 +1654,7 @@ async fn session(
     declare_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // A new tip seen by another pipeline wakes the declaration at once; the
     // tick stays as the fallback (and finds tips no job has carried yet).
-    let tip_wake = on_engine(engine, |e| e.tip_wake.clone()).await?;
+    let (tip_wake, chain) = on_engine(engine, |e| (e.tip_wake.clone(), e.chain())).await?;
     let mut standby = StandbyState::new();
     loop {
         tokio::select! {
@@ -1657,10 +1663,20 @@ async fn session(
                 if let Event::Disconnected { reason } = ev {
                     return Ok(SessionEnd::Down(reason));
                 }
+                let need_tip = matches!(ev, Event::JobActive { .. } | Event::JobFailed { .. });
+                let live_tip = if need_tip {
+                    let c = chain.clone();
+                    tokio::task::spawn_blocking(move || c.tip().ok().map(|t| t.1))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
                 let info = h.channel_info();
                 let is_failover = standby.is_failover();
                 let (n, cancel_failover) = on_engine(engine, move |e| {
-                    let n = e.upstream_event(session, ev, info);
+                    let n = e.upstream_event_with_tip(session, ev, info, live_tip);
                     let cancel = is_failover && e.sv2.trouble_ms.is_none();
                     if cancel {
                         e.upstream_standby_cancel();
@@ -1719,33 +1735,45 @@ async fn session(
                 // declaration. Shares queued after this see the new tip and
                 // are not sent (TDR 06a section 5.4).
                 let standby_busy = standby.is_busy();
-                let (out, due, retarget, switch, standby_plan) = on_engine(engine, move |e| {
-                    let standby_plan = if !standby_busy {
-                        e.upstream_standby_due()
-                    } else {
-                        None
-                    };
-                    // Fallback break-before-make only if no standby could start
-                    // (e.g. invalid backup config).
-                    let switch = if standby_plan.is_none() && !standby_busy {
-                        e.upstream_switch_due()
-                    } else {
-                        None
-                    };
-                    // No job set for a pool the hub is leaving.
-                    let due = match switch {
-                        Some(_) => Ok(None),
-                        None => e.upstream_job_due(),
-                    };
-                    (
-                        e.take_upstream_out(),
-                        due,
-                        e.upstream_retarget_due(),
-                        switch,
-                        standby_plan,
-                    )
-                })
-                .await?;
+                // Read chain tip off-lock (ADR-0010 / B13).
+                let tip_res = {
+                    let c = chain.clone();
+                    tokio::task::spawn_blocking(move || c.tip())
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("tip task panicked: {e}")))
+                };
+                let (out, need_job, live_tip, retarget, switch, standby_plan) =
+                    on_engine(engine, move |e| {
+                        let recorded = e.record_tip_read(tip_res);
+                        let live_tip = recorded.as_ref().ok().map(|t| t.1);
+                        let standby_plan = if !standby_busy {
+                            e.upstream_standby_due_cached()
+                        } else {
+                            None
+                        };
+                        // Fallback break-before-make only if no standby could start
+                        // (e.g. invalid backup config).
+                        let switch = if standby_plan.is_none() && !standby_busy {
+                            e.upstream_switch_due()
+                        } else {
+                            None
+                        };
+                        // No job set for a pool the hub is leaving.
+                        let need_job = match (&switch, recorded) {
+                            (Some(_), _) => Ok(false),
+                            (None, Ok((_, tip))) => e.upstream_job_needed(tip),
+                            (None, Err(err)) => Err(err),
+                        };
+                        (
+                            e.take_upstream_out(),
+                            need_job,
+                            live_tip,
+                            e.upstream_retarget_due(),
+                            switch,
+                            standby_plan,
+                        )
+                    })
+                    .await?;
                 if !send_out(&h, out) {
                     return Ok(SessionEnd::Down("the session ended".into()));
                 }
@@ -1761,10 +1789,41 @@ async fn session(
                         return Ok(SessionEnd::Down("the session ended".into()));
                     }
                 }
+                let (due, pre_declare_out) = match need_job {
+                    Ok(true) => {
+                        let c = chain.clone();
+                        match tokio::task::spawn_blocking(move || c.template()).await {
+                            Ok(Ok(template)) => {
+                                // Q1: Drain any shares queued while `template()` was in flight
+                                // in the SAME lock hold that advances `declared_tip`, so every
+                                // credited old-tip share leaves BEFORE `declare_job` (TDR 06a §5.4).
+                                on_engine(engine, move |e| {
+                                    let built = e.upstream_job_build(template, live_tip);
+                                    let out = e.take_upstream_out();
+                                    (built, out)
+                                })
+                                .await?
+                            }
+                            Ok(Err(err)) => (Err(err), Vec::new()),
+                            Err(err) => (
+                                Err(anyhow::anyhow!("template task panicked: {err}")),
+                                Vec::new(),
+                            ),
+                        }
+                    }
+                    Ok(false) => (Ok(None), Vec::new()),
+                    Err(err) => (Err(err), Vec::new()),
+                };
+                if !pre_declare_out.is_empty() && !send_out(&h, pre_declare_out) {
+                    return Ok(SessionEnd::Down("the session ended".into()));
+                }
                 match due {
                     Ok(Some((template_id, req))) => {
                         let r = h.declare_job(req).map_err(|e| e.to_string());
-                        on_engine(engine, move |e| e.upstream_declared(template_id, r)).await?;
+                        on_engine(engine, move |e| {
+                            e.upstream_declared_with_tip(template_id, r, live_tip)
+                        })
+                        .await?;
                     }
                     Ok(None) => {}
                     Err(e) => tracing::warn!("upstream job set not built: {e:#}"),
@@ -2167,6 +2226,9 @@ mod tests {
 
         struct ProbeChain(Template);
         impl ChainBackend for ProbeChain {
+            fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
             fn template(&self) -> Result<Template> {
                 Ok(self.0.clone())
             }

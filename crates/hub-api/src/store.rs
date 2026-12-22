@@ -101,6 +101,13 @@
 //! gains `ehash_mint` and `ehash_redeem`, so the table is rebuilt for its CHECK, every
 //! row kept under its id.
 
+//! Schema version 16 (amendment 62) adds `pending_blocks` (ADR-0010), the hash-chained
+//! `spend_journal` with `spend_allocations` and `account_settled` (B9), and
+//! `upstream_open_work`, `upstream_luck` and `upstream_forwarding` (B11); see [`v16`]. `hub_meta` gains the payment
+//! guard's anchor, freeze and reconciled height. The version is raised so an older build,
+//! which would pay without spending the anchor and lose the blocks still to be submitted,
+//! refuses the file.
+
 use crate::state::*;
 use anyhow::{anyhow, bail, Context, Result};
 use hubledger::account::AccountReceipt;
@@ -116,7 +123,18 @@ use hubledger::{Hash32, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SCHEMA_VERSION: i64 = 15;
+mod v16;
+#[cfg(test)]
+pub(crate) use v16::witness_line_for;
+pub use v16::{
+    lock_database, obligation_id, witnessed_allocations, Allocation, DbLock, JournalRow, LuckRow,
+    PendingBlockRow, PendingBlockState, Witnessed,
+};
+
+const SCHEMA_VERSION: i64 = 18;
+const OLD_SHARES: &str = "SELECT id,accepted_ms FROM shares WHERE id>?1 ORDER BY id LIMIT ?2";
+const DELETE_OLD_SHARES: &str = "DELETE FROM shares WHERE id>?1 AND id<=?2
+    AND NOT EXISTS (SELECT 1 FROM hub_shares h WHERE h.share_hash=shares.share_hash)";
 const PATHS: [Path; 2] = [Path::Federation, Path::Upstream];
 const DAY_MS: i64 = 86_400_000;
 
@@ -198,11 +216,19 @@ CREATE TABLE IF NOT EXISTS scores (
   stored_score    TEXT NOT NULL,
   PRIMARY KEY (npub, path)
 );
+CREATE TABLE IF NOT EXISTS route_groups (
+    day INTEGER NOT NULL, miner BLOB NOT NULL, account BLOB NOT NULL,
+    split TEXT NOT NULL, fed TEXT NOT NULL, up TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    PRIMARY KEY(day,miner,account,scope)
+);
+CREATE TABLE IF NOT EXISTS receipt_counts(day INTEGER PRIMARY KEY,n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ledger_state (
   path            TEXT PRIMARY KEY,
   d_fp            TEXT NOT NULL,
   scale_gen       INTEGER NOT NULL,
   total_stored    TEXT NOT NULL,
+  work_clock TEXT,
   next_snapshot_seq INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS receipts (
@@ -238,6 +264,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
   taken_at_ms     INTEGER NOT NULL,
   leaves          BLOB NOT NULL,
   referenced_by   BLOB,
+  work_clock TEXT,
   version         INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (snapshot_seq, path)
 );
@@ -684,8 +711,16 @@ pub struct WorkerSnapshot<'a> {
     pub best_share_diff: f64,
 }
 
+pub struct RouteTotals {
+    pub pinned: bool,
+    pub account: Option<Key32>,
+    pub split: crate::split::Split,
+    pub work: [u128; 2],
+}
+
 /// One accepted share inside [`Store::record_shares_batch`].
 pub struct BatchShareWrite<'a> {
+    pub route: Option<&'a RouteTotals>,
     pub share: ShareWrite<'a>,
     pub rescale: Option<&'a Rescale>,
     pub receipt: Option<&'a StoredReceipt>,
@@ -694,6 +729,18 @@ pub struct BatchShareWrite<'a> {
     /// Implicit first-share address binding `(binding, binding_state, miner_row)`.
     pub address_binding: Option<(&'a Binding, &'a BindingState, &'a MinerRow)>,
     pub new_miner: Option<&'a MinerRow>,
+    /// A block the share is, still to be given to `bitcoind` (ADR-0010).
+    pub pending_block: Option<&'a PendingBlockRow>,
+}
+
+/// What a batch of shares moves of the FPPS exposure (B11), written with their receipts.
+#[derive(Default)]
+pub struct BatchExposure<'a> {
+    /// Open upstream work, as it now stands: `(day, terms seq, miner, work)`.
+    pub open_work: &'a [(u64, u32, Key32, u128)],
+    pub luck: &'a [LuckRow],
+    /// Work on pools' jobs, hours as they now stand: `(hour, work, pool shares expected)`.
+    pub forwarding: &'a [(u64, u128, u128)],
 }
 
 /// Per-path final ledger state committed at the end of [`Store::record_shares_batch`].
@@ -866,6 +913,10 @@ pub struct Store {
     /// Shares up to here that the prune has left are kept for their hub-shares, and go
     /// when those do: it need not read them again.
     shares_pruned_to: i64,
+    /// `[wallet] witness_file`.
+    witness_file: Option<std::path::PathBuf>,
+    /// Opened to be read only: nothing is written, not even what loading it would tidy up.
+    inspecting: bool,
 }
 
 /// The lowest `key` in `lo..=hi` for which `holds` is true, where it stays true above that.
@@ -943,6 +994,17 @@ fn sig64(b: Vec<u8>) -> rusqlite::Result<[u8; 64]> {
     })
 }
 
+fn read_clock(s: Option<String>) -> rusqlite::Result<Option<hubledger::scoring::WorkClock>> {
+    let Some(s) = s else { return Ok(None) };
+    let clock: hubledger::scoring::WorkClock = serde_json::from_str(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    if !clock.valid() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(Some(clock))
+}
+
 fn u128_of(s: String) -> rusqlite::Result<u128> {
     s.parse().map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
@@ -987,6 +1049,8 @@ impl Store {
             Some(p) => Connection::open(p).with_context(|| format!("opening {p}"))?,
             None => Connection::open_in_memory()?,
         };
+        // Before anything in it is touched: a database another build upgraded is left as it is.
+        Self::schema_version(&conn)?;
         if path.is_some() {
             let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             if !mode.eq_ignore_ascii_case("wal") {
@@ -1002,6 +1066,11 @@ impl Store {
             "PRAGMA synchronous = {sync}; PRAGMA foreign_keys = OFF; PRAGMA busy_timeout = 5000;"
         ))?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(v16::SCHEMA_V16)?;
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS record_receipt_prune;
+             DROP TRIGGER IF EXISTS record_account_prune;",
+        )?;
         // `receipts_upstream_work` covers what this one served.
         conn.execute_batch("DROP INDEX IF EXISTS receipts_upstream_time;")?;
         let version: Option<String> = conn
@@ -1037,6 +1106,7 @@ impl Store {
             Some(v)
                 if [
                     "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+                    "15", "16", "17",
                 ]
                 .contains(&v.as_str()) =>
             {
@@ -1155,6 +1225,32 @@ impl Store {
                         [ms_i64(hubledger::util::now_ms())],
                     )?;
                 }
+                for table in ["ledger_state", "snapshots"] {
+                    if !has(table, "work_clock")? {
+                        tx.execute_batch(&format!(
+                            "ALTER TABLE {table} ADD COLUMN work_clock TEXT;"
+                        ))?;
+                    }
+                }
+                // V18 keeps separate counters for each unsigned split. Only an
+                // active signed binding uses the common, daily pinned scope.
+                if !has("route_groups", "scope")? {
+                    tx.execute_batch("ALTER TABLE route_groups RENAME TO route_groups_v17;
+                        CREATE TABLE route_groups (
+                            day INTEGER NOT NULL, miner BLOB NOT NULL, account BLOB NOT NULL,
+                            split TEXT NOT NULL, fed TEXT NOT NULL, up TEXT NOT NULL,
+                            scope TEXT NOT NULL, PRIMARY KEY(day,miner,account,scope)
+                        );
+                        INSERT INTO route_groups
+                        SELECT g.*, CASE WHEN EXISTS (
+                            SELECT 1 FROM binding_state bs JOIN bindings b ON b.event_id=bs.active_event
+                            WHERE bs.npub=g.miner AND b.raw_event <> 'null'
+                        ) THEN '' ELSE g.split END FROM route_groups_v17 g;
+                        DROP TABLE route_groups_v17;")?;
+                }
+                if old < 16 {
+                    v16::migrate(&tx)?;
+                }
                 tx.execute(
                     "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
                     [SCHEMA_VERSION.to_string()],
@@ -1205,6 +1301,7 @@ impl Store {
         // Any arrangement-2 pool shares still `pending` or `submitted` from a
         // previous process can never receive a pool verdict after restart.
         let restart_ms = ms_i64(hubledger::util::now_ms());
+        Self::drop_unreleased(&conn, restart_ms)?;
         conn.execute(
             "UPDATE account_pool_shares
              SET verdict = 'unconfirmed', code = 'hub-restart',
@@ -1220,6 +1317,80 @@ impl Store {
             dirty_workers: HashSet::new(),
             dirty_miners: HashSet::new(),
             shares_pruned_to: 0,
+            witness_file: None,
+            inspecting: false,
+        })
+    }
+
+    /// The schema version of the database behind `conn`, `None` for a new one: an error for
+    /// one this build does not read. It only reads.
+    fn schema_version(conn: &Connection) -> Result<Option<i64>> {
+        let kept: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !kept {
+            return Ok(None);
+        }
+        let version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM hub_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match version.as_deref().map(|v| (v, v.parse::<i64>())) {
+            None => Ok(None),
+            Some((_, Ok(n))) if (1..=SCHEMA_VERSION).contains(&n) => Ok(Some(n)),
+            Some((v, _)) => {
+                bail!("database schema version {v}, this build reads {SCHEMA_VERSION}")
+            }
+        }
+    }
+
+    /// The database at `path`, opened read-only to be looked at (`hb-hub reconcile
+    /// --dry-run`): nothing in it is written, upgraded or created.
+    pub fn open_inspect(path: &str, hub: Key32) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening {path}"))?;
+        conn.execute_batch("PRAGMA query_only = 1; PRAGMA busy_timeout = 5000;")?;
+        match Self::schema_version(&conn)? {
+            Some(SCHEMA_VERSION) => {}
+            Some(v) => bail!(
+                "{path} has schema version {v}, which the hub upgrades to {SCHEMA_VERSION} when \
+                 it next starts: a dry run changes nothing, so start the hub on it once first"
+            ),
+            None => bail!("{path} is not a hub's database"),
+        }
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT value FROM hub_meta WHERE key = 'hub_npub'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if owner.as_deref() != Some(hub.hex().as_str()) {
+            bail!(
+                "database belongs to hub {}, not {}",
+                owner.unwrap_or_default(),
+                hub.hex()
+            );
+        }
+        let keys = Self::read_key_chain(&conn, &hub)?;
+        Ok(Self {
+            conn,
+            synchronous_full: true,
+            keys,
+            worker_ids: HashMap::new(),
+            dirty_workers: HashSet::new(),
+            dirty_miners: HashSet::new(),
+            shares_pruned_to: 0,
+            witness_file: None,
+            inspecting: true,
         })
     }
 
@@ -1239,6 +1410,8 @@ impl Store {
             dirty_workers: HashSet::new(),
             dirty_miners: HashSet::new(),
             shares_pruned_to: 0,
+            witness_file: None,
+            inspecting: true,
         })
     }
 
@@ -1246,7 +1419,7 @@ impl Store {
         &self.conn
     }
 
-    fn meta_get(&self, k: &str) -> Result<Option<String>> {
+    pub(crate) fn meta_get(&self, k: &str) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row("SELECT value FROM hub_meta WHERE key = ?1", [k], |r| {
@@ -1394,6 +1567,19 @@ impl Store {
         )))
     }
 
+    /// The federated blocks that paid the hub and are not split between its miners yet:
+    /// `(height, block hash, sats)`.
+    pub fn fedwatch_undecided(&self) -> Result<Vec<(u32, Key32, u64)>> {
+        match self.meta_get("fedwatch_undecided")? {
+            Some(v) => serde_json::from_str(&v).context("hub_meta fedwatch_undecided"),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn put_fedwatch_undecided(&mut self, blocks: &[(u32, Key32, u64)]) -> Result<()> {
+        self.put_meta("fedwatch_undecided", serde_json::to_string(blocks)?)
+    }
+
     /// [`Self::fedwatch_scan_from`] and [`Self::fedwatch_scanned`], in one transaction.
     pub fn put_fedwatch_position(
         &mut self,
@@ -1498,16 +1684,16 @@ impl Store {
         next_snapshot_seq: u32,
     ) -> rusqlite::Result<()> {
         tx.execute(
-            "INSERT INTO ledger_state (path, d_fp, scale_gen, total_stored, next_snapshot_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO ledger_state (path, d_fp, scale_gen, total_stored, next_snapshot_seq,work_clock)
+             VALUES (?1, ?2, ?3, ?4, ?5,?6)
              ON CONFLICT (path) DO UPDATE SET d_fp = excluded.d_fp, scale_gen = excluded.scale_gen,
-               total_stored = excluded.total_stored, next_snapshot_seq = excluded.next_snapshot_seq",
+               total_stored = excluded.total_stored, next_snapshot_seq = excluded.next_snapshot_seq, work_clock=excluded.work_clock",
             params![
                 path.as_str(),
                 l.d_fp.to_string(),
                 l.scale_gen,
                 l.total_stored.to_string(),
-                next_snapshot_seq
+                next_snapshot_seq,l.clock.map(|c|serde_json::to_string(&c)).transpose().map_err(|e|rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
             ],
         )?;
         Ok(())
@@ -1595,15 +1781,79 @@ impl Store {
         paths: &[BatchPathCommit<'_>],
         workers: &[WorkerSnapshot<'_>],
     ) -> Result<()> {
-        if shares.is_empty() {
+        self.record_shares_exposed(shares, paths, workers, BatchExposure::default(), &[])
+    }
+
+    /// [`Self::record_shares_batch`] with what the shares move of the FPPS exposure, and the
+    /// blocks whose shares are credited nothing (`stale`). A batch with a block in it is on
+    /// disk, power loss included, once this returns: the block's row and its share's credit
+    /// are kept together or not at all.
+    pub fn record_shares_exposed(
+        &mut self,
+        shares: &[BatchShareWrite<'_>],
+        paths: &[BatchPathCommit<'_>],
+        workers: &[WorkerSnapshot<'_>],
+        exposure: BatchExposure<'_>,
+        stale: &[PendingBlockRow],
+    ) -> Result<()> {
+        let full = !self.synchronous_full
+            && (!stale.is_empty() || shares.iter().any(|s| s.pending_block.is_some()));
+        if full {
+            self.conn.execute_batch("PRAGMA synchronous = FULL")?;
+        }
+        let r = self.write_shares(shares, paths, workers, exposure, stale);
+        if full {
+            if let Err(e) = self.conn.execute_batch("PRAGMA synchronous = NORMAL") {
+                tracing::warn!("restoring synchronous = normal: {e:#}");
+            }
+        }
+        r
+    }
+
+    fn write_shares(
+        &mut self,
+        shares: &[BatchShareWrite<'_>],
+        paths: &[BatchPathCommit<'_>],
+        workers: &[WorkerSnapshot<'_>],
+        exposure: BatchExposure<'_>,
+        stale: &[PendingBlockRow],
+    ) -> Result<()> {
+        if shares.is_empty() && stale.is_empty() {
             return Ok(());
         }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut new_worker_ids: HashMap<WorkerId, i64> = HashMap::new();
+        for b in stale {
+            Self::write_pending_block(&tx, b)?;
+        }
+        for (day, seq, npub, work) in exposure.open_work {
+            Self::write_open_work(&tx, *day, *seq, npub, *work)?;
+        }
+        for l in exposure.luck {
+            Self::write_luck(&tx, l)?;
+        }
+        for (hour, credited, expected) in exposure.forwarding {
+            Self::write_forwarding(&tx, *hour, *credited, *expected)?;
+        }
         for item in shares {
+            if let Some(b) = item.pending_block {
+                Self::write_pending_block(&tx, b)?;
+            }
             let s = &item.share;
+            let day = s.accepted_ms / 86_400_000;
+            if item.receipt.is_some() || item.account_receipt.is_some() {
+                tx.prepare_cached("INSERT INTO receipt_counts(day,n) VALUES (?1,1) ON CONFLICT(day) DO UPDATE SET n=n+1")?.execute([day])?;
+            }
+            if let Some(route) = item.route {
+                let account = route.account.as_ref().map_or(&[][..], |a| &a.0[..]);
+                let split = route.split.label();
+                let scope = if route.pinned { "" } else { split.as_str() };
+                tx.prepare_cached("INSERT INTO route_groups(day,miner,account,split,fed,up,scope) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                    ON CONFLICT(day,miner,account,scope) DO UPDATE SET fed=excluded.fed,up=excluded.up")?
+                    .execute(params![day,blob(&s.worker.npub),account,split,route.work[0].to_string(),route.work[1].to_string(),scope])?;
+            }
             let path = s.worker.path;
             let npub = s.worker.npub;
             let worker_id = if let Some(&id) = self
@@ -1759,14 +2009,18 @@ impl Store {
             let n = tx
                 .prepare_cached(
                     "UPDATE ledger_state SET d_fp = ?2, scale_gen = ?3, total_stored = ?4,
-                       next_snapshot_seq = ?5 WHERE path = ?1",
+                       next_snapshot_seq = ?5,work_clock=?6 WHERE path = ?1",
                 )?
                 .execute(params![
                     pc.path.as_str(),
                     pc.ledger.d_fp.to_string(),
                     pc.ledger.scale_gen,
                     pc.ledger.total_stored.to_string(),
-                    pc.next_snapshot_seq
+                    pc.next_snapshot_seq,
+                    pc.ledger
+                        .clock
+                        .map(|c| serde_json::to_string(&c))
+                        .transpose()?
                 ])?;
             if n != 1 {
                 bail!("no ledger_state row for path {}", pc.path.as_str());
@@ -1829,6 +2083,7 @@ impl Store {
         let npub = s.worker.npub;
         let touched = [npub];
         let item = BatchShareWrite {
+            route: None,
             share: ShareWrite {
                 worker: s.worker,
                 job_id: s.job_id,
@@ -1851,6 +2106,7 @@ impl Store {
             account_pool_share: None,
             address_binding: None,
             new_miner,
+            pending_block: None,
         };
         let path_commit = BatchPathCommit {
             path: s.worker.path,
@@ -1951,8 +2207,8 @@ impl Store {
         tx.execute(
             "INSERT INTO snapshots (snapshot_seq, path, scale_gen, d_at_snapshot, total_stored,
                leaf_count, tree_root, hub_ledger_root, donation_bps_committed, template_id,
-               taken_at_ms, leaves, referenced_by, version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+               taken_at_ms, leaves, referenced_by, version,work_clock)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,?15)",
             params![
                 h.snapshot_seq,
                 h.path.as_str(),
@@ -1968,6 +2224,7 @@ impl Store {
                 leaves_to_bytes(&s.leaves),
                 s.referenced_by.as_ref().map(|k| k.0.to_vec()),
                 h.version,
+                h.clock.map(|c| serde_json::to_string(&c)).transpose()?,
             ],
         )?;
         Self::write_ledger_state(&tx, h.path, ledger, next_snapshot_seq)?;
@@ -1993,12 +2250,13 @@ impl Store {
             .query_row(
                 "SELECT scale_gen, d_at_snapshot, total_stored, leaf_count, tree_root,
                    donation_bps_committed, template_id, taken_at_ms, leaves, referenced_by,
-                   version
+                   version,work_clock
                  FROM snapshots WHERE snapshot_seq = ?1 AND path = ?2",
                 params![seq, path.as_str()],
                 |r| {
                     Ok((
                         SnapshotHeader {
+                            clock: read_clock(r.get(11)?)?,
                             hub_npub: hub,
                             path,
                             snapshot_seq: seq,
@@ -2036,13 +2294,14 @@ impl Store {
         let keys = &self.keys;
         let mut st = self.conn.prepare_cached(
             "SELECT snapshot_seq, scale_gen, d_at_snapshot, total_stored, leaf_count, tree_root,
-               donation_bps_committed, taken_at_ms, referenced_by, version
+               donation_bps_committed, taken_at_ms, referenced_by, version,work_clock
              FROM snapshots WHERE path = ?1 AND snapshot_seq > ?2
              ORDER BY snapshot_seq LIMIT ?3",
         )?;
         let rows = st.query_map(params![path.as_str(), after, limit as i64], |r| {
             Ok((
                 SnapshotHeader {
+                    clock: read_clock(r.get(10)?)?,
                     hub_npub: keys.key_at(path, r.get(0)?),
                     path,
                     snapshot_seq: r.get(0)?,
@@ -3070,6 +3329,11 @@ impl Store {
             )?;
         }
         Self::write_entries(&tx, entries)?;
+        // What was open of the day is owed now, or was nothing.
+        tx.execute(
+            "DELETE FROM upstream_open_work WHERE day <= ?1",
+            [day_i64(rate.day)],
+        )?;
         for (npub, script) in scripts {
             tx.execute(
                 "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
@@ -3375,7 +3639,9 @@ impl Store {
         at_ms: u64,
         meta: Option<CandidateMeta>,
     ) -> Result<()> {
+        let witness = self.witness_file.clone();
         self.durably(|tx| {
+            Self::journal(tx, witness.as_deref(), kind, txid, txid, raw, &[], at_ms)?;
             Self::write_wallet_tx(tx, txid, raw, kind, at_ms)?;
             if let Some(m) = meta {
                 Self::write_candidate(tx, txid, txid, kind, 0, raw, m, at_ms)?;
@@ -3391,8 +3657,19 @@ impl Store {
         txs: &[(Key32, &[u8], Option<CandidateMeta>)],
         at_ms: u64,
     ) -> Result<()> {
+        let witness = self.witness_file.clone();
         self.durably(|tx| {
             for (txid, raw, meta) in txs {
+                Self::journal(
+                    tx,
+                    witness.as_deref(),
+                    "consolidation",
+                    txid,
+                    txid,
+                    raw,
+                    &[],
+                    at_ms,
+                )?;
                 Self::write_wallet_tx(tx, txid, raw, "consolidation", at_ms)?;
                 if let Some(m) = meta {
                     Self::write_candidate(tx, txid, txid, "consolidation", 0, raw, *m, at_ms)?;
@@ -3444,11 +3721,16 @@ impl Store {
         meta: CandidateMeta,
         at_ms: u64,
     ) -> Result<()> {
-        self.durably(|tx| Self::write_bump(tx, origin, kind, txid, raw, meta, at_ms))
+        let witness = self.witness_file.clone();
+        self.durably(|tx| {
+            Self::write_bump(tx, witness.as_deref(), origin, kind, txid, raw, meta, at_ms)
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_bump(
         tx: &Transaction<'_>,
+        witness: Option<&std::path::Path>,
         origin: &Key32,
         kind: &str,
         txid: &Key32,
@@ -3462,6 +3744,8 @@ impl Store {
             |r| r.get(0),
         )?;
         let seq = seq.map_or(1, |s| s + 1);
+        let settles = Self::allocations_in(tx, origin)?;
+        Self::journal(tx, witness, "bump", origin, txid, raw, &settles, at_ms)?;
         Self::write_candidate(tx, txid, origin, kind, seq, raw, meta, at_ms)?;
         tx.execute(
             "UPDATE distributions SET raw = ?2 WHERE txid = ?1 AND raw IS NOT NULL",
@@ -3595,6 +3879,7 @@ impl Store {
                          WHERE txid = ?1",
                         params![blob(to), h],
                     )?;
+                    Self::advance_anchor(tx, to, to_raw)?;
                     if watched {
                         let kind: String = tx
                             .query_row(
@@ -3692,7 +3977,21 @@ impl Store {
         meta: CandidateMeta,
         at_ms: u64,
     ) -> Result<()> {
-        self.durably(|tx| Self::write_psbt(tx, txid, kind, origin, psbt, meta, at_ms))
+        let witness = self.witness_file.clone();
+        self.durably(|tx| {
+            let settles = Self::allocations_in(tx, origin)?;
+            Self::journal(
+                tx,
+                witness.as_deref(),
+                kind,
+                origin,
+                txid,
+                psbt,
+                &settles,
+                at_ms,
+            )?;
+            Self::write_psbt(tx, txid, kind, origin, psbt, meta, at_ms)
+        })
     }
 
     fn write_psbt(
@@ -3751,6 +4050,7 @@ impl Store {
     /// Whether it was recorded: a bump of a payment that is no longer waiting (a block has one
     /// of its transactions, or it was replaced) is not, and its row is dropped.
     pub fn finish_psbt(&mut self, p: &PendingPsbt, raw: &[u8], at_ms: u64) -> Result<bool> {
+        let witness = self.witness_file.clone();
         self.durably(|tx| {
             if p.kind == "bump" {
                 let waiting: bool = tx.query_row(
@@ -3775,8 +4075,28 @@ impl Store {
                     )
                     .optional()?
                     .unwrap_or_else(|| "distribution".into());
-                Self::write_bump(tx, &p.origin, &kind, &p.txid, raw, p.meta, at_ms)?;
+                Self::write_bump(
+                    tx,
+                    witness.as_deref(),
+                    &p.origin,
+                    &kind,
+                    &p.txid,
+                    raw,
+                    p.meta,
+                    at_ms,
+                )?;
             } else {
+                let settles = Self::allocations_in(tx, &p.origin)?;
+                Self::journal(
+                    tx,
+                    witness.as_deref(),
+                    "signed",
+                    &p.origin,
+                    &p.txid,
+                    raw,
+                    &settles,
+                    at_ms,
+                )?;
                 Self::write_wallet_tx(tx, &p.txid, raw, &p.kind, at_ms)?;
                 Self::write_candidate(tx, &p.txid, &p.txid, &p.kind, 0, raw, p.meta, at_ms)?;
                 tx.execute(
@@ -3841,6 +4161,9 @@ impl Store {
             "UPDATE distributions SET status = 'confirmed', confirmed_height = ?2 WHERE txid = ?1",
             params![blob(txid), height],
         )?;
+        if let Some(raw) = Self::kept_raw(&tx, txid)? {
+            Self::advance_anchor(&tx, txid, &raw)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -4015,7 +4338,7 @@ impl Store {
         self.conn.execute(
             "INSERT INTO standalone_blocks (block_hash, height, value, snapshot_seq, paid, path)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (block_hash) DO UPDATE SET paid = excluded.paid",
+             ON CONFLICT (block_hash) DO UPDATE SET paid = MAX(paid, excluded.paid)",
             params![
                 blob(&b.block_hash),
                 b.height,
@@ -4196,7 +4519,7 @@ impl Store {
         signed: Option<DistributionTx<'_>>,
         meta: Meta,
     ) -> Result<()> {
-        self.put_distribution_with(d, entries, signed, meta, None)
+        self.put_distribution_with(d, entries, &v16::settled_by(entries), signed, meta, None)
     }
 
     /// [`Self::put_distribution`], with what the hub knows of its fee (`tx_candidates`, from
@@ -4205,22 +4528,70 @@ impl Store {
         &mut self,
         d: &Distribution,
         entries: &[LedgerEntry],
+        settles: &[(Key32, Path, i64)],
         signed: Option<DistributionTx<'_>>,
         meta: Meta,
         candidate: Option<CandidateMeta>,
     ) -> Result<()> {
-        self.durably(|tx| Self::write_distribution(tx, d, entries, signed, meta, candidate))
+        let witness = self.witness_file.clone();
+        self.durably(|tx| {
+            Self::write_distribution(
+                tx,
+                witness.as_deref(),
+                d,
+                entries,
+                settles,
+                signed,
+                meta,
+                candidate,
+                "distribution",
+            )
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_distribution(
         tx: &Transaction<'_>,
+        witness: Option<&std::path::Path>,
         d: &Distribution,
         entries: &[LedgerEntry],
+        settles: &[(Key32, Path, i64)],
         signed: Option<DistributionTx<'_>>,
         meta: Meta,
         candidate: Option<CandidateMeta>,
+        kind: &str,
     ) -> Result<()> {
         let created_ms = d.created_ms as i64;
+        // Before the journal, whose witness line says where each miner was paid.
+        for o in &d.outputs {
+            tx.execute(
+                "INSERT INTO distribution_outputs (txid, vout, npub, script, sats)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    blob(&d.txid),
+                    o.vout,
+                    blob(&o.npub),
+                    o.script,
+                    o.sats as i64
+                ],
+            )?;
+        }
+        if let Some(t) = signed {
+            let (DistributionTx::Bitcoind(bytes)
+            | DistributionTx::Wallet(bytes)
+            | DistributionTx::Psbt(bytes)) = t;
+            let allocations = Self::allocate(tx, settles)?;
+            Self::journal(
+                tx,
+                witness,
+                kind,
+                &d.txid,
+                &d.txid,
+                bytes,
+                &allocations,
+                d.created_ms,
+            )?;
+        }
         let unsent = match signed {
             Some(DistributionTx::Bitcoind(raw)) => Some(raw),
             _ => None,
@@ -4274,20 +4645,8 @@ impl Store {
             )?,
             None => {}
         }
-        for o in &d.outputs {
-            tx.execute(
-                "INSERT INTO distribution_outputs (txid, vout, npub, script, sats)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    blob(&d.txid),
-                    o.vout,
-                    blob(&o.npub),
-                    o.script,
-                    o.sats as i64
-                ],
-            )?;
-        }
         Self::write_entries(tx, entries)?;
+        Self::settle_accounts(tx, entries, false)?;
         Self::write_meta(tx, meta)?;
         Ok(())
     }
@@ -4334,14 +4693,15 @@ impl Store {
     /// A distribution confirmed at `height`, or replaced (`None`) by a transaction that
     /// spent its coins.
     pub fn set_distribution_mined(&mut self, txid: &Key32, height: Option<u32>) -> Result<()> {
+        let tx = self.conn.transaction()?;
         if height.is_none() {
             // Nothing of a replaced payment is signed any more.
-            self.conn.execute(
+            tx.execute(
                 "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
                 params![blob(txid)],
             )?;
         }
-        self.conn.execute(
+        tx.execute(
             "UPDATE distributions SET status = ?2, confirmed_height = ?3 WHERE txid = ?1",
             params![
                 blob(txid),
@@ -4353,7 +4713,93 @@ impl Store {
                 height
             ],
         )?;
+        if height.is_some() {
+            Self::displace(&tx, txid, false)?;
+            if let Some(raw) = Self::kept_raw(&tx, txid)? {
+                Self::advance_anchor(&tx, txid, &raw)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// B10: Atomically mark a replaced/conflicted payment closed (both `distributions`
+    /// and `wallet_txs`), delete any pending PSBTs for it, and re-credit every miner's
+    /// debited `payout` ledger entry for `origin` (idempotent if already `replaced` or
+    /// `confirmed`). Returns `(recredit_entries, dropped_psbts)`.
+    #[allow(clippy::type_complexity)]
+    pub fn recredit_replaced_payment(
+        &mut self,
+        origin: &Key32,
+        now: u64,
+    ) -> Result<(Vec<LedgerEntry>, Vec<(String, Key32)>)> {
+        let tx = self.conn.transaction()?;
+        let dropped: Vec<(String, Key32)> = {
+            let mut st =
+                tx.prepare("SELECT kind, txid FROM wallet_psbts WHERE origin = ?1 OR txid = ?1")?;
+            let rows = st.query_map(params![blob(origin)], |r| {
+                Ok((r.get::<_, String>(0)?, key(r.get(1)?)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute(
+            "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
+            params![blob(origin)],
+        )?;
+        tx.execute(
+            "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
+            params![blob(origin)],
+        )?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM distributions WHERE txid = ?1",
+                params![blob(origin)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut entries = Vec::new();
+        if let Some(st_str) = status {
+            if st_str != "replaced" && st_str != "confirmed" {
+                let mut st = tx.prepare(
+                    "SELECT npub, path, sats FROM ledger_entries
+                     WHERE txid = ?1 AND kind = 'payout' AND sats < 0
+                     ORDER BY id",
+                )?;
+                let rows = st.query_map(params![blob(origin)], |r| {
+                    let npub = key(r.get(0)?)?;
+                    let path_s: String = r.get(1)?;
+                    let sats: i64 = r.get(2)?;
+                    Ok((npub, path_s, sats))
+                })?;
+                for row in rows {
+                    let (npub, path_s, sats) = row?;
+                    let path = Path::parse(&path_s).unwrap_or(Path::Federation);
+                    entries.push(LedgerEntry {
+                        npub,
+                        path,
+                        kind: EntryKind::Credit,
+                        sats: sats.saturating_neg(),
+                        block_hash: None,
+                        snapshot_seq: None,
+                        txid: Some(*origin),
+                        created_ms: now,
+                        period_day: None,
+                    });
+                }
+                // One an adopted payment displaced was taken out of them then ([`Self::displace`]).
+                Self::displace(&tx, origin, false)?;
+                if !entries.is_empty() {
+                    Self::write_entries(&tx, &entries)?;
+                    Self::settle_accounts(&tx, &entries, true)?;
+                }
+                tx.execute(
+                    "UPDATE distributions SET status = 'replaced', confirmed_height = NULL WHERE txid = ?1",
+                    params![blob(origin)],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok((entries, dropped))
     }
 
     /// Count of blocks that paid this hub, the highest paid block height, and total sats paid.
@@ -4380,7 +4826,7 @@ impl Store {
         let rows = q.query_map(params![blob(npub)], |r| {
             Ok((
                 key(r.get(0)?)?,
-                r.get(1)?,
+                crate::chain::real_vout(r.get(1)?),
                 r.get::<_, i64>(2)? as u64,
                 r.get(3)?,
             ))
@@ -4632,7 +5078,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT accepted_ms FROM shares WHERE path = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
-                params![path.as_str(), n.min(i64::MAX as u64) as i64],
+                params![path.as_str(), n.min(131_072) as i64],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
@@ -4652,47 +5098,49 @@ impl Store {
             .map(|v| v as u64))
     }
 
-    /// Delete up to `batch` shares accepted before `cutoff_ms` that no hub-share
-    /// references. Shares are inserted in time order, so the expired rows are a
-    /// prefix of the id order and both statements stop at the boundary.
-    pub fn prune_shares(&mut self, cutoff_ms: u64, batch: usize) -> Result<usize> {
-        let (first, last): (Option<i64>, Option<i64>) = self.conn.query_row(
-            "SELECT (SELECT MIN(id) FROM shares), (SELECT MAX(id) FROM shares)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (Some(first), Some(last)) = (first, last) else {
-            return Ok(0);
-        };
-        let conn = &self.conn;
-        let boundary = first_holding(first, last + 1, |id| {
-            let accepted: Option<i64> = conn
-                .query_row(
-                    "SELECT accepted_ms FROM shares WHERE id >= ?1 ORDER BY id LIMIT 1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(accepted.is_none_or(|ms| ms >= cutoff_ms as i64))
-        })?;
-        let deleted: Vec<i64> = {
-            let mut q = conn.prepare_cached(
-                "DELETE FROM shares WHERE id IN (
-                   SELECT s.id FROM shares s WHERE s.id > ?3 AND s.id < ?1
-                     AND NOT EXISTS (SELECT 1 FROM hub_shares h WHERE h.share_hash = s.share_hash)
-                   ORDER BY s.id LIMIT ?2)
-                 RETURNING id",
-            )?;
-            let rows = q.query_map(
-                params![boundary, batch as i64, self.shares_pruned_to],
-                |r| r.get(0),
-            )?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        if let Some(top) = deleted.iter().max() {
-            self.shares_pruned_to = *top;
+    /// Bound rows examined as well as deleted. Even a long run of referenced
+    /// hub-shares advances the cursor without scanning an entire path.
+    pub(crate) fn prune_share_batch(
+        &mut self,
+        cutoff_ms: u64,
+        batch: usize,
+    ) -> Result<(usize, bool)> {
+        if batch == 0 {
+            return Ok((0, false));
         }
-        Ok(deleted.len())
+        let mut top = self.shares_pruned_to;
+        let mut examined = 0;
+        {
+            let mut q = self.conn.prepare_cached(OLD_SHARES)?;
+            let mut rows = q.query(params![top, batch as i64])?;
+            while let Some(r) = rows.next()? {
+                if r.get::<_, u64>(1)? >= cutoff_ms {
+                    break;
+                }
+                top = r.get(0)?;
+                examined += 1;
+            }
+        }
+        if examined == 0 {
+            return Ok((0, false));
+        }
+        let n = self
+            .conn
+            .prepare_cached(DELETE_OLD_SHARES)?
+            .execute(params![self.shares_pruned_to, top])?;
+        // If we deleted the tail, SQLite can reuse those rowids on insert.
+        self.shares_pruned_to = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id),0) FROM shares", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .min(top);
+        Ok((n, examined == batch))
+    }
+
+    /// Delete unreferenced shares from the next bounded batch of expired rows.
+    pub fn prune_shares(&mut self, cutoff_ms: u64, batch: usize) -> Result<usize> {
+        Ok(self.prune_share_batch(cutoff_ms, batch)?.0)
     }
 
     /// Delete `path`'s unreferenced snapshots whose job set is stale (template
@@ -4961,7 +5409,15 @@ impl Store {
                 reached_cutoff = true;
                 break;
             }
+            // A block still to be answered for may be paid by the snapshot it commits.
+            let block_waits: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM pending_blocks
+                     WHERE state = 'queued' AND path = ?1 AND snapshot_seq = ?2)",
+                )?
+                .query_row(params![path.as_str(), seq], |r| r.get(0))?;
             let disp = match path {
+                _ if block_waits => Disposition::TemporarilyProtected,
                 Path::Federation => {
                     let hs: Option<i64> = tx.query_row(
                         "SELECT MAX(CASE WHEN block_hash IS NOT NULL THEN 2 ELSE 1 END)
@@ -5147,7 +5603,9 @@ impl Store {
     pub fn load(&mut self, fresh: ScoreLedger) -> Result<(HubState, Meta)> {
         let mut st = HubState::new(fresh);
         if self.is_empty()? {
-            self.init(&st)?;
+            if !self.inspecting {
+                self.init(&st)?;
+            }
             return Ok((
                 st,
                 Meta {
@@ -5178,7 +5636,7 @@ impl Store {
             let row = self
                 .conn
                 .query_row(
-                    "SELECT d_fp, scale_gen, total_stored, next_snapshot_seq FROM ledger_state
+                    "SELECT d_fp, scale_gen, total_stored, next_snapshot_seq,work_clock FROM ledger_state
                      WHERE path = ?1",
                     [path.as_str()],
                     |r| {
@@ -5186,15 +5644,21 @@ impl Store {
                             u128_of(r.get(0)?)?,
                             r.get::<_, u16>(1)?,
                             u128_of(r.get(2)?)?,
-                            r.get::<_, u32>(3)?,
+                            r.get::<_, u32>(3)?,read_clock(r.get(4)?)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((d, gen, total, next_seq)) = row else {
+            let Some((d, gen, total, next_seq, clock)) = row else {
+                // Pre-schema-4 databases predate both upstream and work clocks.
+                pl.ledger.clock = None;
                 missing.push(path);
                 continue;
             };
+            if clock.is_some_and(|c| c.alpha_fp != pl.ledger.alpha_fp) {
+                bail!("work clock alpha differs from ledger")
+            }
+            pl.ledger.clock = clock;
             pl.ledger.d_fp = d;
             pl.ledger.scale_gen = gen;
             pl.ledger.total_stored = total;
@@ -5212,7 +5676,7 @@ impl Store {
         if missing.contains(&Path::Federation) {
             bail!("the database has ledgers but none for the federation path");
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() && !self.inspecting {
             let tx = self.conn.transaction()?;
             for path in &missing {
                 let pl = st.path(*path);
@@ -5247,12 +5711,15 @@ impl Store {
         {
             // Bindings no miner's state names were replaced. An older build kept every
             // one; they go here, once.
-            c.execute(
-                "DELETE FROM bindings WHERE event_id NOT IN
-                   (SELECT active_event FROM binding_state WHERE active_event IS NOT NULL
-                    UNION SELECT pending_event FROM binding_state WHERE pending_event IS NOT NULL)",
-                [],
-            )?;
+            if !self.inspecting {
+                c.execute(
+                    "DELETE FROM bindings WHERE event_id NOT IN
+                       (SELECT active_event FROM binding_state WHERE active_event IS NOT NULL
+                        UNION SELECT pending_event FROM binding_state
+                              WHERE pending_event IS NOT NULL)",
+                    [],
+                )?;
+            }
             let mut by_id: HashMap<Vec<u8>, Binding> = HashMap::new();
             let mut q = c.prepare(
                 "SELECT event_id, payout_script, donation_bps, alias, created_ms, effective_block,
@@ -6221,6 +6688,27 @@ mod tests {
             let plan = plan(sql, "upstream");
             assert!(plan.contains("shares_path_id"), "{sql}: {plan}");
         }
+        // V2 reads at most a batch by rowid and probes each reference by hash.
+        for sql in [OLD_SHARES, DELETE_OLD_SHARES] {
+            let mut st = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan = st
+                .query_map([0, 256], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" ");
+            assert!(
+                plan.contains("SEARCH shares USING INTEGER PRIMARY KEY"),
+                "{plan}"
+            );
+            assert!(
+                !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
+        }
         // MIN and MAX in one select read every row: SQLite only goes straight to the end of
         // an index for one of them. A prune asks for both on each step.
         for (sql, scans) in [
@@ -6422,9 +6910,9 @@ mod tests {
         // cutoff at share 50: 0..50 expire except the hub-share
         let mut n = 0;
         loop {
-            let d = s.prune_shares(1_500, 7).unwrap();
+            let (d, more) = s.prune_share_batch(1_500, 7).unwrap();
             n += d;
-            if d < 7 {
+            if !more {
                 break;
             }
         }
@@ -6525,7 +7013,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         assert!(!s.unsent_distribution().unwrap());
         let raw = [0xab; 4];
         s.put_distribution(
@@ -6690,7 +7181,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let script = [&[0x51, 0x20][..], &[9; 32]].concat();
         let miner = hubledger::keys::address_miner_id(&script);
         let b = Binding {
@@ -6742,6 +7236,61 @@ mod tests {
             err.to_string().contains(&format!("schema version {newer}")),
             "{err}"
         );
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{x}"));
+        }
+    }
+
+    /// A database of a newer build is refused before anything is run on it: no table made, no
+    /// journal mode set, not a byte changed. Nor does looking at one change any of it.
+    #[test]
+    fn a_newer_database_is_refused_untouched() {
+        let path = std::env::temp_dir().join(format!(
+            "hb-store-newer-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let path = path.to_str().unwrap().to_string();
+        let hub = Key32([0x42; 32]);
+        let fresh = || ScoreLedger::new(1u128 << 63, 40);
+        {
+            let mut s = Store::open(Some(&path), "full", hub).unwrap();
+            s.load(fresh()).unwrap();
+        }
+        let bytes = || std::fs::read(&path).unwrap();
+        let before = bytes();
+        {
+            let mut s = Store::open_inspect(&path, hub).unwrap();
+            s.load(fresh()).unwrap();
+            assert!(s.freeze("a dry run", true).is_err());
+            assert!(s.conn.execute("DELETE FROM hub_meta", []).is_err());
+        }
+        assert!(before == bytes());
+        assert!(Store::open_inspect(&path, Key32([1; 32])).is_err());
+        assert!(Store::open_inspect(&format!("{path}.none"), hub).is_err());
+        assert!(!std::path::Path::new(&format!("{path}.none")).exists());
+
+        for (version, inspect) in [(SCHEMA_VERSION + 1, "schema version"), (15, "upgrades")] {
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(&format!(
+                    "PRAGMA journal_mode = DELETE;
+                     DROP TABLE IF EXISTS pending_blocks;
+                     UPDATE hub_meta SET value = '{version}' WHERE key = 'schema_version';"
+                ))
+                .unwrap();
+            }
+            let before = bytes();
+            let err = Store::open_inspect(&path, hub).err().unwrap().to_string();
+            assert!(err.contains(inspect), "{err}");
+            assert!(before == bytes());
+            if version > SCHEMA_VERSION {
+                let err = Store::open(Some(&path), "full", hub).err().unwrap();
+                assert!(err.to_string().contains("schema version"), "{err}");
+                assert!(before == bytes(), "written to before it was refused");
+                assert!(!std::path::Path::new(&format!("{path}-wal")).exists());
+            }
+        }
         for x in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{x}"));
         }
@@ -6874,6 +7423,7 @@ mod tests {
         let (_, root) = hubledger::merkle::build(&mut leaves);
         StoredSnapshot {
             header: SnapshotHeader {
+                clock: None,
                 hub_npub: Key32([7; 32]),
                 path: Path::Federation,
                 snapshot_seq: seq,
@@ -6925,7 +7475,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let got = s.snapshot(Path::Federation, 1).unwrap().unwrap();
         assert_eq!(got.header, old.header);
         assert_eq!(got.leaves, old.leaves);
@@ -6968,6 +7521,7 @@ mod tests {
         for seq in 1..=10u32 {
             let snap = StoredSnapshot {
                 header: SnapshotHeader {
+                    clock: None,
                     hub_npub: Key32([7; 32]),
                     path: Path::Federation,
                     snapshot_seq: seq,
@@ -7012,6 +7566,7 @@ mod tests {
     fn bare_snapshot(path: Path, seq: u32, taken_at_ms: u64) -> StoredSnapshot {
         StoredSnapshot {
             header: SnapshotHeader {
+                clock: None,
                 hub_npub: Key32([7; 32]),
                 path,
                 snapshot_seq: seq,
@@ -7042,7 +7597,8 @@ mod tests {
         ));
         let path = p.to_string_lossy().into_owned();
         let hub = Key32([7; 32]);
-        let fresh = || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let fresh =
+            || ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32).with_work_clock(7);
         let miner = Key32([1; 32]);
         let mut fed = fresh();
         let mut up = fresh();
@@ -7139,6 +7695,8 @@ mod tests {
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
         let (st, _) = s.load(fresh()).unwrap();
+        assert_eq!(st.federation.ledger.clock, fed.clock);
+        assert_eq!(st.upstream.ledger.clock, up.clock);
         assert_eq!(st.federation.next_snapshot_seq, 2);
         assert_eq!(st.upstream.next_snapshot_seq, 4);
         assert_eq!(st.federation.ledger.stored(&miner), fed.stored(&miner));
@@ -7215,7 +7773,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let day = 20_000u64 * DAY_MS as u64;
         let mut row = PoolShareRow {
             share_hash: Key32([1; 32]),
@@ -7298,6 +7859,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn schema_17_separates_public_splits_without_losing_work() {
+        let path = std::env::temp_dir().join(format!(
+            "hb-store-v17-{}-{}.sqlite",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        let file = path.to_str().unwrap();
+        let hub = Key32([7; 32]);
+        {
+            let s = Store::open(Some(file), "full", hub).unwrap();
+            s.conn.execute_batch("UPDATE hub_meta SET value='17' WHERE key='schema_version';
+            DROP TABLE route_groups;
+            CREATE TABLE route_groups(day INTEGER,miner BLOB,account BLOB,split TEXT,fed TEXT,up TEXT,PRIMARY KEY(day,miner,account));
+            INSERT INTO route_groups VALUES(5,zeroblob(32),x'','0','67108864','0');").unwrap();
+        }
+        {
+            let s = Store::open(Some(file), "full", hub).unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO route_groups VALUES (5,zeroblob(32),x'','50','0','67108864','50')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(
+                s.conn
+                    .query_row("SELECT fed FROM route_groups WHERE scope='0'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                "67108864"
+            );
+            assert_eq!(s.count("route_groups").unwrap(), 2);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A schema-3 database (no `standalone_blocks.path`, no upstream ledger
     /// row, receipts indexed without the path) opens as version 5: its blocks
     /// are federation, and it gains an empty upstream ledger that takes shares.
@@ -7335,7 +7933,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let index = |name: &str| -> bool {
             s.conn
                 .query_row(
@@ -7346,7 +7947,15 @@ mod tests {
                 .unwrap()
         };
         assert!(!index("receipts_npub_seq") && index("receipts_npub_path_seq"));
-        let (st, _) = s.load(fresh()).unwrap();
+        let (st, _) = s
+            .load(
+                ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_V2_FP, 32)
+                    .with_work_clock(hubledger::scoring::Q_WORK),
+            )
+            .unwrap();
+        assert!(st.upstream.ledger.clock.is_none());
+        assert_eq!(st.upstream.ledger.alpha_fp, st.federation.ledger.alpha_fp);
+
         assert_eq!(st.standalone_blocks[0].path, Path::Federation);
         assert_eq!(st.upstream.next_snapshot_seq, 1);
         assert_eq!(st.upstream.ledger.total_stored, 0);
@@ -7489,7 +8098,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.ledger_entries.len(), 1);
         assert_eq!(st.ledger_entries[0].period_day, old_entry.period_day);
@@ -7683,7 +8295,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         assert_eq!(s.split_auto_latest().unwrap(), None);
         let params = AutoParams {
             share_interval_s: 10,
@@ -7995,7 +8610,10 @@ mod tests {
                 .unwrap();
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let id = s.open_pool_period("primary", 5).unwrap();
         assert!(id > 0);
         assert_eq!(s.pool_share_counts(0, u64::MAX).unwrap(), vec![]);
@@ -8084,7 +8702,10 @@ mod tests {
                 .is_err());
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.distributions.len(), 2, "rows kept");
         assert_eq!(st.balance(&miner), -10_000);
@@ -8105,6 +8726,7 @@ mod tests {
         s.put_distribution_with(
             &distribution(3),
             &[payout(3)],
+            &[],
             Some(DistributionTx::Psbt(&[0x70])),
             Meta::default(),
             Some(CandidateMeta {
@@ -8295,7 +8917,10 @@ mod tests {
             }
         }
         let mut s = Store::open(Some(&path), "full", hub).unwrap();
-        assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("15"));
+        assert_eq!(
+            Store::schema_version(&s.conn).unwrap(),
+            Some(SCHEMA_VERSION)
+        );
         let (st, _) = s.load(fresh()).unwrap();
         assert_eq!(st.path_balance(&m1, Path::Federation), 4_950);
         assert_eq!(st.path_balance(&m1, Path::Upstream), 2_000);
@@ -9115,7 +9740,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "15");
+        assert_eq!(ver, SCHEMA_VERSION.to_string());
         let ids: Vec<(i64, i64)> = s
             .conn
             .prepare("SELECT id, sats FROM ledger_entries ORDER BY id")
@@ -9142,8 +9767,8 @@ mod tests {
         {
             let c = rusqlite::Connection::open(db_str).unwrap();
             c.execute(
-                "UPDATE hub_meta SET value = '16' WHERE key = 'schema_version'",
-                [],
+                "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
+                [(SCHEMA_VERSION + 1).to_string()],
             )
             .unwrap();
         }
@@ -9151,7 +9776,88 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(e.contains("16"), "{e}");
+        assert!(
+            e.contains(&format!("schema version {}", SCHEMA_VERSION + 1)),
+            "{e}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Version 16 adds its tables in place and counts what each account was paid, so that
+    /// obligations go on from there.
+    #[test]
+    fn schema_v15_to_v16_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "hb-store-v16-{}-{}",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hub.db");
+        let db_str = db.to_str().unwrap();
+        let hub = Key32([0x42; 32]);
+        let m = Key32([0x11; 32]);
+        let tables = [
+            "pending_blocks",
+            "spend_journal",
+            "spend_allocations",
+            "account_settled",
+            "upstream_open_work",
+            "upstream_luck",
+            "upstream_forwarding",
+        ];
+        {
+            let mut s = Store::open(Some(db_str), "normal", hub).unwrap();
+            let _ = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+            s.durably(|tx| {
+                Store::write_entries_ids(
+                    tx,
+                    &[
+                        ehash_entry(m, Path::Federation, EntryKind::Credit, 900, 10),
+                        ehash_entry(m, Path::Federation, EntryKind::Payout, -300, 20),
+                        ehash_entry(m, Path::Federation, EntryKind::Payout, -200, 30),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            // Back to version 15.
+            for t in tables {
+                s.conn.execute(&format!("DROP TABLE {t}"), []).unwrap();
+            }
+            s.conn
+                .execute(
+                    "UPDATE hub_meta SET value = '15' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(Some(db_str), "full", hub).unwrap();
+        for t in tables {
+            s.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or_else(|e| panic!("{t}: {e}"));
+        }
+        let (st, _) = s.load(ScoreLedger::new(1u128 << 63, 40)).unwrap();
+        assert_eq!(st.balance(&m), 400);
+        let next = Store::allocate(&s.conn, &[(m, Path::Federation, 400)]).unwrap();
+        assert_eq!(
+            next[0].obligation_id,
+            v16::obligation_id(&m, Path::Federation, 500)
+        );
+        assert_eq!(s.frozen().unwrap(), (None, None));
+        assert_eq!(s.anchor_outpoint().unwrap(), None);
+        assert!(!s.open_work_counted().unwrap());
+        drop(s);
+        // Opened again, nothing is counted twice.
+        let s = Store::open(Some(db_str), "full", hub).unwrap();
+        let next = Store::allocate(&s.conn, &[(m, Path::Federation, 400)]).unwrap();
+        assert_eq!(
+            next[0].obligation_id,
+            v16::obligation_id(&m, Path::Federation, 500)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -9262,6 +9968,7 @@ mod tests {
             pool: "pool1".into(),
         };
         let batch_item = BatchShareWrite {
+            route: None,
             share: ShareWrite {
                 worker: &worker,
                 job_id: 9,
@@ -9284,6 +9991,7 @@ mod tests {
             account_pool_share: Some(&row),
             address_binding: None,
             new_miner: None,
+            pending_block: None,
         };
         s.record_shares_batch(&[batch_item], &[], &[]).unwrap();
         assert!(s.known_share(&share_hash).unwrap().is_some());
@@ -9439,6 +10147,7 @@ mod tests {
             };
             let items = [
                 BatchShareWrite {
+                    route: None,
                     share: ShareWrite {
                         worker: &worker,
                         job_id: 1,
@@ -9461,8 +10170,10 @@ mod tests {
                     account_pool_share: Some(&ps_old),
                     address_binding: None,
                     new_miner: None,
+                    pending_block: None,
                 },
                 BatchShareWrite {
+                    route: None,
                     share: ShareWrite {
                         worker: &worker,
                         job_id: 2,
@@ -9485,6 +10196,7 @@ mod tests {
                     account_pool_share: Some(&ps_new),
                     address_binding: None,
                     new_miner: None,
+                    pending_block: None,
                 },
             ];
             s.record_shares_batch(&items, &[], &[]).unwrap();

@@ -594,11 +594,16 @@ impl NodeSources {
         let fed = &mut *fed;
         let script = scan.hub_script.clone().unwrap_or_default();
         let tip = fed.api.tip().map_err(other)?;
+        let span = fed.params.depth();
         let from = match (fed.synced, tip) {
-            (None, Some(t)) => {
-                t.saturating_sub(fed.params.maturity_skip + fed.params.window_shares)
+            (Some(_), Some(t)) if t >= fed.indexed_from => fed.indexed_from,
+            // The first read, or a chain shorter than what is indexed is deep: another one.
+            (_, Some(t)) => {
+                fed.index = ShareIndex::default();
+                fed.synced = None;
+                t.saturating_sub(span)
             }
-            _ => 0,
+            (_, None) => 0,
         };
         if let Some(t) = fed
             .api
@@ -614,7 +619,6 @@ impl NodeSources {
         // below it. The first sync indexes one window below the node's tip, which alone
         // attributed only a block at the tip (found by a flaky rule 7 test, 2026-11-01).
         // A block that is no share goes by its time, further down.
-        let span = fed.params.maturity_skip + fed.params.window_shares;
         let todo: Vec<u32> = scan
             .blocks
             .iter()
@@ -754,6 +758,26 @@ impl NodeSources {
             .collect();
         self.prove_many(hub, fed, &parts)?;
         self.leave_out_what_is_gone(scan, fed);
+        // A `watch` runs for months. The rules read the shares of every block still judged,
+        // so the index lets go only of what is below the oldest one's window.
+        let judged = |b: &&Scanned| {
+            !b.left_out
+                && pays_by_window(b, &script)
+                && b.parts.as_ref().is_none_or(|p| !p.is_empty())
+        };
+        let wanted = match scan.blocks.iter().find(judged) {
+            Some(b) => {
+                let time = self.rpc.header_facts(b.height).map_err(other)?.time;
+                Some(
+                    fed.index
+                        .height_at_time(time)
+                        .unwrap_or(0)
+                        .saturating_sub(span),
+                )
+            }
+            None => None,
+        };
+        fed.index.trim(&mut fed.indexed_from, fed.params, wanted);
         Ok(())
     }
 
@@ -1590,6 +1614,7 @@ mod tests {
             0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         ];
         let header = SnapshotHeader {
+            clock: None,
             hub_npub: key.pubkey(),
             path: Path::Upstream,
             snapshot_seq: 4,
@@ -1720,6 +1745,266 @@ mod tests {
         assert_eq!(first_height_from(25, 3, 2, at).unwrap(), None);
     }
 
+    /// `Blocks` whose headers read too, a second apart.
+    struct TimedBlocks(Blocks);
+    impl BlockReader for TimedBlocks {
+        fn tip(&self) -> anyhow::Result<u32> {
+            self.0.tip()
+        }
+        fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
+            self.0.block_hash(height)
+        }
+        fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
+            self.0.block_txs(hash)
+        }
+        fn header_facts(&self, height: u32) -> anyhow::Result<BlockFacts> {
+            Ok(BlockFacts {
+                height,
+                time: 1_000 + height,
+                mediantime: 1_000 + height,
+                bits: 0x1d00_ffff,
+            })
+        }
+    }
+
+    /// B1 (ADR-0007): a small hub mines for a federation of 501, and its own output is the
+    /// one past the 500 a coinbase has. Its miners' weight went to the outputs that are
+    /// left, one of them a script its list names. It was paid nothing, so rule 5 holds it to
+    /// nothing, and rule 6 has nothing against its list. The same hub with a little more
+    /// work, paid and paying no one, fails rule 5 by the same audit.
+    #[test]
+    fn a_hub_whose_output_the_cap_dropped_owes_nothing() {
+        use fed_sidecar::p2pool::attribute;
+        use fed_sidecar::payee::{self, Leaf, Limits};
+        use fed_sidecar::payout::WindowShare;
+        const PEERS: u32 = 500;
+        const PEER_BITS: u32 = 0x1b38_4bd7;
+        const SATS: u64 = 312_500_000;
+
+        let run = |hub_bits: u32| {
+            let crate::mock::World {
+                hub,
+                mut cfg,
+                header,
+                leaves,
+                ..
+            } = crate::mock::world();
+            let sc = |n: u32| [&[0x00, 0x14, 7][..], &n.to_be_bytes(), &[0; 15]].concat();
+            let hub_script = sc(0);
+            // Miner 2 is paid at the script of a hub that the coinbase keeps.
+            let payee = |n: u32| match n {
+                0 => hub_script.clone(),
+                PEERS => crate::mock::script(2),
+                n => sc(n),
+            };
+            let of = |l: &hubledger::LedgerLeaf| Leaf {
+                script: l.payout_script.clone(),
+                score: l.stored_score,
+                donation_bps: l.donation_bps.unwrap(),
+            };
+            let list = payee::derive_list(
+                &leaves.iter().map(of).collect::<Vec<_>>(),
+                header.total_stored,
+                crate::mock::FEE_BPS,
+                None,
+                Limits::TEST.max_payees,
+            )
+            .unwrap();
+            assert_eq!(list.len(), 2);
+
+            // The hub's share is the oldest of the window, and its coinbase commits the
+            // snapshot. The next share, a peer's, is the block that pays the window.
+            let tag = [hub_api::engine::ROOT_TAG, &header.hub_ledger_root()[..]].concat();
+            let coinbase_of = |outs: &[TxOut], tag: &[u8]| {
+                let (c1, c2) = btc::coinbase_parts_tagged(1, outs, 8, tag);
+                btc::assemble_coinbase(&c1, &[0; 4], &[0; 4], &c2)
+            };
+            let header_of = |n: u32, merkle_root: [u8; 32]| btc::Header {
+                version: 1,
+                prev_hash: [0; 32],
+                merkle_root,
+                time: 1_000 + n,
+                bits: 0x1d00_ffff,
+                nonce: n,
+            };
+            let hub_coinbase = coinbase_of(&[], &tag);
+            let bits = |n: u32| if n == 0 { hub_bits } else { PEER_BITS };
+            let window: Vec<WindowShare> = (0..=PEERS)
+                .map(|n| WindowShare {
+                    script: payee(n),
+                    difficulty: hubledger::target::p2pool_difficulty(bits(n), "regtest"),
+                    uncles: vec![],
+                    payees: if n == 0 { list.clone() } else { vec![] },
+                })
+                .collect();
+            let limits = Limits::for_chain("regtest");
+            let paid = payee::compute(&window, SATS, None, None, "regtest", &limits).unwrap();
+            let coinbase = coinbase_of(&paid.outputs, b"a peer's");
+            let headers: Vec<btc::Header> = (0..=PEERS + 1)
+                .map(|n| match n {
+                    0 => header_of(n, btc::txid(&hub_coinbase)),
+                    n if n > PEERS => header_of(n, btc::txid(&coinbase)),
+                    n => header_of(n, [0; 32]),
+                })
+                .collect();
+            let block_hash = Key32(headers[PEERS as usize + 1].hash());
+
+            // The node's read API, by the pages the auditor asks for.
+            let share_hash = |n: u32| btc::display_hex(&hubledger::sha256(&n.to_le_bytes()));
+            let tip = PEERS + 1;
+            let mut routes = vec![(
+                "/chain_info".to_string(),
+                json!({ "genesis_blockhash": share_hash(0), "chain_tip_height": tip }),
+            )];
+            for from in (0..=tip).step_by(100) {
+                let to = (from + 99).min(tip);
+                let q = format!("?to={to}&num={}", to - from + 1);
+                let shares: Vec<_> = (from..=to)
+                    .map(|n| {
+                        let list = if n == 0 { &list[..] } else { &[] };
+                        json!({
+                            "height": n,
+                            "blockhash": share_hash(n),
+                            "payees": list.iter().map(|p| json!({
+                                "script": hex::encode(&p.script), "part": p.part,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                let served: Vec<_> = (from..=to)
+                    .map(|n| {
+                        let h = &headers[n as usize];
+                        json!({
+                            "prev_share_blockhash": match n {
+                                0 => btc::display_hex(&[0; 32]),
+                                n => share_hash(n - 1),
+                            },
+                            "miner_bitcoin_address":
+                                btc::script_to_address(&payee(n.min(PEERS)), "regtest").unwrap(),
+                            "bits": bits(n),
+                            "uncles": [],
+                            "time": h.time,
+                            "bitcoin_header": {
+                                "version": h.version,
+                                "prev_blockhash": btc::display_hex(&h.prev_hash),
+                                "merkle_root": btc::display_hex(&h.merkle_root),
+                                "time": h.time,
+                                "bits": h.bits,
+                                "nonce": h.nonce,
+                            },
+                        })
+                    })
+                    .collect();
+                routes.push((
+                    format!("/shares{q}"),
+                    json!({ "from_height": from, "shares": shares }),
+                ));
+                routes.push((
+                    format!("/share_headers{q}"),
+                    json!({ "from_height": from, "headers": served }),
+                ));
+            }
+            let bytes = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+            let node =
+                crate::mock::serve(routes.iter().map(|(p, v)| (p.clone(), bytes(v))).collect());
+
+            let mut info = hub.body("/hub");
+            info["payout_script"] = json!(hex::encode(&hub_script));
+            hub.set("/hub", info);
+            hub.set("/federation/fallbacks", json!({ "fallbacks": [] }));
+            hub.set(
+                "/hubshares/proofs",
+                json!({ "proofs": [{
+                    "share_hash": Key32(headers[0].hash()).hex(),
+                    "snapshot_seq": header.snapshot_seq,
+                    "header_hex": hex::encode(headers[0].to_bytes()),
+                    "coinbase_hex": hex::encode(&hub_coinbase),
+                    "branch": [],
+                }] }),
+            );
+            let signed = |b: &serde_json::Value| {
+                serde_json::to_vec(&Envelope::sign(&hub.key, b.clone(), hub.signed_at_ms)).unwrap()
+            };
+            let hub_url = crate::mock::serve(
+                hub.routes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(p, b)| (p.clone(), signed(b)))
+                    .collect(),
+            );
+
+            // The block, and as many over it as rule 5 waits for.
+            let blocks = (0..=110u8)
+                .map(|n| {
+                    let outputs = if n == 1 { paid.outputs.clone() } else { vec![] };
+                    let tx = btc::BlockTx {
+                        txid: [n; 32],
+                        outputs,
+                    };
+                    let hash = if n == 1 { block_hash } else { Key32([n; 32]) };
+                    (hash, vec![tx])
+                })
+                .collect();
+            let params = WindowParams {
+                maturity_skip: 1,
+                window_shares: 1_000,
+            };
+            let src = NodeSources::new(
+                hub_url,
+                TimedBlocks(Blocks(blocks)),
+                cfg.expected_script.clone(),
+                0,
+            )
+            .with_p2pool(NodeApi::new(&node, None, None, "regtest"), params);
+            // Too few hub-shares for the receipts, which is rule 7's, and not asked here.
+            cfg.credit_tolerance_ppm = 0;
+            let report = crate::audit(&cfg, &src).unwrap();
+
+            // What the hub itself would have taken the block to pay it.
+            let mut index = ShareIndex::default();
+            NodeApi::new(&node, None, None, "regtest")
+                .sync(&mut index, None, 0)
+                .unwrap();
+            let paying = index.by_btc_hash(&block_hash).unwrap();
+            let att = attribute(
+                &index,
+                paying,
+                &paid.outputs,
+                &hub_script,
+                "regtest",
+                params,
+            );
+            let kept = paid
+                .outputs
+                .iter()
+                .any(|o| o.script == crate::mock::script(2));
+            assert!(kept && paid.outputs.len() == 500);
+            (report, att.unwrap())
+        };
+        let through =
+            |a: &fed_sidecar::p2pool::Attribution| a.parts.iter().map(|p| p.1).sum::<u64>();
+
+        let (report, att) = run(0x1b70_97ae);
+        assert_eq!((att.hub_sats, through(&att)), (0, 0));
+        assert_eq!((att.fold.folded_scripts, att.fold.dropped_scripts), (1, 1));
+        assert!(report.ok(), "{:?}", report.failures);
+        // The coinbase does not name the hub, so there is no block to hold it to.
+        assert_eq!((report.blocks_checked, report.expected_sats), (0, 0));
+        assert!(!report.failed_rules().contains(&5) && !report.failed_rules().contains(&6));
+
+        let (report, att) = run(0x1b1c_25eb);
+        assert!(att.hub_sats > 0 && through(&att) > att.hub_sats);
+        assert!(report.expected_sats > 0);
+        assert_eq!(report.rules[&5], crate::Status::Fail, "{report:?}");
+        assert_eq!(
+            report.rules[&6],
+            crate::Status::Pass,
+            "{:?}",
+            report.failures
+        );
+    }
+
     /// A federated block whose coinbase takes an illegal finder's cut fails the
     /// audit (Rule 6) when mined by this hub (even with a valid Rule 3 share
     /// proof, and Rule 5 accounts for the hub's sats rather than zero), whereas
@@ -1727,27 +2012,6 @@ mod tests {
     /// without framing the honest hub.
     #[test]
     fn malformed_federated_block_fails_own_hub_and_does_not_frame_honest_hub() {
-        struct TimedBlocks(Blocks);
-        impl BlockReader for TimedBlocks {
-            fn tip(&self) -> anyhow::Result<u32> {
-                self.0.tip()
-            }
-            fn block_hash(&self, height: u32) -> anyhow::Result<Key32> {
-                self.0.block_hash(height)
-            }
-            fn block_txs(&self, hash: &Key32) -> anyhow::Result<Vec<btc::BlockTx>> {
-                self.0.block_txs(hash)
-            }
-            fn header_facts(&self, height: u32) -> anyhow::Result<BlockFacts> {
-                Ok(BlockFacts {
-                    height,
-                    time: 1_000 + height,
-                    mediantime: 1_000 + height,
-                    bits: 0x1d00_ffff,
-                })
-            }
-        }
-
         #[derive(Clone, Copy)]
         enum Case {
             /// Hub proved mining the malformed block -> fails Rule 6.
@@ -1785,6 +2049,7 @@ mod tests {
             let peer_addr = btc::script_to_address(&peer_script, "signet").unwrap();
 
             let header = SnapshotHeader {
+                clock: None,
                 hub_npub: hub,
                 path: Path::Federation,
                 snapshot_seq: 1,
@@ -2046,6 +2311,7 @@ mod tests {
                 hub_npub: hub,
                 expected_script: None,
                 donation_bps: None,
+                accepted_mode: Default::default(),
                 accepted_shares: None,
                 grace_blocks: 0,
                 credit_tolerance_ppm: 1,
@@ -2053,6 +2319,7 @@ mod tests {
                 path: Path::Federation,
                 known_terms: vec![],
                 federation_id: None,
+                limits: None,
                 split: None,
                 account: None,
                 pool_days_file: None,

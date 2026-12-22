@@ -26,7 +26,7 @@
 # it to another address of its own, which the hub's next distribution pays, and the audit
 # passes rules 5 and 12 with the wallet file.
 set -euo pipefail
-VER="${BITCOIN_VERSION:-28.1}"
+VER="${BITCOIN_VERSION:-31.2}"
 BIN="${BIN:-/target/debug}"
 ARCH="$(uname -m)"; [ "$ARCH" = "aarch64" ] || ARCH="x86_64"
 WORK="$(mktemp -d)"
@@ -125,12 +125,34 @@ fi
 "$BIN/hb-hub" --config "$WORK/hub.toml" run > "$WORK/hub.log" 2>&1 &
 for _ in $(seq 1 50); do curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && break; sleep 0.2; done
 
+# The hub pays nothing before its wallet's payment anchor is six blocks deep (B9, amendment 62).
+# It makes that from the first coin the wallet has: a small one, sent it before anything is owed.
+FUND_ADDR="$HUB_ADDR"
+[ -z "${FRAGMENTED:-}" ] || FUND_ADDR=$($CLI -rpcwallet=hub getnewaddress "" bech32)
+$CLI -rpcwallet=miner sendtoaddress "$FUND_ADDR" 0.001 >/dev/null
+$CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null
+ANCHOR=None
+for i in $(seq 1 240); do
+  ANCHOR=$(curl -s http://127.0.0.1:8080/health | python3 -c 'import json, sys; print(json.load(sys.stdin)["payments"]["anchor"])' 2>/dev/null || echo None)
+  [ "$ANCHOR" = None ] || break
+  if [ "$($CLI getrawmempool | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')" -gt 0 ]; then
+    $CLI generatetoaddress 6 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null
+  elif [ $((i % 35)) = 0 ]; then
+    # The BDK wallet looks every 30 seconds, and only at a new block.
+    $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null
+  fi
+  sleep 1
+done
+[ "$ANCHOR" != None ] || { curl -s http://127.0.0.1:8080/health; tail -20 "$WORK/hub.log"; echo "no payment anchor"; exit 1; }
+echo "payment anchor: $ANCHOR"
+MINED_FROM=$($CLI getblockcount)
+
 "$BIN/hb-miner" init --hub-api http://127.0.0.1:8080 --payout-address "$MINER_ADDR" \
   --donation-bps 0 --key-file "$WORK/miner.nsec" --worker cpu0 --mode "$MODE" | tee "$WORK/init.txt" | sed -n '1,8p'
 NPUB=$(grep '^Your npub' "$WORK/init.txt" | awk '{print $3}')
 timeout 20 "$BIN/hb-miner" mine --url 127.0.0.1:3333 --user "$NPUB.cpu0" --threads 1 > "$WORK/miner.log" 2>&1 || true
 
-FOUND=$(( $($CLI getblockcount) - START ))
+FOUND=$(( $($CLI getblockcount) - MINED_FROM ))
 echo "blocks found by the hub and accepted by Bitcoin Core: $FOUND"
 [ "$FOUND" -gt 0 ] || { tail -30 "$WORK/hub.log"; exit 1; }
 TIP=$($CLI getbestblockhash)
@@ -168,8 +190,10 @@ call("sendmany", ["", {a: each for a in addresses}], "fees")
 print(f"hub wallet funded with {n} coins of {each:.8f} BTC, from {mined:.8f} BTC of hub coinbases")
 PY
   $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null   # confirm them
-  # At that block Core refuses the distribution as too heavy, and the hub merges coins.
-  for _ in $(seq 1 60); do
+  # At that block Core refuses the distribution as too heavy, and the hub merges coins. Its
+  # wallet first writes 2,000 coins twice, unconfirmed and confirmed, and answers nothing until
+  # then: on a slow disk about 30 s on Bitcoin Core 28.1 and 70 s on 31.2.
+  for _ in $(seq 1 240); do
     MERGES=$(curl -s http://127.0.0.1:8080/metrics | awk '/^hb_consolidations_total/ {print $2}')
     [ "${MERGES:-0}" -gt 0 ] && break; sleep 1
   done

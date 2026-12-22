@@ -1,9 +1,9 @@
-# Implementation status (v0.1; tables updated 2026-12-04; Amendments 1–49 and Phase 0 folded into `01` and `03`)
+# Implementation status (v0.1; tables updated 2026-12-21; Amendments 1–63 and Phase 0 folded into `01` and `03`)
 
 What is built, what is simulated, and what is not started, against the spec
 (`01 - Build Spec.md`) and the phase plan (`02 - Phase Plan.md`).
 
-> **Spec fold status:** Amendments 1–49 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md` (including `auditor` Rule 5 per-block `(snapshot_seq, paid_on_chain)` share grouping aligned with `Engine::begin_payout` under Amendments 30 & 47). The amendment log below is preserved intact as the historical change record and traceability ledger.
+> **Spec fold status:** Amendments 1–63 and the Phase 0 code-reading resolutions below have been folded into `docs/01 - Build Spec.md` and `docs/03 - Reference Schemas.md`, including Amendment 61's ruleset 2 / `max_payees = 16` / B6 node rules and fork guard, Amendment 62's B9 payment anchor / B11 FPPS exposure / ADR-0010 found blocks (schema v16), and Amendment 63's work-clock scoring v2 / `hb-auto-2` / Rule 2 and Rule 7 modes / V6 node gateway (schemas v17–v18). The amendment log below is preserved intact as the historical change record and traceability ledger.
 
 ## Built and tested
 
@@ -24,10 +24,11 @@ What is built, what is simulated, and what is not started, against the spec
 | Payout bindings (kind 38380): validation, alias first-come, change delay (Phase 1.5) | `hub_api::engine::apply_binding` | `tests/hub.rs` |
 | Mode A distribution with dust carry-forward (§7) | `hub_api::engine::distribute` | devnet: due == received |
 | Auditor: rules 1–12 per path, receipt parity, evidence events (kind 1381) (§6, Phase 1.6; ADR-006 F1, F2, U1 to U4, amendments 53 and 54) | `auditor` | `tests/cheats.rs`, `tests/node.rs`, `tests/fpps.rs`, `tests/split_auto.rs`, `tests/accounts.rs`, `tests/ehash.rs`, `scripts/devnet-smoke.sh` |
-| Cheating-hub harness, twenty flags (Phase 1.8, amendments 53 and 54) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: seven in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs`, `equivocate_header` in `tests/relay.rs`, `fake_fallback` in `tests/node_link.rs`, `fake_outage` in `tests/sv2.rs`, `skim_account` and `skew_split` (Arrangement 2) in `tests/accounts.rs`, `ehash_refuse` (rule 5), `ehash_bad_sig`, `ehash_hide_issuance` and `ehash_short_redeem` (rule 12) in `tests/ehash.rs` |
+| Cheating-hub harness, twenty-one flags (Phase 1.8, amendments 53, 54 and 62) | `harness`, `hub_api::config::CheatFlags` | each caught by its named rule, and the honest hub clean: eight in `tests/cheats.rs`, `short_list` and `phantom_miner` in `tests/node.rs`, `fpps_short` and `late_terms` in `tests/fpps.rs`, `skew_split` in `tests/split_auto.rs`, `equivocate_header` in `tests/relay.rs`, `fake_fallback` in `tests/node_link.rs`, `fake_outage` in `tests/sv2.rs`, `skim_account` and `skew_split` (Arrangement 2) in `tests/accounts.rs`, `ehash_refuse` (rule 5), `ehash_bad_sig`, `ehash_hide_issuance` and `ehash_short_redeem` (rule 12) in `tests/ehash.rs` |
 | Mode B eHash, experimental (`[ehash]`, `HB_EXPERIMENTAL_EHASH=1`, B#8, amendment 54): the hub's own NUT-00/01/02/03/06/07/09/12 mint at `/ehash`, schema v15, rule 12, `hb-miner ehash-*`, `hub-up.sh --mint` and cdk-mintd in the `mint` profile | `hubledger::ehash`, `hub_api::{ehash,engine::ehash,api::ehash}`, `auditor::ehash`, `hb_miner::ehash` | `tests/ehash.rs`, `auditor::mock` (12(a) to 12(d)), store and engine unit tests, `scripts/test-hub-up.sh` (n), `MINT=1 scripts/regtest-smoke.sh` |
 | Arrangement 2 miner-owned pool accounts (`allow_miner_accounts`, TDR 06 step 7, amendment 53): isolated per-account SV2/SV1 links, `AccountReceipt`s, schema v14, `/upstream/accounts/:miner`, Rule 11 | `hubledger::account`, `hub_api::accounts`, `auditor::account` | `fixtures/v1/account-receipt.json` (Rust, `pyledger`, `web/hb.js`), `auditor::mock`, `tests/accounts.rs` |
 | SQLite storage (WAL): crash recovery, retention jobs, load test (Phase 1.10) | `hub_api::store` | `tests/storage.rs` (a hub killed without shutdown reloads exactly what it committed); `tests/load.rs` and `hb-loadtest` (results in `docs/operator.md`) |
+| The payment anchor, `spend_journal`, `hb-hub reconcile`; found blocks on disk; limits on upstream FPPS (amendment 62, schema v16) | `hub_api::{engine::anchor, reconcile, engine::blocks, engine::exposure, store::v16}` | `tests/wallet.rs`, `tests/sv2.rs`, `tests/fpps.rs`, `tests/cheats.rs` (`double_settle`); `scripts/regtest-faults.sh` on Bitcoin Core's, BDK's and a watch-only wallet |
 | `hb-miner init` (Phase 1.12) | `hb-miner` | `scripts/devnet-smoke.sh` |
 | Miner web UI: Workers, Earnings, Audit and Payouts, compiled into the hub; every response verified in the browser (Phase 1.13) | `web/`, `hub_api::api` (`/ui/`) | `web/hb.test.js` against the BIP-340 vector and `fixtures/v1` |
 | Prometheus metrics: receipts vs accepted, snapshot age, sidecar failures (Phase 1.9) | `GET /metrics` | manual |
@@ -2042,14 +2043,14 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
 55. **Lockstep finder's-cut prohibition and Rule 7 tightening** (no change to receipt, leaf,
     snapshot, or Nostr formats).
     - **Share-header cut prohibition and node pin (`fed_sidecar::p2pool`, `auditor::node`,
-      `scripts/hub-up.sh`).** `hashbridge-node` commit `35fe06826ec2b52b3b756251531759432bdaa54f`
+      `scripts/hub-up.sh`).** `hashbridge-node` commit `291ca61ef8ab6844be18fdfb6d26ca4f0c3f7428`
       (pinned as `DEFAULT_NODE_COMMIT` in `scripts/hub-up.sh`) rejects all non-zero
       `donation*`/`fee*` share-header cuts in consensus validation and config. In lockstep,
       `fed_sidecar::p2pool::attribute` sums the coinbase with checked arithmetic
       (`AttributionError::CoinbaseOverflow`), sums `remaining` over all `weights.total.keys()`
       (including zero-pre-fold-weight fallbacks whose payee list summed to `2^32`, which can
       still receive folded dust or `> max_outputs` weight), requires `remaining == coinbase_total`
-      (`AttributionError::UnaccountedSats { coinbase, window }`), and runs `pay_with_fold` plus
+      (`AttributionError::UnaccountedSats { coinbase, window }`), and runs the payee fold (now `fed_sidecar::fold::Weighed::pay`) plus
       exact output (`Mismatch`) and total (`expected_total == coinbase_total`) verification
       before checking `items.is_empty()` — rejecting non-zero outputs outside the window (finder
       cuts), wrong distributions, and duplicate outputs to a window payee while allowing
@@ -2082,6 +2083,258 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       and per-bracket off-chain target and minimum-weight checks (`max(easiest_target)` and
       `min(min_weight)` uniformly across `q_lo <= seq < q_hi`), preventing both ASERT
       difficulty-ramp / falling-difficulty false failures and off-chain PoW amplification.
+
+59. **rc5 review & validation fixes (R1–R5, B1, B2, B4, B5, B8, B11–B12 partial, B14, E1–E4, P2; B3 reverted pending ADR-0007).**
+    - **Rule 1 post-dated receipt check (R4):** `auditor::check_snapshot_freshness` now
+      checks both (a) committed receipts (`r.snapshot_seq < s.snapshot_seq`) anchored against
+      the committing hub-share's Bitcoin header timestamp (`s.received_ms + 300_000 ms`), and
+      (b) live-audit uncommitted receipts against the auditor's local clock (`now_ms + 300_000 ms`),
+      marking Rule 1 `Status::NotJudged` if the auditor's own clock trails the newest
+      hub-share by more than 5 minutes.
+    - **Rule 7 fallback-span judgment (R2):** `auditor::work_conserved` counts every span
+      with `>= 2` snapshots reached (`examined_spans`) regardless of the 32-share `NotJudged`
+      sample threshold; Rule 7 fails on fallback exclusion only when
+      `total_intervals >= 4 && excluded_work_lo > 0 && examined_spans == 0`, returning
+      `Status::NotJudged` (exit `3`) otherwise (partial-decoy policy left for user decision).
+    - **Iterative payee fold & post-fold coinbase output cap (B1 / TDR 05 §3 / ADR-0007):**
+      `fed_sidecar::fold` (`payee::fold_exactly` written out), `hashbridge-node`
+      `payout_distribution::append_window_distribution`, and
+      `tools/pyledger/pyledger.py::payout_lists` now iteratively fold payee-only scripts
+      (`amount < dust_sats` or `remaining > max_outputs`) until no foldable payee remains
+      (maintained incrementally in `O(log N)` per fold because folding conserves total
+      weight, followed by one exact proportional split), and then cap any remaining post-fold
+      fallback outputs to `limits.max_outputs` by dropping the smallest `(amount, script)`
+      outputs and redistributing proportionally. Pinned by 3 new vectors in
+      `fixtures/v1/payout-lists.json` (63 payee-list windows total, including the 501-output
+      adversarial fold chain). Supersedes `docs/03 - Reference Schemas.md:22` ("fallbacks
+      never fold"; awaiting spec fold-in per repository convention). Final weight-loss policy
+      and B3/B5/W6 designs were left open in ADR-0007 (decided since: amendment 61).
+    - **Node public-read vs admin API split (R3 / E1):** `p2poolv2_api` serves read-only
+      audit routes (`/health`, `/chain_info`, `/shares`, `/candidates`, `/share`, `/dag`,
+      `/share_headers`) without admin Basic auth while keeping `/metrics`, `/peers`, and
+      `/blocked_ips` behind Basic auth. `scripts/hub-up.sh` pins the updated node commit,
+      provisions a dedicated wallet-less `hbnode` bitcoind RPC user with
+      `rpcwhitelistdefault=0` on federated installs only (E2), redacts secrets from upgrade
+      hints (R5, partial), guards `--chain mainnet --first-node` against stale genesis
+      timestamps (B8), and sets `min_difficulty = 1.0` on mainnet without lowering
+      `start_difficulty` (B12, partial).
+    - **Hub & ops hardening:** `hb-hub` handles Unix `SIGTERM` cleanly (E3, partial), guards
+      upstream share/JDS summation against `u64` overflow and bounds pool rejection
+      keys/lengths (B11, partial), emits `hb_owed_sats` unconditionally (B11, partial),
+      refuses `web/app.js` `nsec` login outside secure contexts (B14), fixes Docker backup
+      permissions (E4), and gates `.github/workflows/release.yml` builds on a `bash`
+      `test-gate` job (`rustup component add rustfmt clippy` + `fmt`/`clippy`/`test`, P2).
+      Node reliability items B2, B4, B5 (pre-store future-time & invalid-parent guards), B6
+      (partial: buffer divisor 14 + ALERT), and B7 (node submitblock retries + `"duplicate"`
+      handling; hub submit path open) are tracked in `hashbridge-node`.
+57. **Off-lock `ChainBackend` (B13), persistent hub block retry (B7), and replacement-safe
+    wallet recovery (Q1–Q8, ADR-0010).** All runtime `ChainBackend` RPCs (tip, templates,
+    block submission, Core wallet signing/broadcast/follow/bump/watch, and SV2 declarations)
+    run off `Arc<Mutex<Engine>>` via `stratum::run_driver`, `stratum::run_upstream_driver`,
+    `stratum::run_block_submitter`, `core_wallet::run`, and `sv2_upstream`. `pending_blocks`
+    is capped at 32, deduplicated per `prev_hash`, and limited to 4 concurrent blocking retry
+    tasks (in-memory only; see ADR-0010 for the open Invariant 3 trade-off on block-level
+    shares). Both Core (`bitcoind.rs`, `core_wallet.rs`, `engine.rs`) and BDK (`wallet.rs`)
+    inspect confirmed conflicting transactions before re-crediting: external paying
+    replacements (e.g. `bitcoin-cli bumpfee`) are recorded as the payment without double-pay,
+    and non-paying conflicts wait `PAYMENT_FINALITY` (6 confirmations) before atomic re-credit.
+    `scripts/regtest-faults.sh` verifies five real Bitcoin Core 28.1 fault scenarios (reorg
+    with `-walletbroadcast=0`, non-paying conflict + re-credit, mempool eviction, SQLite
+    backup restore, and external `bumpfee`).
+60. **Bitcoin Core 31.2 everywhere (E6).** `docker/bitcoind.Dockerfile`, `docker-compose.yml`, the
+    lab, CI and the real-node scripts move from 28.1 to 31.2, the release
+    `docker/bitcoin-node.Dockerfile` already used, with the same `SHA256SUMS` pin beside the builder
+    signatures. The hub needed no change. Checked on regtest against 28.1:
+    - The same: the binaries' layout; `fundrawtransaction`'s "maximum weight" refusal, which starts a
+      coin merge (amendment 45), and its "Insufficient funds"; the fee-bump RPC sequence
+      (`scripts/core-rbf-check.sh`, amendment 47); `rpcwhitelist` with `rpcwhitelistdefault=0` (403
+      for what `hbnode` is not given); `getblocktemplate`'s fields; and `blockmaxweight=3900000`, under
+      which a full mempool gave both a 3.87M WU block, 130k WU short of the limit.
+    - `minrelaytxfee` and `incrementalrelayfee` default to 0.1 sat/vB, from 1. The hub's bumps still
+      pay 1 sat/vB of their own size more, above what 31.2 asks and what older peers do.
+    - Mempool limits are by cluster (64 transactions, 101 kvB).
+    - The wallet takes about twice as long to write to disk: 66 ms a new address against 31 ms on the
+      disk measured, and no different on tmpfs. After a transaction paying 2,000 of the wallet's own
+      addresses its next call waited 34 s against 16 s, inside the hub's 120 s RPC timeout.
+      `scripts/regtest-faults.sh` and `FRAGMENTED=1 scripts/regtest-smoke.sh` waited fixed times that
+      this outran, and now wait for the hub to have settled.
+    - A 28.1 data directory and wallet open in 31.2 as they are.
+61. **The share chain's rules, frozen (Phase 1: W6, B1, B6 and the `max_uncles` parameter; ADR-0007
+    accepted).** The node's half is in `hashbridge-node`.
+    - **Rulesets.** `networks/<chain>.toml` gains `ruleset_version` and `max_uncles`, and
+      `federation_id` commits both. Ruleset 2 is 16 payees and up to 3 uncles. A file with neither key is
+      ruleset 1 (256 payees, 3 uncles) and keeps the `federation_id` it had; a file with one of them, or
+      that spells out ruleset 1, is refused, so that no chain has two ids. The genesis hash commits
+      neither, so a ruleset-2 chain needs a new genesis, which is Phase 3 and 4's. The shipped files are
+      ruleset 2's; `networks/legacy/testnet4-v1.toml` is the chain running now, and what `hub-up.sh`
+      and `join.sh` take for `--chain testnet4`. `networks/testnet4.toml` has the live chain's genesis
+      until its own ceremony, so it names no seeds and `hub-up.sh` refuses it, as it does a `--params`
+      or `.env` that disagrees with the install's `config/network.toml`. `new-network.sh
+      --max-uncles` and `hub-up.sh` hand the ruleset to the node's build.
+    - **What the node was built with.** The node's `GET /health` may name its `ruleset_version`,
+      `max_payees` and `max_uncles`. The hub holds each one present to its parameter file
+      (`network::BuiltRules`), and leaves a node that differs as it leaves one on a lost fork:
+      `node_rules` in `/health`, `hb_node_other_rules`. A node that names none is mined on, with a
+      warning in the log on a ruleset-2 chain.
+    - **The auditor's rules.** `[rules] network_file` must be for the chain audited and hold rules this
+      build has. Without one, a hub whose published `/network` keeps another ruleset than the build's is
+      not audited (an error that asks for the file), rather than judged by the wrong limits.
+    - **W6.** `max_payees = 16` in `fed_sidecar::payee::Limits`, the lists the hub derives, the shares it
+      reads from its node (one with more payees or uncles than its chain allows is unreadable, as a list
+      the node refuses is) and rule 6's cutoff; hub and auditor take the limits from their parameter
+      file. A window's scripts are interned (`intern.rs`: `ScriptId(u32)`, with a 128-bit key that sorts
+      as the address does), and the fold runs on dense arrays (`fold.rs`), over four threads when the
+      window is large. The rule written out plainly stays as `payee::fold_exactly`, and random and
+      saturated windows are held to it.
+      A full hostile window of 7.74 million entries is attributed in
+      0.90 s at p99 and 0.94 s at worst, on 4 CPUs and 8 GiB, against a gate of 1.5 s and 2 s; ADR-0007 §5
+      has the cases, and the one series that a busy machine put over the gate.
+    - **B1.** The payout rule is unchanged: the 63 windows of `payout-lists.json` are as they were. When
+      the cap drops a hub's own output, `through_hub` is now 0. Before, `attribute` alone gave such a hub
+      a part of any other hub's surviving output that its own list named. No debt was ever booked by it,
+      because hub and auditor read only blocks whose coinbase pays the hub. New vectors: 21 windows, 20
+      derived lists and 4 list checks under ruleset 2, and `attributions`, eight cases of what a window
+      gives one hub: six of a window of 501 hubs, and two of a hub whose share leaves its own script no
+      weight. Such a hub has no output because it kept nothing, not because the cap dropped it, and the
+      whole block still came through it; `pyledger` took the two for the same thing and gave 0. `/metrics` has `hb_window_{scripts,weight}`, `hb_window_folded_*` and
+      `hb_window_dropped_*` for the last window that paid the hub.
+    - **B6.** A node that says `unresolvable_heavier_fork`, in `GET /health` or an IPC `Error`, is mined on
+      no longer: standalone jobs, a declared fallback, an alert first in `/health` for as long as it lasts
+      (neither the 24 h expiry nor the ten-alert limit applies), `node_fork` there,
+      `hb_node_unresolvable_fork`, and federated blocks held rather than decided from that share chain.
+      A decision made outside the engine's lock carries the view of the share chain it was made in
+      (`Engine::node_view`), which ends when the hub leaves the node: a payout or a second decision from
+      an ended view is not entered (`StaleView`), and the block is decided again. With `[sidecar]
+      api_url` only `/health` ends the fork. Without it, only work does that is valid and commits a
+      root the hub sent on a link made since the node last named the fork.
+      The runbook in `operator.md` resyncs a second node beside the first (`HB_NODEDATA`).
+    - **Fallbacks are on disk first.** If the row that opens or closes a declared fallback cannot be
+      written, the hub stops before it issues the job, as for any other failed write.
+    - **The share index is bounded.** The hub's and the auditor's (`ShareIndex::trim`) let go of shares,
+      and the scripts only they named, once no window to come and no block still waiting needs them, and
+      read them again if a block does. The hub gives up a block it still cannot attribute when its window
+      is twice that deep, with an alert, until it restarts.
+    - **Not covered.** `attribute_by_tip`, for a block that is no share, tries every tip around the block's
+      time, each at the cost of an attribution, so its worst case is many times the figures above.
+62. **Money paths and found blocks (Phase 2A: B9, Invariant 3, B11), schema 16.**
+    - **The payment anchor (B9).** Each distribution spends the output of `ANCHOR_SATS` (1,000) at the
+      wallet's `Internal, 0` address and makes it again at output 0, whichever wallet pays (Bitcoin
+      Core's, BDK's, a watch-only one's PSBTs). Two databases that both think they owe a miner build
+      payments that spend one coin, and one of them can confirm. So one distribution is in flight at a time;
+      `max_outputs_per_tx` a block, where up to 24 chained transactions a round were. The first anchor
+      (`anchor_init`) pays nobody outside the wallet and is final (6 blocks) before anything is
+      distributed; a wallet whose anchor address was used before, under a database that holds no anchor,
+      freezes instead. An output is the anchor only by its lineage: the first one's, or one made by a recorded
+      or adopted distribution that spent the anchor before it. A deposit of 1,000 sats to the address is not one,
+      however new, and two chains of anchors in one wallet are left for the operator: `reconcile` looks for a
+      second live end each time, also when it knows the first. One named in `--ignore-operator-spend` is
+      journaled as `ignored_spend`, apart from what was adopted (`operator_spend`), and begins no chain in any
+      later run either. Bumps keep it, merges and sweeps leave it alone, and it is no miner's payout: neither
+      rule 5 nor `distribution_outputs` counts it.
+    - **The spends are read first.** At start, and once a block (by hash, so after a reorganisation to a block as
+      high too), the wallet's spends since the last height reconciled are held to the database, every coin asked
+      about, before that height moves, and in a wallet with nothing in it yet too. Until the wallet has been read the hub gives out no job, for as long as that takes, whether or not it
+      has snapshots or money; for its relays it waits 30 s. One it does not know, or an anchor spent by one, freezes payments,
+      and snapshots and jobs too, so that a restored hub does not sign a number twice; so does a node or relay
+      that holds a later snapshot of the hub's than its database. A distribution that a transaction the
+      database never recorded has replaced is **no longer** credited back after 6 blocks (amendments 45 and 47,
+      B10/Q2), nor is an operator's `bumpfee` taken as the payment by itself: both freeze. A fee bump the hub
+      wrote out as a PSBT, signed and sent by its signer without an answer, is the hub's own and settles the
+      payment. Frozen, the hub sends, bumps, merges, sweeps and exports nothing, on either wallet; the state is read
+      again before each. With the ledger frozen no job goes out by any way: a job set the pool takes after the
+      freeze, a standby pool's first, and a miner account's, SV2 or SV1, are dropped, and the set declared again
+      once it opens.
+    - **`spend_journal`** has a hash-chained row for each transaction before it leaves (kind, first and
+      current txid, the anchor in and out, the SHA-256 of what was signed) and `spend_allocations` whom it
+      settles. `[wallet] witness_file` appends the same to a file elsewhere. `hb-hub reconcile` (`--dry-run`,
+      `--adopt`, `--void-conflicted`, `--ignore-operator-spend`, `--snapshot-seq`) accounts for the rest. It
+      adopts what is 6 blocks deep, voids a payment only when no transaction made for it can confirm (each
+      judged by its own inputs, a PSBT still out included), and takes a witness line only if each miner's amount
+      is what its script was paid, the line is as the hub wrote it (its journal digest), and no script in it is one
+      the database knows as another miner's. Miners who share an output each have their own row of it, under the
+      output's real index: `distribution_outputs.vout` keeps a share number above bit 17, which nothing outside
+      the store sees. A transaction the
+      wallet keeps though one 6 blocks deep spent its coins, as a rival fee bump, needs no accounting for. A dry run opens the
+      database read-only and a copy of the wallet's state.
+    - **Rule 5: an obligation settled twice.** `GET /miner/:miner`'s payouts each list `obligations`
+      (`{path, id, sats}`). An id is `tagged_hash("hashbridge/obligation/1", npub || path || settled_before)`,
+      what the account had been paid before it, so a hub that pays from an older total names the same one. Two
+      transactions the chain has with one id fail rule 5, with evidence (cheat `double_settle`). A payment
+      adopted in place of one it displaced takes that one's id, and the displaced one no longer counts in what
+      the account had been paid, for the payments after it too. The rule rests on what the hub lists of
+      itself, so a miner paid over what is due is told so in a note in any case: over is no failure, a day
+      in its grace being paid early.
+    - **Blocks found are durable (Invariant 3).** ADR-0010 §3: accounting keeps its order, the block's
+      `pending_blocks` row is in the receipt's transaction, nothing is evicted, downstream waits at most
+      500 ms, restarts go on from the table, a stale share's block is still submitted, and a failed write sends
+      the block anyway. A block whose bytes the database does not give is kept, alerted and read again: nothing goes
+      downstream for it before its `submitblock`. `[storage] min_free_mib` (256) stops new jobs on a nearly full disk.
+    - **Arrangement 1 is off on mainnet (B11)** unless `[upstream] allow_operator_fpps = true` with
+      `max_unsettled_sats`; `[upstream]` with neither that nor `allow_miner_accounts` is refused there. The terms
+      format has no way to say only `[2]`, so the terms go on naming both; `/hub`'s
+      `upstream.exposure.operator_fpps` says which is offered.
+    - **Limits on what the hub may owe.** With `max_unsettled_sats` set, unsettled receipted work is valued at 5/4
+      of the last 7 settled days' highest rate, or `reserve_rate_cap_sats_per_eh`. Before a day is settled it is
+      the higher of the newest upstream job's and the hub's own template's, at the block's subsidy where a job names
+      no reward (SV1), and an SV1 job does not replace the price of the hub's own template; work with nothing to
+      value it by is refused, never taken for free. The hub signs no
+      upstream receipt past the limit, past what its wallet can spend beside what it owes and `fee_reserve_sats`, while its pools are short by more than
+      `max_realized_shortfall_sats`, or while they accept under 95% of 24 h's work. The stop is an outage in
+      `/upstream/outages`, so rules 9 and 10 treat it as one, and routes to the federation at once. It ends under
+      80% of the limits. A share waiting for a pool's answer counts neither as sent nor as accepted until it is
+      answered or times out, and shares accepted before the count began, or before `upstream-reset`, are left out.
+      Only what the wallet can spend now backs receipts: a reward credited and not spendable yet does not,
+      nor does one that has matured and is not split between its miners yet. A cold sweep leaves those, the open
+      FPPS reserve and `fee_reserve_sats` behind, as well as what is owed, and `cold_keep_sats`, all whole: its fee
+      comes out of what is swept, and its bump is not made if what is owed would pay for it. The sweep is recorded
+      and taken from what backs receipts under one hold of the lock, and so is a fee bump, with the check of what is
+      owed. What was recorded and the wallet does not show, as a bump its external signer has yet to sign, is taken
+      off at each reading of the wallet, after a restart too, until one of the payment's transactions confirms. A miner whose
+      shares meet the pool's target too seldom for their work is refused the path; `hb-hub upstream-reset` undoes it.
+      Without `max_unsettled_sats` none of this stops anything, off mainnet.
+    - **Metrics.** `hb_wallet_total_sats` and `hb_wallet_spendable_sats` for Bitcoin Core's wallet as for BDK's,
+      the second without the anchor on both;
+      `hb_payments_frozen`, `hb_ledger_frozen`, `hb_fpps_open_reserve_sats`, `hb_fpps_realized_shortfall_sats`,
+      `hb_upstream_exposure_stopped` and others.
+    - **On real Bitcoin Core 31.2** `scripts/regtest-faults.sh` restores databases from before a payment sent, one
+      evicted, one signed elsewhere and one bumped, and reorganises one away, on all three wallets: the miner has
+      exactly what the auditor says is due, or payments are frozen.
+    - **Refusals at open.** A database of a newer schema is refused before any statement that could change it.
+      Bitcoin Core's amounts are read from their decimal text, not through a float.
+    - **Not covered.** A hub restored from a backup whose wallet shows nothing since, with no relay or node to ask,
+      signs snapshot numbers again.
+
+63. **Phase 2B (B12, ADR-0008, ADR-0009, Rule 7, V6 and P2), schema 18.**
+    - Fresh ledgers advance the Q64.64 decay by work. Each path carries the remainder
+      modulo `ledger.q_work` (default 67,108,864) and counts whole quanta.
+      The default v2 `alpha_fp` is 2^64 − 2^38 for a window of about 2^68 hashes.
+      Signed terms pin both values. The pair must support the weight at the
+      maximum Stratum difficulty after compact rounding. Rule 7 fails on disjoint
+      work and score bounds within and across generations. It also checks decay
+      across quanta and signed rescales. Ascending set bits select repeated
+      squares of alpha, with a new calculation across a rescale. Existing ledgers
+      without clock state continue with legacy scoring. FPPS uses raw receipt weights.
+      The donation-aware header already uses version 2. Its extended encoding appends
+      scoring version 2 and four little-endian u128 values (see SnapshotHeader).
+      Legacy encodings and hb-auto-1 remain in the cross-language vectors.
+    - Both ingress protocols enforce chain floors, share and connection budgets and
+      one-hour learned reconnect difficulty. Disk and daily receipt budgets pause work.
+      A zero daily cap derives the budget from free disk. For active signed Nostr bindings,
+      the first accepted share pins the daily miner and account split. Schema 18
+      preserves version 17 routing totals and separates address-only workers by
+      declared split. V2 share retention uses elapsed time (24 h by default).
+      Legacy retention caps its additional window depth at 131,072 rows per path.
+      Only a job sent on a path reserves
+      its work. Daily totals and receipt counts commit with shares. Reservations expire
+      at refresh or disconnect. Automatic splits use day t−2 if final at midnight.
+      Rule 10 treats one quantum beyond the daily 200 bps or monthly 50 bps limit
+      as inconclusive. Larger deviations fail.
+    - Rule 2 supports live lower bounds, timestamped ranges and drained exact counts.
+      Rule 7 replaces amendment 55's four-interval heuristic with conservative bounds
+      on fallback, undersampled and judged work. With judged work, up to 2% unverified
+      can pass with a note. Inconclusive coverage is graded by severity.
+    - Federated TLS installations expose five read-only node endpoints by default.
+      Signed releases gate builds on verification of the exact tag and its tests.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

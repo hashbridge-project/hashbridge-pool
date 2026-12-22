@@ -630,6 +630,7 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
                     hub_npub,
                     expected_script: Some(script),
                     donation_bps: None,
+                    accepted_mode: Default::default(),
                     accepted_shares: Some(accepted),
                     grace_blocks: 0,
                     credit_tolerance_ppm: 0,
@@ -637,6 +638,7 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
                     path,
                     known_terms: vec![],
                     federation_id: None,
+                    limits: None,
                     split: None,
                     account: None,
                     pool_days_file: None,
@@ -655,27 +657,32 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
             .unwrap()
         })
     };
+    // Stop miners before running the audits so in-flight shares cannot outrun
+    // the accepted-share count passed to Rule 2 across sequential audits.
+    stop.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
     let n = |s: &Arc<hb_miner::client::MinerStats>| s.accepted.load(Ordering::Relaxed);
-    for (who, miner, key, script, accepted) in [
+    for (who, miner, key, script, stats) in [
         (
             "federation",
             fed_id,
             Some(fed_miner.clone()),
             fed_script.clone(),
-            n(&fed_stats),
+            &fed_stats,
         ),
-        (
-            "split=50",
-            half_id,
-            None,
-            half_script.clone(),
-            n(&half_stats),
-        ),
+        ("split=50", half_id, None, half_script.clone(), &half_stats),
     ] {
-        let r = audit(Path::Federation, miner, key, script, accepted)
+        let r = audit(Path::Federation, miner, key, script, n(stats))
             .await
             .unwrap();
-        assert!(r.ok(), "{who} federation audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} federation audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in 1..=6u8 {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -697,7 +704,13 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
         let r = audit(Path::Upstream, *miner, None, script.clone(), n(stats))
             .await
             .unwrap();
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in 1..=4u8 {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -741,7 +754,13 @@ async fn one_port_splits_each_workers_work_between_the_paths() {
     let r = audit(Path::Upstream, up_id, None, up_script.clone(), n(&up_stats))
         .await
         .unwrap();
-    assert!(r.ok(), "upstream audit after retention: {:?}", r.failures);
+    assert!(
+        r.ok(),
+        "upstream audit after retention: failures={:?} rules={:?} notes={:?}",
+        r.failures,
+        r.rules,
+        r.notes
+    );
 
     stop.store(true, Ordering::SeqCst);
     for (who, s) in [

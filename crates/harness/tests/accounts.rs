@@ -357,6 +357,7 @@ async fn run_audit(
                 hub_npub,
                 expected_script: Some(script),
                 donation_bps: None,
+                accepted_mode: Default::default(),
                 accepted_shares: accepted,
                 grace_blocks,
                 credit_tolerance_ppm: 0,
@@ -364,6 +365,7 @@ async fn run_audit(
                 path,
                 known_terms: vec![],
                 federation_id: None,
+                limits: None,
                 split,
                 account,
                 pool_days_file,
@@ -429,13 +431,22 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
 
     let node_stats = Arc::new(Mutex::new(PoolStats::default()));
     let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"b6 sv2 node"), 3);
+    // Give the next UTC day a finalized t-2 source at the normal 1:8 ratio.
+    {
+        let mut sc = sharechain.lock().unwrap();
+        let midnight = day1 as u32 * 86_400;
+        for n in 0..40 {
+            sc.extend_with_targets(n, midnight - 200 + n * 10, 0x1f00_ffff, 0x1e1f_ffe0);
+        }
+    }
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_addr = pl.local_addr().unwrap().to_string();
     tokio::spawn(pool_sim::serve_ipc(
         pl,
         chain.clone(),
         sharechain.clone(),
-        1.0 / 2048.0,
+        // Sample enough hub-shares to judge Rule 7 on the short account trace.
+        1.0 / 8192.0,
         node_stats.clone(),
         TOKEN.into(),
     ));
@@ -626,11 +637,14 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
     );
 
     // Day 1: wait for hub-shares on node + all accounts producing pool shares.
+    // R1: Lower hub-share threshold from 15 to 8 (still covers split=auto & Rules 6/7)
+    // and print elapsed wait so loaded-CPU margin is visible.
+    let day1_wait_t0 = std::time::Instant::now();
     wait_until_info(
-        120,
+        180,
         "day 1 activity across all 5 miners",
         || {
-            node_stats.lock().unwrap().accepted.len() >= 15
+            node_stats.lock().unwrap().accepted.len() >= 8
                 && account_accepted_pool_shares(&engine, &alice_id) >= 5
                 && account_accepted_pool_shares(&engine, &bob_id) >= 5
                 && account_accepted_pool_shares(&engine, &carol_id) >= 5
@@ -653,6 +667,11 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
         },
     )
     .await;
+    eprintln!(
+        "accounts day-1 wait completed in {:.2}s (node={})",
+        day1_wait_t0.elapsed().as_secs_f64(),
+        node_stats.lock().unwrap().accepted.len()
+    );
 
     // Privacy invariant: raw `pool_user`s must NEVER appear on /hub, /metrics, or /upstream/statements.
     let hub_text = http_get_text(&format!("{api_url}/hub")).await;
@@ -916,8 +935,10 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
     .await;
     assert!(
         r_alice.ok(),
-        "alice federation audit failed: {:?}",
-        r_alice.failures
+        "alice federation audit failed: failures={:?} rules={:?} notes={:?}",
+        r_alice.failures,
+        r_alice.rules,
+        r_alice.notes
     );
     assert_eq!(r_alice.rules[&2], auditor::Status::Pass);
     assert_eq!(r_alice.rules[&10], auditor::Status::Pass);
@@ -943,8 +964,10 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
     .await;
     assert!(
         r_bob.ok(),
-        "bob federation audit failed: {:?}",
-        r_bob.failures
+        "bob federation audit failed: failures={:?} rules={:?} notes={:?}",
+        r_bob.failures,
+        r_bob.rules,
+        r_bob.notes
     );
     assert_eq!(r_bob.rules[&10], auditor::Status::Pass);
     assert_eq!(r_bob.rules[&11], auditor::Status::Pass);
@@ -968,8 +991,10 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
     .await;
     assert!(
         r_carol.ok(),
-        "carol upstream audit failed: {:?}",
-        r_carol.failures
+        "carol upstream audit failed: failures={:?} rules={:?} notes={:?}",
+        r_carol.failures,
+        r_carol.rules,
+        r_carol.notes
     );
     assert_eq!(r_carol.rules[&2], auditor::Status::Pass);
     assert_eq!(r_carol.rules[&11], auditor::Status::Pass);
@@ -991,7 +1016,13 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
         clock.clone(),
     )
     .await;
-    assert!(r_dave.ok(), "dave sv2 audit failed: {:?}", r_dave.failures);
+    assert!(
+        r_dave.ok(),
+        "dave sv2 audit failed: failures={:?} rules={:?} notes={:?}",
+        r_dave.failures,
+        r_dave.rules,
+        r_dave.notes
+    );
     assert_eq!(r_dave.rules[&10], auditor::Status::Pass);
     assert_eq!(r_dave.rules[&11], auditor::Status::Pass);
 
@@ -1014,8 +1045,10 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
     .await;
     assert!(
         r_ctrl_fed.ok(),
-        "ctrl fed audit failed: {:?}",
-        r_ctrl_fed.failures
+        "ctrl fed audit failed: failures={:?} rules={:?} notes={:?}",
+        r_ctrl_fed.failures,
+        r_ctrl_fed.rules,
+        r_ctrl_fed.notes
     );
     assert_eq!(r_ctrl_fed.rules[&10], auditor::Status::Pass);
     assert_eq!(r_ctrl_fed.rules[&11], auditor::Status::NotApplicable);
@@ -1038,8 +1071,10 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
     .await;
     assert!(
         r_ctrl_up.ok(),
-        "ctrl up audit failed: {:?}",
-        r_ctrl_up.failures
+        "ctrl up audit failed: failures={:?} rules={:?} notes={:?}",
+        r_ctrl_up.failures,
+        r_ctrl_up.rules,
+        r_ctrl_up.notes
     );
     assert_eq!(r_ctrl_up.rules[&8], auditor::Status::Pass);
     assert_eq!(r_ctrl_up.rules[&9], auditor::Status::Pass);
@@ -1048,6 +1083,7 @@ async fn sv2_primary_accounts_split_auto_sv2_ingress_and_rules_1_to_11() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn sv1_primary_accounts_and_rules_1_to_11() {
+    const HUB_SHARE_DIFF: f64 = 1.0 / 16384.0;
     let day1: u64 = hubledger::util::now_ms() / DAY_MS + 1;
     let start_ms = day1 * DAY_MS + 60_000;
     let clock = Clock::starting_at(start_ms);
@@ -1071,7 +1107,8 @@ async fn sv1_primary_accounts_and_rules_1_to_11() {
         pl,
         chain.clone(),
         sharechain.clone(),
-        1.0 / 2048.0,
+        // Sample enough hub-shares to judge Rule 7 on the short account trace.
+        HUB_SHARE_DIFF,
         node_stats.clone(),
         TOKEN.into(),
     ));
@@ -1180,6 +1217,7 @@ async fn sv1_primary_accounts_and_rules_1_to_11() {
                 && account_accepted_pool_shares(&engine, &eve_id) >= 20
                 && work_in_window(&engine, &ctrl_id, d1_start, d1_end).1 >= 600
                 && sim.pool.identity_accounting(HUB_USER).0 >= 10
+                && pool_sim::enough_work_for_rule7(&engine.lock().unwrap(), HUB_SHARE_DIFF)
         },
         || {
             format!(
@@ -1236,8 +1274,10 @@ async fn sv1_primary_accounts_and_rules_1_to_11() {
     .await;
     assert!(
         r_eve.ok(),
-        "eve SV1 primary audit failed: {:?}",
-        r_eve.failures
+        "eve SV1 primary audit failed: failures={:?} rules={:?} notes={:?}",
+        r_eve.failures,
+        r_eve.rules,
+        r_eve.notes
     );
     assert_eq!(r_eve.rules[&2], auditor::Status::Pass);
     assert_eq!(r_eve.rules[&10], auditor::Status::Pass);
@@ -1261,8 +1301,10 @@ async fn sv1_primary_accounts_and_rules_1_to_11() {
     .await;
     assert!(
         r_ctrl.ok(),
-        "ctrl SV1 primary audit failed: {:?}",
-        r_ctrl.failures
+        "ctrl SV1 primary audit failed: failures={:?} rules={:?} notes={:?}",
+        r_ctrl.failures,
+        r_ctrl.rules,
+        r_ctrl.notes
     );
     assert_eq!(r_ctrl.rules[&10], auditor::Status::Pass);
     assert_eq!(r_ctrl.rules[&11], auditor::Status::NotApplicable);
@@ -1519,7 +1561,16 @@ async fn refused_capacity_eviction_idle_outage_and_strict_isolation() {
                 |r| r.get(0),
             )
             .unwrap();
-            recovered && rej >= 3
+            let fed_after: i64 = e
+                .store()
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM receipts WHERE npub = ?1 AND path = 'federation'",
+                    [&iso_d_id.0[..]],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            recovered && rej >= 3 && fed_after > fed_before_outage
         },
     )
     .await;
@@ -1827,10 +1878,29 @@ async fn cheats_skim_account_and_skew_split_caught_alone() {
         );
         let d1_start = day1 * DAY_MS;
         let d1_end = (day1 + 1) * DAY_MS;
-        wait_until(240, "1000 receipts for skewed account miner", || {
-            work_in_window(&engine, &skew_id, d1_start, d1_end).1 >= 1_000
-                && account_accepted_pool_shares(&engine, &skew_id) >= 15
-        })
+        wait_until(
+            600,
+            "account routing skew beyond the one-refresh band",
+            || {
+                let (w, n) = work_in_window(&engine, &skew_id, d1_start, d1_end);
+                let tot = w[0] + w[1];
+                let pct = if tot > 0 {
+                    w[1] as f64 * 100.0 / tot as f64
+                } else {
+                    100.0
+                };
+                if n < 1_000 || pct >= 47.2 || account_accepted_pool_shares(&engine, &skew_id) < 15 {
+                    return false;
+                }
+                let peak:i64=engine.lock().unwrap().store().conn().query_row(
+                    "SELECT max(n) FROM (SELECT count(*) OVER (ORDER BY unix_ms
+                      RANGE BETWEEN 999 PRECEDING AND CURRENT ROW) AS n FROM (
+                      SELECT unix_ms FROM receipts WHERE npub=?1 AND unix_ms>=?2
+                      UNION ALL SELECT unix_ms FROM account_receipts WHERE npub=?1 AND unix_ms>=?2))",
+                    (&skew_id.0[..],d1_start),|r|r.get(0)).unwrap();
+                peak*100 <= n
+            },
+        )
         .await;
         stop.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2010,6 +2080,9 @@ async fn sv2_proxy_non_blocking_account_open_m7() {
         0,
     )
     .expect("share found");
+    // R1: Start the share-ack clock when the share is actually sent (not before the
+    // test's own CPU grind of `nonce`), and print both timings.
+    let share_sent = std::time::Instant::now();
     conn.send(msg::mining(MiningOwned::SubmitSharesStandard(
         SubmitSharesStandardOwned {
             channel_id: ch1.channel_id,
@@ -2031,7 +2104,7 @@ async fn sv2_proxy_non_blocking_account_open_m7() {
             AnyMessageOwned::Mining(MiningOwned::SubmitSharesSuccess(ok))
                 if ok.channel_id == ch1.channel_id =>
             {
-                ch1_acked_at = Some(open_started.elapsed());
+                ch1_acked_at = Some(share_sent.elapsed());
             }
             AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannelSuccess(ok))
                 if ok.request_id == 2 =>
@@ -2051,6 +2124,7 @@ async fn sv2_proxy_non_blocking_account_open_m7() {
     }
     let ack_dt = ch1_acked_at.unwrap();
     let ch2_dt = ch2_opened_at.unwrap();
+    eprintln!("M7 timings: ch1_share_ack={ack_dt:?} ch2_open={ch2_dt:?}");
     assert!(
         ack_dt < Duration::from_millis(1_500),
         "M7 violated: channel 1 share ack stalled for {ack_dt:?} while channel 2 opened in {ch2_dt:?}"
@@ -2078,7 +2152,8 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
         let day1: u64 = hubledger::util::now_ms() / DAY_MS + 1;
         let clock = Clock::starting_at(day1 * DAY_MS + 60_000);
         let chain = Arc::new(SimChain::with_clock(
-            bits_for(1.0 / 256.0),
+            // Commit several paid windows over this short single-miner trace.
+            bits_for(1.0 / 2048.0),
             2,
             clock.clone(),
         ));
@@ -2104,7 +2179,8 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
             pl,
             chain.clone(),
             sharechain.clone(),
-            1.0 / 2048.0,
+            // Sample enough hub-shares to judge Rule 7 on the short account trace.
+            1.0 / 16384.0,
             node_stats.clone(),
             TOKEN.into(),
         ));
@@ -2183,7 +2259,8 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
 
         wait_until(20, "S1 hub ready", || {
             let e = engine.lock().unwrap();
-            e.current_job_on(Path::Federation).is_some()
+            e.node_live
+                && e.current_job_on(Path::Federation).is_some()
                 && e.current_job_on(Path::Upstream).is_some()
                 && e.upstream_session_up()
                 && e.miner_accounts_in_force()
@@ -2222,10 +2299,13 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
         let d1_start = day1 * DAY_MS;
         let d1_end = (day1 + 1) * DAY_MS;
         wait_until_info(
-            180,
-            "S1 day 1 receipts and pool shares for alice.s1",
+            300,
+            "S1 day 1 receipts, hub-shares and pool shares for alice.s1",
             || {
-                work_in_window(&engine, &alice_id, d1_start, d1_end).1 >= 600
+                let (work, n) = work_in_window(&engine, &alice_id, d1_start, d1_end);
+                node_stats.lock().unwrap().blocks.len() >= 4
+                    && work[0] >= 480
+                    && n >= 600
                     && account_accepted_pool_shares(&engine, &alice_id) >= 20
             },
             || {
@@ -2270,11 +2350,7 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
             clock,
         )
         .await;
-        assert!(
-            r.ok(),
-            "honest hub with 100x+ nominal_hashrate must pass Rules 1-11: {:?}",
-            r.failures
-        );
+        assert!(r.ok(), "honest hub with 100x+ nominal_hashrate must pass Rules 1-11: failures={:?} rules={:?} notes={:?}", r.failures, r.rules, r.notes);
         assert_eq!(r.rules[&2], auditor::Status::Pass);
         assert_eq!(r.rules[&10], auditor::Status::Pass);
         assert_eq!(r.rules[&11], auditor::Status::Pass);
@@ -2411,11 +2487,7 @@ async fn honest_high_hub_nominal_hashrate_and_pool_floor_pass_rules_1_to_11() {
             clock,
         )
         .await;
-        assert!(
-            r.ok(),
-            "honest hub with 128x pool target floored at pool/32 must pass Rules 1-11: {:?}",
-            r.failures
-        );
+        assert!(r.ok(), "honest hub with 128x pool target floored at pool/32 must pass Rules 1-11: failures={:?} rules={:?} notes={:?}", r.failures, r.rules, r.notes);
         assert_eq!(r.rules[&2], auditor::Status::Pass);
         assert_eq!(r.rules[&11], auditor::Status::Pass);
     }

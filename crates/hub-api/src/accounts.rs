@@ -198,6 +198,9 @@ pub struct AccountEntry {
     pub stale_retries: u32,
     pub outbox: Vec<AccountOutgoing>,
     pub pending: HashMap<u64, AccountPoolShareRow>,
+    /// Of `pending`, those held back until `submitblock` was called for the block they are:
+    /// never sent.
+    pub deferred: HashSet<u64>,
     pub next_tag: u64,
     pub outage: Option<AccountOutageRow>,
     pub day_outages: Vec<outage::OutageSpan>,
@@ -1385,6 +1388,7 @@ impl Engine {
             stale_retries: 0,
             outbox: Vec::new(),
             pending: HashMap::new(),
+            deferred: HashSet::new(),
             next_tag: 1,
             outage: None,
             day_outages,
@@ -1573,7 +1577,7 @@ impl Engine {
         }
     }
 
-    fn account_down(
+    pub(crate) fn account_down(
         &mut self,
         pool_user: &str,
         epoch: u64,
@@ -1648,8 +1652,12 @@ impl Engine {
                     to_write.push(row);
                 }
             }
-            for (_, mut row) in entry.pending.drain() {
-                row.verdict = PoolVerdict::Unconfirmed;
+            for (tag, mut row) in entry.pending.drain() {
+                row.verdict = if entry.deferred.remove(&tag) {
+                    PoolVerdict::Dropped
+                } else {
+                    PoolVerdict::Unconfirmed
+                };
                 row.code = Some("link-down".into());
                 row.updated_ms = now;
                 to_write.push(row);
@@ -1771,7 +1779,7 @@ impl Engine {
             return;
         };
         row.verdict = verdict;
-        row.code = code;
+        row.code = code.map(|c| c.chars().take(128).collect());
         row.ack_seq = ack_seq;
         row.updated_ms = now;
         let r = self.store.put_account_pool_share(&row);
@@ -1798,7 +1806,7 @@ impl Engine {
             for tag in tags {
                 if let Some(mut row) = entry.pending.remove(&tag) {
                     row.verdict = verdict;
-                    row.code = code.map(str::to_string);
+                    row.code = code.map(|c| c.chars().take(128).collect());
                     row.ack_seq = ack_seq;
                     row.updated_ms = now;
                     rows.push(row);
@@ -1858,6 +1866,10 @@ impl Engine {
         let tip_moved = hub_tip.is_some() && entry.upstream_tip != hub_tip;
         if entry.redeclare || tip_moved || now >= entry.next_ms {
             let force_fresh = entry.upstream_tip.is_none() || entry.stale_retries > 0;
+            // The pool is asked for no job the hub would not issue.
+            if self.check_ledger_open().is_err() {
+                return AccountDue::Idle;
+            }
             AccountDue::Declare {
                 expected_tip: if force_fresh { None } else { hub_tip },
                 force_fresh,
@@ -1944,6 +1956,8 @@ impl Engine {
             .upstream
             .as_ref()
             .map_or(5_000, |u| u.retry_secs.max(1) * 1000);
+        let may_issue = !matches!(ev, Sv2Event::JobActive { .. })
+            || self.may_issue_job("a miner account's job");
         let Some(entry) = self
             .accounts
             .links
@@ -2011,6 +2025,11 @@ impl Engine {
                     return Sv2EvAction::Continue;
                 }
                 let d = entry.declaring.take().expect("checked");
+                // Declared before the ledger was frozen, and taken by the pool after.
+                if !may_issue {
+                    entry.redeclare = true;
+                    return Sv2EvAction::Continue;
+                }
                 let ch_id = entry.channel.as_ref().map_or(0, |c| c.channel_id);
                 let pool_name = entry.pool_name.clone();
                 let account_id = entry.account_id;
@@ -2414,7 +2433,7 @@ impl Engine {
     }
 
     fn account_sv1_job(&mut self, pool_user: &str, epoch: u64, session_seq: u64, pj: PoolJob) {
-        if self.storage_error.is_some() {
+        if !self.may_issue_job("a miner account's job") {
             return;
         }
         let height = btc::coinbase_height(&pj.pool_coinb1).unwrap_or(0);
@@ -2560,6 +2579,91 @@ impl Engine {
             }
         }
         false
+    }
+
+    /// Length of an account's SV2 outbox (used by Q7 to defer block-level account SV2
+    /// dispatches until Attempt 1 to `bitcoind` finishes).
+    pub(crate) fn account_sv2_outbox_len(&self, account_id: Key32) -> usize {
+        self.accounts
+            .by_id
+            .get(&account_id)
+            .and_then(|pu| self.accounts.links.get(pu))
+            .map_or(0, |e| e.outbox.len())
+    }
+
+    /// Drain newly pushed account SV2 outbox items from `from_len..` to defer them onto
+    /// `PendingBlockSubmit` until Attempt 1 to `bitcoind` finishes (Q7).
+    pub(crate) fn pop_account_sv2_outbox_tail(
+        &mut self,
+        account_id: Key32,
+        from_len: usize,
+    ) -> Vec<AccountOutgoing> {
+        let Some(pu) = self.accounts.by_id.get(&account_id).cloned() else {
+            return Vec::new();
+        };
+        let Some(entry) = self.accounts.links.get_mut(&pu) else {
+            return Vec::new();
+        };
+        if from_len >= entry.outbox.len() {
+            return Vec::new();
+        }
+        let held: Vec<AccountOutgoing> = entry.outbox.drain(from_len..).collect();
+        entry.deferred.extend(held.iter().filter_map(|o| match o {
+            AccountOutgoing::Share { tag, .. } => Some(*tag),
+            _ => None,
+        }));
+        held
+    }
+
+    /// Release deferred account SV2 `Solution` / `Share` items after Attempt 1 to `bitcoind`
+    /// finishes (Q7).
+    pub(crate) fn release_deferred_account_sv2(
+        &mut self,
+        prev_hash: Hash32,
+        deferred: Option<(Key32, u64, Vec<AccountOutgoing>)>,
+    ) {
+        let Some((account_id, session, items)) = deferred else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let Some(pu) = self.accounts.by_id.get(&account_id).cloned() else {
+            return;
+        };
+        let now = self.now();
+        let mut dropped_rows = Vec::new();
+        {
+            let Some(entry) = self.accounts.links.get_mut(&pu) else {
+                return;
+            };
+            for item in &items {
+                if let AccountOutgoing::Share { tag, .. } = item {
+                    entry.deferred.remove(tag);
+                }
+            }
+            let tip_moved = entry.declared_tip.is_some_and(|t| t != prev_hash);
+            if entry.session_seq == session && entry.channel.is_some() && !tip_moved {
+                entry.outbox.extend(items);
+                return;
+            }
+            let why = if tip_moved { "stale-tip" } else { "link-down" };
+            // R6: A deferred share that was never sent must end `Dropped`, not `Unconfirmed`.
+            for item in items {
+                if let AccountOutgoing::Share { tag, .. } = item {
+                    if let Some(mut row) = entry.pending.remove(&tag) {
+                        row.verdict = PoolVerdict::Dropped;
+                        row.code = Some(why.into());
+                        row.updated_ms = now;
+                        dropped_rows.push(row);
+                    }
+                }
+            }
+        }
+        for row in dropped_rows {
+            let r = self.store.put_account_pool_share(&row);
+            self.check_store("account_pool_share", r);
+        }
     }
 
     /// Queue a pool-target share on an account's SV2 link (before local
@@ -2778,6 +2882,9 @@ mod tests {
     }
 
     impl ChainBackend for SlowChain {
+        fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
         fn tip(&self) -> Result<(u32, Hash32)> {
             Ok((100, [0x11; 32]))
         }
@@ -3084,5 +3191,222 @@ allow_miner_accounts = true
             obs_hr > 9.0e13 && obs_hr < 1.1e14,
             "expected ~100 TH/s observed account hashrate, got {obs_hr}"
         );
+    }
+
+    /// Y3 / B11: Per-account rejection codes from both `account_share_final` and
+    /// `account_shares_final_batch` are truncated to 128 chars before storing.
+    #[test]
+    fn b11_per_account_rejection_code_is_truncated_to_128_chars() {
+        let cfg = HubConfig::from_toml(
+            r#"
+[identity]
+payout_address = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"
+
+[network]
+chain = "regtest"
+
+[split]
+default = 50
+
+[[stratum]]
+listen = "127.0.0.1:3333"
+path = "split"
+
+[upstream]
+name = "sim-primary"
+protocol = "sv1"
+pool = "127.0.0.1:3334"
+user_identity = "hub.arr1"
+allow_miner_accounts = true
+"#,
+        )
+        .unwrap();
+
+        let key = SigningKey::from_seed("acct-b11-hub");
+        let chain: Arc<dyn ChainBackend> = Arc::new(SlowChain {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(1),
+        });
+        let clock = hubledger::util::Clock::starting_at(1_700_000_000_000);
+        let mut eng = Engine::with_clock(cfg, key, chain, None, None, clock.clone()).unwrap();
+        eng.sync_terms().unwrap();
+
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let miner = Key32([0xcc; 32]);
+        let plan = eng.account_acquire(ip, miner, "bob.rig").unwrap();
+
+        let make_row = |byte: u8| AccountPoolShareRow {
+            share_hash: Key32([byte; 32]),
+            account_id: plan.account_id,
+            npub: miner,
+            job_id: 1,
+            pool_job_id: 1,
+            channel_id: 0,
+            target: 0x207f_ffff,
+            seq: None,
+            verdict: PoolVerdict::Pending,
+            code: None,
+            ack_seq: None,
+            block: false,
+            created_ms: clock.now_ms(),
+            updated_ms: clock.now_ms(),
+            pool: "sim-primary".into(),
+        };
+        {
+            let entry = eng.accounts.links.get_mut("bob.rig").unwrap();
+            entry.pending.insert(1, make_row(1));
+            entry.pending.insert(2, make_row(2));
+        }
+
+        let long_single = format!("single-{}", "x".repeat(500));
+        let long_batch = format!("batch-{}", "y".repeat(500));
+        eng.account_share_final(
+            "bob.rig",
+            plan.epoch,
+            1,
+            PoolVerdict::Rejected,
+            Some(long_single),
+            None,
+        );
+        eng.account_shares_final_batch(
+            "bob.rig",
+            plan.epoch,
+            [2],
+            PoolVerdict::Rejected,
+            Some(&long_batch),
+            None,
+        );
+
+        let rows = eng
+            .store
+            .account_pool_shares(&miner, 0, u64::MAX / 2)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let code = row.code.as_deref().expect("rejection code stored");
+            assert_eq!(
+                code.chars().count(),
+                128,
+                "stored account rejection code must be truncated to 128 chars, got {}",
+                code.chars().count()
+            );
+        }
+    }
+
+    /// B9: a miner account's job keeps no snapshot, and is a job all the same. While the ledger
+    /// is frozen none is issued, though the pool took the job set, or sent its SV1 job, first.
+    #[test]
+    fn b9_a_frozen_ledger_issues_no_account_job() {
+        let cfg = HubConfig::from_toml(
+            r#"
+[identity]
+payout_address = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"
+
+[network]
+chain = "regtest"
+
+[split]
+default = 50
+
+[[stratum]]
+listen = "127.0.0.1:3333"
+path = "split"
+
+[upstream]
+name = "sim-primary"
+protocol = "sv1"
+pool = "127.0.0.1:3334"
+user_identity = "hub.arr1"
+allow_miner_accounts = true
+"#,
+        )
+        .unwrap();
+        for frozen in [false, true] {
+            let chain = Arc::new(SlowChain {
+                calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+            });
+            let clock = hubledger::util::Clock::starting_at(1_700_000_000_000);
+            let key = SigningKey::from_seed("frozen-account-hub");
+            let mut e =
+                Engine::with_clock(cfg.clone(), key, chain.clone(), None, None, clock).unwrap();
+            e.sync_terms().unwrap();
+            let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let (user, npub) = ("alice.rig", Key32([0xaa; 32]));
+            let p = e.account_acquire(ip, npub, user).unwrap();
+            let info = ChannelInfo {
+                channel_id: 1,
+                extranonce_prefix: vec![0; 4],
+                extranonce_size: 16,
+                target: [0xff; 32],
+                group_channel_id: 0,
+                pool_outputs: vec![sv2_link::coinbase::TxOut {
+                    value: 0,
+                    script: vec![0x51],
+                }],
+                pool_flags: 0,
+                jds_flags: 0,
+            };
+            let s = e.account_sv2_link_up(user, p.epoch, info).unwrap();
+            let due = e.account_sv2_job_due(user, p.epoch, s);
+            assert!(matches!(due, AccountDue::Declare { .. }));
+            let mut t = chain.template().unwrap();
+            t.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+            e.account_sv2_prepare_declare(user, p.epoch, s, t)
+                .unwrap()
+                .unwrap();
+            e.accounts
+                .links
+                .get_mut(user)
+                .unwrap()
+                .declaring
+                .as_mut()
+                .unwrap()
+                .sv2_job = Some(7);
+            if frozen {
+                e.freeze_payments("a test".into(), true);
+            }
+            let taken = Sv2Event::JobActive {
+                job: 7,
+                pool_job_id: 70,
+                target: [0xff; 32],
+            };
+            e.account_sv2_event(user, p.epoch, s, taken, None);
+            assert_eq!(e.jobs.is_empty(), frozen, "SV2");
+            if frozen {
+                let due = e.account_sv2_job_due(user, p.epoch, s);
+                assert!(matches!(due, AccountDue::Idle), "nor another declared");
+            }
+
+            e.jobs.clear();
+            let info = SessionInfo {
+                difficulty: 1.0,
+                version_mask: 0,
+                extranonce2_size: 8,
+                mode: NegotiatedMode::StandardSv1,
+                extranonce1: vec![0; 4],
+            };
+            let s = e.account_sv1_link_up(user, p.epoch, &info).unwrap();
+            let sent = PoolJob {
+                pool_job_id: "1".into(),
+                short_job_id: Some(1),
+                prevhash_stratum: "00".repeat(32),
+                prev_hash: [7; 32],
+                pool_coinb1: vec![1, 2, 3],
+                pool_coinb2: vec![4, 5, 6],
+                hub_coinb1: vec![1, 2, 3, 0xaa],
+                hub_coinb2: vec![4, 5, 6],
+                en2_pad_len: 0,
+                merkle_branch: vec![],
+                version: 0x2000_0000,
+                nbits: 0x207f_ffff,
+                ntime: 1_700_000_000,
+                clean_jobs: true,
+                difficulty: 1.0,
+                version_mask: 0,
+            };
+            e.account_sv1_event(user, p.epoch, s, Sv1Event::JobActive(sent));
+            assert_eq!(e.jobs.is_empty(), frozen, "SV1");
+        }
     }
 }

@@ -185,6 +185,7 @@ async fn run_audit(
                 hub_npub,
                 expected_script: Some(script),
                 donation_bps: None,
+                accepted_mode: Default::default(),
                 accepted_shares: Some(accepted),
                 grace_blocks: 0,
                 credit_tolerance_ppm: 0,
@@ -192,6 +193,7 @@ async fn run_audit(
                 path,
                 known_terms: vec![],
                 federation_id: None,
+                limits: None,
                 split,
                 account: None,
                 pool_days_file: None,
@@ -235,6 +237,15 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
 
     let node_stats = Arc::new(Mutex::new(PoolStats::default()));
     let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"sv2-ingress-node"), 3);
+    // The t-2 source is empty but final. Give it the required depth before
+    // midnight so the audit can positively judge routing at the floor.
+    {
+        let mut sc = sharechain.lock().unwrap();
+        let midnight = (d0 * 86_400) as u32;
+        for n in 0..24 {
+            sc.extend_with_targets(n, midnight - 300 + n * 10, 0x1f00_ffff, 0x1e1f_ffe0);
+        }
+    }
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_addr = pl.local_addr().unwrap().to_string();
     tokio::spawn(pool_sim::serve_ipc(
@@ -513,7 +524,7 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
     // Wait until all 5 miners accumulate shares on their expected paths.
     // Miners find blocks naturally on the 1/256 chain (no artificial tip loop
     // that would constantly stale upstream SV2 declarations).
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         let std_fed = (
             count_receipts(&engine, &id_std_fed, Path::Federation),
@@ -535,7 +546,21 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
             count_receipts(&engine, &id_sv1, Path::Federation),
             count_receipts(&engine, &id_sv1, Path::Upstream),
         );
-        if std_fed.0 >= 40
+        // Wait for >= 2 federation blocks so even if the node's very first share
+        // (which pays genesis alone) was a block, a later block still pays a
+        // hub-share and exercises Rules 1-6; and wait until every split miner's
+        // realized split is within 1.0% of its target (inside Rule 10's 2% band).
+        let fed_blocks = engine.lock().unwrap().metrics.path_blocks[0];
+        let in_band = |id: &Key32, target: f64| {
+            let (w, _) = work_by_path(&engine, id);
+            let tot = w[0] + w[1];
+            tot > 0 && ((w[1] as f64 * 100.0 / tot as f64) - target).abs() <= 1.0
+        };
+        // Leave enough federation work between commitments for Rule 7 to
+        // judge at least 32 expected shares at difficulty 1/2048.
+        if fed_blocks >= 2
+            && std_fed.0 + std_split.0 + ext_auto.0 + sv1.0 >= 1_600
+            && std_fed.0 >= 40
             && std_fed.1 == 0
             && ext_up.1 >= 40
             && ext_up.0 == 0
@@ -548,6 +573,9 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
             && (sv1.0 + sv1.1) >= 520
             && sv1.0 >= 220
             && sv1.1 >= 220
+            && in_band(&id_std_split, 50.0)
+            && in_band(&id_ext_auto, 90.0)
+            && in_band(&id_sv1, 50.0)
         {
             break;
         }
@@ -565,17 +593,17 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Verify realized splits on the split port.
+    // Verify realized splits on the split port (held to Rule 10's 2% band).
     let (w_s50, n_s50) = work_by_path(&engine, &id_std_split);
     let pct_s50 = w_s50[1] as f64 * 100.0 / (w_s50[0] + w_s50[1]) as f64;
     assert!(
-        (pct_s50 - 50.0).abs() <= 5.0,
+        (pct_s50 - 50.0).abs() <= 2.0,
         "SV2 ?split=50 drifted: {pct_s50:.2}% across {n_s50} receipts"
     );
     let (w_auto, n_auto) = work_by_path(&engine, &id_ext_auto);
     let pct_auto = w_auto[1] as f64 * 100.0 / (w_auto[0] + w_auto[1]) as f64;
     assert!(
-        (pct_auto - 90.0).abs() <= 5.0,
+        (pct_auto - 90.0).abs() <= 2.0,
         "SV2 ?split=auto (floor 10%) drifted: {pct_auto:.2}% across {n_auto} receipts"
     );
 
@@ -660,7 +688,13 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
             clock.clone(),
         )
         .await;
-        assert!(r.ok(), "{name} federation audit failed: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{name} federation audit failed: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 6] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{name}: rule {rule}");
         }
@@ -714,7 +748,13 @@ async fn sv2_ingress_standard_and_extended_pass_audits_beside_sv1() {
             clock.clone(),
         )
         .await;
-        assert!(r.ok(), "{name} upstream audit failed: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{name} upstream audit failed: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 8, 9] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{name}: rule {rule}");
         }

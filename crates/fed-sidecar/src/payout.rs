@@ -71,7 +71,7 @@ pub struct Cut {
     pub bps: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PayoutResult {
     pub outputs: Vec<TxOut>,
     pub donation_sats: u64,
@@ -132,26 +132,57 @@ pub fn credit_share<'a>(
     share: ShareWeight<'_>,
     uncles: impl IntoIterator<Item = ShareWeight<'a>>,
 ) {
-    let mut bonus: u128 = 0;
+    let mut included = Vec::new();
     for u in uncles {
-        w.split(
-            u.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT),
-            u.script,
-            u.payees,
-        );
-        bonus = bonus.saturating_add(u.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
+        w.split(uncle_weight(u.difficulty), u.script, u.payees);
+        included.push(u.difficulty);
     }
-    let own = share
-        .difficulty
-        .saturating_mul(DIFFICULTY_SCALE)
-        .saturating_add(bonus);
+    let own = share_weight(share.difficulty, included);
     w.split(own, share.script, share.payees);
+}
+
+/// What an uncle of this difficulty weighs.
+pub fn uncle_weight(difficulty: u128) -> u128 {
+    difficulty.saturating_mul(UNCLE_SCALED_WEIGHT)
+}
+
+/// What a share weighs, with the bonus for each uncle it includes.
+pub fn share_weight(difficulty: u128, uncles: impl IntoIterator<Item = u128>) -> u128 {
+    let bonus = uncles.into_iter().fold(0u128, |a, d| {
+        a.saturating_add(d.saturating_mul(NEPHEW_SCALED_BONUS))
+    });
+    difficulty
+        .saturating_mul(DIFFICULTY_SCALE)
+        .saturating_add(bonus)
 }
 
 /// Step 2 for one cut: returns the cut amount, or `None` when no output is made.
 fn cut(remaining: u64, c: Option<&Cut>) -> Option<u64> {
     let c = c.filter(|c| c.bps > 0)?;
     remaining.checked_mul(c.bps as u64).map(|a| a / BPS)
+}
+
+fn check_cuts(donation: Option<&Cut>, fee: Option<&Cut>) -> Result<(), PayoutError> {
+    match [donation, fee]
+        .into_iter()
+        .flatten()
+        .find(|c| c.bps as u64 > BPS)
+    {
+        Some(c) => Err(PayoutError::CutTooLarge(c.bps)),
+        None => Ok(()),
+    }
+}
+
+/// What step 2 leaves for the payees.
+pub fn after_cuts(
+    total_sats: u64,
+    donation: Option<&Cut>,
+    fee: Option<&Cut>,
+) -> Result<u64, PayoutError> {
+    check_cuts(donation, fee)?;
+    Ok([donation, fee]
+        .into_iter()
+        .fold(total_sats, |left, c| left - cut(left, c).unwrap_or(0)))
 }
 
 /// The coinbase outputs for `total_sats` paid over `window` (steps 1-4).
@@ -173,11 +204,7 @@ pub fn pay(
     fee: Option<&Cut>,
     chain: &str,
 ) -> Result<PayoutResult, PayoutError> {
-    for c in [donation, fee].into_iter().flatten() {
-        if c.bps as u64 > BPS {
-            return Err(PayoutError::CutTooLarge(c.bps));
-        }
-    }
+    check_cuts(donation, fee)?;
     let mut payees: Vec<(String, Vec<u8>, u128)> = Vec::new();
     for (script, &w) in weights {
         if w == 0 {

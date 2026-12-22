@@ -46,7 +46,11 @@ an upstream-only port's too, until a pool is back. The hub lists each outage
 (`GET /upstream/outages`), and rule 10 leaves the work in it out, up to 6 hours a day
 (`max_outage_secs_per_day`): a hub that claims longer outages fails it. To have rule 10
 check an upstream-only port, set `split = 100`. Rule 10 judges each UTC day once it is over,
-so today's line reads "not judged" until midnight UTC.
+so today's line reads "not judged" until midnight UTC. Automatic routing uses the
+sharechain from two UTC days earlier. If it was not final at midnight, or the
+deviation exceeds the usual limit by at most one routing quantum, the auditor
+reports an inconclusive result. Rule 7 can pass with a note when it judged at least
+one span and at most 2% of work remains unverified. Larger gaps require review.
 
 ### Optional: a Nostr identity
 
@@ -127,7 +131,7 @@ relays = ["wss://relay.example"]   # the hub's (GET /hub) and your own
 rpc_url = "http://127.0.0.1:38332"
 rpc_cookie = "~/.bitcoin/signet/.cookie"
 from_height = 260000            # first block to read: the chain's height when you started mining
-p2pool_api = "https://hub.example/node"   # a HashBridge node, for federated blocks
+p2pool_api = "https://hub.example/node"   # a HashBridge node's read-only API, for federated blocks
 
 [rules]
 state_file = "/data/audit-state.json"
@@ -139,7 +143,7 @@ publish = false                 # true once a run has passed
 
 `hb-miner init` prints this config for you, with `from_height` at the chain's height
 as you ran it and `grace_blocks` from the hub's distribution interval. For a federated
-hub it names `p2pool_api`, which only the operator can tell you: the auditor refuses to
+hub it names `p2pool_api`, available from signed `/hub` when enabled: the auditor refuses to
 run until you set it, and without it no federated block is audited (the report says
 so). Publish evidence once a run has passed: an auditor set up wrong would publish
 failures that are its own.
@@ -249,9 +253,16 @@ waits before an upstream day's due counts: a hub that published an interval of t
 otherwise never owe one. The defaults are the spec's: a hub pays within 7 days, and settles a day at
 most 7 days after it.
 
-`--accepted` counts your shares against the receipts the hub serves. The hub deletes receipts
-`receipts_retention_days` (`GET /hub`) after the block that paid them matured, so count only the shares
-since then.
+Count all workers for your miner identity across both paths and any linked account.
+Use `--accepted N` while mining to check that the hub issued at least N receipts.
+New receipts can arrive after you read the counter, so this mode skips the upper bound.
+For both checks, use the `--accepted N@from_ms..to_ms` argument printed by hb-miner,
+or `N@to_ms` for a cumulative count. Wait until every receipt feed has advanced more
+than a minute beyond the end time. Rule 2 includes that extra minute when checking for
+missing receipts and excludes the final minute when checking for excess. It allows
+up to `min(32, 4 + N/200)` extra receipts in the latter check. For stopped workers
+with drained queues, `--accepted-exact N` checks equality. A count spanning pruned
+history can be inconclusive. Counter discrepancies stay local.
 
 ### What the rules check
 
@@ -277,6 +288,16 @@ paid, and waits the hub's `hold_days` (no longer than `[rules] max_ehash_hold_da
 `n/a` means a rule had nothing to judge yet: rule 9 before a day settles, or rule 5
 before a block matures. A rule failing on history from before you joined is possible
 if you set `from_height` too low: start at the block you started mining.
+
+`not_judged` (exit `3` from `auditor run`, and a webhook alert on every `auditor watch`
+pass) means no rule failed, but at least one rule could not judge all of the audited
+window. On a federated hub, this happens under rule 7 whenever the hub declared a
+standalone fallback between two committed snapshots while work was credited — including
+after an honest hub restart if the hub refreshes and serves a standalone job briefly
+before the sharechain node delivers its first work. That `not_judged` status (and the
+recurring `watch` alert) persists for as long as the restart stretch remains inside the
+audited snapshot/block window (up to `hub_share_days` / `receipts_retention_days`, or
+until you advance `from_height` past the restart).
 
 After you change your payout address, the snapshots from before the change still pay
 the old one, and an audit set to the new address fails rule 5 on each of them ("leaf
@@ -306,3 +327,10 @@ It cannot show the hub will still be there tomorrow: between blocks, a hub holds
 it owes you, up to its published distribution policy. It also cannot show a block
 never existed, and a hub can lie about its own past until it rotates a stolen key.
 The threat model is in `01 - Build Spec.md` §10.
+
+### Cross-check federation data
+
+Federated TLS installs expose five read-only routes under /node by default.
+Operators can disable them with --no-node-api. Cross-check the signed hub URL
+against at least one independent federation operator’s /node URL on the same
+network. Never ask for a node administrator password.

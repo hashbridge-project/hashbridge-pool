@@ -94,6 +94,8 @@ pub struct HubPolicy {
     /// `alpha_fp` (Q64.64 PPLNS decay constant) pinned at first sight.
     #[serde(default, with = "opt_u128_str")]
     pub alpha_fp: Option<u128>,
+    #[serde(default, with = "opt_u128_str")]
+    pub q_work: Option<u128>,
     /// `rescale_log2_threshold` pinned at first sight.
     #[serde(default)]
     pub rescale_log2_threshold: Option<u32>,
@@ -434,6 +436,7 @@ mod tests {
             receipts_retention_days: 30,
             interval_s: 86_400,
             alpha_fp,
+            q_work: None,
             rescale_log2_threshold: Some(32),
         }
     }

@@ -426,6 +426,14 @@
       h.version = r.u8();
       if (h.version !== SNAPSHOT_V2) throw new Error('invalid snapshot version');
     }
+    if (r.p < b.length) {
+      if (r.u8() !== 2) throw new Error('invalid scoring version');
+      h.clock = {};
+      for (const k of ['q_work', 'alpha_fp', 'work_carry', 'cum_work_quanta']) h.clock[k] = r.int(16).toString();
+      const c = h.clock;
+      if (BigInt(c.work_carry) >= BigInt(c.q_work) || !BigInt(c.alpha_fp) || BigInt(c.alpha_fp) >= 1n << 64n)
+        throw new Error('invalid work clock');
+    }
     r.finish();
     return h;
   }
@@ -1665,7 +1673,67 @@
     return out;
   }
 
+  function workCredit(state, weight, q, alpha, threshold, miner = 0) {
+    const scores = new Map(state.scores);
+    const one = 1n << 64n;
+    let {d, total, carry, quanta, gen} = state;
+    const sum = carry + weight;
+    let n = sum / q;
+    if (n >= 1n << 20n) throw new Error('excessive work');
+    quanta += n;
+    carry = sum % q;
+    function advance(x, k) {
+      for (let a = alpha; k; k >>= 1n, a = a*a >> 64n) if (k & 1n) x = x*a >> 64n;
+      return x || 1n;
+    }
+    let rescale = null;
+    if (advance(d, n) < 1n << threshold) {
+      let lo = 1n, hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) / 2n;
+        if (advance(d, mid) < 1n << threshold) hi = mid;
+        else lo = mid + 1n;
+      }
+      const factor = advance(d, lo);
+      for (const [id, score] of scores) scores.set(id, score * factor >> 64n);
+      rescale = {scale_gen_old: gen, scale_gen_new: gen+1, factor_fp: String(factor)};
+      gen++;
+      n -= lo;
+      d = one;
+    }
+    d = advance(d, n);
+    scores.set(miner, (scores.get(miner) || 0n) + (weight << 64n) / d);
+    total = 0n;
+    for (const score of scores.values()) total += score;
+    return {d, total, scores, carry, quanta, gen, rescale};
+  }
+
+  function autoValue(chain, day, params, lag) {
+    const source = Math.max(0, day-lag);
+    const median = xs => xs.sort((a,b) => a < b ? -1 : a > b ? 1 : 0)[xs.length >> 1];
+    const mtps = chain.map((_, i) => median(chain.slice(Math.max(0,i-10),i+1).map(x => x.time)));
+    const lo = day < lag ? 0 : mtps.findIndex(t => t >= source*86400-7200);
+    const hi = day < lag ? 0 : mtps.findIndex(t => t >= (source+1)*86400);
+    if (day >= lag && (hi < 0 || hi+10 >= chain.length || (lag === 2 && mtps[hi+10] >= day*86400))) return null;
+    const rows = day < lag ? [] : chain.slice(lo,hi+1).filter(x => x.time >= source*86400 && x.time < (source+1)*86400);
+    const btc = x => fromCompactChecked(x.btc_bits);
+    const m = median(rows.map(btc));
+    const kept = rows.filter(x => btc(x) <= 4n*m && 4n*btc(x) >= m);
+    const mean = kept.length ? kept.reduce((acc,x) => acc + (btc(x)<<64n)/(fromCompactChecked(x.bits)||1n),0n)/BigInt(kept.length) : null;
+    const scaled = (mean || 0n)*2592000n;
+    const denom = BigInt(params.share_interval_s)<<64n;
+    const raw = scaled*10000n/(denom*BigInt(params.target_blocks_per_month));
+    const f = raw > 10000n ? 10000 : Math.max(params.floor_bps,Number(raw));
+    const milli = scaled*1000n/denom;
+    const ref = x => x ? {height:x.height,time:x.time} : null;
+    return {day, from_day:source, params,lo,hi,shares:kept.length,left_out:rows.length-kept.length,
+      first:ref(rows[0]),last:ref(rows.at(-1)),mean_q64:mean===null?null:String(mean),
+      expected_milli:mean===null?null:Number(milli >= 1n<<64n ? (1n<<64n)-1n : milli),
+      f_bps:f,upstream_bps:10000-f};
+  }
+
   const HB = {
+    workCredit, autoValue,
     hex, unhex, concat, eq, utf8,
     sha256, sha256d, taggedHash, TAGS,
     schnorrVerify, schnorrSign, pubFromSecret,

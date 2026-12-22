@@ -28,13 +28,15 @@
 //!
 //! No I/O: the caller fills a [`ShareIndex`] from the node's API.
 
-use crate::payee::{self, Limits, Payee, Weights};
-use crate::payout::{self, PayoutError, ShareWeight, Uncle, WindowShare};
+use crate::fold::{self, FoldStats, Weighed};
+use crate::intern::{Interner, ScriptId};
+use crate::payee::{Limits, Payee};
+use crate::payout::{share_weight, uncle_weight, PayoutError, Uncle, WindowShare};
 use hubledger::btc::TxOut;
 use hubledger::target::p2pool_difficulty;
 use hubledger::Key32;
 use primitive_types::U256;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// P2Poolv2 v0.16.2 `COINBASE_MATURITY` (non-sim build): shares this close to the
 /// paying share are not paid yet.
@@ -56,6 +58,27 @@ impl Default for WindowParams {
         }
     }
 }
+
+impl WindowParams {
+    /// How far below a paying share its window reaches.
+    pub fn depth(&self) -> u32 {
+        self.maturity_skip + self.window_shares
+    }
+
+    /// How many of the newest shares a running index keeps ([`ShareIndex::trim`]): a
+    /// window's depth, and a quarter of one more (3.7 days of the real one) for blocks that
+    /// wait for maturity or are decided again.
+    pub fn kept(&self) -> u32 {
+        self.depth() + self.slack()
+    }
+
+    fn slack(&self) -> u32 {
+        (self.depth() / 4).max(MIN_SLACK)
+    }
+}
+
+/// Trimming costs a walk over the index, so it waits for at least half of this many shares.
+const MIN_SLACK: u32 = 1_000;
 
 /// One sharechain share as the node's API reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,10 +108,21 @@ pub struct NodeShare {
 /// that, only to bound a walk up the chain.
 const UNCLE_REACH: u32 = 8;
 
+/// A share in a [`ShareIndex`], its scripts interned there.
+#[derive(Debug)]
+pub struct IndexedShare {
+    pub share: NodeShare,
+    payee: ScriptId,
+    /// The list's scripts and parts.
+    payees: Box<[(ScriptId, u32)]>,
+}
+
 /// Shares by hash and by Bitcoin header hash.
 #[derive(Debug, Default)]
 pub struct ShareIndex {
-    shares: HashMap<Key32, NodeShare>,
+    shares: HashMap<Key32, IndexedShare>,
+    /// Every script the shares name.
+    scripts: Interner,
     by_btc: HashMap<Key32, Key32>,
     /// The confirmed chain as the node last gave it. A running hub still holds shares
     /// that have left the chain, which an auditor starting later never saw, so what the
@@ -102,18 +136,28 @@ pub struct ShareIndex {
 impl ShareIndex {
     pub fn insert(&mut self, s: NodeShare) {
         self.by_btc.insert(s.btc_hash, s.hash);
-        self.shares.insert(s.hash, s);
+        let payee = self.scripts.intern(&s.payee);
+        let payees = s.payees.iter();
+        let payees = payees
+            .map(|p| (self.scripts.intern(&p.script), p.part))
+            .collect();
+        let held = IndexedShare {
+            payee,
+            payees,
+            share: s,
+        };
+        self.shares.insert(held.share.hash, held);
     }
 
     pub fn get(&self, hash: &Key32) -> Option<&NodeShare> {
-        self.shares.get(hash)
+        self.shares.get(hash).map(|s| &s.share)
     }
 
     /// A share the node reports confirmed at its height, in place of any there before.
     pub fn insert_confirmed(&mut self, s: NodeShare) {
         if let Some(old) = self.confirmed.insert(s.height, s.hash) {
             if old != s.hash {
-                let gone = self.shares.get(&old).map_or(s.time, |o| o.time.min(s.time));
+                let gone = self.get(&old).map_or(s.time, |o| o.time.min(s.time));
                 self.note_reorg(gone);
             }
         }
@@ -125,7 +169,7 @@ impl ShareIndex {
         let gone = self.confirmed.split_off(&(tip + 1));
         if let Some(time) = gone
             .values()
-            .filter_map(|h| self.shares.get(h))
+            .filter_map(|h| self.get(h))
             .map(|s| s.time)
             .min()
         {
@@ -137,6 +181,60 @@ impl ShareIndex {
         self.reorg_from = Some(self.reorg_from.map_or(time, |t| t.min(time)));
     }
 
+    /// Whether the share is on the confirmed chain as the node last gave it.
+    pub fn is_confirmed(&self, hash: &Key32) -> bool {
+        self.get(hash)
+            .is_some_and(|s| self.confirmed.get(&s.height) == Some(hash))
+    }
+
+    /// Forget what no window to come needs, so that an index that runs for months holds no
+    /// more than one that has just started: shares deeper than [`WindowParams::kept`] below
+    /// the tip, or below `wanted` if that is lower, those that left the chain with them, and
+    /// the scripts only they named. `indexed_from` is the lowest height indexed, and follows.
+    /// Shares below it can be read from the node again.
+    pub fn trim(&mut self, indexed_from: &mut u32, p: WindowParams, wanted: Option<u32>) -> bool {
+        let Some((&tip, _)) = self.confirmed.last_key_value() else {
+            return false;
+        };
+        let floor = tip.saturating_sub(p.kept());
+        let floor = wanted.map_or(floor, |w| w.min(floor));
+        if floor < indexed_from.saturating_add(p.slack() / 2) {
+            return false;
+        }
+        self.forget_below(floor);
+        *indexed_from = floor;
+        true
+    }
+
+    fn forget_below(&mut self, height: u32) {
+        self.confirmed = self.confirmed.split_off(&height);
+        // An uncle can be lower than the share that names it.
+        let named: HashSet<Key32> = self
+            .confirmed_shares()
+            .flat_map(|s| s.uncles.iter().copied())
+            .collect();
+        self.shares
+            .retain(|hash, s| s.share.height >= height || named.contains(hash));
+        let shares = &self.shares;
+        self.by_btc.retain(|_, hash| shares.contains_key(hash));
+
+        let mut live = vec![false; self.scripts.len()];
+        for s in self.shares.values() {
+            live[s.payee.index()] = true;
+            for (id, _) in &s.payees {
+                live[id.index()] = true;
+            }
+        }
+        let now = self.scripts.compact(&live);
+        let now = |id: ScriptId| now[id.index()].expect("a script a share names is kept");
+        for s in self.shares.values_mut() {
+            s.payee = now(s.payee);
+            for (id, _) in &mut s.payees {
+                *id = now(*id);
+            }
+        }
+    }
+
     /// The time from which the chain changed under what was read before, if it did since
     /// the last call: blocks found after it may pay another window than they did.
     pub fn take_reorg(&mut self) -> Option<u32> {
@@ -144,7 +242,7 @@ impl ShareIndex {
     }
 
     fn confirmed_shares(&self) -> impl DoubleEndedIterator<Item = &NodeShare> {
-        self.confirmed.values().filter_map(|h| self.shares.get(h))
+        self.confirmed.values().filter_map(|h| self.get(h))
     }
 
     /// The height of the highest confirmed share no newer than `time`.
@@ -180,7 +278,7 @@ impl ShareIndex {
 
     /// The share whose Bitcoin header hashes to `btc_hash`.
     pub fn by_btc_hash(&self, btc_hash: &Key32) -> Option<&NodeShare> {
-        self.by_btc.get(btc_hash).and_then(|h| self.shares.get(h))
+        self.by_btc.get(btc_hash).and_then(|h| self.get(h))
     }
 
     pub fn len(&self) -> usize {
@@ -189,6 +287,11 @@ impl ShareIndex {
 
     pub fn is_empty(&self) -> bool {
         self.shares.is_empty()
+    }
+
+    /// How many scripts the index holds, which is what an attribution's arrays are sized by.
+    pub fn scripts_len(&self) -> usize {
+        self.scripts.len()
     }
 }
 
@@ -228,38 +331,23 @@ pub struct Attribution {
     pub parts: Vec<(Key32, u64)>,
     /// For each hub share whose list the coinbase paid, those scripts, sorted.
     pub listed_paid: BTreeMap<Key32, Vec<Vec<u8>>>,
+    /// What the window's payout folded and dropped, every hub's together. Zeros for a
+    /// block no window explains.
+    pub fold: FoldStats,
 }
 
 /// A share of a window, borrowed from the index, with its uncles and each one's
 /// share chain difficulty.
 #[derive(Debug, Clone)]
 pub struct InWindow<'a> {
-    pub share: &'a NodeShare,
+    pub share: &'a IndexedShare,
     pub difficulty: u128,
-    pub uncles: Vec<(&'a NodeShare, u128)>,
-}
-
-impl InWindow<'_> {
-    /// The share and its uncles as the payout rule's step 1 reads them.
-    pub fn credit(&self, w: &mut Weights) {
-        fn weight(s: &NodeShare, difficulty: u128) -> ShareWeight<'_> {
-            ShareWeight {
-                script: &s.payee,
-                difficulty,
-                payees: &s.payees,
-            }
-        }
-        payout::credit_share(
-            w,
-            weight(self.share, self.difficulty),
-            self.uncles.iter().map(|(u, d)| weight(u, *d)),
-        );
-    }
+    pub uncles: Vec<(&'a IndexedShare, u128)>,
 }
 
 /// The shares the coinbase of `paying` pays, newest first, borrowed from the
-/// index: a window is up to 120,960 shares, each with a list of up to 256
-/// payees, too much to copy for every block or every tip tried.
+/// index: a window is up to 120,960 shares with three uncles each, every one with
+/// its list, too much to copy for every block or every tip tried.
 pub fn window_of<'a>(
     index: &'a ShareIndex,
     paying: &NodeShare,
@@ -273,34 +361,62 @@ pub fn window_of<'a>(
         .maturity_skip
         .saturating_sub(1)
         .min(paying.height.saturating_sub(p.maturity_skip));
-    let readable = |s: &'a NodeShare| match s.payee.is_empty() {
-        true => Err(AttributionError::Unreadable(s.hash)),
-        false => Ok(s),
-    };
-    let mut out = Vec::new();
+    let held = |h: &Key32| index.shares.get(h).ok_or(AttributionError::Missing(*h));
+    let mut shares = Vec::new();
     let mut seen = 0u32;
     let mut at = paying.prev;
-    while out.len() < p.window_shares as usize {
-        let s = index.get(&at).ok_or(AttributionError::Missing(at))?;
-        if seen >= skip {
-            let mut uncles = Vec::with_capacity(s.uncles.len());
-            for u in &s.uncles {
-                let us = index.get(u).ok_or(AttributionError::Missing(*u))?;
-                uncles.push((readable(us)?, p2pool_difficulty(us.bits, chain)));
+    // A missing parent is reported unless a share above it already refuses the window.
+    let mut missing = Ok(());
+    while shares.len() < p.window_shares as usize {
+        let s = match held(&at) {
+            Ok(s) => s,
+            Err(e) => {
+                missing = Err(e);
+                break;
             }
-            out.push(InWindow {
+        };
+        if seen >= skip {
+            shares.push(s);
+        }
+        seen += 1;
+        if s.share.height == 0 {
+            break;
+        }
+        at = s.share.prev;
+    }
+    let readable = |s: &'a IndexedShare| match s.share.payee.is_empty() {
+        true => Err(AttributionError::Unreadable(s.share.hash)),
+        false => Ok(s),
+    };
+    let parts = fold::in_parts(&shares, |shares| -> Result<Vec<_>, AttributionError> {
+        // Shares near each other have few distinct targets, most often one.
+        let mut last = (0u32, p2pool_difficulty(0, chain));
+        let mut difficulty = |bits: u32| {
+            if last.0 != bits {
+                last = (bits, p2pool_difficulty(bits, chain));
+            }
+            last.1
+        };
+        let mut window = Vec::with_capacity(shares.len());
+        for s in shares {
+            let mut uncles = Vec::with_capacity(s.share.uncles.len());
+            for u in &s.share.uncles {
+                let us = readable(held(u)?)?;
+                uncles.push((us, difficulty(us.share.bits)));
+            }
+            window.push(InWindow {
                 share: readable(s)?,
-                difficulty: p2pool_difficulty(s.bits, chain),
+                difficulty: difficulty(s.share.bits),
                 uncles,
             });
         }
-        seen += 1;
-        if s.height == 0 {
-            break;
-        }
-        at = s.prev;
+        Ok(window)
+    });
+    let mut out = Vec::with_capacity(shares.len());
+    for part in parts {
+        out.extend(part?);
     }
-    Ok(out)
+    missing.map(|()| out)
 }
 
 /// [`window_of`], copied out as the payout rule's [`WindowShare`]s, with each
@@ -318,20 +434,21 @@ pub fn window(
                 .uncles
                 .iter()
                 .map(|(u, d)| Uncle {
-                    payees: u.payees.clone(),
-                    script: u.payee.clone(),
+                    payees: u.share.payees.clone(),
+                    script: u.share.payee.clone(),
                     difficulty: *d,
                 })
                 .collect();
+            let share = &w.share.share;
             (
                 WindowShare {
-                    payees: w.share.payees.clone(),
-                    script: w.share.payee.clone(),
+                    payees: share.payees.clone(),
+                    script: share.payee.clone(),
                     difficulty: w.difficulty,
                     uncles,
                 },
-                w.share.btc_hash,
-                w.uncles.iter().map(|(u, _)| u.btc_hash).collect(),
+                share.btc_hash,
+                w.uncles.iter().map(|(u, _)| u.share.btc_hash).collect(),
             )
         })
         .collect())
@@ -471,6 +588,7 @@ pub fn attribute_no_share(
         hub_sats,
         parts: vec![(share, hub_sats)],
         listed_paid: BTreeMap::new(),
+        fold: FoldStats::default(),
     })
 }
 
@@ -491,35 +609,44 @@ pub fn attribute(
     p: WindowParams,
 ) -> Result<Attribution, AttributionError> {
     let win = window_of(index, paying, chain, p)?;
-    let mut weights = Weights::default();
+    let scripts = &index.scripts;
+    let mut credits = Vec::with_capacity(win.iter().map(|s| 1 + s.uncles.len()).sum());
     for s in &win {
-        s.credit(&mut weights);
+        let uncles = s.uncles.iter().map(|(u, d)| (*d, u.payee, &u.payees[..]));
+        let share = (s.difficulty, s.share.payee, &s.share.payees[..]);
+        fold::credit(&mut credits, share, uncles);
     }
-    let paid_to = |script: &[u8]| -> Option<u64> {
-        let mut v = coinbase.iter().filter(|o| o.script == script);
-        let first = v.next()?.value;
-        // Two outputs to one payee: not a P2Poolv2 split.
-        v.next().map_or(Some(first), |_| None)
-    };
+    let weighed = Weighed::new(scripts, &credits);
+
     let coinbase_total = coinbase
         .iter()
         .try_fold(0u64, |a, o| a.checked_add(o.value))
         .ok_or(AttributionError::CoinbaseOverflow)?;
-    // Every candidate payee and every share's fallback is a key in `weights.total`
-    // (including a fallback whose pre-fold remainder is 0 when a list sums to 2^32,
-    // which can still receive folded dust or >max_outputs weight). Folded scripts
-    // have no output, so on a valid coinbase with no finder cuts or duplicate
-    // payee outputs this equals the entire coinbase value.
-    let mut remaining = 0u64;
-    for script in weights.total.keys() {
-        remaining = remaining
-            .checked_add(paid_to(script).unwrap_or(0))
-            .ok_or(AttributionError::CoinbaseOverflow)?;
+    // What the coinbase pays each script the shares name. Two outputs to one payee are not
+    // a P2Poolv2 split, and count for nothing.
+    let mut paid_to: HashMap<ScriptId, Option<u64>> = HashMap::new();
+    for o in coinbase {
+        if let Some(id) = scripts.get(&o.script) {
+            let twice = paid_to.contains_key(&id);
+            paid_to.insert(id, (!twice).then_some(o.value));
+        }
     }
-    if remaining != coinbase_total {
+    let paid_to = |id: ScriptId| paid_to.get(&id).copied().flatten();
+    // Every candidate payee and every share's fallback is named by the window (including a
+    // fallback whose pre-fold remainder is 0 when a list sums to 2^32, which can still
+    // receive folded dust or >max_outputs weight). Folded scripts have no output, so on a
+    // valid coinbase with no finder cuts or duplicate payee outputs this equals the entire
+    // coinbase value.
+    let window_total: u64 = coinbase
+        .iter()
+        .filter_map(|o| scripts.get(&o.script))
+        .filter(|id| weighed.names(*id))
+        .filter_map(paid_to)
+        .sum();
+    if window_total != coinbase_total {
         return Err(AttributionError::UnaccountedSats {
             coinbase: coinbase_total,
-            window: remaining,
+            window: window_total,
         });
     }
     let hub_sats = coinbase
@@ -527,21 +654,24 @@ pub fn attribute(
         .filter(|o| o.script == hub_script)
         .map(|o| o.value)
         .sum();
+    let nothing = |fold: FoldStats| Attribution {
+        hub_sats,
+        parts: vec![],
+        listed_paid: BTreeMap::new(),
+        fold,
+    };
     if win.is_empty() {
-        return Ok(Attribution {
-            hub_sats,
-            parts: vec![],
-            listed_paid: BTreeMap::new(),
-        });
+        return Ok(nothing(FoldStats::default()));
     }
+    // The fold and the cap are the same under every ruleset.
     let limits = Limits::for_chain(chain);
-    let (expected, folded) = payee::pay_with_fold(weights, remaining, None, None, chain, &limits)?;
+    let paid = weighed.pay(window_total, None, None, chain, &limits)?;
     let mut expected_total = 0u64;
-    for o in &expected.outputs {
+    for o in &paid.result.outputs {
         expected_total = expected_total
             .checked_add(o.value)
             .ok_or(AttributionError::CoinbaseOverflow)?;
-        let found = paid_to(&o.script);
+        let found = scripts.get(&o.script).and_then(paid_to);
         if found != Some(o.value) {
             return Err(AttributionError::Mismatch {
                 script: hex::encode(&o.script),
@@ -558,68 +688,40 @@ pub fn attribute(
     }
 
     // The hub's shares and uncles: whole weight and list.
-    let mut items: BTreeMap<Key32, (u128, &[Payee])> = BTreeMap::new();
+    let hub = scripts.get(hub_script);
+    type Listed<'a> = &'a [(ScriptId, u32)];
+    let mut items: BTreeMap<Key32, (u128, Listed)> = BTreeMap::new();
     for s in &win {
-        if s.share.payee == hub_script {
-            let bonus = s
-                .uncles
-                .iter()
-                .fold(0u128, |a, (_, d)| a.saturating_add(*d));
-            let e = items.entry(s.share.btc_hash).or_default();
-            e.0 =
-                e.0.saturating_add(s.difficulty.saturating_mul(10).saturating_add(bonus));
-            e.1 = &s.share.payees;
-        }
-        for (u, d) in &s.uncles {
-            if u.payee == hub_script {
-                let e = items.entry(u.btc_hash).or_default();
-                e.0 = e.0.saturating_add(d.saturating_mul(9));
-                e.1 = &u.payees;
+        let uncles = s.uncles.iter().map(|(_, d)| *d);
+        let share = (s.share, share_weight(s.difficulty, uncles));
+        let uncles = s.uncles.iter().map(|(u, d)| (*u, uncle_weight(*d)));
+        for (s, weight) in std::iter::once(share).chain(uncles) {
+            if Some(s.payee) == hub {
+                let e = items.entry(s.share.btc_hash).or_default();
+                *e = (e.0.saturating_add(weight), &s.payees);
             }
         }
     }
-    if items.is_empty() {
-        return if hub_sats == 0 {
-            Ok(Attribution {
-                hub_sats,
-                parts: vec![],
-                listed_paid: BTreeMap::new(),
-            })
-        } else {
-            Err(AttributionError::NotInWindow)
+    let Some(hub) = hub.filter(|_| !items.is_empty()) else {
+        return match hub_sats {
+            0 => Ok(nothing(paid.stats)),
+            _ => Err(AttributionError::NotInWindow),
         };
-    }
+    };
 
     // What the coinbase paid through the hub.
-    let mut through_hub = hub_sats;
-    for o in &expected.outputs {
-        if o.script == hub_script {
-            continue;
-        }
-        let via = folded
-            .via
-            .get(&o.script)
-            .and_then(|v| v.get(hub_script))
-            .copied()
-            .unwrap_or(0);
-        let total = folded.total.get(&o.script).copied().unwrap_or(0);
-        if via > 0 && total > 0 {
-            let x = U256::from(o.value) * U256::from(via) / U256::from(total);
-            through_hub = through_hub.saturating_add(x.low_u64());
-        }
-    }
     let ws: Vec<u128> = items.values().map(|i| i.0).collect();
     let parts = items
         .keys()
         .copied()
-        .zip(split_by_weight(through_hub, &ws))
+        .zip(split_by_weight(paid.through(hub), &ws))
         .collect();
     let mut listed_paid = BTreeMap::new();
     for (hash, (_, list)) in &items {
         let mut paid: Vec<Vec<u8>> = list
             .iter()
-            .filter(|p| paid_to(&p.script).is_some())
-            .map(|p| p.script.clone())
+            .filter(|(id, _)| paid_to(*id).is_some())
+            .map(|(id, _)| scripts.script(*id).to_vec())
             .collect();
         paid.sort();
         if !paid.is_empty() {
@@ -630,12 +732,14 @@ pub fn attribute(
         hub_sats,
         parts,
         listed_paid,
+        fold: paid.stats,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{payee, payout};
 
     const CHAIN: &str = "signet";
     const BITS: u32 = 0x1b38_4bd7;
@@ -779,6 +883,114 @@ mod tests {
             "the earliest share it replaced"
         );
         assert_eq!(idx.take_reorg(), None, "said once");
+    }
+
+    /// A running index is no larger than one that has just started: shares deeper than any
+    /// window to come go, with those that left the chain and the scripts only they named,
+    /// and a block still in reach is attributed as before.
+    #[test]
+    fn a_running_index_forgets_what_no_window_needs() {
+        let p = WindowParams {
+            maturity_skip: 5,
+            window_shares: 6,
+        };
+        // Every share pays a script of its own, lists another, and names an uncle one below it.
+        let own = |tag: u32, h: u32| {
+            let mut s = vec![0x00, 0x14];
+            s.extend_from_slice(
+                &hubledger::sha256(&[tag.to_le_bytes(), h.to_le_bytes()].concat())[..20],
+            );
+            s
+        };
+        let share = |h: u32| NodeShare {
+            hash: key(&format!("share {h}")),
+            prev: match h {
+                0 => Key32::default(),
+                _ => key(&format!("share {}", h - 1)),
+            },
+            height: h,
+            bits: BITS,
+            payee: own(0, h),
+            payees: vec![Payee {
+                script: own(1, h),
+                part: 1 << 30,
+            }],
+            uncles: match h {
+                0 | 1 => vec![],
+                _ => vec![key(&format!("uncle {h}"))],
+            },
+            btc_hash: key(&format!("btc {h}")),
+            time: 1_000 + 10 * h,
+        };
+        let uncle = |h: u32| NodeShare {
+            hash: key(&format!("uncle {h}")),
+            height: h - 1,
+            payee: own(2, h),
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key(&format!("uncle btc {h}")),
+            ..share(h - 1)
+        };
+        let add = |idx: &mut ShareIndex, h: u32| {
+            idx.insert_confirmed(share(h));
+            if h > 1 {
+                idx.insert(uncle(h));
+            }
+        };
+        let mut idx = ShareIndex::default();
+        let mut from = 0;
+        let mut trims = 0;
+        for h in 0..6_000 {
+            add(&mut idx, h);
+            // One that lost its place, as a race leaves behind.
+            let mut lost = share(h);
+            lost.hash = key(&format!("lost {h}"));
+            lost.btc_hash = key(&format!("lost btc {h}"));
+            lost.payee = own(3, h);
+            idx.insert(lost);
+            trims += u32::from(idx.trim(&mut from, p, None));
+            let most = (p.kept() + p.slack() / 2 + 2) as usize;
+            assert!(
+                idx.confirmed.len() <= most,
+                "{} at {h}",
+                idx.confirmed.len()
+            );
+            assert!(idx.len() <= 3 * most, "{} at {h}", idx.len());
+            assert!(
+                idx.scripts_len() <= 4 * most,
+                "{} at {h}",
+                idx.scripts_len()
+            );
+        }
+        assert!((8..=12).contains(&trims), "{trims}");
+        assert_eq!(idx.by_btc.len(), idx.shares.len());
+        assert_eq!(idx.confirmed.keys().next(), Some(&from));
+        assert!(idx.get(&key("share 10")).is_none());
+        // The lowest share kept has its uncle, which is lower.
+        assert!(idx.get(&key(&format!("uncle {from}"))).is_some());
+        assert!(idx.is_confirmed(&key("share 5999")));
+        assert!(!idx.is_confirmed(&key("lost 5999")));
+        assert_eq!(idx.take_reorg(), None, "forgetting is no reorganisation");
+
+        // Every window left is as an index that never forgot has it.
+        let mut whole = ShareIndex::default();
+        (0..6_000).for_each(|h| add(&mut whole, h));
+        for h in [from + p.depth(), 5_500, 5_999] {
+            let coinbase = coinbase_on(&whole, &share(h - 1), p);
+            let hub = own(0, h - 6);
+            let of = |idx: &ShareIndex| attribute(idx, &share(h), &coinbase, &hub, CHAIN, p);
+            assert_eq!(of(&idx).unwrap(), of(&whole).unwrap(), "at {h}");
+        }
+
+        // What a waiting block needs is kept, however deep.
+        let held = from;
+        for h in 6_000..9_000 {
+            add(&mut idx, h);
+            idx.trim(&mut from, p, Some(held));
+        }
+        assert_eq!(from, held);
+        assert!(idx.trim(&mut from, p, None));
+        assert_eq!(from, 8_999 - p.kept());
     }
 
     #[test]
@@ -1436,18 +1648,13 @@ mod tests {
             window_shares: 100,
         };
         // Verify pre-fold weight on `script(hub)` is indeed 0.
-        let in_win = window_of(&idx, &paying, CHAIN, p).unwrap();
-        let mut pre = Weights::default();
-        for s in &in_win {
-            s.credit(&mut pre);
-        }
-        assert_eq!(pre.total.get(&script(hub)), Some(&0));
-
         let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
             .unwrap()
             .into_iter()
             .map(|w| w.0)
             .collect();
+        let pre = payout::window_weights_by_list(&win);
+        assert_eq!(pre.total.get(&script(hub)), Some(&0));
         let limits = Limits::for_chain(CHAIN);
         // Total 2_000 sats: X gets 500 < dust_sats (546) and folds into hub.
         let cb = payee::compute(&win, 2_000, None, None, CHAIN, &limits)
@@ -1539,11 +1746,12 @@ mod tests {
             maturity_skip: 1_000,
             window_shares: 1_000,
         };
-        let in_win = window_of(&idx, &paying, CHAIN, p).unwrap();
-        let mut pre = Weights::default();
-        for s in &in_win {
-            s.credit(&mut pre);
-        }
+        let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        let pre = payout::window_weights_by_list(&win);
         assert_eq!(pre.total.get(&hub_script), Some(&0));
 
         let total = 50_000_000_000u64;
@@ -1553,12 +1761,6 @@ mod tests {
             pre_out.outputs.iter().all(|o| o.value >= limits.dust_sats),
             "folding must be triggered by max_outputs, not dust"
         );
-
-        let win: Vec<WindowShare> = window(&idx, &paying, CHAIN, p)
-            .unwrap()
-            .into_iter()
-            .map(|w| w.0)
-            .collect();
         let cb = payee::compute(&win, total, None, None, CHAIN, &limits)
             .unwrap()
             .outputs;

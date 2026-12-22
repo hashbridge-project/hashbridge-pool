@@ -62,7 +62,29 @@ const TOKEN: &str = "test-token";
 const DIFF: f64 = 1.0 / 65536.0;
 /// The pool's channel difficulty: one share in eight goes to the pool.
 const POOL_DIFF: f64 = 1.0 / 8192.0;
+// Collect enough hub-shares for the federation audit on the short split trace.
+const HUB_SHARE_DIFF: f64 = 1.0 / 16384.0;
 const USER: &str = "hub1";
+
+/// True once a matured federated window payout has paid a hub-share whose
+/// snapshot holds `miner`'s leaf (what Rules 4 and 6 check).
+fn federated_block_paid_miner(e: &mut Engine, miner: &Key32) -> bool {
+    let blocks: Vec<Key32> = e
+        .state
+        .window_payouts
+        .iter()
+        .map(|w| w.block_hash)
+        .collect();
+    let mut seqs: Vec<u32> = blocks
+        .iter()
+        .flat_map(|b| e.store().payout_shares(b).unwrap())
+        .map(|p| p.snapshot_seq)
+        .collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    seqs.iter()
+        .any(|&q| e.proof_body(Path::Federation, q, miner).is_ok())
+}
 
 fn port(listen: String, path: &str) -> StratumCfg {
     StratumCfg {
@@ -140,7 +162,7 @@ async fn start_with(
             pl,
             chain.clone(),
             sharechain.clone(),
-            1.0 / 2048.0,
+            HUB_SHARE_DIFF,
             stats.clone(),
             TOKEN.into(),
         ));
@@ -342,6 +364,7 @@ impl Hub {
                 hub_npub,
                 expected_script: Some(script),
                 donation_bps: None,
+                accepted_mode: Default::default(),
                 accepted_shares: Some(accepted),
                 grace_blocks: 0,
                 credit_tolerance_ppm: 0,
@@ -349,6 +372,7 @@ impl Hub {
                 path,
                 known_terms: vec![],
                 federation_id: None,
+                limits: None,
                 split: None,
                 account: None,
                 pool_days_file: None,
@@ -474,7 +498,7 @@ async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
             .iter()
             .filter(|r| r.block && h.chain.block_height(&r.share_hash).is_some())
             .count();
-        let e = h.engine.lock().unwrap();
+        let mut e = h.engine.lock().unwrap();
         log.accepted_shares() >= 40
             && log.acks.len() >= 4
             && log
@@ -490,9 +514,11 @@ async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
                 .filter(|r| r.accepted == Some(true))
                 .count()
                 >= 5
-            // The node's windows paid, so the federation audit has blocks
-            // and snapshots to check.
-            && e.metrics.node_window_payouts >= 2
+            && pool_sim::enough_work_for_rule7(&e, HUB_SHARE_DIFF)
+            // A matured federated window payout has paid a hub-share whose
+            // snapshot holds `half`'s leaf, so the federation audit has a
+            // real block and snapshot for `half` (rules 4 and 6).
+            && federated_block_paid_miner(&mut e, &half.id)
     })
     .await;
     {
@@ -883,18 +909,29 @@ async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
     // The auditors: rules 1 to 7 on the federation path for the split
     // worker, rules 1 to 4 on the upstream path for every upstream worker.
     let r = hub.audit(Path::Federation, &half).await;
-    assert!(r.ok(), "split=50 federation audit: {:?}", r.failures);
-    for rule in 1..=6u8 {
+    assert!(
+        r.ok(),
+        "split=50 federation audit: failures={:?} rules={:?} notes={:?}",
+        r.failures,
+        r.rules,
+        r.notes
+    );
+    for rule in 1..=7u8 {
         assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
-    assert_ne!(r.rules[&7], auditor::Status::Fail);
     for (who, m) in [
         ("split=50", &half),
         ("path=upstream", &up),
         ("upstream port", &solo),
     ] {
         let r = hub.audit(Path::Upstream, m).await;
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in 1..=4u8 {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -919,12 +956,15 @@ async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
     assert!(old.sv2.is_some());
     let stale_before = hub.engine.lock().unwrap().metrics.upstream_stale_shares;
     hub.chain.advance(1);
-    let new_tip = hub.chain.blocks().last().unwrap().hash.0;
+    // R1: Wait for a custom job on whatever the chain's live tip is (a miner's own block
+    // can advance the chain past the tip we read immediately after `advance(1)`).
     hub.wait(30, "a custom job on the new tip", |h| {
+        let cur_tip = h.chain.blocks().last().unwrap().hash.0;
         let e = h.engine.lock().unwrap();
-        e.sv2.declared_tip == Some(new_tip)
+        cur_tip != old.template.prev_hash
+            && e.sv2.declared_tip == Some(cur_tip)
             && e.current_job_on(Path::Upstream)
-                .is_some_and(|j| j.sv2.is_some() && j.template.prev_hash == new_tip)
+                .is_some_and(|j| j.sv2.is_some() && j.template.prev_hash == cur_tip)
     })
     .await;
     assert!(
@@ -950,11 +990,26 @@ async fn the_upstream_path_mines_custom_jobs_for_an_sv2_pool() {
             .unwrap();
         assert_eq!(receipts, 0, "no receipt");
     }
-    let fresh = {
-        let e = hub.engine.lock().unwrap();
-        e.current_job_on(Path::Upstream).cloned().unwrap()
-    };
-    let share = probe(&hub, &fresh, prober, [0xee, 0, 0, 2]).unwrap();
+    // R1: Retry grabbing the current job if a miner's block moved the tip between
+    // reading `fresh` and submitting the probe share.
+    let mut share = None;
+    for attempt in 0..8u8 {
+        let fresh = {
+            let e = hub.engine.lock().unwrap();
+            e.current_job_on(Path::Upstream).cloned().unwrap()
+        };
+        match probe(&hub, &fresh, prober, [0xee, 0, 0, 2 + attempt]) {
+            Ok(s) => {
+                share = Some(s);
+                break;
+            }
+            Err(SubmitError::Stale) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(other) => panic!("unexpected error on fresh job probe: {other:?}"),
+        }
+    }
+    let share = share.expect("fresh job probe accepted within 8 attempts");
     {
         let e = hub.engine.lock().unwrap();
         assert!(e.state.upstream.ledger.stored(&prober) > 0);
@@ -1042,8 +1097,17 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
     .await;
     let routed = outage(&hub).unwrap().routed_ms.unwrap();
     assert!(routed >= o.start_ms + 3_000);
-    tokio::time::sleep(Duration::from_secs(4)).await;
     let settled = routed + 1_500;
+    hub.wait(
+        15,
+        "all three sessions mining federation after outage routing",
+        |h| {
+            [&half, &up, &solo]
+                .iter()
+                .all(|m| h.receipts_after(&m.id, settled).0 > 0)
+        },
+    )
+    .await;
     for (who, m) in [
         ("split=50", &half),
         ("path=upstream", &up),
@@ -1233,7 +1297,13 @@ async fn an_outage_falls_back_to_solo_then_to_the_federation() {
     // The upstream audit passes for the worker that mined custom jobs and
     // solo jobs through all of it.
     let r = hub.audit(Path::Upstream, &solo).await;
-    assert!(r.ok(), "upstream port audit: {:?}", r.failures);
+    assert!(
+        r.ok(),
+        "upstream port audit: failures={:?} rules={:?} notes={:?}",
+        r.failures,
+        r.rules,
+        r.notes
+    );
     for rule in 1..=4u8 {
         assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
@@ -1426,12 +1496,17 @@ async fn the_hub_fails_back_to_its_primary() {
     .await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(active_pool(&hub), 1, "waits for a tip");
-    // Wait until a probe sets ready_tip (on the next tip) or refuse the 2nd
-    // custom job after current log count so standby fails after probe passed.
-    let cj_target = hub.sims[0].log().custom_jobs.len() as u32 + 1;
-    hub.sims[0].update_faults(|f| {
-        f.refuse_custom_job = Some(Refuse::nth(cj_target, "invalid-mining-job-token"))
-    });
+    // Wait for a probe to just complete (so the probe loop is sleeping for its next
+    // interval and cannot race to clear `probe.ok_since`), then refuse custom jobs on
+    // primary and advance the tip so standby failback deterministically fails and doubles
+    // the failback wait from 3 s to 6 s.
+    let cj_before = hub.sims[0].log().custom_jobs.len();
+    hub.wait(5, "primary probe just completed", |h| {
+        h.sims[0].log().custom_jobs.len() > cj_before
+    })
+    .await;
+    hub.sims[0]
+        .update_faults(|f| f.refuse_custom_job = Some(Refuse::every("invalid-mining-job-token")));
     hub.chain.advance(1);
     hub.wait(10, "standby failback fails and doubles wait", |h| {
         h.engine.lock().unwrap().upstream_failback_wait_ms() == 6_000
@@ -1444,10 +1519,16 @@ async fn the_hub_fails_back_to_its_primary() {
         assert!(e.sv2.channel.is_some());
     }
 
-    // Clear fault: probes pass for the doubled 6 s wait, then next tip cuts
-    // over via make-before-break with zero outage row.
+    // Clear fault: wait until the probe loop has both satisfied the doubled 6 s wait
+    // AND armed `ready_tip` (so the very next `chain.advance(1)` triggers failback instead
+    // of merely arming `ready_tip`), then advance the tip for make-before-break cutover.
     hub.sims[0].update_faults(|f| f.refuse_custom_job = None);
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    hub.wait(
+        20,
+        "primary probes armed ready_tip after doubled wait",
+        |h| h.engine.lock().unwrap().sv2.probe.ready_tip.is_some(),
+    )
+    .await;
     assert_eq!(active_pool(&hub), 1, "waits for a tip after doubled wait");
     hub.chain.advance(1);
     hub.wait(20, "the hub back on the primary", |h| {
@@ -1633,6 +1714,12 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
             .is_some_and(|ok| e.now() >= ok + e.upstream_failback_wait_ms())
     })
     .await;
+    // Snapshot the latest backup custom job right before cutover so it is still inside
+    // Engine's recent-job window when probed for `SubmitError::Stale` right after cutover.
+    let backup_job = {
+        let e = hub.engine.lock().unwrap();
+        e.current_job_on(Path::Upstream).cloned().unwrap()
+    };
     chain.advance_with_fees(1, 25_000);
     tokio::time::sleep(Duration::from_millis(600)).await;
     chain.advance_with_fees(1, 25_000);
@@ -1649,11 +1736,11 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
     assert_eq!(hub.receipts_after(&probe_miner, 0), (0, 0));
     let before_back = hub.sims[0].log().accepted_shares();
     hub.wait(
-        180,
-        "more shares on primary, >= 600 receipts, and >= 1 block per path",
+        300,
+        "more shares on primary, >= 600 receipts, a federated window payout paying this miner, and >= 1 upstream block",
         |h| {
-            let e = h.engine.lock().unwrap();
-            let fed_ok = e.metrics.node_window_payouts >= 1;
+            let mut e = h.engine.lock().unwrap();
+            let fed_ok = federated_block_paid_miner(&mut e, &m.id);
             let up_ok = e.metrics.path_blocks[1] >= 1;
             drop(e);
             h.sims[0].log().accepted_shares() > before_back
@@ -1713,11 +1800,29 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
             c.clock = audit_clock;
         })
         .await;
-    assert!(r_fed.ok(), "federation audit failed: {:?}", r_fed.failures);
+    assert!(
+        r_fed.failures.is_empty(),
+        "federation audit failed: failures={:?} rules={:?} notes={:?}",
+        r_fed.failures,
+        r_fed.rules,
+        r_fed.notes
+    );
     for rule in [1u8, 2, 3, 4, 5, 6, 10] {
-        assert_eq!(r_fed.rules[&rule], auditor::Status::Pass, "rule {rule}");
+        assert_eq!(
+            r_fed.rules[&rule],
+            auditor::Status::Pass,
+            "rule {rule} (rules={:?} notes={:?})",
+            r_fed.rules,
+            r_fed.notes
+        );
     }
-    assert_ne!(r_fed.rules[&7], auditor::Status::Fail);
+    assert_ne!(
+        r_fed.rules[&7],
+        auditor::Status::Fail,
+        "rule 7 (rules={:?} notes={:?})",
+        r_fed.rules,
+        r_fed.notes
+    );
 
     let audit_clock = clock.clone();
     let r_up = hub
@@ -1725,7 +1830,13 @@ async fn make_before_break_failback_passes_fpps_and_audit_rules() {
             c.clock = audit_clock;
         })
         .await;
-    assert!(r_up.ok(), "upstream audit failed: {:?}", r_up.failures);
+    assert!(
+        r_up.ok(),
+        "upstream audit failed: failures={:?} rules={:?} notes={:?}",
+        r_up.failures,
+        r_up.rules,
+        r_up.notes
+    );
     for rule in [1u8, 2, 3, 4, 5, 8, 9] {
         assert_eq!(r_up.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
@@ -1957,11 +2068,11 @@ async fn make_before_break_forward_failover_cascades_and_passes_audit_rules() {
     //    verify Audit Rules 1-10.
     let after_handover = clock.now_ms();
     hub.wait(
-        180,
-        "enough post-handover receipts and >= 1 block per path for audit",
+        300,
+        "enough post-handover receipts, a federated window payout paying this miner, and >= 1 upstream block for audit",
         |h| {
-            let e = h.engine.lock().unwrap();
-            let fed_ok = e.metrics.node_window_payouts >= 1;
+            let mut e = h.engine.lock().unwrap();
+            let fed_ok = federated_block_paid_miner(&mut e, &m.id);
             let up_ok = e.metrics.path_blocks[1] >= 1;
             drop(e);
             let (f, u) = h.receipts_after(&m.id, after_handover);
@@ -2008,11 +2119,29 @@ async fn make_before_break_forward_failover_cascades_and_passes_audit_rules() {
             c.clock = audit_clock;
         })
         .await;
-    assert!(r_fed.ok(), "federation audit failed: {:?}", r_fed.failures);
+    assert!(
+        r_fed.failures.is_empty(),
+        "federation audit failed: failures={:?} rules={:?} notes={:?}",
+        r_fed.failures,
+        r_fed.rules,
+        r_fed.notes
+    );
     for rule in [1u8, 2, 3, 4, 5, 6, 10] {
-        assert_eq!(r_fed.rules[&rule], auditor::Status::Pass, "rule {rule}");
+        assert_eq!(
+            r_fed.rules[&rule],
+            auditor::Status::Pass,
+            "rule {rule} (rules={:?} notes={:?})",
+            r_fed.rules,
+            r_fed.notes
+        );
     }
-    assert_ne!(r_fed.rules[&7], auditor::Status::Fail);
+    assert_ne!(
+        r_fed.rules[&7],
+        auditor::Status::Fail,
+        "rule 7 (rules={:?} notes={:?})",
+        r_fed.rules,
+        r_fed.notes
+    );
 
     let audit_clock = clock.clone();
     let r_up = hub
@@ -2020,7 +2149,13 @@ async fn make_before_break_forward_failover_cascades_and_passes_audit_rules() {
             c.clock = audit_clock;
         })
         .await;
-    assert!(r_up.ok(), "upstream audit failed: {:?}", r_up.failures);
+    assert!(
+        r_up.ok(),
+        "upstream audit failed: failures={:?} rules={:?} notes={:?}",
+        r_up.failures,
+        r_up.rules,
+        r_up.notes
+    );
     for rule in [1u8, 2, 3, 4, 5, 8, 9] {
         assert_eq!(r_up.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
@@ -2365,4 +2500,128 @@ async fn custom_jobs_take_the_pools_ntime_and_replays_are_duplicates() {
         e.submit(miner, "probe", &fresh).unwrap();
         assert!(e.storage_error.is_none());
     }
+}
+
+/// Q1: Even when `ChainBackend::template()` takes 250 ms, shares credited on the
+/// old tip while `template()` is in flight are drained in the same lock hold that
+/// advances `declared_tip` and sent BEFORE `declare_job`, so the pool never
+/// refuses them as `stale-share` (TDR 06a §5.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q1_slow_template_fetch_never_causes_stale_pool_shares() {
+    struct SlowTemplate {
+        inner: Arc<SimChain>,
+        delay: Duration,
+    }
+    impl hub_api::chain::ChainBackend for SlowTemplate {
+        fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn template(&self) -> anyhow::Result<hub_api::chain::Template> {
+            std::thread::sleep(self.delay);
+            self.inner.template()
+        }
+        fn tip(&self) -> anyhow::Result<(u32, hubledger::Hash32)> {
+            self.inner.tip()
+        }
+        fn submit_block(&self, block: &[u8]) -> anyhow::Result<Option<String>> {
+            self.inner.submit_block(block)
+        }
+        fn sign_payments(
+            &self,
+            from_script: &[u8],
+            outputs: &[hubledger::btc::TxOut],
+        ) -> anyhow::Result<(hubledger::Hash32, Vec<u8>)> {
+            self.inner.sign_payments(from_script, outputs)
+        }
+        fn coinbase_at(
+            &self,
+            height: u32,
+        ) -> anyhow::Result<Option<(hubledger::Hash32, Vec<hubledger::btc::TxOut>)>> {
+            self.inner.coinbase_at(height)
+        }
+    }
+
+    let chain = Arc::new(SimChain::new(bits_for(1.0 / 256.0), 2));
+    let slow_chain: Arc<dyn hub_api::chain::ChainBackend> = Arc::new(SlowTemplate {
+        inner: chain.clone(),
+        delay: Duration::from_millis(250),
+    });
+    let sim = sv2_sim::start(&chain, SimConfig::default()).await.unwrap();
+
+    let mut cfg = hub_config(None, "normal", 2);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap().to_string();
+    cfg.stratum = vec![port(up_addr.clone(), "upstream")];
+    cfg.upstream = Some(sv2_sim::upstream_cfg(&sim, USER));
+    cfg.validate().unwrap();
+    let key = cfg.hub_key().unwrap();
+    let engine = Arc::new(Mutex::new(
+        Engine::new(cfg.clone(), key, slow_chain, None, None).unwrap(),
+    ));
+    let (up_tx, up_rx) = tokio::sync::watch::channel(None);
+    let (fed_tx, _fed_rx) = tokio::sync::watch::channel(None);
+    let t_dr = tokio::spawn(stratum::run_driver(engine.clone(), fed_tx, 100));
+    let t_sv2 = tokio::spawn(sv2_upstream::run(engine.clone(), up_tx.clone()));
+    let t_up = tokio::spawn(stratum::run_upstream_driver(engine.clone(), up_tx, 100));
+    let t_st = tokio::spawn(stratum::serve(
+        engine.clone(),
+        up_listener,
+        cfg.stratum[0].clone(),
+        stratum::Feeds::single(Path::Upstream, up_rx),
+    ));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mstats = Arc::new(hb_miner::client::MinerStats::default());
+    let miner_addr = pool_sim::address_for(&p2wpkh_for(b"q1-slow-tpl-miner"));
+    {
+        let mcfg = hb_miner::client::MinerConfig {
+            url: up_addr,
+            user: format!("{miner_addr}.cpu0"),
+            password: "x".into(),
+            threads: 2,
+        };
+        let (stop, mstats) = (stop.clone(), mstats.clone());
+        std::thread::spawn(move || hb_miner::client::mine_forever(&mcfg, stop, mstats));
+    }
+
+    // Wait for first active custom job, then advance the tip 10 times while mining
+    // continuously so shares arrive during the 250 ms `template()` window on every tip.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while engine.lock().unwrap().metrics.upstream_jobs_active < 1 {
+        assert!(std::time::Instant::now() < deadline, "no active custom job");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        chain.advance(1);
+    }
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(60);
+    while sim.log().accepted_shares() < 30 {
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "too few accepted pool shares: {}",
+            sim.log().accepted_shares()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    t_dr.abort();
+    t_sv2.abort();
+    t_up.abort();
+    t_st.abort();
+
+    let rejected: Vec<_> = engine
+        .lock()
+        .unwrap()
+        .store()
+        .pool_shares(0, u64::MAX / 2, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.verdict == PoolVerdict::Rejected)
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "slow template fetch caused rejected pool shares: {rejected:?}"
+    );
 }

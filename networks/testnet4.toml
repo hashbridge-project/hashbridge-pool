@@ -1,3 +1,6 @@
+# The Testnet4 chain after the live one, which keeps ruleset 1 (legacy/testnet4-v1.toml).
+# It has not been started (phase 3): the genesis below is still the live chain's, so
+# scripts/hub-up.sh refuses to join with this file, and it names no seeds.
 # See README.md. Hashed into federation_id, all but seeds and dns_seeds.
 schema = 1
 chain = "testnet4"
@@ -6,11 +9,12 @@ asert_halflife_secs = 600
 window_shares = 120960
 maturity_skip = 6048
 uncle_depth = 3
-max_payees = 256
+ruleset_version = 2
+max_uncles = 3
+max_payees = 16
 max_outputs = 500
 dust_sats = 546
 floor_bits = "1b384bd7"
 genesis_time = 1796198400
 genesis_share_hash = "90e2b7d6bc805f33247c18b2ae5ad3d0e33ca3f0eab647c2c3d895f2c3dd2e26"
-seeds = ["/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]
-dns_seeds = ["seed.testnet4.hashbridge.io:6884"]
+seeds = []

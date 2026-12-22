@@ -155,7 +155,7 @@ Shares carry no transactions but their coinbase, and the chain does not grow wit
 
 ## 6. Payout
 
-If the share chain credited only hubs, every hub would be a bank. Each share therefore carries a payee list of up to 256 entries, each an output script and a part of the share in units of 2^-32. The hub derives the list from the snapshot the share commits. For a miner with score s out of total T, donation rate b, and hub fee h:
+If the share chain credited only hubs, every hub would be a bank. Each share therefore carries a payee list of up to 16 entries, each an output script and a part of the share in units of 2^-32. The hub derives the list from the snapshot the share commits. For a miner with score s out of total T, donation rate b, and hub fee h:
 
 ```
     part = floor( 2^32 * s * (1 - b) * (1 - h) / T )

@@ -5,6 +5,75 @@ no published binaries or images, and no version here has been reviewed for real 
 
 ## Unreleased
 
+### Added
+
+- **A restored database cannot pay twice (B9, amendment 62):** every distribution spends one small coin of the
+  wallet's, the payment anchor, and makes it again, so of two payments from two copies of the database only
+  one can confirm. The hub reads its wallet's spends before it pays, and freezes payments, snapshots and
+  jobs over one it has no record of; the new `hb-hub reconcile` accounts for it. A new hub needs 11,000 sats in its
+  wallet, and 6 blocks, before its first distribution. `[wallet] witness_file` keeps a copy of the payment
+  journal elsewhere. No work is given out until the wallet has been read, nor while the ledger is frozen, on any
+  path. A second chain of anchors in the wallet is refused by `reconcile` until it is accounted for. **A database that has paid already freezes once at the upgrade**, until `reconcile
+  --adopt` (`docs/operator.md`).
+- **Rule 5 catches an obligation paid twice (amendment 62),** and the audit's notes say when a miner was paid
+  more than is due. `GET /miner/:miner` lists what each payout settled.
+- **Limits on what the hub may owe for upstream work (B11, amendment 62):** `[upstream] max_unsettled_sats` and its
+  companions stop that work before the hub owes more than its wallet can pay, while its pools pay short or
+  refuse its shares, and refuse miners who withhold blocks; `hub-up.sh --max-unsettled-sats`, `hb-hub
+  upstream-reset`, and wallet metrics for Bitcoin Core's wallet too.
+- **A node that cannot follow the share chain is left at once (B6, amendment 61):** when the node says
+  `unresolvable_heavier_fork`, in its `/health` or over the hub link, the hub serves standalone jobs,
+  declares them in `/federation/fallbacks`, and keeps an alert first in `/health` until the node is well.
+  `docs/operator.md` has the runbook, which syncs a second node beside the first (`HB_NODEDATA`).
+- **A node built with other rules is not mined on (amendment 61):** the hub checks the ruleset the node's
+  `/health` names against its parameter file (`node_rules` in the hub's `/health`,
+  `hb_node_other_rules`; `docs/operator.md`). The auditor refuses a `network_file` for another chain, and
+  asks for one when the hub's federation keeps another ruleset than the build's.
+- **Window metrics (B1):** `hb_window_folded_*` and `hb_window_dropped_*`, the scripts and weight a
+  window's payout folded into hubs' outputs or could not pay at all.
+
+### Changed
+
+- **Found blocks are on disk before they are sent (Invariant 3, ADR-0010, amendment 62):** a restart submits the
+  ones a stopped hub left, none is dropped when many wait, and the sidecar and pool wait at most 500 ms from
+  `submitblock`. `[storage] min_free_mib` (256) stops new jobs on a nearly full disk.
+- **The hub's own pool account is off on mainnet (B11, amendment 62)** unless `[upstream] allow_operator_fpps = true`
+  and `max_unsettled_sats` are set.
+- **A cold sweep's fee comes out of what is swept (amendment 62),** not out of `cold_keep_sats`.
+- **One distribution at a time (amendment 62):** more payouts than `max_outputs_per_tx` go out a transaction a
+  block. A `bumpfee` or double-spend from outside the hub freezes payments instead of being settled by itself.
+- **Schema 16:** an older database is upgraded in place, and older builds refuse it. A newer one is refused
+  before anything is written to it.
+- **Rulesets, and 16 payees a share (W6, ADR-0007, amendment 61):** `networks/<chain>.toml` names a
+  `ruleset_version` and `max_uncles`, which `federation_id` commits. **A hub, node or auditor on the
+  Testnet4 chain running now needs `networks/legacy/testnet4-v1.toml`**, which `hub-up.sh --chain testnet4`
+  and `join.sh` take by default: the shipped `testnet4.toml` is for the next genesis, and is refused until
+  it has one. A hub installed by `hub-up.sh` has its own copy of the old file and keeps it.
+- **The hub's and auditor's share index is bounded:** shares and scripts no window needs any more are let
+  go, where a long-running process kept every script it had seen.
+- **Attribution on interned scripts (W6):** a full window of 120,960 shares with 7.74 million payee
+  entries is attributed in under a second on four cores.
+- **Bitcoin Core 31.2 (E6, amendment 60):** the `bitcoind` image, `docker-compose.yml`, the lab, CI
+  and the real-node scripts use Bitcoin Core 31.2 in place of 28.1. An existing install moves to it the
+  next time `scripts/hub-up.sh` runs: back up the hub's wallet first (`docs/operator.md`).
+
+### Changed & Fixed (Round 7–8 `v0.2.0-rc5` hardening)
+
+- **Off-lock `ChainBackend` (B13) & persistent block retry (B7, ADR-0010):** Moved all runtime
+  `ChainBackend` RPCs off `Arc<Mutex<Engine>>` (`core_wallet.rs`, `stratum::run_driver`,
+  `stratum::run_upstream_driver`, `stratum::run_block_submitter`, `sv2_upstream.rs`), bounded
+  `pending_blocks` (32 entries, per-`prev_hash` dedup, max 4 concurrent submit tasks), re-checked
+  live node/SV2 work after off-lock `template()` returns (Q3), flushed pre-declare SV2 outbox
+  before new-tip declarations (Q1), deferred block-level account SV2 dispatches until Attempt 1
+  finishes, and stopped exempting unconfirmed async blocks from stale-share rejection (Q7). Note:
+  off-lock block retries are in-memory only and defer `HubShareFound`/`PushSolution`/pool share
+  after local share accounting (Invariant 3 trade-off documented in ADR-0010 pending owner decision).
+- **Replacement-safe Core & BDK wallet recovery (B10 / Q2):** Before re-crediting a conflicted
+  distribution, both Core and BDK wallets inspect confirmed conflicting transactions: paying
+  replacements (such as operator `bitcoin-cli bumpfee`) are recorded via `record_bump` without
+  double-payment, and non-paying conflicts wait `PAYMENT_FINALITY` (6 confirmations) before
+  atomic re-credit. Added `scripts/regtest-faults.sh` (5 real Bitcoin Core 28.1 fault scenarios).
+
 ## 0.2.0-rc5 - 2026-12-08
 
 ### Fixed

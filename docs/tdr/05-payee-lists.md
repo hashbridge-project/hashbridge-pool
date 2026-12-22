@@ -51,26 +51,34 @@ fallback: W − Σ floor(W · part_i / 2^32)
 and the window sums by script. Each script's weight is also kept per fallback
 script it came through (`contrib[script][fallback]`), for the fold below.
 
-## 3. Outputs, dust fold and output cap
+## 3. Outputs, iterative dust/cap fold and post-fold output cap
 
 1. Amounts as ADR-004: `amount_s = floor(reward · w_s / Σw)`, outputs sorted by
    address, the remainder to the last.
-2. **Fold.** A script that appears only as a payee (never as any share's
-   fallback) is folded when its amount is below `dust_sats`. Then, while more
-   than `max_outputs` scripts remain, the smallest remaining payee-only script
-   is folded (ties by script bytes). Fallback scripts never fold.
-3. Folding script `s` moves `contrib[s][f]` to each fallback `f`, for every
-   `f`. The total weight is unchanged.
-4. Amounts are computed once more, as in 1, over the remaining scripts. Which
-   scripts fold is decided on the first-pass amounts only; there is no second
-   fold. `Σw` is unchanged, so an unfolded script's amount can differ only by
-   the remainder the last output takes.
+2. **Iterative payee fold.** Over the active scripts that appear only as payees
+   (never as any share's fallback), ordered ascending by `(amount_s, script_bytes)`:
+   fold a payee-only script when `amount_s < dust_sats` or while more than
+   `max_outputs` active scripts remain (each fold decrements the remaining count
+   for that pass). Folding script `s` removes `s` and adds `contrib[s][f]` to
+   each fallback `f`, conserving `Σw`. Because folding can activate a fallback
+   that previously had zero weight (keeping the active count above `max_outputs`),
+   this pass repeats until no foldable payee-only script remains to fold.
+   Implementations maintain floor amounts and the last-address remainder
+   incrementally in `O(log N)` per fold (since `Σw` is invariant) and run the
+   exact step-1 split once on the converged weights.
+3. **Post-fold output cap (ADR-0007).** Once every foldable payee has folded, if
+   more than `max_outputs` outputs still remain (which happens only when distinct
+   fallback scripts alone exceed `max_outputs`), sort the post-fold outputs
+   ascending by `(amount_s, script_bytes)`, drop the smallest
+   `len - max_outputs` scripts, and recompute step 1 once more over the
+   surviving `<= max_outputs` scripts (redistributing the dropped weight
+   proportionally).
 
 All products are computed in 256 bits: `W · part` and the hub's
 `2^32 · score · …` overflow 128.
 
-Fallback scripts are as many as distinct hub (and solo) addresses in the
-window, as today; the cap bounds payees only.
+No window can emit more than `max_outputs` payout outputs (500 on mainnet),
+bounding coinbase weight across every node and hub.
 
 ## 4. How a hub derives its list (audit check F1)
 
@@ -123,11 +131,11 @@ The auditor's rule for upstream credits changes the same way (ADR-006 §7).
 
 | Name | Value now | Where it goes |
 | --- | --- | --- |
-| `max_payees` | 256 | `params.toml` (ADR-006 §1) |
+| `max_payees` | 16 (256 under ruleset 1, amendment 61) | `networks/<chain>.toml` |
 | `max_outputs` | 500 | same |
 | `dust_sats` | 10,000 mainnet; 546 test networks | same |
 
-With 256 entries of up to 39 bytes, a list is under 10 KB, well inside the
+With 16 entries of up to 39 bytes, a list is under 1 KB (10 KB with 256), well inside the
 200 KiB body limit (TDR 04 §2).
 
 ## 6. Vectors

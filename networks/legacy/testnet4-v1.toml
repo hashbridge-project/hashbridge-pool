@@ -1,0 +1,17 @@
+# The live Testnet4 chain, on ruleset 1 (../README.md): scripts/hub-up.sh and scripts/join.sh
+# take this file for --chain testnet4. Hashed into federation_id, all but seeds and dns_seeds.
+schema = 1
+chain = "testnet4"
+share_interval_secs = 10
+asert_halflife_secs = 600
+window_shares = 120960
+maturity_skip = 6048
+uncle_depth = 3
+max_payees = 256
+max_outputs = 500
+dust_sats = 546
+floor_bits = "1b384bd7"
+genesis_time = 1796198400
+genesis_share_hash = "90e2b7d6bc805f33247c18b2ae5ad3d0e33ca3f0eab647c2c3d895f2c3dd2e26"
+seeds = ["/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]
+dns_seeds = ["seed.testnet4.hashbridge.io:6884"]

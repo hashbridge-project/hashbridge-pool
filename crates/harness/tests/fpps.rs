@@ -87,6 +87,15 @@ async fn start(cheats: CheatFlags, at_ms: u64) -> Hub {
 /// [`start`], with `backups` backup pools (`b1`, ...) that the hub fails over
 /// to after 2 s.
 async fn start_with(cheats: CheatFlags, at_ms: u64, backups: usize) -> Hub {
+    start_cfg(cheats, at_ms, backups, |_| {}).await
+}
+
+async fn start_cfg(
+    cheats: CheatFlags,
+    at_ms: u64,
+    backups: usize,
+    set: impl FnOnce(&mut hub_api::config::HubConfig),
+) -> Hub {
     let clock = Clock::starting_at(at_ms);
     let chain = Arc::new(SimChain::with_clock(bits_for(1.0), 2, clock.clone()));
     chain.advance(12);
@@ -126,6 +135,7 @@ async fn start_with(cheats: CheatFlags, at_ms: u64, backups: usize) -> Hub {
     }
     cfg.upstream = Some(u);
     cfg.cheats = cheats;
+    set(&mut cfg);
     cfg.validate().unwrap();
     let key = cfg.hub_key().unwrap();
     let hub_npub = key.pubkey();
@@ -292,6 +302,12 @@ impl Hub {
             .await
     }
 
+    /// The federation path's audit with the split the miner declared (rule 10).
+    async fn audit_split(&self, m: &Miner, split: hub_api::split::Split) -> auditor::Report {
+        self.audit_as(Path::Federation, m, 0, None, Some(split))
+            .await
+    }
+
     /// [`Self::audit`], with the miner's count of accepted shares for receipt parity,
     /// if any.
     async fn audit_counting(
@@ -300,6 +316,17 @@ impl Hub {
         m: &Miner,
         grace_blocks: u32,
         accepted: Option<u64>,
+    ) -> auditor::Report {
+        self.audit_as(path, m, grace_blocks, accepted, None).await
+    }
+
+    async fn audit_as(
+        &self,
+        path: Path,
+        m: &Miner,
+        grace_blocks: u32,
+        accepted: Option<u64>,
+        split: Option<hub_api::split::Split>,
     ) -> auditor::Report {
         let (chain, api_url, hub_npub) = (self.chain.clone(), self.api_url.clone(), self.hub_npub);
         let (id, script, clock) = (m.id, m.script.clone(), self.clock.clone());
@@ -312,6 +339,7 @@ impl Hub {
                     hub_npub,
                     expected_script: Some(script),
                     donation_bps: None,
+                    accepted_mode: Default::default(),
                     accepted_shares: accepted,
                     grace_blocks,
                     credit_tolerance_ppm: 0,
@@ -319,7 +347,8 @@ impl Hub {
                     path,
                     known_terms: vec![],
                     federation_id: None,
-                    split: None,
+                    limits: None,
+                    split,
                     account: None,
                     pool_days_file: None,
                     account_since_ms: None,
@@ -459,7 +488,13 @@ async fn an_honest_hub_passes_rules_1_to_9_over_two_days() {
     // miner's federation audit counts the upstream dues in rule 5.
     for (who, m) in [("split=50", &half), ("path=upstream", &up)] {
         let r = hub.audit(Path::Upstream, m, 0).await;
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 8, 9] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -469,7 +504,13 @@ async fn an_honest_hub_passes_rules_1_to_9_over_two_days() {
         assert_eq!(m.stats.rejected.load(Ordering::Relaxed), 0, "{who}");
     }
     let r = hub.audit(Path::Federation, &half, 0).await;
-    assert!(r.ok(), "split=50 federation audit: {:?}", r.failures);
+    assert!(
+        r.ok(),
+        "split=50 federation audit: failures={:?} rules={:?} notes={:?}",
+        r.failures,
+        r.rules,
+        r.notes
+    );
     assert_eq!(r.rules[&5], auditor::Status::Pass);
     assert!(r.upstream_due_sats > 0);
     assert_eq!(r.rules[&8], auditor::Status::NotApplicable);
@@ -530,7 +571,13 @@ async fn a_failover_mid_day_passes_rules_8_and_9() {
         .any(|r| r.pool.as_deref() == Some("b1")));
     for (who, m) in [("split=50", &half), ("path=upstream", &up)] {
         let r = hub.audit(Path::Upstream, m, 0).await;
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 8, 9] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -571,7 +618,13 @@ async fn an_audit_after_the_hub_pruned_a_days_receipts_passes() {
         );
         // The miner's own count of accepted shares still holds the pruned ones.
         let r = hub.audit_counting(Path::Upstream, m, 0, None).await;
-        assert!(r.ok(), "{who}: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who}: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [2u8, 5, 8, 9] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -582,6 +635,87 @@ async fn an_audit_after_the_hub_pruned_a_days_receipts_passes() {
             r.notes
         );
     }
+}
+
+/// B11: with `max_unsettled_sats` the hub signs no upstream receipt its wallet cannot pay.
+/// Its miners mine the federation meanwhile, the stop is an outage to rule 10, and the days it
+/// did owe for settle as always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b11_a_hub_that_cannot_pay_stops_upstream_work_and_starts_again() {
+    use hub_api::split::Split;
+    let d0 = next_day();
+    let hub = start_cfg(CheatFlags::default(), d0 * DAY_MS + 60_000, 0, |c| {
+        c.upstream.as_mut().unwrap().max_unsettled_sats = 1 << 50;
+    })
+    .await;
+    // Mined for no receipt of the path's: the wallet was never read.
+    let m = hub.miner(b"b11-miner", "path=upstream");
+    let stopped = |h: &Hub| h.engine.lock().unwrap().upstream_routes_federation();
+    let fed = |h: &Hub| {
+        h.engine
+            .lock()
+            .unwrap()
+            .state
+            .workers
+            .iter()
+            .any(|(w, s)| w.npub == m.id && w.path == Path::Federation && s.accepted >= 5)
+    };
+    hub.wait(60, "federation work while the wallet is unread", |h| {
+        stopped(h) && fed(h)
+    })
+    .await;
+    assert_eq!(hub.upstream_receipts(&m, 0, u64::MAX / 2), 0);
+
+    // Funded, the pool's next job takes the miner back.
+    hub.chain.set_wallet(1 << 50);
+    hub.wait(60, "upstream receipts", |h| {
+        h.upstream_receipts(&m, 0, u64::MAX / 2) >= 20
+    })
+    .await;
+    assert!(!stopped(&hub));
+
+    // What it owes is over what it holds: no receipt more.
+    hub.chain.set_wallet(1);
+    hub.wait(60, "the stop", stopped).await;
+    let held = hub.upstream_receipts(&m, 0, u64::MAX / 2);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(hub.upstream_receipts(&m, 0, u64::MAX / 2), held);
+    let url = format!("{}/health", hub.api_url);
+    let health: serde_json::Value =
+        tokio::task::spawn_blocking(move || ureq::get(&url).call().unwrap().into_json().unwrap())
+            .await
+            .unwrap();
+    assert!(
+        health["alerts"]
+            .to_string()
+            .contains("upstream work is stopped"),
+        "{}",
+        health
+    );
+    hub.chain.set_wallet(1 << 50);
+    hub.wait(60, "upstream receipts again", |h| {
+        h.upstream_receipts(&m, 0, u64::MAX / 2) >= held + 200
+    })
+    .await;
+    let outages = hub.get("/upstream/outages").await;
+    let ours = outages.body["outages"].to_string();
+    assert!(ours.contains("exposure: "), "{ours}");
+
+    hub.close_days(d0).await;
+    hub.pool_pays(&[&m]).await;
+    let e = hub.engine.lock().unwrap().fpps_open_reserve_sats().unwrap();
+    assert_eq!(e, 0);
+    let r = hub.audit(Path::Upstream, &m, 0).await;
+    assert!(r.ok(), "{:?} {:?}", r.failures, r.notes);
+    let r = hub.audit_split(&m, Split::Fixed(10_000)).await;
+    assert!(
+        !r.failures.iter().any(|f| f.rule == 10),
+        "{:?} {:?}",
+        r.failures,
+        r.split
+    );
+    let sp = r.split.as_ref().expect("rule 10 ran");
+    assert!(sp.days.iter().any(|d| d.left_out > 0), "{sp:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

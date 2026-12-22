@@ -7,7 +7,7 @@
 # at most two outputs a transaction, hub-c from a watch-only BDK wallet whose PSBTs the
 # psbt-signer-c service signs with keys hub-c never mounts (run/signer-c). All three bump a
 # payment no block has taken after one block (rbf_after_blocks = 1).
-# Needs the images the miner lab builds: hashbridge:0.1 and hashbridge-bitcoind:28.1.
+# Needs the images the miner lab builds: hashbridge:0.1 and hashbridge-bitcoind:31.2.
 # Secrets and generated configs go in lab/two-hubs/run/ and .env.
 #
 # The node image is built from NODE_SRC for a chain of its own, started when it is built

@@ -258,6 +258,14 @@ fn process_stratum_batch(g: &mut Engine, batch: Vec<PendingSubmit>) {
     };
 
     for ((item, diff, p), res) in valid.into_iter().zip(results) {
+        if let Ok(en1) = p.extranonce1.as_slice().try_into() {
+            if res.is_ok()
+                || matches!(res, Err(SubmitError::LowDifficulty))
+                || matches!(&res,Err(SubmitError::Invalid(reason)) if reason.starts_with("ntime") || reason.starts_with("version bits") || reason.starts_with("bad extranonce"))
+            {
+                g.note_submit(u32::from_be_bytes(en1), item.who.miner, diff, res.is_ok());
+            }
+        }
         if let Err(SubmitError::Duplicate(of)) = &res {
             g.note_duplicate(&item.who, &item.named_job_id, diff, &p, of, &item.sends_of);
         }
@@ -383,22 +391,103 @@ fn raise_open_file_limit() -> Option<u64> {
     None
 }
 
+/// What a driver last said failed: tried again several times a second, and said again once a
+/// minute while nothing about it changes (a frozen ledger, a node that is down).
+#[derive(Default)]
+struct Failing(Option<(String, Instant)>);
+
+impl Failing {
+    fn warn(&mut self, what: &str, e: &anyhow::Error) {
+        let said = format!("{e:#}");
+        if let Some((last, at)) = &self.0 {
+            if *last == said && at.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+        }
+        tracing::warn!("{what}: {said}");
+        self.0 = Some((said, Instant::now()));
+    }
+}
+
 /// Drive the engine: poll the tip, refresh the federation path's jobs (one
-/// feed), process sidecar events and payouts.
+/// feed), process sidecar events and payouts. All `ChainBackend` RPCs (`tip`,
+/// `header_at`, `template`) run outside `Arc<Mutex<Engine>>` (ADR-0010 / B13).
 pub async fn run_driver(
     engine: SharedEngine,
     jobs: watch::Sender<Option<Arc<JobNotify>>>,
     poll_ms: u64,
 ) {
     tokio::spawn(run_retention_driver(engine.clone()));
+    let chain = {
+        let mut g = engine.lock().unwrap();
+        g.enable_async_block_submit();
+        g.chain()
+    };
+    tokio::spawn(run_block_submitter(engine.clone(), chain.clone()));
+    if engine.lock().unwrap().cfg.wallet.descriptor_file.is_none() {
+        tokio::spawn(crate::core_wallet::run(
+            engine.clone(),
+            chain.clone(),
+            poll_ms,
+        ));
+    }
+    let mut last_disk = None::<Instant>;
+    let db = engine.lock().unwrap().cfg.storage.db_path.clone();
+    let mut failing = Failing::default();
     let mut iv = tokio::time::interval(Duration::from_millis(poll_ms.max(50)));
     loop {
         iv.tick().await;
         let e = engine.clone();
+        let c = chain.clone();
+        let db = db.clone();
+        let check_disk = last_disk.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        if check_disk {
+            last_disk = Some(Instant::now());
+        }
         let res = tokio::task::spawn_blocking(move || {
-            let mut g = e.lock().unwrap();
-            g.tick();
-            g.maybe_refresh()
+            // 1. Read tip off-lock.
+            let tip_res = c.tip();
+            let free = db.as_deref().filter(|_|check_disk).and_then(free_bytes);
+            let (tip_read, ready) = {
+                let mut g = e.lock().unwrap();
+                if check_disk {g.note_disk(free);}
+                let tip_read = g.record_tip_read(tip_res).ok();
+                let ready = g.tick_head(tip_read);
+                (tip_read, ready)
+            };
+            // 2. Verify matured standalone block headers off-lock.
+            if !ready.is_empty() {
+                let mut checked = Vec::with_capacity(ready.len());
+                for b in ready {
+                    match c.header_at(b.height) {
+                        Ok(Some(h)) => {
+                            let on_chain = hubledger::Key32(h.hash) == b.block_hash;
+                            checked.push((b, on_chain));
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            tracing::warn!(block = %b.block_hash.short(), "reading its height: {err:#}");
+                            continue;
+                        }
+                    }
+                }
+                if !checked.is_empty() {
+                    e.lock().unwrap().apply_standalone_maturity(checked);
+                }
+            }
+            // 3. Finish tick and check if federation refresh is due.
+            // Core wallet runs in its own off-lock task (`core_wallet::run`).
+            let need_refresh = {
+                let mut g = e.lock().unwrap();
+                g.tick_tail(tip_read, false);
+                tip_read.is_some_and(|(_, tip)| g.federation_refresh_needed(tip))
+            };
+            if !need_refresh {
+                return Ok(None);
+            }
+            // 4. Fetch block template off-lock, then commit under lock.
+            let template = c.template()?;
+            e.lock().unwrap().refresh_with_template(template)
         })
         .await;
         match res {
@@ -406,8 +495,310 @@ pub async fn run_driver(
                 let _ = jobs.send(Some(Arc::new(n)));
             }
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => tracing::warn!("job refresh failed: {e:#}"),
+            Ok(Err(e)) => failing.warn("job refresh failed", &e),
             Err(e) => tracing::error!("driver task panicked: {e}"),
+        }
+    }
+}
+
+/// Free space, in bytes, on the filesystem that has `path`; `None` where it cannot be told.
+#[cfg(unix)]
+fn free_bytes(path: &str) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::path::Path::new(path).parent()?;
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` reads a NUL-terminated path and fills the struct it is given.
+    let (r, s) = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(dir.as_ptr(), &mut s), s)
+    };
+    // Their widths differ between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    (r == 0).then(|| (s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_: &str) -> Option<u64> {
+    None
+}
+
+/// `submitblock` calls at once, and how many of them may be retries: the rest is kept for
+/// blocks just found.
+const BLOCK_SUBMITS: usize = 4;
+const BLOCK_RETRIES: usize = 3;
+
+/// What the submitter's tasks share.
+struct BlockSubmitter {
+    engine: SharedEngine,
+    chain: Arc<dyn crate::chain::ChainBackend>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    submits: Arc<tokio::sync::Semaphore>,
+    retries: Arc<tokio::sync::Semaphore>,
+    /// One block retries for each parent; the others of that parent wait for it.
+    parents: std::sync::Mutex<HashMap<hubledger::Hash32, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Submit found blocks to `bitcoind` off the engine's lock (ADR-0010): each at once, at most
+/// [`BLOCK_SUBMITS`] at a time, its downstream dispatches (`HubShareFound`, `PushSolution`, the
+/// pool's share) released when `bitcoind` first answers or after
+/// [`crate::engine::blocks::ATTEMPT1_RELEASE_TIMEOUT_MS`], whichever is first; then again
+/// until it is answered for, one block retrying per parent. Dropping this task on shutdown
+/// stops them; the blocks' rows bring them back at the next start.
+pub async fn run_block_submitter(engine: SharedEngine, chain: Arc<dyn crate::chain::ChainBackend>) {
+    struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let (wake, stop) = {
+        let g = engine.lock().unwrap();
+        (g.block_submit_wake(), g.block_submit_stop())
+    };
+    let _stop_guard = StopOnDrop(stop.clone());
+    let submitter = Arc::new(BlockSubmitter {
+        engine: engine.clone(),
+        chain,
+        stop: stop.clone(),
+        submits: Arc::new(tokio::sync::Semaphore::new(BLOCK_SUBMITS)),
+        retries: Arc::new(tokio::sync::Semaphore::new(BLOCK_RETRIES)),
+        parents: Default::default(),
+    });
+    loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let pending = engine.lock().unwrap().take_pending_blocks();
+        if pending.is_empty() {
+            wake.notified().await;
+            continue;
+        }
+        for pb in pending {
+            tokio::spawn(submitter.clone().submit(pb));
+        }
+    }
+}
+
+/// How the first try at a found block ended.
+enum First {
+    /// `bitcoind` was asked for these bytes, and said this.
+    Asked(Arc<Vec<u8>>, anyhow::Result<Option<String>>),
+    /// Its row says that `bitcoind` answered for it before.
+    Answered,
+    Stopped,
+}
+
+impl BlockSubmitter {
+    fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait `delay`, and twice as long the next time, up to a second. False if the hub stops.
+    async fn pause(&self, hash: &Key32, delay: &mut Duration) -> bool {
+        let until = tokio::time::Instant::now() + *delay;
+        while tokio::time::Instant::now() < until && !self.stopped() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        *delay = (*delay * 2).min(Duration::from_secs(1));
+        if self.stopped() {
+            tracing::warn!(
+                hash = %hubledger::btc::display_hex(&hash.0),
+                "the hub stops with a block still to be answered for"
+            );
+        }
+        !self.stopped()
+    }
+
+    /// A block's bytes from its row, `None` if it was answered for. A failure is alerted: the
+    /// caller tries again.
+    async fn load(&self, hash: Key32) -> anyhow::Result<Option<Arc<Vec<u8>>>> {
+        let e = self.engine.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut g = e.lock().unwrap();
+            let read = g.block_bytes(&hash);
+            if let Err(why) = &read {
+                g.block_unreadable(&hash, why);
+            }
+            read.map(|raw| raw.map(Arc::new))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+    }
+
+    /// Ask `bitcoind` for a block for the first time, when its turn comes and its bytes are
+    /// there, however long that takes. `calling` is told as `submitblock` is called, and dropped
+    /// if it never is.
+    async fn first(
+        self: Arc<Self>,
+        hash: Key32,
+        held: Vec<u8>,
+        calling: tokio::sync::oneshot::Sender<()>,
+    ) -> First {
+        let mut held = (!held.is_empty()).then(|| Arc::new(held));
+        let mut delay = Duration::from_millis(100);
+        loop {
+            // Given back while the bytes cannot be read: blocks that have theirs go first.
+            let _permit = self.submits.clone().acquire_owned().await;
+            let raw = match held.take() {
+                Some(raw) => {
+                    let e = self.engine.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || e.lock().unwrap().block_taken()).await;
+                    Ok(Some(raw))
+                }
+                None => self.load(hash).await,
+            };
+            match raw {
+                Ok(Some(raw)) => {
+                    let (chain, r) = (self.chain.clone(), raw.clone());
+                    let answer = tokio::task::spawn_blocking(move || {
+                        let _ = calling.send(());
+                        chain.submit_block(&r)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("submitblock: {e}")));
+                    return First::Asked(raw, answer);
+                }
+                Ok(None) => return First::Answered,
+                Err(_) => {}
+            }
+            drop(_permit);
+            if !self.pause(&hash, &mut delay).await {
+                return First::Stopped;
+            }
+        }
+    }
+
+    async fn release(
+        &self,
+        mut pb: crate::engine::PendingBlockSubmit,
+    ) -> Option<crate::engine::PendingBlockSubmit> {
+        let e = self.engine.clone();
+        // A panic in it must not end the block's retries with it.
+        tokio::task::spawn_blocking(move || {
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::engine::blocks::release_block_dispatches(&e, &mut pb)
+            }));
+            if sent.is_err() {
+                tracing::error!("releasing a found block's dispatches panicked");
+            }
+            pb
+        })
+        .await
+        .ok()
+    }
+
+    async fn submit(self: Arc<Self>, mut pb: crate::engine::PendingBlockSubmit) {
+        use crate::engine::blocks::{block_answered, ATTEMPT1_RELEASE_TIMEOUT_MS};
+        let hash = pb.block_hash;
+        let held = std::mem::take(&mut pb.raw_block);
+        // Told as `submitblock` is called: the cap runs from there. A block that waits its turn
+        // for a node hung on others, or for its bytes, keeps its dispatches until then.
+        let (calling, called) = tokio::sync::oneshot::channel::<()>();
+        let mut first = tokio::spawn(self.clone().first(hash, held, calling));
+        if called.await.is_err() {
+            // Never asked for here, so nothing goes out for it: the hub stops, and the block's
+            // row brings it back. Only one answered for before, by its row, has its due.
+            match first.await {
+                Ok(First::Answered) => {
+                    self.release(pb).await;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::error!(
+                    hash = %hubledger::btc::display_hex(&hash.0),
+                    "a found block was not submitted, and is again when the hub starts: {e}"
+                ),
+            }
+            return;
+        }
+        let cap = Duration::from_millis(ATTEMPT1_RELEASE_TIMEOUT_MS);
+        let answered = tokio::time::timeout(cap, &mut first).await;
+        let Some(pb) = self.release(pb).await else {
+            return;
+        };
+        let first = match answered {
+            Ok(a) => a,
+            Err(_) => first.await,
+        };
+        let (raw, answer) = match first {
+            Ok(First::Asked(raw, answer)) => (Some(raw), answer),
+            Ok(_) => return,
+            Err(e) => (None, Err(anyhow::anyhow!("{e}"))),
+        };
+        let pb = Arc::new(pb);
+        let (e, p) = (self.engine.clone(), pb.clone());
+        let done = tokio::task::spawn_blocking(move || block_answered(&e, &p, answer)).await;
+        if self.over(&hash, done) {
+            return;
+        }
+        // Waiting its turn, a block's row holds its bytes.
+        let raw = raw.filter(|_| !pb.saved);
+        let parent = self
+            .parents
+            .lock()
+            .unwrap()
+            .entry(pb.prev_hash)
+            .or_default()
+            .clone();
+        {
+            let _turn = parent.lock().await;
+            self.clone().retry(pb.clone(), raw).await;
+        }
+        let mut parents = self.parents.lock().unwrap();
+        if Arc::strong_count(&parent) == 2 {
+            parents.remove(&pb.prev_hash);
+        }
+    }
+
+    /// Whether `bitcoind`'s answer was the last word. What failed to take it in was not.
+    fn over(&self, hash: &Key32, done: Result<bool, tokio::task::JoinError>) -> bool {
+        done.unwrap_or_else(|e| {
+            tracing::error!(
+                hash = %hubledger::btc::display_hex(&hash.0),
+                "a found block's answer was not taken in, and it is submitted again: {e}"
+            );
+            false
+        })
+    }
+
+    async fn retry(
+        self: Arc<Self>,
+        pb: Arc<crate::engine::PendingBlockSubmit>,
+        raw: Option<Arc<Vec<u8>>>,
+    ) {
+        let hash = pb.block_hash;
+        let mut delay = Duration::from_millis(100);
+        let mut held = raw;
+        let raw = loop {
+            if let Some(r) = held.take() {
+                break r;
+            }
+            match self.load(hash).await {
+                Ok(Some(r)) => break r,
+                Ok(None) => return,
+                Err(_) => {}
+            }
+            if !self.pause(&hash, &mut delay).await {
+                return;
+            }
+        };
+        let mut delay = Duration::from_millis(100);
+        while self.pause(&hash, &mut delay).await {
+            let _retry = self.retries.clone().acquire_owned().await;
+            let _permit = self.submits.clone().acquire_owned().await;
+            let (me, p, r) = (self.clone(), pb.clone(), raw.clone());
+            let done = tokio::task::spawn_blocking(move || {
+                crate::engine::blocks::retry_pending_block(me.chain.as_ref(), &me.engine, &p, &r)
+            })
+            .await;
+            if self.over(&hash, done) {
+                return;
+            }
         }
     }
 }
@@ -455,16 +846,31 @@ pub async fn run_upstream_driver(
     jobs: watch::Sender<Option<Arc<JobNotify>>>,
     poll_ms: u64,
 ) {
+    let chain = engine.lock().unwrap().chain();
+    let mut failing = Failing::default();
     let mut iv = tokio::time::interval(Duration::from_millis(poll_ms.max(50)));
     loop {
         iv.tick().await;
         let e = engine.clone();
-        let res =
-            tokio::task::spawn_blocking(move || e.lock().unwrap().maybe_refresh_upstream()).await;
+        let c = chain.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let tip_res = c.tip();
+            let need = {
+                let mut g = e.lock().unwrap();
+                let tip = g.record_tip_read(tip_res).ok().map(|t| t.1);
+                g.upstream_refresh_needed(tip)
+            };
+            if !need {
+                return Ok(None);
+            }
+            let template = c.template()?;
+            e.lock().unwrap().refresh_upstream_with_template(template)
+        })
+        .await;
         match res {
             Ok(Ok(Some(n))) => publish_newer(&jobs, n),
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => tracing::warn!("upstream job refresh failed: {e:#}"),
+            Ok(Err(e)) => failing.warn("upstream job refresh failed", &e),
             Err(e) => tracing::error!("upstream driver task panicked: {e}"),
         }
     }
@@ -495,6 +901,9 @@ pub async fn serve(
                 continue;
             }
         };
+        if admission.ip_full(addr.ip()) || !engine.lock().unwrap().allow_open(addr.ip()) {
+            continue;
+        }
         let (admitted, evicted) = match admission.admit(addr.ip()) {
             Some(x) => x,
             None => {
@@ -695,6 +1104,17 @@ impl Admission {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn ip_full(&self, ip: IpAddr) -> bool {
+        self.per_ip > 0
+            && self
+                .lock()
+                .per_ip
+                .get(&client_key(ip))
+                .copied()
+                .unwrap_or(0)
+                >= self.per_ip
+    }
+
     /// A place for a connection from `ip`, unless its address is at
     /// `max_sessions_per_ip`; and whether another connection was closed to
     /// make room.
@@ -863,7 +1283,7 @@ pub(crate) async fn evicted(slot: &Option<Admitted>) {
 
 /// The address a per-address cap counts: an IPv6 client by its /64, which
 /// one host usually holds whole, and an IPv4-mapped one by its IPv4 address.
-fn client_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn client_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -1248,6 +1668,28 @@ pub(crate) struct Session {
     pub(crate) router: Router,
 }
 
+pub(crate) enum RouteEvent {
+    Start,
+    Job(Path, Arc<JobNotify>),
+    Tick,
+}
+impl RouteEvent {
+    pub(crate) fn apply(
+        self,
+        router: &mut Router,
+        bps: u16,
+        work: [u128; 2],
+    ) -> Option<split::Send> {
+        match self {
+            Self::Start => router.start(bps, work),
+            Self::Job(path, job) => router
+                .on_job(path, job, bps, work)
+                .or_else(|| router.reroute(bps)),
+            Self::Tick => router.reroute(bps),
+        }
+    }
+}
+
 impl Session {
     pub(crate) fn new(en1: u32, cfg: &StratumCfg) -> Self {
         let serves = HubConfig::serves(cfg);
@@ -1285,6 +1727,12 @@ impl Session {
             account_status: None,
             router: Router::new(serves),
         }
+    }
+
+    pub(crate) fn route_weight(&self) -> u64 {
+        hubledger::target::share_weight(hubledger::target::to_compact(target_from_difficulty(
+            self.diff,
+        )))
     }
 
     pub(crate) fn id(&self) -> u32 {
@@ -1348,6 +1796,7 @@ impl Session {
             _ => d,
         };
         d.max(cfg.min_difficulty)
+            .min(f64::from(crate::config::MAX_DIFFICULTY))
     }
 
     /// Update the active job's floor and ceiling bounds, clamping `self.diff`
@@ -1690,11 +2139,10 @@ impl Session {
     /// past its solo window routes everything to the federation (TDR 06
     /// §5.2, TDR 06b §4.6): the split counts as 0 until a pool takes jobs
     /// again.
-    fn route(&mut self, engine: &SharedEngine) -> (u16, [u128; 2]) {
+    fn route_locked(&mut self, e: &mut crate::engine::Engine) -> (u16, [u128; 2]) {
         match self.serves {
             Serves::One(Path::Federation) => return (self.bps, [0, 0]),
             Serves::One(Path::Upstream) => {
-                let e = engine.lock().unwrap();
                 let routed = match self.account_id {
                     Some(aid) => e.account_routes_federation(&aid),
                     None => e.upstream_routes_federation(),
@@ -1703,7 +2151,6 @@ impl Session {
             }
             Serves::Both => {}
         }
-        let e = engine.lock().unwrap();
         if let Some(split) = self.split {
             self.bps = e.split_bps(split);
         }
@@ -1715,7 +2162,28 @@ impl Session {
         if bps == 0 || bps >= ALL_BPS {
             return (bps, [0, 0]);
         }
-        (bps, e.route_work(&self.worker_ids()))
+        (bps, e.route_preference(self.id(), bps, self.route_weight()))
+    }
+
+    #[cfg(test)]
+    fn route(&mut self, engine: &SharedEngine) -> (u16, [u128; 2]) {
+        self.route_locked(&mut engine.lock().unwrap())
+    }
+
+    // Serialize the choice and the reservation across both ingress protocols.
+    // A suppressed notify leaves the old reservation and its expiry intact.
+    pub(crate) fn dispatch(
+        &mut self,
+        engine: &SharedEngine,
+        event: RouteEvent,
+    ) -> (u16, Option<split::Send>) {
+        let mut e = engine.lock().unwrap();
+        let (bps, work) = self.route_locked(&mut e);
+        let send = event.apply(&mut self.router, bps, work);
+        if let Some(job) = &send {
+            e.reserve_sent(self.id(), job.path, self.route_weight());
+        }
+        (bps, send)
     }
 
     /// The lines that send a job: the job's path bounds may move the session
@@ -1758,11 +2226,7 @@ impl Session {
             return vec![];
         }
         let started = self.router.current().is_some();
-        let (bps, work) = self.route(engine);
-        let send = self
-            .router
-            .on_job(path, job, bps, work)
-            .or_else(|| self.router.reroute(bps));
+        let (_, send) = self.dispatch(engine, RouteEvent::Job(path, job));
         let Some(send) = send else {
             return vec![];
         };
@@ -1782,8 +2246,7 @@ impl Session {
         {
             return vec![];
         }
-        let (bps, _) = self.route(engine);
-        let Some(send) = self.router.reroute(bps) else {
+        let (_, Some(send)) = self.dispatch(engine, RouteEvent::Tick) else {
             return vec![];
         };
         self.report_route(engine, &self.worker_ids(), send.switched);
@@ -2152,6 +2615,15 @@ async fn authorize(
         Ok(u) => u,
         Err(e) => return vec![err(id, 24, &e)],
     };
+    if route.account.is_none() && s.serves.has(Path::Upstream) {
+        let refused = engine
+            .lock()
+            .unwrap()
+            .operator_refusal(&u.miner, peer_ip, split);
+        if let Some(why) = refused {
+            return vec![err(id, 24, &why)];
+        }
+    }
     // A connection's first worker is its own; the rest come from the
     // listener's pool.
     if new_worker && !s.workers.is_empty() && s.slot.as_ref().is_some_and(|a| !a.add_worker()) {
@@ -2184,6 +2656,18 @@ async fn authorize(
             feeds.upstream = Some(acq.feed_rx);
         }
     }
+    let Some(floor) = engine.lock().unwrap().open_worker(
+        s.id(),
+        peer_ip,
+        u.miner,
+        split,
+        s.account_id,
+        cfg.vardiff_target_secs,
+        s.serves == Serves::Both,
+    ) else {
+        return vec![err(id, 24, "one split per miner and account per UTC day")];
+    };
+    s.diff = s.clamp(s.diff.max(floor), cfg);
     let worker = vec![(u.miner, u.worker.clone())];
     s.workers.insert(user.to_string(), u);
     // The session's first worker: an arrangement-1 SV1 pool's `btcagent` mode
@@ -2208,20 +2692,17 @@ async fn authorize(
             out.extend(s.notify(&job, false));
             s.report_route(engine, &worker, false);
         }
-        None => {
-            let (bps, work) = s.route(engine);
-            match s.router.start(bps, work) {
-                Some(send) => {
-                    s.set_job_bounds(&send, cfg);
-                    out.extend(s.notify(&send.job, send.clean));
-                    s.report_route(engine, &worker, false);
-                }
-                None => {
-                    let d = s.diff;
-                    out.push(s.announce(d));
-                }
+        None => match s.dispatch(engine, RouteEvent::Start).1 {
+            Some(send) => {
+                s.set_job_bounds(&send, cfg);
+                out.extend(s.notify(&send.job, send.clean));
+                s.report_route(engine, &worker, false);
             }
-        }
+            None => {
+                let d = s.diff;
+                out.push(s.announce(d));
+            }
+        },
     }
     out
 }
@@ -2470,6 +2951,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sv1_reserves_only_the_sent_job() {
+        use super::RouteEvent;
+        use crate::engine::split_auto::test_engine;
+        use crate::split::Split;
+        let clock = hubledger::util::Clock::starting_at(20400 * 86_400_000);
+        let engine = Arc::new(std::sync::Mutex::new(test_engine(
+            clock.clone(),
+            Default::default(),
+        )));
+        let cfg = StratumCfg {
+            path: "split".into(),
+            ..Default::default()
+        };
+        let mut s = Session::new(1, &cfg);
+        let split = Split::Fixed(9000);
+        let miner = hubledger::Key32([1; 32]);
+        s.subscribed = true;
+        s.split = Some(split);
+        s.workers.insert(
+            "worker".into(),
+            crate::engine::Username {
+                miner,
+                worker: "worker".into(),
+                address_script: None,
+            },
+        );
+        engine
+            .lock()
+            .unwrap()
+            .open_worker(
+                s.id(),
+                "127.0.0.1".parse().unwrap(),
+                miner,
+                split,
+                None,
+                1,
+                true,
+            )
+            .unwrap();
+        s.router.record(Path::Federation, job("only", None));
+        let sent = s.dispatch(&engine, RouteEvent::Start).1.unwrap();
+        let reservation = || engine.lock().unwrap().reservation(1);
+        let first = reservation().unwrap();
+        assert_eq!(sent.path, Path::Federation);
+        assert_eq!(first.1, sent.path);
+        clock.advance_ms(100);
+        assert!(s.reroute(&engine, &cfg).is_empty());
+        assert_eq!(first, reservation().unwrap());
+        assert!(!s
+            .on_feed(Path::Upstream, Some(job("new", None)), &engine, &cfg)
+            .is_empty());
+        assert_eq!(Some(reservation().unwrap().1), s.router.current());
+        assert!(reservation().unwrap().0 > first.0);
+        engine.lock().unwrap().end_route(s.id(), &[]);
+        assert!(reservation().is_none());
+    }
+
     /// TDR 06 §5.4: a split session's `split=auto` routes at the day's
     /// value, read anew on each route: the floor before any day is computed,
     /// then `1 − f_t`, and carrying `1 − f_{t−1}` across midnight while the
@@ -2497,7 +3036,7 @@ mod tests {
             let plan = e.auto_plan().unwrap();
             let value = AutoDay {
                 day,
-                from_day: day - 1,
+                from_day: day - 2,
                 params: plan.params,
                 lo: 0,
                 hi: 0,
@@ -2521,8 +3060,8 @@ mod tests {
         clock.advance_ms(86_400_000);
         assert_eq!(
             s.route(&engine).0,
-            7_500,
-            "a new day carries the prior day's fraction while pending"
+            9_000,
+            "a new day starts at the floor while pending"
         );
     }
 
@@ -2962,6 +3501,9 @@ mod tests {
 
         struct DummyChain;
         impl ChainBackend for DummyChain {
+            fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
             fn template(&self) -> anyhow::Result<Template> {
                 anyhow::bail!("unused")
             }

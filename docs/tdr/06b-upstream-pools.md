@@ -71,14 +71,14 @@ The fix, as decided:
 
 ## 3. Constraints
 
-- Rust 1.88, the repo's conventions (see docs/implementation-status.md): integers on audit paths,
+- Rust 1.88, the repo's conventions (the repository invariants): integers on audit paths,
   `deny_unknown_fields`, anything remote bounded, nothing under the engine
   lock that waits on the network.
 - The audit formats stay as they are: the kind-1383 terms already carry
   `pools: Vec<PoolTerms>`, primary first, and the obligation (Rust
   `hubledger::fpps` and `tools/pyledger`) reads only `pools[0].pool_fee_bps`.
   No fixture changes are expected; if the builder finds one is needed, all
-  three implementations change together (see docs/implementation-status.md).
+  three implementations change together (the repository invariants).
 - Store schema 10 → 11, with a migration from 10.
 - The miner lab's config (`[upstream]` with one pool) must keep working
   unchanged.
@@ -381,7 +381,7 @@ Unchanged:
   (`AuditConfig.split`). The miner guide says so.
 - **A new cheat flag,** `fake_outage`: the hub declares an outage while its
   pool takes jobs, and routes every port to the federation. It is caught by
-  rule 10 once past the cap. The test lowers the cap, per the docs/implementation-status.md
+  rule 10 once past the cap. The test lowers the cap, per the the repository invariants
   convention that every cheat has a named catching rule.
 - **The auditor's report** lists each of the terms' pools with its label from
   the auditor's own copy of the list. This is information only, never a
@@ -435,7 +435,7 @@ Unchanged:
 - **`examples/hub.toml` and the auditor's example config:** the new keys.
 - **Elsewhere:**
   - `CHANGELOG.md`.
-  - The `sv2_upstream` line in docs/implementation-status.md's architecture section.
+  - The `sv2_upstream` line in the repository invariants's architecture section.
   - `pools/README.md`.
 
 ## 5. Tests

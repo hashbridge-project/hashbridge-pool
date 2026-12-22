@@ -49,7 +49,10 @@ impl Running {
             .iter()
             .any(|s| s.accepted.load(Ordering::Relaxed) < n)
         {
-            assert!(Instant::now() < end, "timed out waiting for {n} shares");
+            if Instant::now() >= end {
+                let alerts = self.engine.lock().unwrap().health_body()["alerts"].clone();
+                panic!("timed out waiting for {n} shares; alerts: {alerts}");
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -203,6 +206,7 @@ async fn audit_split(
                 hub_npub: known,
                 expected_script: Some(script),
                 donation_bps: None,
+                accepted_mode: Default::default(),
                 accepted_shares: None,
                 grace_blocks: 0,
                 credit_tolerance_ppm: 0,
@@ -210,6 +214,7 @@ async fn audit_split(
                 path,
                 known_terms: vec![],
                 federation_id: None,
+                limits: None,
                 split,
                 account: None,
                 pool_days_file: None,

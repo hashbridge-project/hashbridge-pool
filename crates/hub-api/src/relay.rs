@@ -260,6 +260,7 @@ pub fn run(engine: Arc<Mutex<Engine>>, url: String) {
 }
 
 fn session(engine: &Arc<Mutex<Engine>>, url: &str, mut conn: RelayConn) -> Result<()> {
+    probe(engine, url, &mut conn);
     let filter = engine.lock().unwrap().relay_binding_filter(url);
     conn.subscribe("bindings", &filter)?;
     loop {
@@ -309,6 +310,19 @@ fn session(engine: &Arc<Mutex<Engine>>, url: &str, mut conn: RelayConn) -> Resul
             }
         }
     }
+}
+
+/// Before anything is published: does the relay hold a snapshot this hub signed that its
+/// database never made (B9)? A relay that does not answer holds nothing up for long.
+fn probe(engine: &Arc<Mutex<Engine>>, url: &str, conn: &mut RelayConn) {
+    let filter = engine.lock().unwrap().snapshot_probe();
+    let found = conn.query(&filter);
+    let mut e = engine.lock().unwrap();
+    match found {
+        Ok(events) => events.iter().for_each(|ev| e.snapshot_event_seen(ev)),
+        Err(err) => tracing::warn!(relay = %url, "asking for this hub's snapshots: {err:#}"),
+    }
+    e.relay_probed(url);
 }
 
 fn take_binding(engine: &Arc<Mutex<Engine>>, url: &str, msg: RelayMsg) {

@@ -82,6 +82,7 @@ pub mod sources;
 pub mod split;
 pub mod state;
 mod upstream;
+mod work_clock;
 
 use anyhow::{anyhow, bail, Result};
 use fed_sidecar::federation::{BlockRecord, ShareBlock};
@@ -99,7 +100,7 @@ use hubledger::{Key32, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use esplora::EsploraReader;
 pub use node::NodeSources;
@@ -218,6 +219,7 @@ pub struct AuditConfig {
     pub donation_bps: Option<u16>,
     /// Shares the miner saw accepted (from its own stratum log), for receipt parity.
     pub accepted_shares: Option<u64>,
+    pub accepted_mode: AcceptedMode,
     /// Blocks after maturity before an unpaid balance counts as a violation.
     pub grace_blocks: u32,
     pub credit_tolerance_ppm: u64,
@@ -229,6 +231,9 @@ pub struct AuditConfig {
     pub known_terms: Vec<Event>,
     /// The federation this miner means to be on, from its copy of the parameter file.
     pub federation_id: Option<String>,
+    /// The share chain's limits, from the same file. `None`: those this build starts a
+    /// chain with.
+    pub limits: Option<fed_sidecar::payee::Limits>,
     /// The split the miner's workers use (rule 10): `split=<n>`, or `auto`.
     /// `None`: rule 10 does not run.
     pub split: Option<hub_api::split::Split>,
@@ -290,8 +295,18 @@ pub struct Finding {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageSeverity {
+    Incomplete,
+    Warning,
+    Critical,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule7_severity: Option<CoverageSeverity>,
     pub hub_npub: Key32,
     pub miner_npub: Key32,
     pub path: Path,
@@ -368,6 +383,7 @@ impl Report {
 }
 
 struct Ctx {
+    work_terms: Option<work_clock::Terms>,
     report: Report,
     touched: BTreeMap<u8, Status>,
 }
@@ -430,6 +446,39 @@ fn check_federation(
         if claimed != seen {
             bail!("the hub mines on share chain {claimed}, your node follows {seen}");
         }
+    }
+    Ok(())
+}
+
+/// Without the miner's own parameter file the share chain is held to the rules this build
+/// starts one with. A hub that publishes a file with others is on a chain this audit would
+/// judge by the wrong rules, and the miner is told so: nothing the hub says sets what a
+/// rule checks.
+fn check_ruleset(info: &Value, cfg: &AuditConfig, src: &dyn Sources) -> Result<()> {
+    if cfg.limits.is_some() || info["federation_id"].is_null() {
+        return Ok(());
+    }
+    let env = match src.hub_get("/network", None) {
+        Err(SourceError::NotFound(_)) => return Ok(()),
+        answer => verified(answer?, &cfg.hub_npub)?,
+    };
+    let theirs: fed_sidecar::network::NetworkParams = serde_json::from_value(env["params"].clone())
+        .map_err(|e| HubFault(format!("/network: {e}")))?;
+    let ours = fed_sidecar::payee::Limits::for_chain(&cfg.chain);
+    let theirs = theirs.limits();
+    if theirs != ours {
+        bail!(
+            "the hub's federation keeps ruleset {} ({} payees, {} uncles) and this audit would \
+             judge it by ruleset {} ({} payees, {} uncles): set [rules] network_file to your \
+             copy of the federation's parameter file (networks/legacy/testnet4-v1.toml for the \
+             live Testnet4 chain)",
+            theirs.ruleset_version,
+            theirs.max_payees,
+            theirs.max_uncles,
+            ours.ruleset_version,
+            ours.max_payees,
+            ours.max_uncles
+        );
     }
     Ok(())
 }
@@ -655,6 +704,10 @@ fn pinned_policy(cx: &mut Ctx, memory: &mut Memory, served: state::HubPolicy) ->
     let retention = first
         .receipts_retention_days
         .max(served.receipts_retention_days);
+    if first.q_work.is_some() && first.q_work != served.q_work {
+        cx.fail(7, None, "work clock quantum changed or was withdrawn");
+    }
+    let q_work = first.q_work.or(served.q_work);
     let alpha_fp = first.alpha_fp.or(served.alpha_fp);
     let rescale_log2_threshold = first
         .rescale_log2_threshold
@@ -662,6 +715,7 @@ fn pinned_policy(cx: &mut Ctx, memory: &mut Memory, served: state::HubPolicy) ->
     memory.first_seen = Some(state::HubPolicy {
         receipts_retention_days: retention,
         alpha_fp,
+        q_work,
         rescale_log2_threshold,
         ..first.clone()
     });
@@ -670,6 +724,7 @@ fn pinned_policy(cx: &mut Ctx, memory: &mut Memory, served: state::HubPolicy) ->
         receipts_retention_days: retention,
         interval_s: first.interval_s.min(served.interval_s),
         alpha_fp,
+        q_work,
         rescale_log2_threshold,
         ..first
     }
@@ -732,7 +787,9 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     // the hub's signed event (or a block's coinbase).
     let by = if fed { "share" } else { "commitment" };
     let mut cx = Ctx {
+        work_terms: None,
         report: Report {
+            rule7_severity: None,
             hub_npub: cfg.hub_npub,
             miner_npub: cfg.miner_npub,
             path,
@@ -774,6 +831,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             cfg.genesis_share_hash.as_deref(),
             src,
         )?;
+        check_ruleset(&info, cfg, src)?;
         if !src.reads_share_chain()
             && (info["mode"] == "federated" || !info["federation_id"].is_null())
         {
@@ -834,6 +892,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             }
         },
     };
+    let q_work = info["q_work"].as_str().and_then(|q| q.parse::<u128>().ok());
     let policy = pinned_policy(
         &mut cx,
         &mut memory,
@@ -851,9 +910,34 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
                 / 1000.0)
                 .ceil() as u64,
             alpha_fp: served_alpha,
+            q_work,
             rescale_log2_threshold: served_rescale_thresh,
         },
     );
+    if info["scoring_version"] == 2 {
+        match (
+            policy.q_work,
+            policy.alpha_fp,
+            policy.rescale_log2_threshold,
+        ) {
+            (Some(q), Some(alpha), Some(threshold))
+                if Some(q) == q_work
+                    && Some(alpha) == served_alpha
+                    && Some(threshold) == served_rescale_thresh
+                    && threshold <= MAX_RESCALE_LOG2_THRESHOLD
+                    && hubledger::scoring::valid_work_terms(q, alpha) =>
+            {
+                cx.work_terms = Some(work_clock::Terms {
+                    q,
+                    alpha,
+                    threshold,
+                });
+            }
+            _ => cx.fail(7, None, "malformed or changed work clock terms"),
+        }
+    } else if policy.q_work.is_some() || !info["q_work"].is_null() {
+        cx.fail(7, None, "work clock requires signed v2 scoring terms");
+    }
     if let Some(thresh) = policy.rescale_log2_threshold {
         if thresh > MAX_RESCALE_LOG2_THRESHOLD {
             cx.fail(
@@ -1105,55 +1189,69 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             Path::Federation => Path::Upstream,
             Path::Upstream => Path::Federation,
         };
-        let elsewhere = count_receipts(cfg, &keys, src, other)?;
-        let acct_n = acct_receipts.len();
-        let issued = receipts.len() + elsewhere + acct_n;
-        // H2: two-sided receipt parity. Allow small in-flight slack (4..=32 shares,
-        // <= 0.5% of n) so live shutdown races do not false-positive while hub-fabricated
-        // AccountReceipts cannot inflate Rule 10's W_up.
-        let inflight_slack = (4 + n / 200).min(32);
-        if (issued as u64) < n {
-            cx.fail(
+        let secondary = fetch_receipts(cfg, &keys, src, other)?;
+        let mut watermark = receipts_read_ms.min(acct_read_ms.unwrap_or(u64::MAX));
+        if let Some(ref rows) = secondary {
+            watermark = watermark.min(rows.read_ms);
+            for why in &rows.refused {
+                cx.fail(2, None, why.clone());
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut times = Vec::new();
+        for (hash, ms) in receipts
+            .iter()
+            .map(|(_, r)| (r.share_hash, r.unix_ms))
+            .chain(
+                secondary
+                    .iter()
+                    .flat_map(|rows| rows.receipts.iter().map(|r| (r.share_hash, r.unix_ms))),
+            )
+            .chain(acct_receipts.iter().map(|(_, r)| (r.share_hash, r.unix_ms)))
+        {
+            if seen.insert(hash) {
+                times.push(ms)
+            } else {
+                cx.fail(2, None, "duplicate receipt share hash across paths");
+            }
+        }
+        let cutoff =
+            watermark.saturating_sub(policy.receipts_retention_days.saturating_mul(split::DAY_MS));
+        let (from, late, early, slack) = match cfg.accepted_mode {
+            AcceptedMode::Live => {
+                cx.report.notes.push("Rule 2 live counter checks only the lower bound. Excess receipts are unchecked.".into());
+                (None, u64::MAX, None, 0)
+            }
+            AcceptedMode::Exact => (None, u64::MAX, Some(u64::MAX), 0),
+            AcceptedMode::Range { from, to } => (
+                from,
+                to.saturating_add(60_000),
+                to.checked_sub(60_000),
+                (4 + n / 200).min(32),
+            ),
+        };
+        let count = |end| {
+            times
+                .iter()
+                .filter(|&&ms| ms >= from.unwrap_or(0) && ms <= end)
+                .count() as u64
+        };
+        let issued = count(late);
+        let excess = early.map(count).unwrap_or_default();
+        let predates = times.iter().min().is_some_and(|&t| t < cutoff);
+        if matches!(cfg.accepted_mode, AcceptedMode::Range { .. }) && watermark <= late {
+            cx.not_judged(
                 2,
-                None,
-                format!(
-                    "receipt parity: {n} shares accepted, {issued} receipts issued \
-                     ({} {}, {elsewhere} {}, {acct_n} account)",
-                    receipts.len(),
-                    path.as_str(),
-                    other.as_str()
-                ),
+                format!("Rule 2 receipt watermark {watermark} must pass {late}"),
             );
-            emit_evidence(
-                cfg,
-                &mut cx,
-                2,
-                0,
-                None,
-                json!({ "accepted_shares": n, "receipts_issued": issued, "note": "receipts withheld" }),
-                src,
-            );
-        } else if (issued as u64) > n.saturating_add(inflight_slack) {
-            cx.fail(
-                2,
-                None,
-                format!(
-                    "receipt parity: {n} shares accepted, {issued} receipts issued \
-                     ({} {}, {elsewhere} {}, {acct_n} account; exceeds in-flight slack {inflight_slack})",
-                    receipts.len(),
-                    path.as_str(),
-                    other.as_str()
-                ),
-            );
-            emit_evidence(
-                cfg,
-                &mut cx,
-                2,
-                0,
-                None,
-                json!({ "accepted_shares": n, "receipts_issued": issued, "slack": inflight_slack, "note": "excess receipts issued" }),
-                src,
-            );
+        } else if cfg.accepted_mode != AcceptedMode::Exact
+            && (from.is_some_and(|f| f < cutoff) || (from.is_none() && predates && issued < n))
+        {
+            cx.not_judged(2, "Rule 2 counter predates available receipt retention");
+        } else if issued < n {
+            cx.fail(2,None,format!("receipt parity: {n} shares accepted, {issued} receipts issued (receipts withheld)"));
+        } else if excess > n.saturating_add(slack) {
+            cx.fail(2,None,format!("receipt parity: {n} shares accepted, {excess} excess-window receipts issued (exceeds in-flight slack {slack})"));
         } else {
             cx.pass(2);
         }
@@ -1179,6 +1277,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             .push((s.hub_ledger_root, s.share_hash));
     }
     let mut snaps: HashMap<u32, SnapView> = HashMap::new();
+    let mut prior_clock: Option<SnapshotHeader> = None;
     for (&seq, commits) in &committed {
         let (_, share) = commits[0];
         let view = match load_snapshot(src, &keys, path, seq, &npub_hex) {
@@ -1232,6 +1331,35 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             );
             continue;
         }
+        let header = &view.0.header;
+        if let Some(terms) = cx.work_terms {
+            if let Err(why) = terms.clock(header) {
+                cx.fail(7, Some(seq), why);
+            } else if let Some(prior) = &prior_clock {
+                match terms.checked(prior, header, &factors) {
+                    Err(why) => {
+                        cx.fail(7, Some(seq), why);
+                        emit_evidence(
+                            cfg,
+                            &mut cx,
+                            7,
+                            seq,
+                            Some(share),
+                            json!({
+                                "previous_header":hex::encode(prior.to_bytes()),
+                                "header":view.0.header_hex, "reason":why
+                            }),
+                            src,
+                        );
+                    }
+                    Ok(None) => cx.not_judged(7, "work clock missing signed rescale"),
+                    Ok(Some(_)) => {}
+                }
+            }
+        } else if header.clock.is_some() {
+            cx.fail(7, Some(seq), "work clock without pinned v2 scoring terms");
+        }
+        prior_clock = Some(header.clone());
         cx.pass(3);
         judge_leaf(
             cfg,
@@ -1339,7 +1467,9 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         .as_ref()
         .filter(|s| fed && hubledger::btc::is_standard_payout_script(s));
     if let Some(script) = listable {
-        let max_payees = fed_sidecar::payee::Limits::for_chain(&cfg.chain).max_payees;
+        let limits = cfg
+            .limits
+            .unwrap_or_else(|| fed_sidecar::payee::Limits::for_chain(&cfg.chain));
         for s in hub_shares.iter().filter(|s| !s.is_block) {
             let Some(list) = src.share_payees(&s.share_hash) else {
                 continue;
@@ -1373,7 +1503,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             };
             let listed = list.iter().find(|p| &p.script == script).map(|p| p.part);
             let cut_off =
-                list.len() >= max_payees && list.iter().all(|p| u128::from(p.part) >= due);
+                list.len() >= limits.max_payees && list.iter().all(|p| u128::from(p.part) >= due);
             let ok = match listed {
                 Some(part) => u128::from(part) >= due,
                 None => due == 0 || cut_off,
@@ -1684,6 +1814,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
                 &keys,
                 src,
                 policy.receipts_retention_days,
+                info["template_refresh_secs"].as_u64().unwrap_or(30),
                 declared,
                 &mine,
                 &up_items,
@@ -1700,7 +1831,12 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             for f in &c.failures {
                 cx.fail(10, None, f.clone());
             }
-            if c.failures.is_empty() && c.judged > 0 {
+            if c.failures.is_empty() && c.uncertain {
+                cx.not_judged(
+                    10,
+                    "Rule 10 unresolved routing quantum or unavailable target",
+                );
+            } else if c.failures.is_empty() && c.judged > 0 {
                 cx.pass(10);
             } else if !c.failures.is_empty() {
                 let days: Vec<&split::SplitDay> = c
@@ -2057,6 +2193,45 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         });
         cx.report.expected_sats = expected;
         cx.report.received_sats = received;
+        let paid_twice = settled_twice(cfg, &mut cx, src, hub, script)?;
+        if !paid_twice.is_empty() {
+            for (id, txids) in &paid_twice {
+                cx.fail(
+                    5,
+                    None,
+                    format!(
+                        "obligation {} was settled {} times, in {}: the hub paid it from a \
+                         database older than its wallet, or did not debit it",
+                        id.short(),
+                        txids.len(),
+                        txids.join(" and ")
+                    ),
+                );
+            }
+            emit_evidence(
+                cfg,
+                &mut cx,
+                5,
+                0,
+                None,
+                json!({ "settled_twice": paid_twice.iter().map(|(id, txids)| json!({ "obligation": id.hex(), "txids": txids })).collect::<Vec<_>>(), "note": "one obligation settled by more than one transaction on chain" }),
+                src,
+            );
+        }
+        // Only the federation audit counts every due the script is paid for.
+        if fed && received > expected && (cx.report.blocks_checked > 0 || up_days > 0) {
+            let waiting = blocks
+                .iter()
+                .filter(|b| b.matured && b.hubs.iter().any(|h| &h.hub_npub == hub))
+                .count() as u64;
+            cx.report.notes.push(format!(
+                "paid more than is due: received {received} sats, due {expected}, {} over. {} \
+                 matured blocks are still in their grace and not counted as due; what they do not \
+                 explain, the hub overpaid, or another paid this script",
+                received - expected,
+                waiting.saturating_sub(cx.report.blocks_checked as u64),
+            ));
+        }
         if cx.report.blocks_checked > 0 || up_days > 0 {
             if received.saturating_add(tolerance_sats) < expected {
                 cx.fail(
@@ -2085,6 +2260,68 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         }
     }
     Ok(finish(cx, memory))
+}
+
+/// The obligations (`GET /miner`, amendment 62) that more than one of the transactions the
+/// chain has paying `script` settled, with those transactions as explorers show them. What the
+/// hub does not list, or will not show, is noted: it lists its payments itself.
+fn settled_twice(
+    cfg: &AuditConfig,
+    cx: &mut Ctx,
+    src: &dyn Sources,
+    hub: &Key32,
+    script: &[u8],
+) -> Result<Vec<(Key32, Vec<String>)>> {
+    let on_chain: BTreeSet<String> = src
+        .chain_payments(script)?
+        .iter()
+        .map(|p| hubledger::btc::display_hex(&p.txid.0))
+        .collect();
+    if on_chain.is_empty() {
+        return Ok(vec![]);
+    }
+    let at = format!(
+        "/miner/{}?path={}&hub={}",
+        cfg.miner_npub.hex(),
+        cfg.path.as_str(),
+        hub.hex()
+    );
+    let body = match src.hub_get(&at, cfg.miner_key.as_ref()) {
+        Ok(env) => verified(env, hub)?,
+        Err(SourceError::Hub(why)) => return Err(SourceError::Hub(why).into()),
+        Err(e) => {
+            cx.report.notes.push(format!(
+                "what each payment settled was not read, so a payment made twice shows only in \
+                 the sums: {e}"
+            ));
+            return Ok(vec![]);
+        }
+    };
+    let mut by_id: BTreeMap<Key32, BTreeSet<String>> = BTreeMap::new();
+    let mut listed = BTreeSet::new();
+    for p in body["payouts"].as_array().into_iter().flatten() {
+        let Some(txid) = p["txid"].as_str().filter(|t| on_chain.contains(*t)) else {
+            continue;
+        };
+        listed.insert(txid);
+        for o in p["obligations"].as_array().into_iter().flatten() {
+            if let Some(id) = o["id"].as_str().and_then(|s| Key32::from_hex(s).ok()) {
+                by_id.entry(id).or_default().insert(txid.to_string());
+            }
+        }
+    }
+    let unlisted = on_chain.len() - listed.len();
+    if unlisted > 0 {
+        cx.report.notes.push(format!(
+            "{unlisted} of the {} transactions paying this script are not payments the hub lists",
+            on_chain.len()
+        ));
+    }
+    Ok(by_id
+        .into_iter()
+        .filter(|(_, txids)| txids.len() > 1)
+        .map(|(id, txids)| (id, txids.into_iter().collect()))
+        .collect())
 }
 
 /// The report of an audit that has run what it could: each rule's status, and what
@@ -2211,6 +2448,9 @@ fn served_receipt(
         || rc.miner_npub != cfg.miner_npub
     {
         return Err("has a bad signature or wrong keys".into());
+    }
+    if rc.d_fp_after > hubledger::scoring::ONE_FP {
+        return Err("D exceeds one".into());
     }
     if rc.d_fp_after == 0 {
         return Err("has a D of zero".into());
@@ -2387,15 +2627,31 @@ fn judge_leaf(
     }
 }
 
-/// The miner's receipts on `path` that verify, for receipt parity across
-/// paths. That path's own audit checks them.
-fn count_receipts(
-    cfg: &AuditConfig,
-    keys: &HubKeys,
-    src: &dyn Sources,
-    path: Path,
-) -> Result<usize> {
-    Ok(fetch_receipts(cfg, keys, src, path)?.map_or(0, |r| r.receipts.len()))
+/// Local miner counters cannot establish third-party fraud.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AcceptedMode {
+    #[default]
+    Live,
+    Exact,
+    Range {
+        from: Option<u64>,
+        to: u64,
+    },
+}
+
+pub fn parse_counter(s: &str) -> Result<(u64, AcceptedMode)> {
+    let Some((n, times)) = s.split_once('@') else {
+        return Ok((s.parse()?, AcceptedMode::Live));
+    };
+    let (from, to) = match times.split_once("..") {
+        Some((f, t)) => (Some(f.parse::<u64>()?), t.parse::<u64>()?),
+        None => (None, times.parse::<u64>()?),
+    };
+    anyhow::ensure!(
+        from.is_none_or(|f| f <= to) && to.checked_add(60_000).is_some(),
+        "invalid accepted counter interval"
+    );
+    Ok((n.parse()?, AcceptedMode::Range { from, to }))
 }
 
 /// The miner's receipts on one path, as [`fetch_receipts`] read them.
@@ -2722,8 +2978,11 @@ const MAX_FRESHNESS_FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
 const MAX_RESCALE_LOG2_THRESHOLD: u32 = 32;
 
 /// Fail Rule 1 if a hub-share mined after a miner receipt commits a stale or frozen snapshot:
-/// 0. Receipt clock bound: no receipt may be post-dated more than `MAX_FRESHNESS_FUTURE_SLACK_MS`
-///    ahead of `now_ms`.
+/// 0. Sharechain-anchored receipt clock bound: a receipt included in a snapshot committed by
+///    a hub-share (`r.snapshot_seq < s.snapshot_seq`) must not be post-dated more than
+///    `MAX_FRESHNESS_FUTURE_SLACK_MS` ahead of that share's Bitcoin header time (`s.received_ms`),
+///    preventing post-dated receipts from deferring the 10-minute check without relying on the
+///    auditor's own local clock.
 /// 1. Time-anchored: every receipt older than `MAX_FRESHNESS_TIME_LAG_MS` before the share's
 ///    time must carry `receipt.snapshot_seq < share.snapshot_seq` (so Rule 1 obliges that
 ///    snapshot to include it).
@@ -2738,8 +2997,25 @@ fn check_snapshot_freshness(
     if receipts.is_empty() {
         return;
     }
+    // R4: Live-audit post-dated receipt check for receipts not yet included by any
+    // committed snapshot. Only runs when the auditor's own clock is not behind the
+    // newest hub-share by more than MAX_FRESHNESS_FUTURE_SLACK_MS (avoiding false
+    // failures when auditing a live/historical chain with a lagging local clock).
+    let max_chain_ms = hub_shares
+        .iter()
+        .filter(|s| !s.is_block && s.received_ms > 0)
+        .map(|s| s.received_ms)
+        .max()
+        .unwrap_or(0);
     if now_ms > 0 {
-        if let Some((_, future_r)) = receipts
+        if max_chain_ms > now_ms.saturating_add(MAX_FRESHNESS_FUTURE_SLACK_MS) {
+            cx.not_judged(
+                1,
+                format!(
+                    "rule 1 live clock check skipped (not judged): auditor clock ({now_ms} ms) is behind newest hub-share ({max_chain_ms} ms)"
+                ),
+            );
+        } else if let Some((_, future_r)) = receipts
             .iter()
             .find(|(_, r)| r.unix_ms > now_ms.saturating_add(MAX_FRESHNESS_FUTURE_SLACK_MS))
         {
@@ -2761,6 +3037,25 @@ fn check_snapshot_freshness(
         .iter()
         .filter(|s| !s.is_block && s.received_ms > 0)
     {
+        if let Some((_, future_r)) = receipts.iter().find(|(_, r)| {
+            r.snapshot_seq < s.snapshot_seq
+                && r.unix_ms > s.received_ms.saturating_add(MAX_FRESHNESS_FUTURE_SLACK_MS)
+        }) {
+            cx.fail(
+                1,
+                Some(s.snapshot_seq),
+                format!(
+                    "receipt at snapshot {} is post-dated ({} ms) more than {} ms ahead of hub-share {} time ({} ms) committing snapshot {}",
+                    future_r.snapshot_seq,
+                    future_r.unix_ms,
+                    MAX_FRESHNESS_FUTURE_SLACK_MS,
+                    s.share_hash.short(),
+                    s.received_ms,
+                    s.snapshot_seq
+                ),
+            );
+            return;
+        }
         if let Some((_, stale_r)) = receipts.iter().find(|(_, r)| {
             r.unix_ms.saturating_add(MAX_FRESHNESS_TIME_LAG_MS) < s.received_ms
                 && r.snapshot_seq >= s.snapshot_seq
@@ -2898,25 +3193,44 @@ fn work_conserved(
         }
     }
 
-    // Track excluded fallback stretches by credited work so Rule 7 answers `not_judged`
-    // on honest outages and fails on excessive decoy-fallback exclusion.
-    let total_intervals = seqs.len().saturating_sub(1);
-    let mut skipped_fallback_intervals = 0usize;
-    let mut excluded_work_lo = U256::zero();
-    let mut judged_work_lo = U256::zero();
+    if seqs.len() < 2 && fallbacks.is_empty() {
+        return;
+    }
+    // E = fallback, U = undersampled, J = judged passing. Keep both
+    // ends in work units and cross-multiply only after aggregation.
+    let mut e = [U512::zero(); 2];
+    let mut u = e;
+    let mut j = e;
+    let mut unknown = false;
+    let mut skipped_fallback_intervals = 0;
+    let interval =
+        |cx: &mut Ctx, a: &SnapshotHeader, b: &SnapshotHeader, base: u128| match cx.work_terms {
+            None => Some(work_clock::score_bounds(a, b, base, false)),
+            Some(terms) => match terms.checked(a, b, factors) {
+                Ok(bounds) => bounds,
+                Err(why) => {
+                    cx.fail(7, Some(b.snapshot_seq), why);
+                    None
+                }
+            },
+        };
     let mut judged_spans = 0usize;
 
     let mut start = 0;
-    while start < seqs.len() {
+    'spans: while start < seqs.len() {
         let mut end = start;
         while end + 1 < seqs.len() {
             if fallbacks.iter().any(|f| f.within(seqs[end], seqs[end + 1])) {
                 skipped_fallback_intervals += 1;
                 let (h0, h1) = (&snaps[&seqs[end]].header, &snaps[&seqs[end + 1]].header);
+                if h1.scale_gen < h0.scale_gen {
+                    cx.fail(7, Some(seqs[end + 1]), "fallback scale_gen regression");
+                    return;
+                }
                 if h1.scale_gen > h0.scale_gen {
                     for g in u32::from(h0.scale_gen) + 1..=u32::from(h1.scale_gen) {
                         if let Some(&fac) = factors.get(&(g as u16)) {
-                            if fac >= (1u128 << MAX_RESCALE_LOG2_THRESHOLD) {
+                            if fac == 0 || fac >= (1u128 << MAX_RESCALE_LOG2_THRESHOLD) {
                                 cx.fail(
                                     7,
                                     Some(seqs[end + 1]),
@@ -2937,9 +3251,13 @@ fn work_conserved(
                     None
                 };
                 if let Some(base_stored) = base {
-                    let delta = U256::from(h1.total_stored.saturating_sub(base_stored));
-                    let d_lo = (delta * U256::from(h1.d_at_snapshot)) >> 64;
-                    excluded_work_lo = excluded_work_lo.saturating_add(d_lo);
+                    let Some((lo, hi)) = interval(cx, h0, h1, base_stored) else {
+                        return;
+                    };
+                    e[0] += U512::from(lo);
+                    e[1] += U512::from(hi);
+                } else {
+                    unknown = true;
                 }
                 break;
             }
@@ -2966,12 +3284,12 @@ fn work_conserved(
         for pair in span.windows(2) {
             let (q0, q1) = (pair[0], pair[1]);
             let (h0, h1) = (&snaps[&q0].header, &snaps[&q1].header);
-            let (base_stored, d_upper) = if h1.scale_gen == h0.scale_gen {
-                (h0.total_stored, h0.d_at_snapshot)
+            let base_stored = if h1.scale_gen == h0.scale_gen {
+                h0.total_stored
             } else if h1.scale_gen > h0.scale_gen {
                 for g in u32::from(h0.scale_gen) + 1..=u32::from(h1.scale_gen) {
                     if let Some(&fac) = factors.get(&(g as u16)) {
-                        if fac >= (1u128 << MAX_RESCALE_LOG2_THRESHOLD) {
+                        if fac == 0 || fac >= (1u128 << MAX_RESCALE_LOG2_THRESHOLD) {
                             cx.fail(
                                 7,
                                 Some(q1),
@@ -2985,17 +3303,10 @@ fn work_conserved(
                 }
                 let Some(lifted) = lift(factors, h0.total_stored, h0.scale_gen, h1.scale_gen)
                 else {
-                    cx.fail(
-                        7,
-                        Some(q1),
-                        format!(
-                            "snapshot {q1} (scale_gen {}) cannot lift snapshot {q0} (scale_gen {}) without published rescale factors",
-                            h1.scale_gen, h0.scale_gen
-                        ),
-                    );
-                    return;
+                    unknown = true;
+                    continue 'spans;
                 };
-                (lifted, hubledger::scoring::ONE_FP)
+                lifted
             } else {
                 cx.fail(
                     7,
@@ -3007,9 +3318,9 @@ fn work_conserved(
                 );
                 return;
             };
-            let delta = U256::from(h1.total_stored.saturating_sub(base_stored));
-            let d_lo = (delta * U256::from(h1.d_at_snapshot)) >> 64;
-            let d_hi = (delta * U256::from(d_upper)) >> 64;
+            let Some((d_lo, d_hi)) = interval(cx, h0, h1, base_stored) else {
+                return;
+            };
             lo_u256 = lo_u256.saturating_add(d_lo);
             hi_u256 = hi_u256.saturating_add(d_hi);
             let (p0, p1) = (&proven[&q0], &proven[&q1]);
@@ -3078,33 +3389,39 @@ fn work_conserved(
             ),
             WorkVerdict::Pass => {
                 judged_spans += 1;
-                judged_work_lo = judged_work_lo.saturating_add(lo_u256);
-                cx.pass(7);
+                j[0]+=U512::from(lo_u256);
+                j[1]+=U512::from(hi_u256);
             }
-            WorkVerdict::NotJudged => {}
+            WorkVerdict::NotJudged => {
+                u[0]+=U512::from(lo_u256);
+                u[1]+=U512::from(hi_u256);
+            }
         }
     }
-    if skipped_fallback_intervals > 0 && (excluded_work_lo > U256::zero() || judged_spans == 0) {
-        if total_intervals >= 4
-            && excluded_work_lo > U256::zero()
-            && (judged_spans == 0
-                || excluded_work_lo > judged_work_lo.saturating_mul(U256::from(10u64)))
-        {
-            cx.fail(
-                7,
-                None,
-                format!(
-                    "declared fallbacks excluded {skipped_fallback_intervals} of {total_intervals} committed snapshot stretches ({excluded_work_lo} credited work vs {judged_work_lo} judged)"
-                ),
-            );
-        } else {
-            cx.not_judged(
-                7,
-                format!(
-                    "rule 7 not judged: declared fallbacks excluded {skipped_fallback_intervals} of {total_intervals} committed snapshot stretches ({excluded_work_lo} credited work units unverified)"
-                ),
-            );
+    let low = e[0] + u[0];
+    let high = e[1] + u[1];
+    let note=format!("declared fallbacks excluded {skipped_fallback_intervals} intervals, E=[{},{}], U=[{},{}], J=[{},{}], unverified bounds {low}/{} .. {high}/{}",e[0],e[1],u[0],u[1],j[0],j[1],low+j[1],high+j[0]);
+    if !unknown && judged_spans > 0 && high * 50 <= high + j[0] {
+        cx.pass(7);
+        if !high.is_zero() || skipped_fallback_intervals > 0 {
+            cx.report.notes.push(format!("Rule 7 pass: {note}"));
         }
+    } else {
+        let severity = if (judged_spans == 0 && !e[1].is_zero())
+            || (!unknown && !low.is_zero() && low >= j[1])
+        {
+            CoverageSeverity::Critical
+        } else if unknown || high * 10 > high + j[0] {
+            CoverageSeverity::Warning
+        } else {
+            CoverageSeverity::Incomplete
+        };
+        cx.report.rule7_severity = Some(severity);
+        let severity = format!("{severity:?}").to_ascii_lowercase();
+        cx.not_judged(
+            7,
+            format!("Rule 7 {severity}: {note}, unknown rescale bounds={unknown}"),
+        );
     }
 }
 
@@ -3470,6 +3787,7 @@ mod tests {
     /// A header with only what rule 7 reads.
     fn header(seq: u32, d: u128, total: u128) -> SnapshotHeader {
         SnapshotHeader {
+            clock: None,
             hub_npub: Key32([1; 32]),
             path: Path::Federation,
             snapshot_seq: seq,
@@ -3482,6 +3800,57 @@ mod tests {
             taken_at_ms: seq as u64,
             version: hubledger::SNAPSHOT_V2,
         }
+    }
+
+    #[test]
+    fn rule7_intersects_signed_work_with_scores_and_multi_quantum_decay() {
+        use hubledger::scoring::{DEFAULT_ALPHA_V2_FP, ONE_FP, Q_WORK};
+        let terms = work_clock::Terms {
+            q: Q_WORK,
+            alpha: DEFAULT_ALPHA_V2_FP,
+            threshold: 32,
+        };
+        let mut l = ScoreLedger::new(terms.alpha, 32).with_work_clock(terms.q);
+        let snap = |l: &ScoreLedger| SnapshotHeader {
+            clock: l.clock,
+            scale_gen: l.scale_gen,
+            ..header(1, l.d_fp, l.total_stored)
+        };
+        l.d_fp = ONE_FP >> 10;
+        let a = snap(&l);
+        let mut factors = HashMap::new();
+        for steps in [5, 13, 192, 8131] {
+            l.credit(Key32([1; 32]), (steps * Q_WORK) as u64);
+        }
+        let b = snap(&l);
+        assert!(terms.checked(&a, &b, &factors).unwrap().is_some());
+        let mut lie = b.clone();
+        lie.total_stored /= 2;
+        assert!(terms.checked(&a, &lie, &factors).is_err());
+        lie = b.clone();
+        lie.d_at_snapshot -= 1 << 24;
+        assert!(terms.checked(&a, &lie, &factors).is_err());
+        lie = b;
+        lie.version = 1;
+        assert!(terms.clock(&lie).is_err());
+        l.d_fp = (1 << 32) + 32;
+        // The next unit must cross, so no work can disappear before the reset.
+        l.clock.as_mut().unwrap().work_carry = Q_WORK - 1;
+        let a = snap(&l);
+        let r = l
+            .credit(Key32([2; 32]), (Q_WORK * 17 + 92) as u64)
+            .rescale
+            .unwrap();
+        factors.insert(r.scale_gen_new, r.factor_fp);
+        let mut b = snap(&l);
+        assert!(terms.checked(&a, &b, &factors).unwrap().is_some());
+        // Inverse-D credits can exceed raw work by about 289 units here.
+        // Move beyond that legitimate rounding and decay interval.
+        b.clock.as_mut().unwrap().work_carry += 1024;
+        assert!(terms.checked(&a, &b, &factors).is_err());
+        b.clock = l.clock;
+        b.total_stored *= 2;
+        assert!(terms.checked(&a, &b, &factors).is_err());
     }
 
     #[test]
@@ -3864,7 +4233,9 @@ mod tests {
 
     fn test_ctx(hub: Key32) -> Ctx {
         Ctx {
+            work_terms: None,
             report: Report {
+                rule7_severity: None,
                 hub_npub: hub,
                 miner_npub: Key32([2; 32]),
                 path: Path::Federation,
@@ -3911,6 +4282,111 @@ mod tests {
             is_block: false,
             received_ms: 0,
         }
+    }
+
+    #[test]
+    fn rule7_intersects_the_score_bracket_across_a_rescale() {
+        use hubledger::scoring::{DEFAULT_ALPHA_V2_FP, Q_WORK};
+        let terms = work_clock::Terms {
+            q: Q_WORK,
+            alpha: DEFAULT_ALPHA_V2_FP,
+            threshold: 32,
+        };
+        let mut ledger = ScoreLedger::new(terms.alpha, 32).with_work_clock(Q_WORK);
+        ledger.d_fp = (1 << 32) + 32;
+        let a = SnapshotHeader {
+            clock: ledger.clock,
+            ..header(1, ledger.d_fp, 0)
+        };
+        let event = ledger
+            .credit(Key32([1; 32]), Q_WORK as u64)
+            .rescale
+            .unwrap();
+        let factors = HashMap::from([(event.scale_gen_new, event.factor_fp)]);
+        let mut b = SnapshotHeader {
+            clock: ledger.clock,
+            scale_gen: ledger.scale_gen,
+            ..header(2, ledger.d_fp, ledger.total_stored)
+        };
+        assert!(terms.checked(&a, &b, &factors).unwrap().is_some());
+        b.total_stored = b.total_stored * 60 / 100;
+        assert_eq!(
+            terms.checked(&a, &b, &factors),
+            Err("work clock outside score-derived bracket")
+        );
+    }
+
+    #[test]
+    fn rule7_rejects_partial_credit_with_full_work_clock() {
+        use hubledger::scoring::{DEFAULT_ALPHA_V2_FP, ONE_FP, Q_WORK};
+        let key = SigningKey::from_seed("clock bracket");
+        let hub = key.pubkey();
+        let terms = work_clock::Terms {
+            q: Q_WORK,
+            alpha: DEFAULT_ALPHA_V2_FP,
+            threshold: 32,
+        };
+        let mut ledger = ScoreLedger::new(terms.alpha, 32).with_work_clock(Q_WORK);
+        ledger.d_fp = ONE_FP * 55 / 100;
+        let a = SnapshotHeader {
+            clock: ledger.clock,
+            ..header(1, ledger.d_fp, 0)
+        };
+        for _ in 0..1000 {
+            ledger.credit(hub, (4 * Q_WORK) as u64);
+        }
+        let mut b = SnapshotHeader {
+            clock: ledger.clock,
+            ..header(2, ledger.d_fp, ledger.total_stored)
+        };
+        let work = U256::from(4000 * Q_WORK);
+        assert_eq!(
+            terms.checked(&a, &b, &HashMap::new()),
+            Ok(Some((work, work)))
+        );
+        b.total_stored = b.total_stored * 60 / 100;
+        let snaps = [a, b]
+            .into_iter()
+            .map(|h| {
+                (
+                    h.snapshot_seq,
+                    SnapView {
+                        header_hex: hex::encode(h.to_bytes()),
+                        header: h,
+                        leaf: None,
+                    },
+                )
+            })
+            .collect();
+        let hashes = [Key32([1; 32]), Key32([2; 32])];
+        let src = WorkTestSrc {
+            key,
+            bits: hashes.into_iter().map(|k| (k, 0x1d00_ffff)).collect(),
+            off_chain: vec![],
+            headers: HashMap::new(),
+        };
+        let shares = [
+            share_block(hub, hashes[0], 1),
+            share_block(hub, hashes[1], 2),
+        ];
+        let mut cx = test_ctx(hub);
+        cx.work_terms = Some(terms);
+        work_conserved(
+            &hub,
+            &shares,
+            &snaps,
+            &[],
+            &HashMap::new(),
+            &[],
+            &src,
+            &mut cx,
+        );
+        assert_eq!(cx.touched.get(&7), Some(&Status::Fail));
+        assert!(cx
+            .report
+            .failures
+            .iter()
+            .any(|f| f.detail.contains("score-derived bracket")));
     }
 
     /// An honest hub crossing a 16x ASERT difficulty ramp within a single span
@@ -4277,6 +4753,75 @@ mod tests {
         );
     }
 
+    /// Z4 / R5: Even when an interval is covered by a declared fallback stretch,
+    /// Rule 7 still enforces the `MAX_RESCALE_LOG2_THRESHOLD` factor check on that
+    /// interval (covering the fallback branch in `work_conserved`).
+    #[test]
+    fn rule_7_catches_excessive_rescale_threshold_across_fallback_stretch() {
+        let key = SigningKey::from_seed("high thresh fallback hub");
+        let hub = key.pubkey();
+        let bits = 0x1e00ffffu32;
+        let w = share_weight(bits);
+        let h1 = Key32([1; 32]);
+        let h2 = Key32([2; 32]);
+        let mut bits_map = HashMap::new();
+        bits_map.insert(h1, bits);
+        bits_map.insert(h2, bits);
+        let hub_shares = vec![share_block(hub, h1, 1), share_block(hub, h2, 3)];
+        let mut hdr1 = header(1, hubledger::scoring::ONE_FP, u128::from(w) * 10);
+        hdr1.hub_npub = hub;
+        hdr1.scale_gen = 0;
+        let mut hdr3 = header(3, hubledger::scoring::ONE_FP, u128::from(w) * 20);
+        hdr3.hub_npub = hub;
+        hdr3.scale_gen = 1;
+        let mut snaps = HashMap::new();
+        let mut headers_map = HashMap::new();
+        for hdr in [hdr1, hdr3] {
+            snaps.insert(
+                hdr.snapshot_seq,
+                SnapView {
+                    header: hdr.clone(),
+                    header_hex: hex::encode(hdr.to_bytes()),
+                    leaf: None,
+                },
+            );
+            headers_map.insert(hdr.snapshot_seq, hdr);
+        }
+        let src = WorkTestSrc {
+            key,
+            bits: bits_map,
+            off_chain: Vec::new(),
+            headers: headers_map,
+        };
+        let mut factors = HashMap::new();
+        factors.insert(1u16, 1u128 << 61);
+        let fallbacks = vec![Fallback {
+            start_ms: 0,
+            end_ms: Some(1_000),
+            reason: "node down".into(),
+            snapshots: vec![[2, 2]],
+        }];
+        let mut cx = test_ctx(hub);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &fallbacks,
+            &factors,
+            &[],
+            &src,
+            &mut cx,
+        );
+        assert!(
+            cx.report
+                .failures
+                .iter()
+                .any(|f| f.rule == 7 && f.detail.contains("excessive rescale threshold")),
+            "expected Rule 7 excessive-rescale failure across fallback stretch, got {:?}",
+            cx.report.failures
+        );
+    }
+
     #[test]
     fn rule_1_catches_frozen_snapshot_over_time() {
         let hub = Key32([1; 32]);
@@ -4416,6 +4961,8 @@ mod tests {
     #[test]
     fn rule_1_catches_post_dated_receipt() {
         let hub = Key32([1; 32]);
+        let mut sb = share_block(hub, Key32([2; 32]), 6);
+        sb.received_ms = 1_000_000;
         let receipt = Receipt {
             hub_npub: hub,
             path: Path::Federation,
@@ -4427,12 +4974,13 @@ mod tests {
             d_fp_after: hubledger::scoring::ONE_FP,
             stored_score_after: 10,
             total_stored_after: 10,
-            // Post-dated 1 hour ahead of auditor clock.
+            // Post-dated 1 hour ahead of the sharechain header committing snapshot 6.
             unix_ms: 1_000_000 + 3_600_000,
             sig: [0; 64],
         };
         let mut cx = test_ctx(hub);
-        check_snapshot_freshness(&[], &[(1, receipt)], 1_000_000, &mut cx);
+        // Even if the auditor runs 2 hours later, the sharechain timestamp catches it.
+        check_snapshot_freshness(&[sb], &[(1, receipt)], 1_000_000 + 7_200_000, &mut cx);
         assert!(
             cx.report
                 .failures
@@ -4440,6 +4988,136 @@ mod tests {
                 .any(|f| f.rule == 1 && f.detail.contains("post-dated")),
             "expected Rule 1 post-dated receipt failure, got {:?}",
             cx.report.failures
+        );
+    }
+
+    fn r2_fallback_run(seqs: &[u32], totals: &[u128], fbs: Vec<Fallback>) -> Ctx {
+        let key = SigningKey::from_seed("r2 fallback hub");
+        let hub = key.pubkey();
+        let bits = 0x1e00ffffu32;
+        let w = u128::from(share_weight(bits));
+        let mut hub_shares = Vec::new();
+        let mut snaps = HashMap::new();
+        let mut bits_map = HashMap::new();
+        let mut headers_map = HashMap::new();
+        for (i, &seq) in seqs.iter().enumerate() {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&seq.to_le_bytes());
+            raw[31] = 0xAA;
+            let h = Key32(raw);
+            bits_map.insert(h, bits);
+            hub_shares.push(share_block(hub, h, seq));
+            let mut hdr = header(seq, hubledger::scoring::ONE_FP, w * totals[i]);
+            hdr.hub_npub = hub;
+            snaps.insert(
+                seq,
+                SnapView {
+                    header: hdr.clone(),
+                    header_hex: hex::encode(hdr.to_bytes()),
+                    leaf: None,
+                },
+            );
+            headers_map.insert(seq, hdr);
+        }
+        let src = WorkTestSrc {
+            key,
+            bits: bits_map,
+            off_chain: Vec::new(),
+            headers: headers_map,
+        };
+        let mut cx = test_ctx(hub);
+        work_conserved(
+            &hub,
+            &hub_shares,
+            &snaps,
+            &fbs,
+            &HashMap::new(),
+            &[],
+            &src,
+            &mut cx,
+        );
+        cx
+    }
+
+    #[test]
+    fn rule_7_r2_honest_small_and_long_outage_are_not_failed_while_total_decoy_fails() {
+        let fb = |snapshots: Vec<[u32; 2]>| {
+            vec![Fallback {
+                start_ms: 1_000_000,
+                end_ms: Some(1_040_000),
+                reason: "outage".into(),
+                snapshots,
+            }]
+        };
+        // 1. Small honest hub with one outage: NotJudged, zero failures.
+        let cx = r2_fallback_run(&[1, 3, 5, 7, 9, 11], &[0, 1, 2, 3, 4, 5], fb(vec![[6, 6]]));
+        assert!(cx.report.failures.is_empty(), "{:?}", cx.report.failures);
+        assert_eq!(cx.touched.get(&7), Some(&Status::NotJudged));
+
+        // 2. Honest hub with one long outage (500 shares): NotJudged, zero failures.
+        let mut seqs: Vec<u32> = (1..=41).collect();
+        let mut totals: Vec<u128> = (0..=40).collect();
+        seqs.extend([43, 45]);
+        totals.extend([540, 541]);
+        let cx = r2_fallback_run(&seqs, &totals, fb(vec![[42, 42]]));
+        assert!(cx.report.failures.is_empty(), "{:?}", cx.report.failures);
+        assert_eq!(cx.touched.get(&7), Some(&Status::NotJudged));
+
+        // 3. Fallback in every stretch requires critical review, without fraud evidence.
+        let cx = r2_fallback_run(
+            &[1, 3, 5, 7, 9],
+            &[0, 10, 20, 30, 40],
+            fb(vec![[2, 2], [4, 4], [6, 6], [8, 8]]),
+        );
+        assert!(cx.report.failures.is_empty());
+        assert_eq!(cx.touched.get(&7), Some(&Status::NotJudged));
+        assert!(cx.report.notes.iter().any(|n| n.contains("critical")));
+    }
+
+    #[test]
+    fn rule_1_r4_live_audit_catches_post_dated_uncommitted_receipt_and_skips_if_clock_behind() {
+        let hub = Key32([1; 32]);
+        let t0: u64 = 1_000_000_000;
+        let mut first = share_block(hub, Key32([2; 32]), 6);
+        first.received_ms = t0;
+        let mut second = share_block(hub, Key32([3; 32]), 6);
+        second.received_ms = t0 + 1_800_000;
+        let receipt = Receipt {
+            hub_npub: hub,
+            path: Path::Federation,
+            miner_npub: Key32([9; 32]),
+            share_hash: Key32([8; 32]),
+            local_target: 0x1e00ffff,
+            snapshot_seq: 9,
+            scale_gen: 0,
+            d_fp_after: hubledger::scoring::ONE_FP,
+            stored_score_after: 10,
+            total_stored_after: 10,
+            unix_ms: t0 + 1_800_000 + 3_600_000,
+            sig: [0; 64],
+        };
+
+        // 1. Live audit (auditor clock at newest hub-share): MUST fail Rule 1.
+        let mut cx = test_ctx(hub);
+        check_snapshot_freshness(
+            &[first.clone(), second.clone()],
+            &[(1, receipt.clone())],
+            t0 + 1_800_000,
+            &mut cx,
+        );
+        assert!(
+            cx.report.failures.iter().any(|f| f.rule == 1),
+            "live audit must catch post-dated uncommitted receipt: {:?}",
+            cx.report.failures
+        );
+
+        // 2. Auditor clock behind newest hub-share by > 5 min: must NOT false-fail.
+        let mut cx_behind = test_ctx(hub);
+        check_snapshot_freshness(&[first, second], &[(1, receipt)], t0, &mut cx_behind);
+        assert!(
+            cx_behind.report.failures.is_empty(),
+            "lagging auditor clock must not false-fail Rule 1: {:?}",
+            cx_behind.report.failures
         );
     }
 }

@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 pub const NODE_IPC_VERSION: u16 = 3;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
+/// A node that sees a heavier fork of its share chain it cannot follow says so: as the
+/// `reason` of its `GET /health`, and at the start of an [`Msg::Error`] (B6, ADR-0007 §4).
+pub const UNRESOLVABLE_FORK: &str = "unresolvable_heavier_fork";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Msg {

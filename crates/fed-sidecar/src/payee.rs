@@ -5,13 +5,17 @@
 //! list of `(script, part)` payees, `part` in units of 2^-32 of the share. In the
 //! window ([`crate::payout::window_weights`]) each share's weight is split by its
 //! list and the fallback takes the rest. [`compute`] then pays the window as
-//! ADR-004 does, folds payee-only scripts below `dust_sats` and beyond
-//! `max_outputs` back into the fallbacks they came through, and pays again.
+//! ADR-004 does, iteratively folds payee-only scripts below `dust_sats` and
+//! beyond `max_outputs` back into the fallbacks they came through until none
+//! remain to fold, and caps any remaining post-fold fallback outputs to
+//! `max_outputs` (TDR 05 §3 / ADR-0007).
 //! [`derive_list`] is how a hub turns the snapshot a share commits into its
 //! list: audit check F1.
 //!
 //! Every product is computed in 256 bits.
 
+use crate::fold::{self, Weighed};
+use crate::intern::{Interner, ScriptId};
 use crate::payout::{
     self, address_case_script, case_script, standard_case_script, CaseOutcome, Cut, PayoutError,
     PayoutResult, Uncle, WindowShare, XorShift, CHAINS,
@@ -37,32 +41,70 @@ pub struct Payee {
     pub part: u32,
 }
 
-/// The consensus limits on lists and outputs.
+/// The rules a share chain keeps. 1 is what chains started before 2026-12-20 keep: lists of
+/// up to 256 payees, and three uncles a share. 2 is what new ones keep (ADR-0007).
+pub const LEGACY_RULESET: u32 = 1;
+pub const RULESET: u32 = 2;
+/// The most uncles a share names under any ruleset.
+pub const MAX_UNCLES: usize = 3;
+
+/// The consensus limits on lists, outputs and uncles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_payees: usize,
     pub max_outputs: usize,
     pub dust_sats: u64,
+    /// Written only from ruleset 2 on, as in a network's file.
+    #[serde(default = "legacy_ruleset", skip_serializing_if = "is_legacy")]
+    pub ruleset_version: u32,
+    /// How many uncles a share may name: 3, or fewer on a chain started so. Written only
+    /// when it is not 3.
+    #[serde(default = "three", skip_serializing_if = "is_three")]
+    pub max_uncles: usize,
+}
+
+fn legacy_ruleset() -> u32 {
+    LEGACY_RULESET
+}
+fn is_legacy(v: &u32) -> bool {
+    *v == LEGACY_RULESET
+}
+fn three() -> usize {
+    MAX_UNCLES
+}
+fn is_three(n: &usize) -> bool {
+    *n == MAX_UNCLES
 }
 
 impl Limits {
-    /// The values TDR 05 starts from: mainnet, then the test networks.
+    /// Ruleset 2's values: mainnet, then the test networks.
     pub const MAINNET: Limits = Limits {
-        max_payees: 256,
+        max_payees: 16,
         max_outputs: 500,
         dust_sats: 10_000,
+        ruleset_version: RULESET,
+        max_uncles: MAX_UNCLES,
     };
     pub const TEST: Limits = Limits {
-        max_payees: 256,
-        max_outputs: 500,
         dust_sats: 546,
+        ..Limits::MAINNET
     };
 
+    /// What this build starts a chain with.
     pub fn for_chain(chain: &str) -> Limits {
         if chain == "mainnet" {
             Limits::MAINNET
         } else {
             Limits::TEST
+        }
+    }
+
+    /// What a chain of ruleset 1 keeps.
+    pub fn legacy(chain: &str) -> Limits {
+        Limits {
+            max_payees: 256,
+            ruleset_version: LEGACY_RULESET,
+            ..Limits::for_chain(chain)
         }
     }
 }
@@ -123,6 +165,9 @@ pub fn payee_root(list: &[Payee]) -> Hash32 {
 
 /// `floor(w · part / 2^32)`.
 pub fn part_of(w: u128, part: u32) -> u128 {
+    if w >> 96 == 0 {
+        return (w * u128::from(part)) >> 32;
+    }
     ((U256::from(w) * U256::from(part)) >> 32).low_u128()
 }
 
@@ -133,6 +178,8 @@ pub struct Weights {
     pub total: BTreeMap<Vec<u8>, u128>,
     pub via: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, u128>>,
     pub fallbacks: BTreeSet<Vec<u8>>,
+    /// The weight of each fallback the output cap dropped.
+    pub dropped: BTreeMap<Vec<u8>, u128>,
 }
 
 impl Weights {
@@ -194,10 +241,85 @@ pub fn compute(
     chain: &str,
     limits: &Limits,
 ) -> Result<PayoutResult, PayoutError> {
-    compute_with_weights(window, total_sats, donation, fee, chain, limits).map(|r| r.0)
+    pay_window(window, |w| {
+        w.pay(total_sats, donation, fee, chain, limits)
+            .map(|p| p.result)
+    })
 }
 
-/// [`compute`], with the window's weights after the fold.
+/// What the coinbase paying a window gives one hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Through {
+    /// The output to the hub's own script.
+    pub hub_sats: u64,
+    /// What the hub's shares brought ([`crate::fold::Paid::through`]): its own output, and
+    /// its part of those of the payees it listed. What it owes its miners by. Nothing for
+    /// a hub whose own output the cap dropped (B1).
+    pub through_hub: u64,
+    pub folded_scripts: u64,
+    #[serde(with = "hubledger::util::u128_str")]
+    pub folded_weight: u128,
+    pub dropped_scripts: u64,
+    #[serde(with = "hubledger::util::u128_str")]
+    pub dropped_weight: u128,
+}
+
+/// [`compute`], for the hub whose shares name `hub` as their fallback.
+pub fn through_hub(
+    window: &[WindowShare],
+    total_sats: u64,
+    chain: &str,
+    limits: &Limits,
+    hub: &[u8],
+) -> Result<Through, PayoutError> {
+    pay_window(window, |w| {
+        let id = w.scripts().get(hub);
+        let paid = w.pay(total_sats, None, None, chain, limits)?;
+        let own = paid.result.outputs.iter().find(|o| o.script == hub);
+        Ok(Through {
+            hub_sats: own.map_or(0, |o| o.value),
+            through_hub: id.map_or(0, |id| paid.through(id)),
+            folded_scripts: paid.stats.folded_scripts,
+            folded_weight: paid.stats.folded_weight,
+            dropped_scripts: paid.stats.dropped_scripts,
+            dropped_weight: paid.stats.dropped_weight,
+        })
+    })
+}
+
+/// Hand `then` a window's weights, its scripts interned for the purpose.
+fn pay_window<T>(window: &[WindowShare], then: impl FnOnce(Weighed<'_>) -> T) -> T {
+    type Named = (ScriptId, Vec<(ScriptId, u32)>);
+    let mut scripts = Interner::default();
+    let mut name = |script: &[u8], list: &[Payee]| -> Named {
+        let list = list.iter().map(|p| (scripts.intern(&p.script), p.part));
+        let list = list.collect();
+        (scripts.intern(script), list)
+    };
+    let named: Vec<(Named, Vec<Named>)> = window
+        .iter()
+        .map(|s| {
+            let uncles = s.uncles.iter().map(|u| name(&u.script, &u.payees));
+            let uncles = uncles.collect();
+            (name(&s.script, &s.payees), uncles)
+        })
+        .collect();
+    let mut credits = Vec::with_capacity(window.len());
+    for (s, (share, uncles)) in window.iter().zip(&named) {
+        fold::credit(
+            &mut credits,
+            (s.difficulty, share.0, &share.1),
+            s.uncles
+                .iter()
+                .zip(uncles)
+                .map(|(u, n)| (u.difficulty, n.0, &n.1[..])),
+        );
+    }
+    then(Weighed::new(&scripts, &credits))
+}
+
+/// [`compute`] by the rule written out plainly, with the window's weights after the fold.
+/// Slow on a large window: it is what [`crate::fold`] is held to.
 pub fn compute_with_weights(
     window: &[WindowShare],
     total_sats: u64,
@@ -206,18 +328,14 @@ pub fn compute_with_weights(
     chain: &str,
     limits: &Limits,
 ) -> Result<(PayoutResult, Weights), PayoutError> {
-    pay_with_fold(
-        payout::window_weights_by_list(window),
-        total_sats,
-        donation,
-        fee,
-        chain,
-        limits,
-    )
+    let weights = payout::window_weights_by_list(window);
+    fold_exactly(weights, total_sats, donation, fee, chain, limits)
 }
 
-/// [`compute_with_weights`] over a window's weights, summed already.
-pub fn pay_with_fold(
+/// The fold and the output cap as TDR 05 §3 states them: pay, fold every payee-only
+/// script under `dust_sats` or past `max_outputs`, and pay again, until none folds; then
+/// drop the smallest outputs past `max_outputs`.
+pub fn fold_exactly(
     mut w: Weights,
     total_sats: u64,
     donation: Option<&Cut>,
@@ -225,33 +343,47 @@ pub fn pay_with_fold(
     chain: &str,
     limits: &Limits,
 ) -> Result<(PayoutResult, Weights), PayoutError> {
-    let first = payout::pay(&w.total, total_sats, donation, fee, chain)?;
-    let cuts = first.cut_outputs;
-    let amounts: BTreeMap<&[u8], u64> = first.outputs[cuts..]
-        .iter()
-        .map(|o| (o.script.as_slice(), o.value))
-        .collect();
-    let mut payee_only: Vec<(u64, Vec<u8>)> = amounts
-        .iter()
-        .filter(|(s, _)| !w.fallbacks.contains(**s))
-        .map(|(s, v)| (*v, s.to_vec()))
-        .collect();
-    payee_only.sort();
-    let mut fold: Vec<Vec<u8>> = Vec::new();
-    let mut remaining = amounts.len();
-    for (value, script) in payee_only {
-        if value < limits.dust_sats || remaining > limits.max_outputs {
-            fold.push(script);
-            remaining -= 1;
+    let ranked = |res: &PayoutResult| -> Vec<(u64, Vec<u8>)> {
+        let mut outputs: Vec<(u64, Vec<u8>)> = res.outputs[res.cut_outputs..]
+            .iter()
+            .map(|o| (o.value, o.script.clone()))
+            .collect();
+        outputs.sort();
+        outputs
+    };
+    let mut res = payout::pay(&w.total, total_sats, donation, fee, chain)?;
+    loop {
+        let outputs = ranked(&res);
+        let mut remaining = outputs.len();
+        let mut folded = false;
+        for (value, script) in outputs {
+            if w.fallbacks.contains(&script) {
+                continue;
+            }
+            if value < limits.dust_sats || remaining > limits.max_outputs {
+                w.fold(&script);
+                remaining -= 1;
+                folded = true;
+            }
         }
+        if !folded {
+            break;
+        }
+        res = payout::pay(&w.total, total_sats, donation, fee, chain)?;
     }
-    if fold.is_empty() {
-        return Ok((first, w));
+    // B1: only fallbacks can be left past the cap, and no fallback folds into another.
+    let outputs = ranked(&res);
+    let excess = outputs.len().saturating_sub(limits.max_outputs);
+    if excess > 0 {
+        for (_, s) in outputs.into_iter().take(excess) {
+            w.via.remove(&s);
+            w.fallbacks.remove(&s);
+            let weight = w.total.remove(&s).unwrap_or(0);
+            w.dropped.insert(s, weight);
+        }
+        res = payout::pay(&w.total, total_sats, donation, fee, chain)?;
     }
-    for s in &fold {
-        w.fold(s);
-    }
-    Ok((payout::pay(&w.total, total_sats, donation, fee, chain)?, w))
+    Ok((res, w))
 }
 
 /// One snapshot leaf as the hub's derivation sees it.
@@ -346,6 +478,26 @@ impl ListCase {
     }
 }
 
+/// What a window pays through one hub, of `fixtures/v1/payout-lists.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributionCase {
+    pub case: String,
+    pub chain: String,
+    pub total_sats: u64,
+    pub limits: Limits,
+    pub window: Vec<WindowShare>,
+    /// The hub's payout script.
+    #[serde(with = "hubledger::util::hex_vec")]
+    pub hub: Vec<u8>,
+}
+
+impl AttributionCase {
+    pub fn run(&self) -> Result<Through, PayoutError> {
+        let (total, limits) = (self.total_sats, &self.limits);
+        through_hub(&self.window, total, &self.chain, limits, &self.hub)
+    }
+}
+
 /// A derivation case: a snapshot's leaves to a hub's list (F1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeriveCase {
@@ -387,6 +539,293 @@ pub fn list_cases(seed: u64, n: usize) -> Vec<ListCase> {
 /// share can name, miners at any script a list can, legacy ones among both.
 pub fn address_list_cases(seed: u64, n: usize) -> Vec<ListCase> {
     list_cases_with(seed, n, address_case_script, standard_case_script)
+}
+
+/// B1 / ADR-0007 window cases where distinct fallback scripts alone exceed
+/// `max_outputs` (both directly and after folded payees activate zero-prefold
+/// fallbacks), pinned across Rust, `hashbridge-node`, and `tools/pyledger`.
+pub fn fallback_cap_cases() -> Vec<ListCase> {
+    let sc = |b: u8| {
+        let mut v = vec![0x00, 0x14];
+        v.extend_from_slice(&[b; 20]);
+        v
+    };
+    let half = (PART_ONE / 2) as u32;
+    vec![
+        ListCase {
+            chain: "regtest".into(),
+            total_sats: 600_000,
+            limits: Limits {
+                max_outputs: 2,
+                dust_sats: 0,
+                ..Limits::legacy("regtest")
+            },
+            window: [(1u8, 100u128), (2, 200), (3, 300)]
+                .into_iter()
+                .map(|(b, d)| WindowShare {
+                    script: sc(b),
+                    difficulty: d,
+                    uncles: vec![],
+                    payees: vec![],
+                })
+                .collect(),
+        },
+        ListCase {
+            chain: "regtest".into(),
+            total_sats: 1_000_000,
+            limits: Limits {
+                max_outputs: 3,
+                dust_sats: 0,
+                ..Limits::legacy("regtest")
+            },
+            window: (0..5u8)
+                .map(|i| WindowShare {
+                    script: sc(10 + i),
+                    difficulty: 100,
+                    uncles: vec![],
+                    payees: vec![
+                        Payee {
+                            script: sc(40 + i),
+                            part: half,
+                        },
+                        Payee {
+                            script: sc(70 + i),
+                            part: half,
+                        },
+                    ],
+                })
+                .collect(),
+        },
+        // V1: 501-output adversarial fold chain (40 hubs + G + 230 pairs -> 230
+        // iterative folds before final split, mainnet limits; checksum 7804605452).
+        {
+            let v1_sc = |kind: u8, idx: u16| -> Vec<u8> {
+                let mut b = vec![0x00u8, 0x14, kind];
+                b.extend_from_slice(&idx.to_be_bytes());
+                b.extend_from_slice(&[0u8; 17]);
+                b
+            };
+            let mut window: Vec<WindowShare> = (0..40u16)
+                .map(|h| WindowShare {
+                    script: v1_sc(1, h),
+                    difficulty: 28_800_000,
+                    uncles: vec![],
+                    payees: vec![],
+                })
+                .collect();
+            window.push(WindowShare {
+                script: v1_sc(5, 0),
+                difficulty: 1_000_000,
+                uncles: vec![],
+                payees: vec![],
+            });
+            for j in 0..230u16 {
+                window.push(WindowShare {
+                    script: v1_sc(2, j),
+                    difficulty: 80_000 + 2 * j as u128,
+                    uncles: vec![],
+                    payees: vec![
+                        Payee {
+                            script: v1_sc(3, j),
+                            part: half,
+                        },
+                        Payee {
+                            script: v1_sc(4, j),
+                            part: half,
+                        },
+                    ],
+                });
+            }
+            for t in 0..115u16 {
+                window.push(WindowShare {
+                    script: v1_sc(5, 0),
+                    difficulty: 4_000,
+                    uncles: vec![],
+                    payees: vec![
+                        Payee {
+                            script: v1_sc(4, 2 * t),
+                            part: half,
+                        },
+                        Payee {
+                            script: v1_sc(4, 2 * t + 1),
+                            part: half,
+                        },
+                    ],
+                });
+            }
+            ListCase {
+                chain: "regtest".into(),
+                total_sats: 312_500_000,
+                limits: Limits {
+                    max_outputs: 500,
+                    dust_sats: 10_000,
+                    ..Limits::legacy("regtest")
+                },
+                window,
+            }
+        },
+    ]
+}
+
+/// Windows under ruleset 2 for `fixtures/v1/payout-lists.json`: lists of up to sixteen
+/// payees, legacy scripts among them, and 501 hubs where 500 outputs fit.
+pub fn ruleset_2_cases(seed: u64, n: usize) -> Vec<ListCase> {
+    let mut rng = XorShift(seed);
+    let mut cases: Vec<ListCase> = (0..n)
+        .map(|i| {
+            let chain = CHAINS[i % 4].to_string();
+            let hubs: Vec<Vec<u8>> = (0..1 + rng.below(6))
+                .map(|j| address_case_script(&mut rng, i, 1000 + j))
+                .collect();
+            let miners: Vec<Vec<u8>> = (0..16 + rng.below(60))
+                .map(|j| standard_case_script(&mut rng, i, j))
+                .collect();
+            let max = Limits::for_chain(&chain).max_payees as u64;
+            let hub = |rng: &mut XorShift| hubs[rng.below(hubs.len() as u64) as usize].clone();
+            let window = (0..1 + rng.below(30))
+                .map(|_| WindowShare {
+                    script: hub(&mut rng),
+                    difficulty: 1_000_000 + rng.below(1 << 30) as u128,
+                    uncles: (0..rng.below(4))
+                        .map(|_| Uncle {
+                            script: hub(&mut rng),
+                            difficulty: 1_000_000 + rng.below(1 << 30) as u128,
+                            payees: random_list(&mut rng, &miners, max),
+                        })
+                        .collect(),
+                    payees: random_list(&mut rng, &miners, max),
+                })
+                .collect();
+            ListCase {
+                total_sats: match rng.below(3) {
+                    0 => rng.below(1_000_000),
+                    _ => 312_500_000 + rng.below(50_000_000),
+                },
+                limits: Limits {
+                    max_outputs: match rng.below(2) {
+                        0 => 3 + rng.below(20) as usize,
+                        _ => 500,
+                    },
+                    ..Limits::for_chain(&chain)
+                },
+                chain,
+                window,
+            }
+        })
+        .collect();
+    let AttributionCase {
+        chain,
+        total_sats,
+        limits,
+        window,
+        ..
+    } = attribution_cases().remove(0);
+    cases.push(ListCase {
+        chain,
+        total_sats,
+        limits,
+        window,
+    });
+    cases
+}
+
+/// 501 hubs with a share each (ten in the sixth), ruleset 2's limits, and what the coinbase
+/// gives one of them (B1). `HUB` is that one and `OTHER` has the most work of the rest. In
+/// the last two `HUB` is alone and its list gives its share's whole weight away, so that it
+/// has no output of its own, or only what folds back into it: neither is a dropped one.
+pub fn attribution_cases() -> Vec<AttributionCase> {
+    const HUB: u32 = 0;
+    const OTHER: u32 = 500;
+    let sc = |kind: u8, n: u32| {
+        let mut s = vec![0x00, 0x14, kind];
+        s.extend_from_slice(&n.to_be_bytes());
+        s.resize(22, 0);
+        s
+    };
+    let case = |case: &str, hub_difficulty: u128, listed: &[(Vec<u8>, u32)]| {
+        // Room for a miner's own output only where the hubs do not take it all.
+        let hubs = if case.ends_with("paid directly") {
+            10
+        } else {
+            OTHER + 1
+        };
+        let mut payees: Vec<Payee> = listed
+            .iter()
+            .map(|(script, part)| Payee {
+                script: script.clone(),
+                part: *part,
+            })
+            .collect();
+        payees.sort();
+        let window = (0..hubs)
+            .map(|n| WindowShare {
+                script: sc(1, n),
+                difficulty: match n {
+                    HUB => hub_difficulty,
+                    _ => 1_000_000 + u128::from(n),
+                },
+                uncles: vec![],
+                payees: if n == HUB { payees.clone() } else { vec![] },
+            })
+            .collect();
+        AttributionCase {
+            case: case.into(),
+            chain: "regtest".into(),
+            total_sats: 312_500_000,
+            limits: Limits::for_chain("regtest"),
+            window,
+            hub: sc(1, HUB),
+        }
+    };
+    let quarter = (PART_ONE / 4) as u32;
+    let miners = |n: u32| -> Vec<(Vec<u8>, u32)> { (0..n).map(|m| (sc(2, m), 1 << 26)).collect() };
+    let alone = |case: &str, difficulty: u128, parts: [u32; 2]| AttributionCase {
+        case: case.into(),
+        chain: "regtest".into(),
+        total_sats: 100_000,
+        limits: Limits::for_chain("regtest"),
+        window: vec![WindowShare {
+            script: sc(1, HUB),
+            difficulty,
+            uncles: vec![],
+            payees: (0..)
+                .zip(parts)
+                .map(|(m, part)| Payee {
+                    script: sc(2, m),
+                    part,
+                })
+                .collect(),
+        }],
+        hub: sc(1, HUB),
+    };
+    let half = (PART_ONE / 2) as u32;
+    let mut with_other = miners(15);
+    with_other.push((sc(1, OTHER), quarter));
+    vec![
+        case("the 501st fallback", 500_000, &[]),
+        case(
+            "the 501st fallback, sixteen miners listed",
+            500_000,
+            &miners(16),
+        ),
+        // The coinbase pays `OTHER`, whose weight is in part this hub's shares', and the
+        // hub is still owed and owes nothing.
+        case(
+            "the 501st fallback, a kept fallback listed",
+            500_000,
+            &with_other,
+        ),
+        case("a kept fallback", 90_000_000, &[]),
+        case("a kept fallback, another listed", 90_000_000, &with_other),
+        case("a miner paid directly", 90_000_000, &[(sc(2, 0), quarter)]),
+        alone("no fallback output, two halves listed", 10, [half, half]),
+        // The second is owed under the dust limit.
+        alone(
+            "no fallback output but for a fold",
+            2_560,
+            [half + (half - (1 << 24)), 1 << 24],
+        ),
+    ]
 }
 
 type CaseScript = fn(&mut XorShift, usize, u64) -> Vec<u8>;
@@ -432,7 +871,6 @@ fn list_cases_with(seed: u64, n: usize, hub: CaseScript, miner: CaseScript) -> V
                 })
                 .collect();
             let limits = Limits {
-                max_payees: 256,
                 max_outputs: match rng.below(3) {
                     0 => 3 + rng.below(20) as usize,
                     _ => 500,
@@ -443,6 +881,7 @@ fn list_cases_with(seed: u64, n: usize, hub: CaseScript, miner: CaseScript) -> V
                     2 => 10_000,
                     _ => rng.below(5_000_000),
                 },
+                ..Limits::legacy(&chain)
             };
             let total_sats = match rng.below(5) {
                 0 => rng.below(100_000),
@@ -604,9 +1043,97 @@ pub fn check_cases() -> Vec<CheckCase> {
     cases
 }
 
+/// List checks and derivations at ruleset 2's sixteen payees.
+pub fn ruleset_2_checks() -> Vec<CheckCase> {
+    let list = |n: u32| -> Vec<Payee> {
+        let mut list: Vec<Payee> = (0..n)
+            .map(|i| Payee {
+                script: [
+                    &[0x00, 0x14][..],
+                    &hubledger::sha256(&i.to_le_bytes())[..20],
+                ]
+                .concat(),
+                part: 1 << 28,
+            })
+            .collect();
+        list.sort();
+        list
+    };
+    let max_payees = Limits::TEST.max_payees;
+    [0, 1, 16, 17]
+        .into_iter()
+        .map(|n| CheckCase {
+            list: list(n),
+            max_payees,
+        })
+        .collect()
+}
+
+pub fn ruleset_2_derive_cases(seed: u64, n: usize) -> Vec<DeriveCase> {
+    let mut cases = derive_cases(seed, n);
+    for c in &mut cases {
+        c.max_payees = Limits::TEST.max_payees;
+    }
+    cases
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B1: a hub whose fallback is the 501st output is paid nothing and owes nothing,
+    /// whatever its list names. Its miners' weight went to the outputs that are left.
+    #[test]
+    fn a_hub_whose_output_is_dropped_has_nothing_to_owe() {
+        let run: Vec<Through> = attribution_cases()
+            .iter()
+            .map(|c| c.run().unwrap())
+            .collect();
+        for t in &run[..3] {
+            assert_eq!((t.hub_sats, t.through_hub), (0, 0));
+            assert_eq!(t.dropped_scripts, 1);
+        }
+        assert_eq!(run[1].folded_scripts, 16);
+        // The window that would mislead: the coinbase does pay a script this hub lists.
+        let c = &attribution_cases()[2];
+        let listed = &c.window[500].script;
+        assert!(c.window[0].payees.iter().any(|p| &p.script == listed));
+        let r = compute(&c.window, c.total_sats, None, None, &c.chain, &c.limits).unwrap();
+        assert!(r.outputs.iter().any(|o| &o.script == listed && o.value > 0));
+        assert!(r.outputs.iter().all(|o| o.script != c.hub));
+        assert_eq!(r.outputs.len(), 500);
+        for t in &run[3..6] {
+            assert!(t.hub_sats > 0);
+        }
+        // Absent is not dropped: the coinbase paid the whole share through the hub.
+        assert_eq!((run[6].hub_sats, run[6].through_hub), (0, 100_000));
+        assert_eq!(run[7].folded_scripts, 1);
+        assert!(
+            (390..=391).contains(&run[7].hub_sats),
+            "{}",
+            run[7].hub_sats
+        );
+        assert_eq!(run[7].through_hub, 100_000);
+        let dropped: Vec<u64> = run.iter().map(|t| t.dropped_scripts).collect();
+        assert_eq!(dropped, [1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(run[5].folded_scripts, 0);
+        assert_eq!(run[3].through_hub, run[3].hub_sats);
+        assert!(run[4].through_hub > run[4].hub_sats);
+        assert!(run[5].through_hub > run[5].hub_sats);
+    }
+
+    #[test]
+    fn ruleset_2_takes_sixteen_payees() {
+        let taken: Vec<bool> = ruleset_2_checks().iter().map(|c| c.run().is_ok()).collect();
+        assert_eq!(taken, [true, true, true, false]);
+        assert_eq!(Limits::MAINNET.max_payees, 16);
+        assert_eq!(Limits::legacy("mainnet").max_payees, 256);
+        // What a legacy chain's limits are written as has not changed.
+        assert_eq!(
+            serde_json::to_string(&Limits::legacy("regtest")).unwrap(),
+            r#"{"max_payees":256,"max_outputs":500,"dust_sats":546}"#
+        );
+    }
 
     fn script(tag: u8) -> Vec<u8> {
         [&[0x00, 0x14][..], &[tag; 20][..]].concat()
@@ -699,9 +1226,9 @@ mod tests {
     #[test]
     fn the_cap_folds_the_smallest_payees() {
         let limits = Limits {
-            max_payees: 256,
             max_outputs: 3,
             dust_sats: 0,
+            ..Limits::legacy("regtest")
         };
         let list: Vec<Payee> = (1..=5u8).map(|t| payee(t, t as u32 * 1_000_000)).collect();
         let window = vec![WindowShare {
@@ -792,5 +1319,74 @@ mod tests {
         let list = derive_list(&leaves, 4, 200, Some(&script(0xAA)), 1).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].script, script(1));
+    }
+
+    #[test]
+    fn b1_cap_holds_when_folded_payees_bring_in_their_fallbacks() {
+        let limits = Limits {
+            max_outputs: 3,
+            dust_sats: 0,
+            ..Limits::legacy("regtest")
+        };
+        let half = (PART_ONE / 2) as u32;
+        let window: Vec<WindowShare> = (0..5u8)
+            .map(|i| WindowShare {
+                script: script(10 + i),
+                difficulty: 100,
+                uncles: vec![],
+                payees: vec![payee(40 + i, half), payee(70 + i, half)],
+            })
+            .collect();
+        let r = compute(&window, 1_000_000, None, None, "regtest", &limits).unwrap();
+        assert!(
+            r.outputs.len() <= limits.max_outputs,
+            "{} outputs exceeds max_outputs {}",
+            r.outputs.len(),
+            limits.max_outputs
+        );
+        let total: u64 = r.outputs.iter().map(|o| o.value).sum();
+        assert_eq!(total, 1_000_000);
+    }
+
+    #[test]
+    fn b1_direct_fallbacks_above_cap_drop_smallest_deterministically() {
+        let limits = Limits {
+            max_outputs: 2,
+            dust_sats: 0,
+            ..Limits::legacy("regtest")
+        };
+        let window: Vec<WindowShare> = [(1u8, 100), (2, 200), (3, 300)]
+            .into_iter()
+            .map(|(t, d)| WindowShare {
+                script: script(t),
+                difficulty: d,
+                uncles: vec![],
+                payees: vec![],
+            })
+            .collect();
+        let r = compute(&window, 600_000, None, None, "regtest", &limits).unwrap();
+        let got: Vec<(u8, u64)> = r.outputs.iter().map(|o| (o.script[2], o.value)).collect();
+        assert_eq!(got, vec![(2, 240_000), (3, 360_000)]);
+    }
+
+    #[test]
+    fn b1_adversarial_501_output_fold_matches_shared_checksum() {
+        let cases = fallback_cap_cases();
+        let c = cases.last().unwrap();
+        let r = compute(&c.window, c.total_sats, None, None, &c.chain, &c.limits).unwrap();
+        assert_eq!(r.outputs.len(), 500);
+        let mut by_script: Vec<(Vec<u8>, u64)> = r
+            .outputs
+            .iter()
+            .map(|o| (o.script.clone(), o.value))
+            .collect();
+        by_script.sort();
+        let checksum = by_script
+            .iter()
+            .enumerate()
+            .fold(0u64, |sum, (rank, (_, value))| {
+                sum.wrapping_add(value.wrapping_mul(rank as u64 + 1))
+            });
+        assert_eq!(checksum, 7_804_605_452);
     }
 }

@@ -24,7 +24,21 @@ fn test_cfg(cheat: Option<CheatFlags>) -> DevnetConfig {
 /// Mine until hub 0 has been paid by at least one matured federation block and has
 /// distributed it, then stop, let the chain pass the grace period, and audit hub 0's miners.
 async fn run(cheat: Option<CheatFlags>) -> (Devnet, Vec<auditor::Report>) {
+    run_until(cheat, 1).await
+}
+
+/// [`run`], until hub 0 has made `distributions` in all.
+async fn run_until(
+    cheat: Option<CheatFlags>,
+    distributions: usize,
+) -> (Devnet, Vec<auditor::Report>) {
+    let pays_twice = cheat.as_ref().is_some_and(|c| c.double_settle);
     let net = Devnet::start(test_cfg(cheat)).await.expect("devnet starts");
+    if pays_twice {
+        // It pays more than it receives, so it needs money of its own to go on.
+        let script = net.hubs[0].engine.lock().unwrap().payout_script().to_vec();
+        net.chain.pay_external(&script, 100_000_000_000);
+    }
     net.start_mining();
     let hub0 = net.hubs[0].key.pubkey();
     // Every audited miner in the ledger first, then a paid block found after
@@ -40,21 +54,63 @@ async fn run(cheat: Option<CheatFlags>) -> (Devnet, Vec<auditor::Report>) {
         })
         .await;
     assert!(mined, "a miner of hub 0 had no shares accepted");
+    let hub0_miners: Vec<hubledger::Key32> = net
+        .miners
+        .iter()
+        .filter(|m| m.hub == 0)
+        .map(|m| m.key.pubkey())
+        .collect();
     let from = net.chain.height();
     let paid = net
         .wait_for(Duration::from_secs(240), |n| {
-            let e = n.hubs[0].engine.lock().unwrap();
-            let paid_ms = e
+            let mut e = n.hubs[0].engine.lock().unwrap();
+            let blocks: Vec<(hubledger::Key32, u64)> = e
                 .state
                 .window_payouts
                 .iter()
                 .filter(|w| w.height > from)
-                .map(|w| w.received_ms)
-                .min();
-            paid_ms.is_some_and(|t| e.state.distributions.iter().any(|d| d.created_ms >= t))
+                .map(|w| (w.block_hash, w.received_ms))
+                .collect();
+            let mut latest_ms: Option<u64> = None;
+            let mut seqs: Vec<u32> = Vec::new();
+            for (b, ms) in &blocks {
+                latest_ms = Some(latest_ms.map_or(*ms, |cur| cur.max(*ms)));
+                seqs.extend(
+                    e.store()
+                        .payout_shares(b)
+                        .unwrap()
+                        .into_iter()
+                        .map(|p| p.snapshot_seq),
+                );
+            }
+            seqs.sort_unstable();
+            seqs.dedup();
+            let all_miners_in_paid_snapshot = !seqs.is_empty()
+                && hub0_miners.iter().all(|id| {
+                    seqs.iter().any(|&q| {
+                        e.proof_body(hubledger::types::Path::Federation, q, id)
+                            .is_ok()
+                    })
+                });
+            all_miners_in_paid_snapshot
+                && e.state.distributions.len() >= distributions
+                && latest_ms
+                    .is_some_and(|t| e.state.distributions.iter().any(|d| d.created_ms >= t))
         })
         .await;
-    assert!(paid, "hub 0 was never paid by a matured federation block");
+    if !paid {
+        let e = net.hubs[0].engine.lock().unwrap();
+        panic!(
+            "hub 0 was not paid by a matured federation block and {distributions} distributions \
+             in time: height {} (mining from {from}), {} window payouts, {} distributions, \
+             frozen {:?}, alerts {:?}",
+            net.chain.height(),
+            e.state.window_payouts.len(),
+            e.state.distributions.len(),
+            e.store().frozen(),
+            e.alerts,
+        );
+    }
     net.stop_mining();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let h = net.chain.height();
@@ -118,7 +174,13 @@ async fn expect_caught(cheat: CheatFlags, rules: &[u8]) {
     for i in 0..net.miners.len() {
         if net.miners[i].hub == 1 {
             let r = net.audit(i, 1).await.unwrap();
-            assert!(r.ok(), "honest hub flagged: {:?}", r.failures);
+            assert!(
+                r.ok(),
+                "honest hub flagged: failures={:?} rules={:?} notes={:?}",
+                r.failures,
+                r.rules,
+                r.notes
+            );
         }
     }
 }
@@ -212,6 +274,30 @@ async fn catches_drop_share() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catches_wrong_work_decay() {
+    expect_caught(
+        CheatFlags {
+            wrong_work_decay: true,
+            ..Default::default()
+        },
+        &[7],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catches_falsified_work_clock() {
+    expect_caught(
+        CheatFlags {
+            falsified_work_clock: true,
+            ..Default::default()
+        },
+        &[7],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catches_undercount() {
     expect_caught(
         CheatFlags {
@@ -233,6 +319,39 @@ async fn catches_underpay() {
         &[5],
     )
     .await;
+}
+
+/// B9, amendment 62: a hub that pays and does not debit pays the same obligation again, as one
+/// restored from an old database would. The sums only show that it paid too much.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catches_double_settle() {
+    let cheat = CheatFlags {
+        double_settle: true,
+        ..Default::default()
+    };
+    // The first and third are not debited: what each paid, the next one pays again.
+    let (net, reports) = run_until(Some(cheat), 4).await;
+    assert!(
+        reports.iter().any(|r| r
+            .failures
+            .iter()
+            .any(|f| f.rule == 5 && f.detail.contains("was settled 2 times"))),
+        "{}",
+        describe(&reports)
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.notes.iter().any(|n| n.contains("paid more than is due"))),
+        "{:?}",
+        reports.iter().map(|r| &r.notes).collect::<Vec<_>>()
+    );
+    assert!(net
+        .relay
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.content.contains("settled_twice")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -297,7 +416,13 @@ async fn catches_wrong_rate() {
     for i in 0..net.miners.len() {
         if net.miners[i].hub == 1 {
             let r = net.audit(i, 1).await.unwrap();
-            assert!(r.ok(), "honest hub flagged: {:?}", r.failures);
+            assert!(
+                r.ok(),
+                "honest hub flagged: failures={:?} rules={:?} notes={:?}",
+                r.failures,
+                r.rules,
+                r.notes
+            );
         }
     }
 }

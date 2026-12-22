@@ -57,7 +57,7 @@ run changes nothing already written: edit `config/` and restart instead. Options
 | --- | --- |
 | `--peer <multiaddr>` | Joins the federation through this node. Repeat for more |
 | `--first-node` | Starts a new federation. See [Starting a new chain](#starting-a-new-chain) |
-| `--params <file>` | The network's parameter file: `networks/<chain>.toml` by default |
+| `--params <file>` | The network's parameter file. By default the install's own `config/network.toml` if it has one, else `networks/<chain>.toml`, and for Testnet4 the live chain's, `networks/legacy/testnet4-v1.toml` |
 | `--standalone` | No federation: the hub mines solo for its miners |
 | `--signet-challenge <hex>` | A private signet |
 | `--relay <url>` | Publishes to this relay. Repeat: the policy is at least two |
@@ -106,6 +106,15 @@ would share one limit, so name the proxy in `[api] trusted_proxies`: an address,
 block, or a host name such as compose's `caddy`, which `--tls` writes. The hub then counts
 the address the proxy says it heard from (`X-Forwarded-For`), and nobody else's header.
 
+On a federated installation with TLS, Caddy forwards the public read-only
+`/node/` routes to `node-audit:46884` on a private Compose network
+(`10.233.248.0/29`). It overwrites `X-Forwarded-For` with the peer address.
+The node trusts only Caddy's address on that network. For an existing
+`config/node.toml`, set `trusted_proxies = ["10.233.248.2/32"]` under `[api]`
+when upgrading both services. If that subnet overlaps a local network, adjust
+the subnet, Caddy address and trusted /32 together. Use `--no-node-api` to
+disable the public read gateway.
+
 `[api] public_base_url` is the address miners use, which `/hub` announces. A miner's private
 pages (`/miner`, `/upstream/days`) take a NIP-98 token that says it is for this hub: its
 query names the hub's key (`hub=`, as the auditor and the web UI send it, whatever address
@@ -126,8 +135,9 @@ server, and `/health` reports the chain tip the hub last read rather than asking
 `networks/<chain>.toml` holds what every hub on a federation has to agree on, and the seeds to
 find it by (`seeds` multiaddrs and `dns_seeds` `host:port` endpoints, neither of which is part
 of `federation_id`). The hub refuses a node on any other share chain, and publishes the file's hash as
-`federation_id`. None of the shipped chains has launched, and `seeds` / `dns_seeds` stay empty until
-someone runs a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
+`federation_id`. Public Testnet4 is live, under ruleset 1 (`networks/legacy/testnet4-v1.toml`, which
+names its seeds). The other shipped files, `networks/testnet4.toml` too, are for chains that have not
+started, and their `seeds` / `dns_seeds` stay empty until someone runs a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
 time stays at its floor until its height catches up, one share for every 10 seconds of the gap.
 
 Whoever starts a network picks that time, by building the node for it:
@@ -137,8 +147,9 @@ scripts/new-network.sh --chain testnet4 --out testnet4.toml
 scripts/hub-up.sh --chain testnet4 --host hub.example --first-node --params testnet4.toml
 ```
 
-The file names the genesis time and the floor, which every other node must build with, and the
-genesis hash that results: publish it, with your node as a seed, and others join with
+`--max-uncles N` (0 to 3) starts a chain whose shares name fewer uncles than 3, or none. The file
+names the genesis time, the floor and the ruleset (`networks/README.md`), which every other node must
+build with, and the genesis hash that results: publish it, with your node as a seed, and others join with
 `--params <file>`. A node built any other way starts another chain, and its hub says so and mines
 standalone. A miner's copy of the file goes in the auditor's `[rules] network_file`: a hub on any
 other federation is then refused. Changing a parameter of a running network has no process yet
@@ -156,10 +167,16 @@ checks a live seed node's `GET /chain_info` `genesis_blockhash` via `--seed-api`
 scripts/join.sh \
   --chain testnet4 \
   --host hub.example \
-  --params https://seed.example/testnet4.toml \
+  --params https://seed.example/network.toml \
   --dns-seed seed.testnet4.example:6884 \
   --seed-api http://seed.example:46884
 ```
+
+The Testnet4 chain running now is ruleset 1's, and `--chain testnet4` with no `--params` joins it, by
+`networks/legacy/testnet4-v1.toml` (`networks/README.md`). `networks/testnet4.toml` is for the chain that is
+started next. It has the live chain's genesis hash until then, so `hub-up.sh` refuses it: a node built by
+it would link up with the live chain and disagree with it on what a share may hold. `hub-up.sh` also
+refuses to run on when `--params` or `.env` disagrees with the parameter file the install already has.
 
 Both `seeds` and `dns_seeds` in `networks/<chain>.toml` are excluded from `federation_id`, so DNS
 seeds can be added or rotated without changing the federation. Once running, check `/health` and
@@ -181,6 +198,30 @@ whatever a pool pays. `pools/<chain>.toml` lists the pools the project has run a
 `GET /upstream/pools` and the dashboard; a custom pool works exactly as a vetted one. A
 warning at start names a pool that shares an endpoint with an entry but is not it: check
 its endpoints and key.
+
+**What you may come to owe (amendment 62).** On your own pool account (Arrangement 1) the hub owes its
+miners each day whether or not the pool pays. `max_unsettled_sats` limits that. With it set, the hub values
+the upstream work it has not settled yet at 5/4 of the last 7 settled days' highest rate (before the first
+settled day, of what a block pays now), and signs no receipt for more of it once:
+
+- what is owed and unsettled, and `fee_reserve_sats`, are more than the wallet can spend now, or the unsettled part alone is over `max_unsettled_sats`. A block reward counts once it can be spent, so a hub with no money of its own in the wallet may stop this work for a block or so after its miners are credited one;
+- what it owed for settled days is over what the pools paid by more than `max_realized_shortfall_sats`
+  (`max_unsettled_sats` if unset), however much of it you have paid from elsewhere; or
+- in the last 24 h the pools accepted less than 95% of the work they answered for.
+
+Upstream work then stops: its miners mine the federation, or solo, at once, the stop is listed in
+`/upstream/outages` as an outage (so your miners' auditors leave it out of rule 10, up to their 6 h a
+day), `/health` says why, and `hb_upstream_exposure_stopped` is 1. It starts again by itself once there is
+room, under 80% of the limits. A miner whose shares meet the pool's target far less often than their work
+says (withholding) is refused the path and alerted, by its account and address.
+`hb-hub upstream-reset --miner <64 hex>` lifts that, and `hb-hub upstream-reset` starts the pools' 24 h
+over once you have mended what refused their shares; stop the hub first.
+
+**On mainnet Arrangement 1 is off** unless `allow_operator_fpps = true` and `max_unsettled_sats` are both
+set (`scripts/hub-up.sh --max-unsettled-sats N`). Without them only miners' own accounts
+(`allow_miner_accounts`, below) are served, and a worker who names none is told so. Off mainnet it is on, with
+no limits unless you set them. The terms you publish list the arrangement either way; `GET /hub`'s
+`upstream.exposure.operator_fpps` says whether it is offered.
 
 **Backups.** Add `[[upstream.backup]]` tables, in the order to try them (at most 8). Each
 pool pays the one `payout_address`: set it in every pool account. Adding, removing or
@@ -256,9 +297,12 @@ them. One written and not sent, because the hub stopped or the send failed, is s
 block, and the hub signs no other until then. At each new block the hub looks up every distribution
 that no block has yet and sends it again: Core resends one by itself only every 12 to 36 hours, and a
 node killed just after a distribution can lose it. A distribution still in no block an hour after it was
-sent raises an alert, and so does one replaced by a transaction spending its coins: the ledger counts
-that one paid, and its miners were not. After `bitcoind` restarts, a few `Insufficient funds` or
-`Loading wallet` alerts while it catches up are expected; the hub tries again each tick.
+sent raises an alert. If a distribution's coins are spent by a conflicting transaction on chain, the hub
+stops paying (see [the payment anchor](#the-payment-anchor-and-hb-hub-reconcile)): it does not guess whom
+a transaction it never recorded paid. Leave the hub's wallet to the hub: no `sendtoaddress`, `bumpfee` or
+sweep from it while the hub runs. After `bitcoind`
+restarts, a few `Insufficient funds` or `Loading wallet` alerts while it catches up are expected; the
+hub tries again each tick.
 
 With it the hub has a BDK wallet of its own. `hb-hub new-wallet --chain <chain> --out wallet.desc`
 writes two descriptors, which hold the hot key, and prints the first address: that is
@@ -278,7 +322,9 @@ the chain has it, so a crash can delay a payment and cannot make a second one. O
 write is not sent.
 
 **Cold sweep.** With `cold_sweep_address`, whatever is left beyond what the ledger owes and
-`cold_keep_sats` goes there once it reaches `cold_sweep_min_sats`. Fees come out of `cold_keep_sats`.
+`cold_keep_sats` goes there once it reaches `cold_sweep_min_sats`, less the sweep's own fee. What is owed and
+`cold_keep_sats` stay whole; a fee bump of the sweep is paid from `cold_keep_sats`, and is not made if that would
+leave less than is owed.
 What the upstream pool paid for days not settled yet is kept too: the ledger credits those days'
 obligations only when they settle. A sweep the hub cannot write to its database is not sent.
 
@@ -290,18 +336,18 @@ sent. Whichever of a payment's transactions a block takes, the first or a bump, 
 miner's page shows that txid, and the hub never reads its own bump as a replacement from outside.
 Coin merges are bumped the same way. A payment stays watched until it is 6 blocks deep: if a
 reorganisation takes its block, the hub follows whichever of its transactions the new chain has, or
-sends it again and bumps it, and alerts. At most 24 distribution transactions are signed in a round,
-and the next round is signed only once a block has every transaction of the one before: a payment
+sends it again and bumps it, and alerts. One distribution transaction
+is out at a time, and the next is signed only once a block has it: a payment
 funded from a bump's unconfirmed change would be lost with it if a block took the first transaction
-instead. A bump adds only confirmed coins to pay its higher fee. A transaction a later payment spends the change of is not
+instead. A bump keeps the payment anchor, spending it and making it again, and adds only confirmed coins to pay its higher fee. A transaction a later payment spends the change of is not
 replaced, which would evict that payment: the later one is bumped instead, which pulls both in.
 `hb_rbf_bumps_total` counts them. `rbf_after_blocks = 0` turns this off.
 
 **Many miners.** More payouts due than `max_outputs_per_tx` (2,000; at most 2,500, under one
-standard transaction's weight) are paid in several transactions in the same round, each a
-distribution of its own, recorded before it is sent. If one cannot be paid (not enough coins, or too
-many: they are merged first), those before it are paid and its miners, and those after them, stay
-owed until a block has the ones paid.
+standard transaction's weight) are paid in several transactions, one a block, each a
+distribution of its own, recorded before it is sent: 2,000 a block is some 288,000 a day. If one cannot be
+paid (not enough coins, or too many: they are merged first), its miners, and those after them, stay owed
+until it can.
 
 **An encrypted descriptor file.** `hb-hub encrypt-wallet --in wallet.desc --out wallet.desc.enc
 --key-file wallet.key` (the key file is made if missing: 32 random bytes, hex, mode 0600) or
@@ -321,6 +367,61 @@ else is built until it comes back. Sign it with `hb-hub sign-psbt --wallet signe
 `<kind>-<txid>.raw`) in the same directory. The hub checks that the answer is the transaction it
 recorded, every input and every output to the satoshi, before it records and sends it; one that is
 not is refused, alerted, and renamed `.rejected`. Public descriptors without `psbt_dir` are refused.
+
+### The payment anchor and `hb-hub reconcile`
+
+A database restored from a backup does not know what was paid since, and would pay it again. The hub
+guards against that with one coin (amendment 62): an output of 1,000 sats at the wallet's first internal
+address. Every distribution spends it and makes it again, so of two payments built from two copies of the
+database only one can ever confirm, a PSBT signed long ago and forgotten included.
+
+- **At first start** the hub makes the anchor from the wallet's first coins, and pays nobody until that
+  is 6 blocks deep. A new hub therefore needs a little in its wallet (11,000 sats) before its first
+  distribution; a matured coinbase will do. `/health`'s `payments.waiting` says what it waits for.
+- **Never spend it yourself**, nor use its address. Merges, sweeps and fee bumps leave it alone.
+- **At start, and at each block,** the hub reads what the wallet spent. Until it has read it once, it gives
+  out no work, however long that takes: `/health` says so after two minutes. Look at `bitcoind` and its
+  wallet then. A spend its database has no record
+  of freezes payments, and snapshots and jobs with them, so that a restored hub does not sign a second
+  snapshot under a number it already used. `/health` keeps the reason in `payments.payments_frozen`, and
+  `hb_payments_frozen` and `hb_ledger_frozen` are 1. Miners are not paid, and are not given work, until you
+  reconcile.
+
+A database from before this version that has paid already freezes once at its first start: check that
+its payments are the wallet's, then `--adopt` them.
+
+To reconcile, stop the hub and ask what it does not know. With Compose, `docker compose --profile hub
+stop hub`, then `docker compose --profile hub run --rm hub --config /etc/hashbridge/hub.toml reconcile …`.
+
+```bash
+hb-hub --config hub.toml reconcile --dry-run            # writes nothing, reads a copy of the wallet's state
+hb-hub --config hub.toml reconcile --dry-run --adopt    # what --adopt would do
+hb-hub --config hub.toml reconcile --adopt --snapshot-seq 41233
+```
+
+| Option | For |
+| --- | --- |
+| `--adopt` | A payment the chain has, 6 blocks deep, and the database lost: written back, and each miner debited what it paid them. Also a move of the wallet's coins between its own addresses |
+| `--void-conflicted TXID` | A payment the database holds whose coins another transaction spent, 6 blocks deep: its miners are owed again. Refused while any fee bump of it, or a PSBT your signer may still hold, can confirm |
+| `--ignore-operator-spend TXID` | A spend that was yours and paid no miner. Refused for one that pays a miner |
+| `--snapshot-seq N` | After a restore: the highest snapshot number anyone holds from this hub (a relay, the node, a miner's auditor), so that the next is past it |
+
+A transaction has to be 6 blocks deep first, since a shallower one can still be undone: run the command again
+then. Payments open again only when nothing is left unaccounted for, and the command says what is. A dry run
+needs a database this version has started on once, since it upgrades nothing.
+
+An output of 1,000 sats that somebody sends to the anchor's address is not taken for the anchor: `reconcile`
+follows the payments from the first anchor on. If it finds a second such chain with an anchor nothing has spent,
+two hubs have paid from one wallet, and it opens nothing, though it knows one of the two. Stop the other hub for
+good, spend its anchor to another of the wallet's addresses, wait 6 blocks and reconcile again with `--adopt`. If the second chain was never a
+hub's, name its first transaction in `--ignore-operator-spend`: once is enough, later runs remember it.
+
+**A witness file.** `[wallet] witness_file` appends each payment, and whom it pays, to a file before the
+payment leaves. Keep it on a volume that is not restored with the database: `reconcile` then reads from it
+what a lost payment settled, and need not work it out from the scripts paid, which fails where two miners
+share one or a miner is not in the old database at all. A line whose amounts are not what the transaction
+paid each miner's script is refused, and so is one that was altered since the hub wrote it, or that gives a
+script to another miner than the database knows it as. While the file cannot be written nothing is paid.
 
 ## Mode B eHash (experimental)
 
@@ -451,8 +552,11 @@ hub** board, and Prometheus on `127.0.0.1:9090` with the rules in
 | --- | --- |
 | `ReceiptsBehindShares` | A share has no receipt: audit rule 2 fails on this |
 | `SnapshotStale` | No fresh snapshot, so no fresh jobs |
+| `NodeUnresolvableFork` | Your node cannot follow the federation's share chain, and will not by itself: [resync it](#resyncing-a-node-that-cannot-follow-the-share-chain). Your miners are on standalone work meanwhile |
 | `StandaloneFallback` | Off the federation for more than 5 minutes. Expected while joining |
 | `WindowPayoutUnattributed` | A block paid your address and no window on your node explains it. A few after a known partition are normal; those sats stay with the hub and no rule covers them |
+| `PaymentsFrozen` | The wallet spent something the database does not know: nobody is paid, and no work given out, until you [reconcile](#the-payment-anchor-and-hb-hub-reconcile) |
+| `UpstreamExposureStopped` | The hub owes, or may come to owe, more for upstream work than its limits or its wallet allow: fund the wallet, or see why the pool pays short. Miners are on the federation meanwhile |
 | `UpstreamLinkDown` | The SV2 pool or its JDS is unreachable |
 | `UpstreamOnBackup` | The hub mines for a backup pool: its primary stopped taking jobs |
 | `RelayDisconnected` | Proofs are not reaching a relay you promised |
@@ -471,6 +575,13 @@ or a share in the store), how long ago, and every id the miner was sent that job
 when; for a job not found, whether the miner was sent that id and whether the hub still has its job. A
 miner sends a job's shares again when it is sent the job again; the hub sends none twice.
 
+`hb_window_folded_scripts` and `hb_window_folded_weight` say how much of the last window that paid the
+hub was paid through a hub's own output instead of the coinbase, being dust or past its 500 outputs, and
+`hb_window_dropped_scripts` and `hb_window_dropped_weight` what the coinbase could not pay at all, more
+than 500 hubs sharing it: `hb_window_scripts` and `hb_window_weight` are the whole. They count the
+window, every hub's shares, not yours alone. A hub that was itself dropped was paid nothing by that
+block and owes nothing for it.
+
 While the hub mines standalone, its node gone, it records which snapshots its standalone jobs pay and
 serves them at `GET /federation/fallbacks`; your miners' auditors leave that work out of rule 7 and
 report how long it lasted. A share chain reorganisation that reaches blocks the hub has already paid,
@@ -484,7 +595,7 @@ the last day the same way, since it cannot know what changed while it was down.
 
 The hub keeps its state in one SQLite file (`[storage] db_path`), in WAL mode.
 The schema is the hub DDL from `03 - Reference Schemas.md` ("Database schema"),
-created on first start; `hub_meta.schema_version` is `10`. Version 2 lets a
+created on first start; `hub_meta.schema_version` is `16`. Version 2 lets a
 binding have no event (a miner that mines as its address, ADR-006 §6).
 Version 3 adds `snapshots.version`, the snapshot format (version 2 commits
 each miner's donation rate in its leaf; `implementation-status.md` amendment
@@ -520,6 +631,17 @@ empty, and a fallback open when the hub stopped is closed at its next start.
 Version 11 adds `pool_shares.pool` (the pool a share went to; empty on older rows) and
 `upstream_pool_periods` (TDR 06b): each period the hub mined for a pool, closed at its
 next start if it was open when the hub stopped.
+Versions 12 to 15 are in `implementation-status.md` (amendments 47, 48, 53 and 54). Version 16
+(amendment 62) adds `pending_blocks` (each block found, until `bitcoind` answers for it),
+`spend_journal` and `spend_allocations` (each payment, hash-chained, and whom it settles),
+`account_settled`, and `upstream_open_work`, `upstream_luck` and `upstream_forwarding` (what the hub may
+stand to owe upstream); an older database gains them on open, its unsettled work counted once from
+its receipts.
+Version 17 adds the work clock and daily routing totals. Version 18 migrates
+those totals in place. With an active signed Nostr binding, the first accepted
+share pins the split for that miner and account for the UTC day. Address-only
+workers have separate totals for each declared split, so a share sent to a public
+address cannot pin another worker's routing choice.
 An older hub build refuses a database of a newer version.
 
 - **Hot path in memory, every share durable.** The score ledger, bindings,
@@ -537,12 +659,24 @@ An older hub build refuses a database of a newer version.
   accepting shares, issuing jobs and paying distributions, raises an alert and reports
   `ok: false` on `GET /health`. It never hands out a receipt it did not store,
   nor sends a payment it did not record.
-  Fix the disk and restart the hub.
+  Fix the disk and restart the hub. A Bitcoin block found at that moment is sent to `bitcoind` all the same.
+- **Room for a block.** The hub pauses new jobs below `storage.min_free_mib`
+  (default 2048 MiB). Each disk sample updates the remaining receipt budget at
+  1,200 bytes per receipt above this reserve. This is the default when
+  `storage.max_receipts_per_day = 0`. A positive value sets a fixed UTC-day cap
+  across both paths and adds a minute of average writes to the reserve.
+  Setting `min_free_mib = 0` disables disk checks and the disk-derived budget.
 - **Bound to one hub key.** `hub_meta.hub_npub` records the key that created
   the file; the hub refuses to open a database that belongs to another key.
-- **`ledger.alpha_fp`** is stored with the ledger. Changing it in `hub.toml`
-  after the first start has no effect (the hub logs a warning); the published
-  value must not change under miners' feet.
+- **Scoring terms.** At creation the hub stores `ledger.q_work` (default 67,108,864,
+  allowed 2^16 through 2^40) and `ledger.alpha_fp` (default "18446743798831644672",
+  allowed 2^63 through 2^64 − 2^24). The pair must also allow the weight of
+  a share at the maximum Stratum difficulty of 1,073,000,000 after compact
+  target rounding. The signed `/hub` response publishes the stored
+  values. Changing the configuration leaves existing ledgers and legacy v1 scoring
+  intact. The v2 multiplier decays by 1 − 2^-26 per difficulty-1024 quantum.
+  The default window covers about 2^68 hashes, or 3.4 days at 1 PH/s,
+  8.2 hours at 10 PH/s, 49 minutes at 100 PH/s and 5 minutes at 1 EH/s.
 
 Departures from the reference DDL, all forced by retention or the engine:
 
@@ -626,6 +760,7 @@ the hub's wallet, and the SQLite database.
     the Docker volume** to off-host encrypted storage, and remove the staging
     copy inside the container:
     ```bash
+    mkdir -p /backup
     docker compose --profile hub exec -T bitcoind \
       bitcoin-cli -conf=/etc/bitcoin/bitcoin.conf -rpcwallet=hub \
       backupwallet /home/bitcoin/.bitcoin/hub-wallet.bak
@@ -637,18 +772,138 @@ the hub's wallet, and the SQLite database.
     ```
   - **BDK descriptor wallet (`--bdk-wallet`):** back up `config/wallet.desc`
     (or its encrypted form + passphrase).
-- **SQLite database:** back up online with SQLite's `.backup`, which is safe
-  while the hub runs:
+- **SQLite database (`hubdata` volume):** stop `hub` cleanly (`SIGTERM` flushes
+  WAL) and copy `hub.sqlite*` out of the Docker volume (the hub image does not
+  ship the `sqlite3` CLI):
 
 ```bash
-sqlite3 /data/hub/hub.sqlite ".backup /backup/hub-$(date +%F).sqlite"
+mkdir -p /backup
+docker compose --profile hub stop hub
+docker compose --profile hub run --rm --no-deps --user 0:0 -v /backup:/backup \
+  --entrypoint sh hub -c "cp /data/hub/hub.sqlite* /backup/"
+docker compose --profile hub start hub
 ```
 
-Copying the file with `cp` while the hub runs can produce a torn copy; copy
-`hub.sqlite`, `hub.sqlite-wal` and `hub.sqlite-shm` together only when the hub
-is stopped. A restored backup loses every receipt issued after it was taken,
-which auditors will report as withheld receipts, so back up often (hourly is
-cheap) and keep the hub stopped until the restore is complete.
+Copying `hub.sqlite` while the hub runs can produce a torn copy; if you run
+`hb-hub` directly on the host with `sqlite3` installed, you may use
+`sqlite3 /data/hub/hub.sqlite ".backup /backup/hub-$(date +%F).sqlite"` online.
+A restored backup loses every receipt issued after it was taken (which auditors
+report as withheld receipts) **and loses any distribution recorded after the
+backup**. The hub finds those in its wallet and freezes payments rather than pay
+them twice: [reconcile](#the-payment-anchor-and-hb-hub-reconcile) it, with the highest snapshot
+number a relay or a miner's auditor holds. Never run two copies of one hub.
+
+### Upgrading an existing federated hub to the wallet-less node RPC user (E2)
+
+Fresh federated installs created by `scripts/hub-up.sh` provision a dedicated
+wallet-less `hbnode` RPC user for `hashbridge-node` with `rpcwhitelistdefault=0`
+so `hb` retains full wallet access while `hbnode` is restricted to mining/chain
+RPCs (`getblocktemplate`, `submitblock`, `getblockchaininfo`, `getblockcount`,
+`getblockhash`, `getblockheader`, `getblock`, `getrawtransaction`,
+`getnetworkinfo`, `estimatesmartfee`, `getmempoolinfo`, `getdifficulty`).
+To apply this to an existing federated install:
+
+1. Generate a new password and `rpcauth` line for `hbnode` (matching `scripts/hub-up.sh`).
+2. Add `rpcwhitelistdefault=0`, `rpcauth=hbnode:<salt>$<hmac>`, and
+   `rpcwhitelist=hbnode:getblocktemplate,submitblock,getblockchaininfo,getblockcount,getblockhash,getblockheader,getblock,getrawtransaction,getnetworkinfo,estimatesmartfee,getmempoolinfo,getdifficulty`
+   to `config/bitcoin.conf` (before any `[testnet4]`/`[signet]` section header).
+3. Update `config/node.toml` `[bitcoinrpc]` `username = "hbnode"` and `password`
+   to match, then restart `bitcoind` and `node`.
+
+### Upgrading Bitcoin Core from 28.1 to 31.2
+
+The `bitcoind` image is Bitcoin Core 31.2; earlier versions of this repository ran 28.1. The next
+`scripts/hub-up.sh` builds the new image and restarts `bitcoind` on it, with the same volume, chain
+and `hub` wallet, and `config/bitcoin.conf` needs no change. Back up the wallet first (see
+[Backup](#backup)).
+
+### Resyncing a node that cannot follow the share chain
+
+The hub's `/health` says **the node cannot follow a heavier fork of the share chain**, `node_fork` in it
+is not null, and `hb_node_unresolvable_fork` is 1. The node was away, or cut off, for longer than the
+share chain it keeps, and the federation went on along a branch it can no longer check. It will not
+come back by itself: it has to read the share chain again.
+
+There is no hurry. The hub has already moved its miners to standalone jobs, which pay your own payout
+address when they find a block, credited as always; it has declared the stretch in
+`GET /federation/fallbacks`, so auditors leave it out; and it holds the payment of federated blocks until
+the node is well. So a second node syncs beside the first, and takes over when it is done.
+
+> **Never delete, move or restore the hub's database (`hub.db`; `hub.sqlite` in the `hubdata` volume) to
+> fix this.** It is not the share chain. It holds what you owe your miners, their receipts and what you
+> have paid: without it the hub cannot pay them, and every audit of it fails. Never run
+> `docker compose down -v` or `docker volume prune` here either: both take `hubdata` and the `hub` wallet
+> with them. Nothing below touches the hub, `bitcoind` or their volumes.
+
+The node's volume is `nodedata`, or what `HB_NODEDATA` in `.env` names; the other of `nodedata` and
+`nodedata-b` is the spare. This moves from the first to the second (swap them if `.env` already says
+`nodedata-b`):
+
+1. **Look.** `curl -s http://127.0.0.1:8080/health` names the fork. If the federation itself has split, or
+   other operators see the same, stop and agree with them which branch is the federation's first.
+2. **Start a second node** on the empty volume, with the same image and configuration. It takes no name
+   the hub looks for, so the hub does not see it:
+   ```bash
+   HB_NODEDATA=nodedata-b docker compose --profile hub --profile federation run --rm --no-deps \
+     --user 0:0 --entrypoint chown node -R "$(id -u):$(id -g)" /p2poolv2
+   HB_NODEDATA=nodedata-b docker compose --profile hub --profile federation run -d --no-deps \
+     --name node-resync -p 127.0.0.1:46885:46884 node
+   ```
+   (The `chown` is to `HB_UID:HB_GID` in `.env`, if those are not you.) If the volume holds an earlier
+   resync's node, it goes on from there.
+3. **Wait for it** to reach the federation's tip: compare `chain_tip_height` with another hub's node, and
+   `ok` must be true.
+   ```bash
+   curl -s http://127.0.0.1:46885/chain_info; curl -s http://127.0.0.1:46885/health
+   ```
+   If it reports the fork too, its peers are on the losing branch: add a peer you know to be on the other
+   to `dial_peers` in `config/node.toml`, and start this step again.
+4. **Cut over.** Two nodes must never have one volume open, so the second stops first:
+   ```bash
+   docker stop node-resync && docker rm node-resync
+   echo "HB_NODEDATA='nodedata-b'" >> .env     # edit the line if there is one
+   docker compose --profile hub --profile federation up -d --no-deps node
+   ```
+5. **Check.** Within a minute the hub links to it: `/health` has `node_fork` null and no
+   `standalone_fallback`, and `GET /federation/fallbacks` has closed the stretch. The hub reads the share
+   chain again and pays the federated blocks it held.
+6. **To go back**, set `HB_NODEDATA` to what it was and repeat the last command of step 4: the old volume
+   was never written to by any of this. Once the hub has run on the new one for a day or two, the old one
+   can go. Name it in full, and read the name twice: `docker volume ls` lists it as
+   `<project>_nodedata`, beside `<project>_hubdata`, which must stay.
+
+A hub run without Compose does the same: a second node with another `[store] path`, other ports and an
+empty data directory, then `[sidecar] node_url` and `api_url` pointed at it, or the directories swapped
+with both nodes stopped.
+
+### A node built with other rules
+
+The hub's `/health` says **the node was built with other rules than the federation's**, `node_rules` in
+it names what differs, and `hb_node_other_rules` is 1. The node's own `/health` gives the
+`ruleset_version`, `max_payees` and `max_uncles` it was compiled with, and they are not those of
+`config/network.toml`. The genesis hash does not show this, since it commits neither. The hub mines
+standalone meanwhile, declares it, and holds federated blocks, as it does for a fork.
+
+Check that `config/network.toml` is your federation's file and that `HB_RULESET_VERSION`,
+`HB_MAX_PAYEES` and `HB_MAX_UNCLES` in `.env` are what it says (a file with no `ruleset_version` is
+1, 256 and 3), then build the node again:
+
+```bash
+docker compose --profile hub --profile federation up -d --build --no-deps node
+```
+
+The hub goes back to the node's work by itself. If the node had joined a share chain under the wrong
+rules, resync it as above. A node from before it reported its rules says nothing of them: the hub mines on
+it, and on a ruleset-2 chain logs that it cannot tell.
+
+### Notes: Upstream Stratum V1 and `--own-relay` bind
+
+- **Upstream Stratum V1 pools (`protocol = "sv1"`):** Stratum V1 runs over
+  unencrypted TCP; prefer Stratum V2 (`protocol = "sv2"`) whenever an upstream
+  pool supports it.
+- **Local Nostr relay bind (`HB_RELAY_BIND`):** For `--own-relay` without
+  `--tls`, `scripts/hub-up.sh` sets `HB_RELAY_BIND='0.0.0.0'` in `.env` so
+  miners can reach the local Nostr relay on `${HB_RELAY_PORT:-7777}`.
 
 ## Retention jobs
 
@@ -672,11 +927,12 @@ either: the upstream statements of TDR 06 step 5 read them. `pool_shares`
 grows by one row per share that meets the pool's target, a small fraction of
 all shares unless the pool's difficulty is close to the hub's.
 
-- **Share cutoff.** `"max(2 windows, 24h)"` keeps the longer of 24 h and the
-  time spanned by the newest two decay windows of shares, on each path. One window is
-  `1/(1 - alpha)` shares: 65,536 at the default `alpha_fp`, about 8 minutes at
-  133 shares/s, so 24 h dominates at any realistic share rate. A plain duration
-  (`"36h"`, `"2d"`) also works.
+- **Share cutoff.** On a v2 ledger, the default `"max(2 windows, 24h)"` keeps
+  24 hours of shares. A work quantum can span many shares, so only the duration
+  applies. Legacy ledgers also keep two decay windows, capped at 131,072
+  rows per path. A plain duration (`"36h"`, `"2d"`) works on either version.
+  The hourly job reads bounded batches in row ID order and skips shares still
+  referenced by hub-shares.
 - **Receipt cutoff.** A receipt with `snapshot_seq = s` is first committed in
   snapshot `s + 1`. The daily job takes the newest snapshot paid by a block that
   matured at least N days ago and deletes the receipts committed in it or
@@ -709,7 +965,7 @@ connections at about 1% CPU, so the engine and the database are the parts worth
 measuring. The simulated chain never finds a block at the configured
 difficulty, so no payouts run during the test.
 
-At minimum difficulty a share costs 65,536 double-SHA256 hashes on average,
+At the regtest minimum difficulty a share costs 65,536 double-SHA256 hashes on average,
 so 133 shares/s needs about 8.7 MH/s of CPU grinding. Without SHA-NI that is
 more than an 8-thread desktop delivers even with midstate hashing, so the
 short test **pre-grinds**: before the clock starts it grinds every worker's
@@ -840,7 +1096,7 @@ snapshot (about `M`), `S` payout script length (22 to 34 bytes).
 
 ```
 R          = W / I                                   shares/s (= receipt rows/s)
-shares     = R * T_s * 197 B                         rolling, T_s = max(24 h, 2 windows)
+shares     = R * T_s * 197 B                         rolling, T_s = 24 h by default on v2
 receipts   = R * (T_pay + N days) * 296 B            rolling
 snapshot   = ~200 B + L * (49 + S) B                 one row
 referenced = f * 8,640/day * snapshot                grows forever (never pruned)
@@ -871,7 +1127,7 @@ Worked example, `W = 25,000`, `I = 15 s` (1,667 shares/s), `N = 30`, two shapes:
 | Table | 25,000 miners, one worker each | 25,000 workers on one payout address |
 |---|---|---|
 | `receipts` | ~1.3 TB | ~1.3 TB |
-| `shares` (24 h to two windows) | 28 to 40 GB | 28 to 40 GB |
+| `shares` (v2 default 24 h) | 28 to 40 GB | 28 to 40 GB |
 | a snapshot (`L` leaves) | 1.78 MB | ~300 B |
 | `snapshots`, referenced | 0.5 TB/year at `f` = 10%, up to 1.9 TB/year (refresh-bound) | under 0.1 GB/year |
 | `workers` | 25,000 rows, a few MB | 25,000 rows, a few MB |
@@ -899,10 +1155,11 @@ vardiff is still lowering a slow miner's difficulty (except on SV2 channels afte
 `UpdateChannel` difficulty raise, until the channel submits a valid share). On SV1 it may
 authorize `max_workers_per_session` workers (4,096, for a pass-through proxy); past each
 connection's first, they come from a pool of four per `max_sessions`, so all of a port's
-workers take some 60 MB at most at 50,000 connections. Per address, `max_sessions_per_ip` is
-off by default: a farm behind NAT is one address, and so is every miner when the hub sees
-them through rootless Docker's port forwarding or a proxy (an IPv6 /64 counts as one
-address). Refused and evicted connections are logged at most once a minute per port.
+workers take some 60 MB at most at 50,000 connections. The default
+`max_sessions_per_ip` is 64 per address or IPv6 /64. Raise this for shared
+proxies or farms behind NAT. The default `min_difficulty` is 1024 on mainnet,
+1 on signet and testnet, and 1/65536 on regtest. Mainnet requires at least 1024.
+Refused and evicted connections are logged at most once a minute per port.
 `examples/hub.toml` lists the keys.
 
 **Native Stratum V2 ingress (`protocol = "sv2"`).** A hub may expose one or more

@@ -18,11 +18,17 @@
 //! ([`crate::walletcrypt`]), and with `psbt_dir` the wallet is watch-only: each transaction is
 //! recorded, written out as a PSBT for an external signer, and sent only once what comes back
 //! is the transaction recorded.
+//!
+//! B9 (amendment 62): the change keychain's first address is the payment anchor's
+//! ([`HubWallet::anchor_script`]). Each distribution spends the anchor and makes the next at its
+//! output 0, one at a time, and nothing else the wallet makes touches it.
 
 use crate::chain::{
-    pays_for_replacement, rbf_next_feerate, CONSOLIDATION_MAX_INPUTS, MAX_TXS_PER_ROUND,
+    pays_for_replacement, rbf_next_feerate, AnchorSeen, ScanAsk, WalletScan, WalletSpend,
+    ANCHOR_SATS, CONSOLIDATION_MAX_INPUTS,
 };
 use crate::config::WalletCfg;
+use crate::engine::anchor::{GuardStep, ANCHOR_INIT};
 use crate::engine::{DistributionPlan, Engine};
 use crate::store::{Candidate, CandidateMeta, PendingPsbt};
 use crate::walletcrypt::{read_descriptor_text, WalletSecret};
@@ -81,6 +87,10 @@ pub trait WalletNode: Send + Sync {
     /// sat/vB for confirmation within `target_blocks`, if the node has an estimate.
     fn fee_rate(&self, target_blocks: u32) -> Result<Option<f64>>;
     fn broadcast(&self, tx: &Transaction) -> Result<()>;
+    /// The transactions in the node's mempool that spend any of `coins`, each with the coin.
+    fn mempool_spends(&self, coins: &[OutPoint]) -> Result<Vec<(OutPoint, Txid)>>;
+    /// The transactions with an unspent output paying `script`, whatever the wallet has read.
+    fn paying(&self, script: &ScriptBuf) -> Result<Vec<Txid>>;
     /// The lowest height whose block the node still holds, if it prunes.
     fn prune_height(&self) -> Result<Option<u32>> {
         Ok(None)
@@ -144,8 +154,35 @@ impl WalletNode for crate::bitcoind::BitcoindRpc {
         self.send_raw(&hex::encode(serialize(tx)))
     }
 
+    fn mempool_spends(&self, coins: &[OutPoint]) -> Result<Vec<(OutPoint, Txid)>> {
+        let ours: Vec<crate::chain::OutPoint> = coins.iter().map(outpoint_out).collect();
+        Ok(self
+            .spending(&ours)?
+            .into_iter()
+            .map(|(o, t)| {
+                let coin = OutPoint::new(Txid::from_byte_array(o.txid), o.vout);
+                (coin, Txid::from_byte_array(t))
+            })
+            .collect())
+    }
+
+    fn paying(&self, script: &ScriptBuf) -> Result<Vec<Txid>> {
+        Ok(self
+            .paying_txids(script.as_bytes())?
+            .into_iter()
+            .map(Txid::from_byte_array)
+            .collect())
+    }
+
     fn prune_height(&self) -> Result<Option<u32>> {
         crate::chain::ChainBackend::prune_height(self)
+    }
+}
+
+fn outpoint_out(o: &OutPoint) -> crate::chain::OutPoint {
+    crate::chain::OutPoint {
+        txid: o.txid.to_byte_array(),
+        vout: o.vout,
     }
 }
 
@@ -418,12 +455,61 @@ pub struct HubWallet {
     /// The last "seen" time given a transaction ([`Self::sent`]), in seconds: each later one is
     /// given a later time, so that a fee bump always wins its conflict in the wallet's view.
     last_seen: u64,
-    /// The tip at which a round of distribution transactions reached [`MAX_TXS_PER_ROUND`]: the
-    /// rest wait for the next block.
-    round_full_at: Option<u32>,
+    /// A block was read, or the wallet opened, and its payments not followed since.
+    moved: bool,
+}
+
+/// A wallet opened to be looked at ([`HubWallet::open_inspect`]).
+pub struct Inspected {
+    pub wallet: HubWallet,
+    /// After the wallet, whose file is in it: removed last.
+    _dir: CopyDir,
+}
+
+/// A directory this process made, which goes with it.
+struct CopyDir(PathBuf);
+
+impl Drop for CopyDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!("removing {}: {e}", self.0.display());
+        }
+    }
 }
 
 impl HubWallet {
+    /// The wallet to look at, not to use: opened on a copy of its state file, in a directory of
+    /// its own that goes with the [`Inspected`]. `open` and `sync` write what they learn, and a
+    /// dry run must leave the hub's own file as it is.
+    pub fn open_inspect(
+        cfg: &WalletCfg,
+        chain: &str,
+        payout_script: &[u8],
+        upstream_script: Option<&[u8]>,
+        node: Arc<dyn WalletNode>,
+    ) -> Result<Inspected> {
+        let state_file = cfg
+            .state_file
+            .as_deref()
+            .context("wallet.state_file is not set")?;
+        let path = PathBuf::from(format!("{state_file}.dry-run-{}", std::process::id()));
+        std::fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
+        // Removed when this goes, so only once it is known to be this one's.
+        let dir = CopyDir(path);
+        let copy = dir.0.join("wallet");
+        if Path::new(state_file).exists() {
+            std::fs::copy(state_file, &copy)
+                .with_context(|| format!("copying {state_file} to {}", copy.display()))?;
+        }
+        let mut cfg = cfg.clone();
+        cfg.state_file = Some(copy.to_string_lossy().into_owned());
+        if cfg.psbt_dir.is_some() {
+            cfg.psbt_dir = Some(dir.0.join("psbt").to_string_lossy().into_owned());
+        }
+        let wallet = Self::open(&cfg, chain, payout_script, upstream_script, node)?;
+        Ok(Inspected { wallet, _dir: dir })
+    }
+
     /// Open the wallet, or create it. `payout_script` is what the hub's coinbases pay, which
     /// must be this descriptor's first address, or the wallet would not see the hub's money.
     pub fn open(
@@ -509,6 +595,9 @@ impl HubWallet {
                 ),
             }
         }
+        // The first change address is the anchor's, and never change.
+        let _ = wallet.reveal_addresses_to(KeychainKind::Internal, 0);
+        wallet.mark_used(KeychainKind::Internal, 0);
         wallet.persist(&mut db).map_err(|e| anyhow!("{e}"))?;
         let cold_script = cfg
             .cold_sweep_address
@@ -517,6 +606,12 @@ impl HubWallet {
             .transpose()
             .map_err(|e| anyhow!("wallet.cold_sweep_address: {e:?}"))?
             .map(ScriptBuf::from_bytes);
+        let anchor = wallet
+            .peek_address(KeychainKind::Internal, 0)
+            .script_pubkey();
+        if cold_script.as_ref() == Some(&anchor) {
+            bail!("wallet.cold_sweep_address is the wallet's own payment anchor");
+        }
         // The latest "seen" time the wallet holds, so that what it applies after a restart (a
         // fee bump moments after a burst of them) is still later than all of it.
         let last_seen = wallet
@@ -538,7 +633,7 @@ impl HubWallet {
             cycled: false,
             resent_at: None,
             last_seen,
-            round_full_at: None,
+            moved: true,
         })
     }
 
@@ -601,9 +696,199 @@ impl HubWallet {
     }
 
     /// Confirmed and our own change: what a transaction can spend now. Coinbases count
-    /// only once mature.
+    /// only once mature, and the payment anchor not at all.
     pub fn spendable(&self) -> u64 {
-        self.wallet.balance().trusted_spendable().to_sat()
+        let anchor = self.anchor_script();
+        let anchors: u64 = self
+            .wallet
+            .list_unspent()
+            .filter(|u| u.txout.script_pubkey == anchor)
+            .map(|u| u.txout.value.to_sat())
+            .sum();
+        let balance = self.wallet.balance().trusted_spendable().to_sat();
+        balance.saturating_sub(anchors)
+    }
+
+    fn balances(&self) -> crate::chain::WalletBalances {
+        crate::chain::WalletBalances {
+            total: self.total(),
+            spendable: self.spendable(),
+            coinbases_to: Some(self.wallet.latest_checkpoint().height().saturating_sub(99)),
+        }
+    }
+
+    /// What the newest of a payment's transactions `raws` (or PSBTs) takes from the wallet that its
+    /// balance does not show: all of it, or, while the wallet still holds an older one of them,
+    /// the difference. Nothing once a block has one of them, or something else its coins.
+    fn unseen(&self, raws: &[Vec<u8>]) -> u64 {
+        let txs: Vec<Transaction> = raws
+            .iter()
+            .filter_map(|raw| match Psbt::deserialize(raw) {
+                Ok(p) => Some(p.unsigned_tx),
+                Err(_) => deserialize(raw).ok(),
+            })
+            .collect();
+        let takes = |tx: &Transaction| {
+            let (sent, back) = self.wallet.sent_and_received(tx);
+            sent.to_sat().saturating_sub(back.to_sat())
+        };
+        let Some(newest) = txs.last() else {
+            return 0;
+        };
+        for tx in txs.iter().rev() {
+            if let Some(t) = self.wallet.get_tx(tx.compute_txid()) {
+                return if t.chain_position.is_confirmed() {
+                    0
+                } else {
+                    takes(newest).saturating_sub(takes(tx))
+                };
+            }
+        }
+        let unspent: std::collections::HashSet<OutPoint> =
+            self.wallet.list_unspent().map(|u| u.outpoint).collect();
+        if newest
+            .input
+            .iter()
+            .all(|i| unspent.contains(&i.previous_output))
+        {
+            takes(newest)
+        } else {
+            0
+        }
+    }
+
+    /// The payment anchor's script: the change keychain's first address (B9).
+    pub fn anchor_script(&self) -> ScriptBuf {
+        self.wallet
+            .peek_address(KeychainKind::Internal, 0)
+            .script_pubkey()
+    }
+
+    /// The unspent outputs at the anchor's address but `spent`: no transaction may pick one.
+    fn anchor_coins(&self, spent: Option<OutPoint>) -> Vec<OutPoint> {
+        let anchor = self.anchor_script();
+        self.wallet
+            .list_unspent()
+            .filter(|u| u.txout.script_pubkey == anchor && Some(u.outpoint) != spent)
+            .map(|u| u.outpoint)
+            .collect()
+    }
+
+    /// What spent the wallet's coins since `ask.since`, by the blocks it read and the node's
+    /// mempool, and where the anchor stands. The wallet has read the chain ([`Self::sync`]).
+    pub fn scan(&self, ask: &ScanAsk) -> Result<WalletScan> {
+        let checkpoint = self.wallet.latest_checkpoint();
+        let tip = checkpoint.height();
+        let first_read = self
+            .wallet
+            .checkpoints()
+            .map(|c| c.height())
+            .filter(|h| *h > 0)
+            .min();
+        // A wallet begun again from its descriptors reads from its birth height: what it
+        // spent before that and after the last scan, it does not know.
+        if let (Some(since), Some(first)) = (ask.since, first_read) {
+            if first > since.saturating_add(1) {
+                bail!(
+                    "the wallet has read the chain from block {first} only, and its spends are \
+                     accounted for up to {since}: set wallet.birth_height to {since} or lower, \
+                     and begin its state_file again"
+                );
+            }
+        }
+        let anchor = self.anchor_script();
+        let mut spends: std::collections::BTreeMap<Txid, Option<u32>> = Default::default();
+        let mut touched: std::collections::BTreeSet<Txid> = Default::default();
+        let mut coins: std::collections::BTreeSet<OutPoint> =
+            self.wallet.list_unspent().map(|u| u.outpoint).collect();
+        let mut anchor_spent = None;
+        let ask_anchor = ask
+            .anchor
+            .map(|a| OutPoint::new(Txid::from_byte_array(a.txid), a.vout));
+        for t in self.wallet.transactions() {
+            let height = match t.chain_position {
+                ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.height),
+                ChainPosition::Unconfirmed { .. } => None,
+            };
+            let txid = t.tx_node.txid;
+            let tx = &t.tx_node.tx;
+            let spent: Vec<(OutPoint, bool)> = tx
+                .input
+                .iter()
+                .filter_map(|i| {
+                    let from = self.wallet.get_tx(i.previous_output.txid)?;
+                    let out = from
+                        .tx_node
+                        .tx
+                        .output
+                        .get(i.previous_output.vout as usize)?;
+                    self.wallet
+                        .is_mine(out.script_pubkey.clone())
+                        .then(|| (i.previous_output, out.script_pubkey == anchor))
+                })
+                .collect();
+            if spent.iter().any(|(_, a)| *a) || tx.output.iter().any(|o| o.script_pubkey == anchor)
+            {
+                touched.insert(txid);
+            }
+            if spent.iter().any(|(o, _)| Some(*o) == ask_anchor) {
+                anchor_spent = Some(txid);
+            }
+            let recent = height.is_none_or(|h| ask.since.is_none_or(|s| h > s));
+            if !spent.is_empty() && recent {
+                spends.insert(txid, height);
+            }
+            // A coin the wallet takes for spent by what it sent may be spent by another.
+            if height.is_none() {
+                coins.extend(spent.iter().map(|(o, _)| *o));
+            }
+        }
+        coins.extend(ask_anchor);
+        let coins: Vec<OutPoint> = coins.into_iter().collect();
+        for (coin, by) in self.node.mempool_spends(&coins)? {
+            spends.entry(by).or_insert(None);
+            if Some(coin) == ask_anchor {
+                anchor_spent = Some(by);
+            }
+        }
+        if ask.history {
+            touched.extend(self.node.paying(&anchor)?);
+        }
+        let seen = ask_anchor.map(|a| match anchor_spent {
+            Some(by) => AnchorSeen::SpentBy(by.to_byte_array()),
+            None if self.is_confirmed(a.txid) && self.wallet.get_utxo(a).is_some() => {
+                AnchorSeen::Unspent
+            }
+            None => AnchorSeen::Missing,
+        });
+        Ok(WalletScan {
+            tip,
+            tip_hash: checkpoint.hash().to_byte_array(),
+            spends: spends
+                .into_iter()
+                .map(|(t, height)| WalletSpend {
+                    txid: t.to_byte_array(),
+                    height,
+                })
+                .collect(),
+            touched: touched.into_iter().map(|t| t.to_byte_array()).collect(),
+            anchor: seen,
+        })
+    }
+
+    /// A transaction the wallet has, and its block's height.
+    pub fn known_tx(&self, txid: &[u8; 32]) -> Option<(Vec<u8>, Option<u32>)> {
+        let t = self.wallet.get_tx(Txid::from_byte_array(*txid))?;
+        let height = match t.chain_position {
+            ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.height),
+            ChainPosition::Unconfirmed { .. } => None,
+        };
+        Some((serialize(&t.tx_node.tx), height))
+    }
+
+    /// Whether the wallet can spend an output paying `script`.
+    pub fn owns(&self, script: &[u8]) -> bool {
+        self.wallet.is_mine(ScriptBuf::from_bytes(script.to_vec()))
     }
 
     /// Everything the wallet tracks, immature and unconfirmed included.
@@ -645,16 +930,32 @@ impl HubWallet {
     fn build_any(&mut self, outputs: &[TxOut]) -> Result<Built> {
         // Its default looks for an exact match among the coins, which is slow over thousands
         // of coinbases and never changes what is paid. Oldest first also spends them down.
-        self.build_with(outputs, OldestFirstCoinSelection)
+        self.build_with(outputs, OldestFirstCoinSelection, None)
     }
 
-    /// A distribution of `outputs`, as [`Self::build`] makes it; if its oldest coins are too
-    /// many for one transaction, from its largest. If those are too, [`TooHeavy`]: its coins
-    /// are merged first ([`Self::build_consolidations`]).
-    fn build_distribution(&mut self, outputs: &[TxOut]) -> Result<Built> {
-        match self.build_any(outputs) {
-            Err(e) if e.is::<TooHeavy>() => self.build_with(outputs, LargestFirstCoinSelection),
+    /// A distribution of `outputs`, as [`Self::build`] makes it, spending `anchor` first and
+    /// making the next at output 0; if its oldest coins are too many for one transaction, from
+    /// its largest. If those are too, [`TooHeavy`]: its coins are merged first
+    /// ([`Self::build_consolidations`]).
+    fn build_distribution(&mut self, outputs: &[TxOut], anchor: OutPoint) -> Result<Built> {
+        match self.build_with(outputs, OldestFirstCoinSelection, Some(anchor)) {
+            Err(e) if e.is::<TooHeavy>() => {
+                self.build_with(outputs, LargestFirstCoinSelection, Some(anchor))
+            }
             built => built,
+        }
+    }
+
+    /// The transaction that makes the first anchor: [`ANCHOR_SATS`] to it, the rest change.
+    fn build_anchor(&mut self) -> Result<Built> {
+        let out = self.anchor_out();
+        self.build_any(std::slice::from_ref(&out))
+    }
+
+    fn anchor_out(&self) -> TxOut {
+        TxOut {
+            value: ANCHOR_SATS,
+            script: self.anchor_script().into_bytes(),
         }
     }
 
@@ -662,22 +963,58 @@ impl HubWallet {
         &mut self,
         outputs: &[TxOut],
         coin_selection: Cs,
+        anchor: Option<OutPoint>,
     ) -> Result<Built> {
         let rate = self.fee_rate()?;
+        let next = self.anchor_out();
+        let kept = self.anchor_coins(anchor);
         let mut builder = self.wallet.build_tx().coin_selection(coin_selection);
         builder
             .ordering(TxOrdering::Untouched)
             .fee_rate(rate)
             // BIP-125, so that a payment stuck under a fee spike can be bumped.
-            .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME);
-        for o in outputs {
+            .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
+            .unspendable(kept);
+        if let Some(a) = anchor {
+            // Chosen by hand, it is the first input.
+            builder
+                .add_utxo(a)
+                .map_err(|e| anyhow!("the anchor {a}: {e}"))?;
+        }
+        for o in anchor.map(|_| &next).into_iter().chain(outputs) {
             builder.add_recipient(
                 ScriptBuf::from_bytes(o.script.clone()),
                 Amount::from_sat(o.value),
             );
         }
         let psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
+        if let Some(a) = anchor {
+            self.keeps_anchor(&psbt.unsigned_tx, a, outputs.len())?;
+        }
         self.finish(psbt)
+    }
+
+    /// A distribution spends the anchor `a` first and makes the next, once, at output 0, with
+    /// at most one output after its `payouts`, its change, which is not the anchor's.
+    fn keeps_anchor(&self, tx: &Transaction, a: OutPoint, payouts: usize) -> Result<()> {
+        let script = self.anchor_script();
+        let made = tx
+            .output
+            .iter()
+            .filter(|o| o.script_pubkey == script)
+            .count();
+        let first = tx
+            .output
+            .first()
+            .is_some_and(|o| o.script_pubkey == script && o.value.to_sat() == ANCHOR_SATS);
+        if tx.input.first().map(|i| i.previous_output) != Some(a)
+            || made != 1
+            || !first
+            || tx.output.len() > payouts + 2
+        {
+            bail!("the wallet built a distribution that does not keep the payment anchor");
+        }
+        Ok(())
     }
 
     /// For a distribution of `sats` whose coins one transaction cannot spend: the wallet's
@@ -689,10 +1026,13 @@ impl HubWallet {
     fn build_consolidations(&mut self, sats: u64) -> Result<Vec<(Built, usize)>> {
         let rate = self.fee_rate()?;
         let tip = self.wallet.latest_checkpoint().height();
+        let anchor = self.anchor_script();
+        let anchors = self.anchor_coins(None);
         // A coin chosen by hand is spent even if immature: the builder does not check.
         let mut coins: Vec<(OutPoint, u64)> = self
             .wallet
             .list_unspent()
+            .filter(|utxo| utxo.txout.script_pubkey != anchor)
             .filter(|utxo| match utxo.chain_position {
                 ChainPosition::Confirmed { anchor, .. } => {
                     let coinbase = self
@@ -734,6 +1074,7 @@ impl HubWallet {
                 .add_utxos(&outpoints)
                 .map_err(|e| anyhow!("{e}"))?
                 .manually_selected_only()
+                .unspendable(anchors.clone())
                 .drain_to(to)
                 .fee_rate(rate)
                 .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME);
@@ -758,6 +1099,16 @@ impl HubWallet {
     ) -> Result<Built> {
         let rate = FeeRate::from_sat_per_kwu((rate * 250.0).ceil() as u64);
         let kept = self.paid_to_others(newest);
+        let anchor = self.anchor_script();
+        let next = self.anchor_out();
+        // The one it spends, for a distribution made since the wallet has an anchor.
+        let spent = newest.input.first().map(|i| i.previous_output).filter(|_| {
+            newest
+                .output
+                .first()
+                .is_some_and(|o| o.script_pubkey == anchor)
+        });
+        let anchors = self.anchor_coins(spent);
         let mut builder = self
             .wallet
             .build_fee_bump(newest.compute_txid())
@@ -765,7 +1116,32 @@ impl HubWallet {
         builder
             .ordering(TxOrdering::Untouched)
             .fee_rate(rate)
-            .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME);
+            .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
+            .unspendable(anchors);
+        // What it pays is said again, output for output: the builder takes the last output to
+        // the change keychain for the change, and with none left that is the anchor's.
+        let distribution = kind == "distribution";
+        let mut want: Vec<TxOut> = Vec::new();
+        if kind == ANCHOR_INIT || (distribution && spent.is_some()) {
+            want.push(next);
+        }
+        if distribution {
+            want.extend_from_slice(payouts);
+        } else if kind != ANCHOR_INIT {
+            want.extend_from_slice(&kept);
+        }
+        if distribution || kind == ANCHOR_INIT {
+            builder.set_recipients(
+                want.iter()
+                    .map(|o| {
+                        (
+                            ScriptBuf::from_bytes(o.script.clone()),
+                            Amount::from_sat(o.value),
+                        )
+                    })
+                    .collect(),
+            );
+        }
         if kind == "consolidation" {
             let to = newest
                 .output
@@ -778,26 +1154,25 @@ impl HubWallet {
         let psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
         // It pays what the transaction it replaces paid, to the satoshi, and its change, if
         // any, to the wallet's change keychain.
-        let want: &[TxOut] = if kind == "distribution" {
-            payouts
-        } else {
-            &kept
-        };
         let paid = self.paid_to_others(&psbt.unsigned_tx);
-        if !same_outputs(&paid, want) {
+        if !same_outputs(&paid, &want) {
             bail!("the fee bump does not pay what the transaction it replaces paid");
+        }
+        if let Some(a) = spent.filter(|_| distribution) {
+            self.keeps_anchor(&psbt.unsigned_tx, a, payouts.len())?;
         }
         self.finish(psbt)
     }
 
-    /// What `tx` pays outside the wallet's change keychain, in order.
+    /// What `tx` pays outside the wallet's change, in order: the change keychain's addresses
+    /// after its first, the anchor's.
     fn paid_to_others(&self, tx: &Transaction) -> Vec<TxOut> {
         tx.output
             .iter()
             .filter(|o| {
                 !matches!(
                     self.wallet.derivation_of_spk(o.script_pubkey.clone()),
-                    Some((KeychainKind::Internal, _))
+                    Some((KeychainKind::Internal, 1..))
                 )
             })
             .map(|o| TxOut {
@@ -861,6 +1236,94 @@ impl HubWallet {
             ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.height),
             ChainPosition::Unconfirmed { .. } => None,
         }
+    }
+
+    /// Q2 / B10: Inspect whether `tx` is conflicted with a confirmed transaction on
+    /// the canonical chain:
+    /// - `None`: no confirmed conflict found.
+    /// - `Some(PaidByReplacement { .. })`: a confirmed conflicting tx paid every
+    ///   expected output (same script, `>= value`), e.g. an external fee bump.
+    /// - `Some(NotPaid)`: conflicted with a confirmed tx at least `PAYMENT_FINALITY`
+    ///   (6) blocks deep that did NOT pay the expected outputs.
+    /// - `Some(Pending)`: conflicted, but < `PAYMENT_FINALITY` blocks deep (wait).
+    /// - `Some(Anchored { .. })`: it spends or makes the wallet's anchor (B9): another payment
+    ///   of the hub's, which the engine's records judge.
+    fn conflict_status(
+        &self,
+        tx: &Transaction,
+        expected: &[TxOut],
+        tip: u32,
+    ) -> Option<crate::chain::ReplacementCheck> {
+        use crate::chain::{outputs_cover_distribution, ReplacementCheck, PAYMENT_FINALITY};
+        let my_txid = tx.compute_txid();
+        let inputs: std::collections::HashSet<bdk_wallet::bitcoin::OutPoint> =
+            tx.input.iter().map(|i| i.previous_output).collect();
+        if inputs.is_empty() || expected.is_empty() {
+            return None;
+        }
+        let mut deepest_unpaid: Option<u32> = None;
+        let anchor_script = self.anchor_script();
+        let anchor_in = tx.input.first().map(|i| i.previous_output).filter(|_| {
+            tx.output
+                .first()
+                .is_some_and(|o| o.script_pubkey == anchor_script)
+        });
+        for wtx in self.wallet.transactions() {
+            if wtx.tx_node.txid == my_txid {
+                continue;
+            }
+            let ChainPosition::Confirmed { anchor, .. } = wtx.chain_position else {
+                continue;
+            };
+            let conflicts = wtx
+                .tx_node
+                .tx
+                .input
+                .iter()
+                .any(|i| inputs.contains(&i.previous_output));
+            if !conflicts {
+                continue;
+            }
+            let other = &wtx.tx_node.tx;
+            if other
+                .output
+                .iter()
+                .any(|o| o.script_pubkey == anchor_script)
+                || anchor_in.is_some_and(|a| other.input.iter().any(|i| i.previous_output == a))
+            {
+                return Some(ReplacementCheck::Anchored {
+                    txid: wtx.tx_node.txid.to_byte_array(),
+                    raw: serialize(&*wtx.tx_node.tx),
+                    height: anchor.block_id.height,
+                });
+            }
+            let actual: Vec<TxOut> = wtx
+                .tx_node
+                .tx
+                .output
+                .iter()
+                .map(|o| TxOut {
+                    value: o.value.to_sat(),
+                    script: o.script_pubkey.as_bytes().to_vec(),
+                })
+                .collect();
+            if !expected.is_empty() && outputs_cover_distribution(&actual, expected) {
+                return Some(ReplacementCheck::PaidByReplacement {
+                    txid: wtx.tx_node.txid.to_byte_array(),
+                    raw: serialize(&*wtx.tx_node.tx),
+                    height: anchor.block_id.height,
+                });
+            }
+            let depth = tip.saturating_sub(anchor.block_id.height) + 1;
+            deepest_unpaid = Some(deepest_unpaid.map_or(depth, |d| d.max(depth)));
+        }
+        deepest_unpaid.map(|d| {
+            if d >= PAYMENT_FINALITY {
+                ReplacementCheck::NotPaid
+            } else {
+                ReplacementCheck::Pending
+            }
+        })
     }
 
     /// `tx`'s virtual size once signed: as it is, or, for the external signer, with what its
@@ -934,20 +1397,37 @@ impl HubWallet {
         Some((script, amount))
     }
 
-    /// The sweep as a transaction. If that much takes too many small coins for one, or a fee
-    /// more than what is kept for fees, half as much, down to what is worth sweeping: the
+    /// The sweep as a transaction, with what it sends and its fee, which together leave `owed`
+    /// and `cold_keep_sats` whole. If that much takes too many small coins for one, or a fee
+    /// more than the wallet has beside it, half as much, down to what is worth sweeping: the
     /// next round takes the rest.
-    fn build_sweep(&mut self, owed: u64) -> Result<Option<(Built, u64)>> {
-        let Some((script, mut sats)) = self.sweep(owed) else {
+    fn build_sweep(&mut self, owed: u64) -> Result<Option<(Built, u64, u64)>> {
+        let Some((script, surplus)) = self.sweep(owed) else {
             return Ok(None);
         };
+        let mut sats = surplus;
+        // Each round asks for less than the last.
         loop {
             let out = TxOut {
                 value: sats,
                 script: script.clone().into_bytes(),
             };
             match self.build_any(std::slice::from_ref(&out)) {
-                Ok(built) => return Ok(Some((built, sats))),
+                Ok(built) => {
+                    let fee = self
+                        .wallet
+                        .calculate_fee(built.tx())
+                        .map_err(|e| anyhow!("the sweep's fee: {e}"))?
+                        .to_sat();
+                    let most = surplus.saturating_sub(fee);
+                    if sats <= most {
+                        return Ok(Some((built, sats, fee)));
+                    }
+                    if most == 0 || most < self.cfg.cold_sweep_min_sats {
+                        return Ok(None);
+                    }
+                    sats = most;
+                }
                 Err(e)
                     if (e.is::<TooHeavy>() || e.to_string().contains("Insufficient funds"))
                         && sats / 2 >= self.cfg.cold_sweep_min_sats =>
@@ -1100,6 +1580,51 @@ fn same_outputs(paid: &[TxOut], want: &[TxOut]) -> bool {
     a == b
 }
 
+/// Whether anything may leave the hub now: read again before each transaction is sent and each
+/// PSBT written out, since what the wallet, a relay or the node says freezes payments at any time
+/// (B9). What was recorded and not sent waits in the database.
+fn open(engine: &Mutex<Engine>) -> bool {
+    engine.lock().unwrap().payments_open()
+}
+
+/// Tell the engine what the wallet holds, less what the hub recorded and the wallet does not show:
+/// a fee bump the external signer has yet to sign takes its money from the moment it is recorded
+/// until one of its payment's transactions confirms, however often the wallet is read, and after a
+/// restart.
+fn note(engine: &Mutex<Engine>, wallet: &HubWallet) {
+    let recorded = {
+        let e = engine.lock().unwrap();
+        // Of each payment in no block, the transactions the hub recorded, first to newest.
+        let mut all: Vec<(Key32, Vec<Vec<u8>>)> = Vec::new();
+        for (origin, raw) in e.unconfirmed_wallet_txs() {
+            let mut raws: Vec<Vec<u8>> = e
+                .payment_candidates(&origin)
+                .into_iter()
+                .map(|c| c.raw)
+                .collect();
+            if raws.is_empty() {
+                raws.push(raw);
+            }
+            all.push((origin, raws));
+        }
+        for p in e.pending_psbts() {
+            match all.iter_mut().find(|(o, _)| *o == p.origin) {
+                Some((_, raws)) => raws.push(p.psbt),
+                None => all.push((p.origin, vec![p.psbt])),
+            }
+        }
+        all
+    };
+    let unseen: u64 = recorded
+        .iter()
+        .map(|(_, raws)| wallet.unseen(raws))
+        .fold(0, u64::saturating_add);
+    let mut b = wallet.balances();
+    b.spendable = b.spendable.saturating_sub(unseen);
+    b.total = b.total.saturating_sub(unseen);
+    engine.lock().unwrap().note_wallet(b);
+}
+
 /// Once around: read the chain, see to the transactions still unconfirmed (bumping the fees of
 /// those stuck), take what the external signer signed, pay what is due, sweep what is not
 /// owed. The engine's lock is held only to read and record.
@@ -1110,16 +1635,36 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
         Ok(n) => n,
         Err(e) => {
             // It cannot pay until it reads the chain, as behind a pruned node, but what it
-            // recorded is signed: the network should have it, as at each new block.
-            resend_recorded(engine, wallet);
+            // recorded is signed: the network should have it, as at each new block. Not before
+            // what the wallet spent was held to the hub's records (B9).
+            if engine.lock().unwrap().payments_open() {
+                resend_recorded(engine, wallet);
+            }
             return Err(e);
         }
     };
     let first = !std::mem::replace(&mut wallet.cycled, true);
-    let moved = new_blocks > 0 || first;
-
+    let read = new_blocks > 0 || first;
+    wallet.moved |= read;
+    if read {
+        note(engine, wallet);
+    } else {
+        engine.lock().unwrap().wallet_current();
+    }
+    if !guard(engine, wallet)? {
+        return Ok(());
+    }
+    let moved = std::mem::take(&mut wallet.moved);
     if moved {
-        follow(engine, wallet)?;
+        if let Err(e) = follow(engine, wallet) {
+            wallet.moved = true;
+            return Err(e);
+        }
+        // A fee bump took more of its coins.
+        note(engine, wallet);
+        if !open(engine) {
+            return Ok(());
+        }
     }
     if wallet.external() {
         take_signed(engine, wallet)?;
@@ -1127,15 +1672,21 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     // An external signer signs one batch at a time: nothing new is built while it has one.
     let signing = wallet.external() && !engine.lock().unwrap().pending_psbts().is_empty();
 
-    let tip = wallet.wallet.latest_checkpoint().height();
-    let plan = if signing || wallet.round_full_at == Some(tip) {
+    // One distribution in flight at a time: nothing is planned until a block has everything the
+    // wallet sent before it. What it spent is read again before it is paid from.
+    let waiting = !engine.lock().unwrap().unconfirmed_wallet_txs().is_empty();
+    if waiting {
+        let merging = engine.lock().unwrap().unconfirmed_consolidations();
+        if !merging.is_empty() {
+            engine.lock().unwrap().awaiting_consolidations(&merging);
+        }
+    }
+    let plan = if signing || waiting || !guard(engine, wallet)? {
         None
     } else {
         engine.lock().unwrap().plan_distribution()
     };
-    // A round still in flight holds the next one back (`pay`): nothing is paid, so nothing more
-    // is worth the walk until a block comes.
-    let paying = plan.is_some() && engine.lock().unwrap().unconfirmed_wallet_txs().is_empty();
+    let paying = plan.is_some();
     if let Some(plan) = plan {
         pay(engine, wallet, plan)?;
     }
@@ -1143,10 +1694,8 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
         return Ok(());
     }
 
-    {
-        let mut e = engine.lock().unwrap();
-        e.metrics.wallet_spendable_sats = wallet.spendable();
-        e.metrics.wallet_total_sats = wallet.total();
+    if paying {
+        note(engine, wallet);
     }
 
     // Without its node the hub can't credit federated blocks, so its ledger is behind.
@@ -1165,44 +1714,51 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
             bumped,
         )
     };
-    if !ledger_current || signing || bumped {
+    if !ledger_current || signing || bumped || !open(engine) {
         return Ok(());
     }
     match wallet.build_sweep(owed) {
         Ok(None) => {}
-        Ok(Some((built, sats))) => {
+        Ok(Some((built, sats, fee))) => {
             let txid = built.txid();
+            let takes = sats.saturating_add(fee);
             let meta = wallet.meta(built.tx());
             match built {
                 Built::Signed(tx) => {
-                    let recorded = engine.lock().unwrap().record_wallet_tx(
-                        &txid,
-                        &serialize(&tx),
-                        "sweep",
-                        Some(meta),
-                    );
-                    // Not recorded, not sent: nothing would follow it onto the chain.
-                    if !recorded {
+                    let raw = serialize(&tx);
+                    // Not recorded, not sent: nothing would follow it onto the chain. More may be
+                    // owed than when it was built: the next round sees to it.
+                    if !engine
+                        .lock()
+                        .unwrap()
+                        .record_sweep(&txid, &raw, false, owed, takes, meta)
+                    {
                         return Ok(());
                     }
                     wallet.sent(&tx)?;
+                    note(engine, wallet);
+                    if !open(engine) {
+                        return Ok(());
+                    }
                     if let Err(e) = wallet.broadcast(&tx) {
                         tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
                     }
                     tracing::info!(tx = %tx.compute_txid(), sats, "swept to cold storage");
                 }
                 Built::Unsigned(psbt) => {
-                    let recorded = engine.lock().unwrap().record_psbt(
-                        &txid,
-                        "sweep",
-                        &txid,
-                        &psbt.serialize(),
-                        meta,
-                    );
-                    if !recorded {
+                    let raw = psbt.serialize();
+                    if !engine
+                        .lock()
+                        .unwrap()
+                        .record_sweep(&txid, &raw, true, owed, takes, meta)
+                    {
                         return Ok(());
                     }
                     wallet.sent(&psbt.unsigned_tx)?;
+                    note(engine, wallet);
+                    if !open(engine) {
+                        return Ok(());
+                    }
                     wallet.write_psbt("sweep", &txid, &psbt)?;
                 }
             }
@@ -1213,6 +1769,88 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
             .alert_once(format!("cold sweep not sent: {e:#}")),
     }
     Ok(())
+}
+
+/// Hold what the wallet spent to the hub's records, and make its first anchor (B9).
+/// Whether payments may be followed and made.
+fn guard(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<bool> {
+    let checkpoint = wallet.wallet.latest_checkpoint();
+    let tip = (checkpoint.height(), checkpoint.hash().to_byte_array());
+    let ask = {
+        let mut e = engine.lock().unwrap();
+        if !e.set_anchor_script(wallet.anchor_script().into_bytes()) {
+            return Ok(false);
+        }
+        match e.guard_step(tip, Some(wallet.spendable())) {
+            GuardStep::Open => return Ok(true),
+            GuardStep::Scan(ask) => ask,
+            _ => return Ok(false),
+        }
+    };
+    let scan = match wallet.scan(&ask) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut g = engine.lock().unwrap();
+            g.guard_blocked(format!("{e:#}"));
+            g.alert_once(format!("nothing is paid until the wallet is read: {e:#}"));
+            return Ok(false);
+        }
+    };
+    let step = engine.lock().unwrap().guard_scanned(&ask, &scan);
+    if step != GuardStep::MakeAnchor {
+        return Ok(step == GuardStep::Open);
+    }
+    let built = match wallet.build_anchor() {
+        Ok(b) => b,
+        Err(e) => {
+            engine
+                .lock()
+                .unwrap()
+                .guard_blocked(format!("making the wallet's first anchor output: {e:#}"));
+            return Ok(false);
+        }
+    };
+    let txid = built.txid();
+    let meta = wallet.meta(built.tx());
+    match built {
+        Built::Signed(tx) => {
+            if !engine
+                .lock()
+                .unwrap()
+                .record_anchor_init(&txid, &serialize(&tx), meta)
+            {
+                return Ok(false);
+            }
+            wallet.sent(&tx)?;
+            note(engine, wallet);
+            if !open(engine) {
+                return Ok(false);
+            }
+            if let Err(e) = wallet.broadcast(&tx) {
+                tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
+            }
+            // Sent just now: the next block is soon enough to look it up.
+            wallet.moved = false;
+        }
+        Built::Unsigned(psbt) => {
+            if !engine.lock().unwrap().record_psbt(
+                &txid,
+                ANCHOR_INIT,
+                &txid,
+                &psbt.serialize(),
+                meta,
+            ) {
+                return Ok(false);
+            }
+            wallet.sent(&psbt.unsigned_tx)?;
+            note(engine, wallet);
+            if !open(engine) {
+                return Ok(false);
+            }
+            wallet.write_psbt(ANCHOR_INIT, &txid, &psbt)?;
+        }
+    }
+    Ok(true)
 }
 
 /// At a new block: first each payment confirmed and not yet final, looked up again in case a
@@ -1246,6 +1884,24 @@ fn follow(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
         );
         wallet.forget_psbts(&dropped);
     }
+    // A PSBT the external signer signed and sent itself, and a block has: it is the payment, a
+    // fee bump of one included, whatever the hub had signed. Recorded as such before what a block
+    // has of the others is looked at, or the payment it settled would look replaced by a stranger.
+    let sent_by_signer = engine.lock().unwrap().pending_psbts();
+    for p in sent_by_signer {
+        let Some(height) = wallet.confirmed_height(Txid::from_byte_array(p.txid.0)) else {
+            continue;
+        };
+        let Some((raw, _)) = wallet.known_tx(&p.txid.0) else {
+            continue;
+        };
+        let dropped = engine
+            .lock()
+            .unwrap()
+            .psbt_confirmed(&p, &raw, height)
+            .context("recording what the external signer sent")?;
+        wallet.forget_psbts(&dropped);
+    }
     let pending = engine.lock().unwrap().unconfirmed_wallet_txs();
     let psbts = engine.lock().unwrap().pending_psbts();
     // A transaction waiting for its signer holds its coins, after a restart too.
@@ -1266,9 +1922,9 @@ fn follow(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
         if ids.is_empty() {
             ids.push((origin, raw.clone()));
         }
-        let mined = ids.into_iter().find_map(|(id, raw)| {
+        let mined = ids.iter().find_map(|(id, raw)| {
             let txid = Txid::from_byte_array(id.0);
-            wallet.confirmed_height(txid).map(|h| (id, raw, h))
+            wallet.confirmed_height(txid).map(|h| (*id, raw.clone(), h))
         });
         if let Some((winner, raw, height)) = mined {
             let dropped = engine
@@ -1277,6 +1933,78 @@ fn follow(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
                 .payment_confirmed(&origin, &winner, &raw, height);
             wallet.forget_psbts(&dropped);
             continue;
+        }
+        // Q2 / B10: Inspect confirmed on-chain conflicts for all candidates of this payment.
+        // - If any confirmed conflicting tx paid every expected output (e.g. an external
+        //   fee bump), record it as the payment (no double-payment!).
+        // - Only if every candidate is confirmed-conflicted at >= PAYMENT_FINALITY (6)
+        //   blocks deep without paying the expected outputs, close & re-credit miners.
+        let payouts = engine.lock().unwrap().distribution_txouts(&origin);
+        let statuses: Vec<Option<crate::chain::ReplacementCheck>> = ids
+            .iter()
+            .map(|(_, raw)| {
+                deserialize::<Transaction>(raw)
+                    .ok()
+                    .and_then(|t| wallet.conflict_status(&t, &payouts, tip))
+            })
+            .collect();
+        if let Some(crate::chain::ReplacementCheck::PaidByReplacement {
+            txid: winner,
+            raw,
+            height,
+        }) = statuses
+            .iter()
+            .flatten()
+            .find(|s| matches!(s, crate::chain::ReplacementCheck::PaidByReplacement { .. }))
+        {
+            let winner_key = Key32(*winner);
+            let dropped = {
+                let mut e = engine.lock().unwrap();
+                if !e.record_replacement(&origin, &winner_key, raw) {
+                    bail!("a payment's replacement was not recorded");
+                }
+                e.payment_confirmed(&origin, &winner_key, raw, *height)
+            };
+            wallet.forget_psbts(&dropped);
+            continue;
+        }
+        // One that takes a coin of a fee bump alone leaves the first as good as it was.
+        let conflicted = !statuses.is_empty() && statuses.iter().all(Option::is_some);
+        if let Some((by, by_raw, height)) = statuses.iter().flatten().find_map(|s| match s {
+            crate::chain::ReplacementCheck::Anchored { txid, raw, height } if conflicted => {
+                Some((*txid, raw, *height))
+            }
+            _ => None,
+        }) {
+            let dropped =
+                engine
+                    .lock()
+                    .unwrap()
+                    .anchored_conflict(&origin, &Key32(by), by_raw, height, tip);
+            if let Some(dropped) = dropped {
+                wallet.forget_psbts(&dropped);
+            }
+            if engine.lock().unwrap().payments_frozen().is_some() {
+                return Ok(());
+            }
+            continue;
+        }
+        let all_not_paid = !statuses.is_empty()
+            && statuses
+                .iter()
+                .all(|s| matches!(s, Some(crate::chain::ReplacementCheck::NotPaid)));
+        if all_not_paid {
+            let dropped = engine.lock().unwrap().recredit_replaced_payment(&origin);
+            wallet.forget_psbts(&dropped);
+            continue;
+        }
+        if conflicted {
+            // Conflict confirmed < PAYMENT_FINALITY blocks deep: wait before re-crediting
+            // and do not spam broadcasts or bumps.
+            continue;
+        }
+        if !open(engine) {
+            return Ok(());
         }
         wallet.sent(&tx)?;
         if let Err(e) = wallet.broadcast(&tx) {
@@ -1318,6 +2046,9 @@ fn bump(
     candidates: &[Candidate],
     tip: u32,
 ) -> Result<bool> {
+    if !open(engine) {
+        return Ok(false);
+    }
     // One recorded before the hub kept its fee rate and fee is not bumped.
     let Some(newest) = candidates.last() else {
         return Ok(false);
@@ -1370,17 +2101,26 @@ fn bump(
     };
     let txid = built.txid();
     meta.created_height = Some(tip);
+    let more = meta.fee_sats.unwrap_or(0).saturating_sub(prev_fee);
+    let spendable = wallet.spendable();
+    let (raw, psbt) = match &built {
+        Built::Signed(new) => (serialize(new), false),
+        Built::Unsigned(psbt) => (psbt.serialize(), true),
+    };
+    // What a sweep's fee bump adds is taken from what is kept for fees, never from what is owed.
+    if !engine
+        .lock()
+        .unwrap()
+        .record_fee_bump(origin, &kind, &txid, &raw, psbt, spendable, more, meta)
+    {
+        return Ok(false);
+    }
     match built {
         Built::Signed(new) => {
-            let raw = serialize(&new);
-            if !engine
-                .lock()
-                .unwrap()
-                .record_bump(origin, &kind, &txid, &raw, meta)
-            {
-                return Ok(false);
-            }
             wallet.sent(&new)?;
+            if !open(engine) {
+                return Ok(true);
+            }
             match wallet.broadcast(&new) {
                 Ok(()) => {
                     tracing::info!(origin = %shown, tx = %new.compute_txid(), feerate = next, "{kind} fee bumped")
@@ -1389,12 +2129,8 @@ fn bump(
             }
         }
         Built::Unsigned(psbt) => {
-            if !engine
-                .lock()
-                .unwrap()
-                .record_psbt(&txid, "bump", origin, &psbt.serialize(), meta)
-            {
-                return Ok(false);
+            if !open(engine) {
+                return Ok(true);
             }
             wallet.write_psbt("bump", &txid, &psbt)?;
         }
@@ -1410,6 +2146,9 @@ fn bump(
 fn take_signed(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     let pending = engine.lock().unwrap().pending_psbts();
     for p in pending {
+        if !open(engine) {
+            return Ok(());
+        }
         if let Err(e) = wallet.reemit(&p) {
             tracing::warn!(tx = %Txid::from_byte_array(p.txid.0), "writing a PSBT out again: {e:#}");
         }
@@ -1446,11 +2185,13 @@ fn take_signed(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
             Some(true) => {}
         }
         wallet.sent(&tx)?;
-        match wallet.broadcast(&tx) {
-            Ok(()) => {
-                tracing::info!(tx = %shown, kind = %p.kind, "signed by the external signer, and sent")
+        if open(engine) {
+            match wallet.broadcast(&tx) {
+                Ok(()) => {
+                    tracing::info!(tx = %shown, kind = %p.kind, "signed by the external signer, and sent")
+                }
+                Err(e) => tracing::warn!(tx = %shown, "broadcast: {e:#}"),
             }
-            Err(e) => tracing::warn!(tx = %shown, "broadcast: {e:#}"),
         }
         wallet.forget_psbts(&[(p.kind.clone(), p.txid)]);
     }
@@ -1470,6 +2211,9 @@ fn resend_recorded(engine: &Mutex<Engine>, wallet: &mut HubWallet) {
         let id = Txid::from_byte_array(txid.0);
         match deserialize::<Transaction>(&raw) {
             Ok(tx) => {
+                if !open(engine) {
+                    return;
+                }
                 if let Err(e) = wallet.broadcast(&tx) {
                     tracing::warn!(tx = %id, "broadcast: {e:#}");
                 }
@@ -1479,63 +2223,35 @@ fn resend_recorded(engine: &Mutex<Engine>, wallet: &mut HubWallet) {
     }
 }
 
-/// Pay `plan`, in transactions of at most `max_outputs_per_tx` payouts each a distribution of
-/// its own, each built from coins the ones before it hold; or, if one transaction cannot spend
-/// the coins one needs, merge them first, and pay the rest once a block has the merges; or say
-/// why it cannot be paid. Those paid before a failure stay paid, and the rest owed.
+/// Pay the first `max_outputs_per_tx` payouts of `plan`, spending the anchor: the rest is
+/// planned again once a block has this one (B9). Nothing else of the wallet's is in flight, so
+/// it spends no unconfirmed coin, which a fee bump could take from under it. If one transaction
+/// cannot spend the coins it needs, they are merged first; or say why it cannot be paid.
 fn pay(engine: &Mutex<Engine>, wallet: &mut HubWallet, plan: DistributionPlan) -> Result<()> {
-    // Signed before a block has its merged coins, it could spend them unconfirmed, and chain
-    // onto transactions of hundreds of inputs past what a node's mempool takes.
-    let merging = engine.lock().unwrap().unconfirmed_consolidations();
-    if !merging.is_empty() {
-        engine.lock().unwrap().awaiting_consolidations(&merging);
+    let sats = plan.sats();
+    let (chunk, count) = plan.first(wallet.cfg.max_outputs_per_tx);
+    let Some((anchor, _)) = engine.lock().unwrap().anchor_spend() else {
         return Ok(());
+    };
+    let anchor = OutPoint::new(Txid::from_byte_array(anchor.txid), anchor.vout);
+    match wallet.build_distribution(&chunk.txouts, anchor) {
+        Ok(built) => {
+            engine.lock().unwrap().distribution_resumed();
+            send_distribution(engine, wallet, chunk, built)?;
+            Ok(())
+        }
+        Err(e) if e.is::<TooHeavy>() => consolidate(engine, wallet, sats, e),
+        Err(e) => {
+            let part = if count > 1 {
+                format!(" (the first of {count} transactions)")
+            } else {
+                String::new()
+            };
+            let msg = format!("distribution not sent{part}: {e:#}");
+            engine.lock().unwrap().distribution_failing(msg);
+            Ok(())
+        }
     }
-    // One round in flight at a time: the next is built once a block has everything the wallet
-    // sent before it. Built now, it could spend the unconfirmed change of one whose fee bump a
-    // block passes over for the transaction it replaced, and be conflicted with it, its miners
-    // debited and never paid.
-    if !engine.lock().unwrap().unconfirmed_wallet_txs().is_empty() {
-        return Ok(());
-    }
-    let chunks = plan.chunks(wallet.cfg.max_outputs_per_tx);
-    let count = chunks.len();
-    let mut left: u64 = chunks.iter().map(DistributionPlan::sats).sum();
-    // At most MAX_TXS_PER_ROUND a block: each may spend the change of the one before it, and a
-    // node relays no longer chain of unconfirmed transactions.
-    if count > MAX_TXS_PER_ROUND {
-        wallet.round_full_at = Some(wallet.wallet.latest_checkpoint().height());
-    }
-    for (i, chunk) in chunks.into_iter().enumerate().take(MAX_TXS_PER_ROUND) {
-        let sats = chunk.sats();
-        let why = match wallet.build_distribution(&chunk.txouts) {
-            Ok(built) => {
-                if i == 0 {
-                    engine.lock().unwrap().distribution_resumed();
-                }
-                left = left.saturating_sub(sats);
-                let external = matches!(built, Built::Unsigned(_));
-                if !send_distribution(engine, wallet, chunk, built)? || external {
-                    // Not recorded; or for the external signer, one batch at a time.
-                    return Ok(());
-                }
-                continue;
-            }
-            Err(e) if e.is::<TooHeavy>() => e,
-            Err(e) => {
-                let part = if count > 1 {
-                    format!(" (transaction {} of {count})", i + 1)
-                } else {
-                    String::new()
-                };
-                let msg = format!("distribution not sent{part}: {e:#}");
-                engine.lock().unwrap().distribution_failing(msg);
-                return Ok(());
-            }
-        };
-        return consolidate(engine, wallet, left, why);
-    }
-    Ok(())
 }
 
 /// The coins a distribution of `sats` needs, merged first ([`HubWallet::build_consolidations`]).
@@ -1576,6 +2292,9 @@ fn consolidate(
                 return Ok(());
             }
             wallet.sent(&psbt.unsigned_tx)?;
+            if !open(engine) {
+                return Ok(());
+            }
             wallet.write_psbt("consolidation", &txid, psbt)?;
         }
     } else {
@@ -1594,6 +2313,9 @@ fn consolidate(
         for (built, _) in &merges {
             let tx = built.tx();
             wallet.sent(tx)?;
+            if !open(engine) {
+                continue;
+            }
             if let Err(e) = wallet.broadcast(tx) {
                 tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}");
             }
@@ -1628,6 +2350,9 @@ fn send_distribution(
                 return Ok(false);
             }
             wallet.sent(&tx)?;
+            if !open(engine) {
+                return Ok(true);
+            }
             match wallet.broadcast(&tx) {
                 Ok(()) => tracing::info!(tx = %tx.compute_txid(), "distribution sent"),
                 Err(e) => tracing::warn!(tx = %tx.compute_txid(), "broadcast: {e:#}"),
@@ -1643,6 +2368,9 @@ fn send_distribution(
                 return Ok(false);
             }
             wallet.sent(&psbt.unsigned_tx)?;
+            if !open(engine) {
+                return Ok(true);
+            }
             wallet.write_psbt("distribution", &txid, &psbt)?;
         }
     }
@@ -1743,6 +2471,31 @@ mod tests {
     }
 
     impl WalletNode for MockNode {
+        fn mempool_spends(&self, coins: &[OutPoint]) -> Result<Vec<(OutPoint, Txid)>> {
+            let blocks = self.blocks.lock().unwrap();
+            let mined = |t: &Transaction| blocks.iter().any(|b| b.txdata.contains(t));
+            Ok(self
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| !mined(t))
+                .flat_map(|t| {
+                    let id = t.compute_txid();
+                    t.input.iter().map(move |i| (i.previous_output, id))
+                })
+                .filter(|(o, _)| coins.contains(o))
+                .collect())
+        }
+        fn paying(&self, script: &ScriptBuf) -> Result<Vec<Txid>> {
+            let blocks = self.blocks.lock().unwrap();
+            Ok(blocks
+                .iter()
+                .flat_map(|b| &b.txdata)
+                .filter(|t| t.output.iter().any(|o| o.script_pubkey == *script))
+                .map(|t| t.compute_txid())
+                .collect())
+        }
         fn tip(&self) -> Result<u32> {
             Ok(self.blocks.lock().unwrap().len() as u32 - 1)
         }
@@ -2019,10 +2772,10 @@ mod tests {
         f.node.mine_many(100 + SWEEP_AFTER_MATURITY, &elsewhere, 1);
         w.sync().unwrap();
         assert_eq!(w.spendable(), coins * 100_000);
-        let (built, sats) = w.build_sweep(0).unwrap().unwrap();
+        let (built, sats, fee) = w.build_sweep(0).unwrap().unwrap();
         let tx = built.tx();
         assert!(tx.weight().to_wu() <= MAX_STANDARD_TX_WEIGHT);
-        assert!(sats < coins * 100_000 - 10_000, "swept {sats}");
+        assert!(sats + fee < coins * 100_000 - 10_000, "swept {sats}");
         assert_eq!(tx.output[0].value.to_sat(), sats);
         // A payment that can't be halved says so.
         let err = w.build(&[out(1, 150_000_000)]).unwrap_err();
@@ -2036,5 +2789,57 @@ mod tests {
         // Owes more than it has: nothing to sweep, and no underflow.
         assert_eq!(sweep_amount(1_000, 3_000, 0, 1), None);
         assert_eq!(sweep_amount(3_000, 3_000, 0, 0), None);
+    }
+
+    /// A sweep's fee comes out of what is swept: what is owed and what is kept for fees are
+    /// there after it, to the satoshi.
+    #[test]
+    fn a_sweeps_fee_is_not_taken_from_what_is_kept() {
+        let mut f = Fixture::new("sweep-fee");
+        f.cfg.cold_sweep_address =
+            Some(hubledger::btc::script_to_address(&out(9, 0).script, "regtest").unwrap());
+        f.cfg.cold_keep_sats = 10_000;
+        f.cfg.cold_sweep_min_sats = 1_000;
+        let elsewhere = ScriptBuf::from_bytes(out(8, 0).script);
+        let mut w = f.wallet();
+        f.node.mine(&f.payout, 5_000_000, vec![]);
+        f.node.mine_many(100 + SWEEP_AFTER_MATURITY, &elsewhere, 1);
+        w.sync().unwrap();
+        // A fee of more than what is kept.
+        *f.node.fee.lock().unwrap() = Some(f.cfg.max_fee_sat_vb.min(150.0));
+        let owed = 3_000_000;
+        let (built, sats, fee) = w.build_sweep(owed).unwrap().unwrap();
+        assert!(fee > f.cfg.cold_keep_sats, "{fee}");
+        assert_eq!(sats + fee, 5_000_000 - owed - f.cfg.cold_keep_sats);
+        w.sent(built.tx()).unwrap();
+        assert_eq!(w.spendable(), owed + f.cfg.cold_keep_sats);
+        // What the fee leaves is not worth sweeping: it waits for more.
+        f.node.mine(&ScriptBuf::new(), 0, vec![built.tx().clone()]);
+        w.sync().unwrap();
+        assert!(w.sweep(owed - 2_000).is_some());
+        assert!(w.build_sweep(owed - 2_000).unwrap().is_none());
+    }
+
+    /// The copy a dry run opens is in a directory of its own. One of that name that is there
+    /// already is not the dry run's to remove.
+    #[test]
+    fn a_dry_run_removes_no_directory_it_did_not_make() {
+        let f = Fixture::new("dry-run");
+        drop(f.wallet());
+        let state = f.cfg.state_file.clone().unwrap();
+        let dir = PathBuf::from(format!("{state}.dry-run-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("kept"), "an operator's").unwrap();
+        let open = || {
+            let node = f.node.clone();
+            HubWallet::open_inspect(&f.cfg, "regtest", f.payout.as_bytes(), None, node)
+        };
+        assert!(open().is_err());
+        assert_eq!(std::fs::read(dir.join("kept")).unwrap(), b"an operator's");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let seen = open().unwrap();
+        assert!(dir.exists());
+        drop(seen);
+        assert!(!dir.exists());
     }
 }

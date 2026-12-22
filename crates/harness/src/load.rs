@@ -316,6 +316,7 @@ pub fn hub_config(db_path: Option<String>, synchronous: &str, refresh_secs: u64)
             ..ApiCfg::default()
         },
         storage: StorageCfg {
+            simulated_load: true,
             db_path,
             synchronous: synchronous.into(),
             ..Default::default()

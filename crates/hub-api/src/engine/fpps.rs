@@ -409,6 +409,7 @@ impl Engine {
         }
         self.fpps.last_error = None;
         self.fpps.last_settled = Some(day);
+        self.exposure_settled(day);
         // No day left to settle counts a block dated before the day before this one's.
         if let Err(e) = self
             .store
@@ -420,14 +421,10 @@ impl Engine {
         self.fpps.next_try_ms = now;
     }
 
-    /// Write day `day`'s obligations at `rate`: the day's upstream work,
-    /// summed in SQL per miner, target and terms version, and one
-    /// transaction (the store's work stays under the engine lock, like the
-    /// other settlements).
-    fn settle_day(&mut self, day: u64, rate: &hf::DayRate, now: u64) -> anyhow::Result<()> {
+    /// Day `day` cut where terms versions take effect, in ms: each piece is valued under the
+    /// version in force at its start.
+    pub(super) fn terms_pieces(&self, day: u64) -> Vec<(u64, u64)> {
         let (start, end) = (day * DAY_MS, (day + 1) * DAY_MS);
-        // The day cut where terms versions take effect; each piece is valued
-        // under the version in force at its start.
         let mut cuts = vec![start];
         cuts.extend(
             self.terms
@@ -436,11 +433,20 @@ impl Engine {
                 .filter(|ms| (start + 1..end).contains(ms)),
         );
         cuts.push(end);
+        cuts.windows(2).map(|w| (w[0], w[1])).collect()
+    }
+
+    /// Write day `day`'s obligations at `rate`: the day's upstream work,
+    /// summed in SQL per miner, target and terms version, and one
+    /// transaction (the store's work stays under the engine lock, like the
+    /// other settlements).
+    fn settle_day(&mut self, day: u64, rate: &hf::DayRate, now: u64) -> anyhow::Result<()> {
+        let end = (day + 1) * DAY_MS;
         let mut work: BTreeMap<Key32, BTreeMap<u32, (u128, u32)>> = BTreeMap::new();
         let mut early = 0u64;
-        for w in cuts.windows(2) {
-            let seq = hf::in_force(&self.terms, w[0]).map(|v| v.terms.seq);
-            for (npub, target, n) in self.store.upstream_work(w[0], w[1])? {
+        for (from, to) in self.terms_pieces(day) {
+            let seq = hf::in_force(&self.terms, from).map(|v| v.terms.seq);
+            for (npub, target, n) in self.store.upstream_work(from, to)? {
                 match seq {
                     Some(seq) => {
                         let e = work.entry(npub).or_default().entry(seq).or_default();
@@ -1159,6 +1165,9 @@ mod tests {
     }
 
     impl ChainBackend for Chain {
+        fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
         fn template(&self) -> anyhow::Result<Template> {
             let m = self.mem.lock().unwrap();
             let tip = m.blocks.last().unwrap().facts;

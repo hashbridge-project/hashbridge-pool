@@ -226,7 +226,7 @@ coinbase and lets "market makers" buy shares from small miners by atomic swap
 for the transaction layer. Upstream also plans a consensus change ("mine on the
 current bitcoin chain", issue #652) and a chain reset, and has reset the chain
 for format changes several times (CHANGELOG). No mainnet date appears. Upstream
-notes that its `docs/architecture` is non-normative, so its claims need
+notes that its `docs/architecture` was LLM-generated, so its claims need
 checking against the code.
 
 ## Effort for the fork's first milestone

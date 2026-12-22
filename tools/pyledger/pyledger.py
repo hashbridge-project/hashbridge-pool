@@ -257,11 +257,17 @@ def header_bytes(f) -> bytes:
     version = f.get("version", SNAPSHOT_V1)
     if version != SNAPSHOT_V1:
         b += bytes([version])
+    if "clock" in f:
+        b += bytes([2]) + b"".join(le(int(f["clock"][k]), 16) for k in
+                                  ("q_work", "alpha_fp", "work_carry", "cum_work_quanta"))
     return b
 
 
 def header_version(b: bytes):
     """SnapshotHeader::from_bytes's version rule; None for bytes it refuses."""
+    if len(b) == HEADER_V1_LEN + 66 and b[117:119] == bytes([2, 2]):
+        q, alpha, carry = (int.from_bytes(b[i:i+16], "little") for i in (119, 135, 151))
+        return SNAPSHOT_V2 if 0 < alpha < 1 << 64 and carry < q else None
     if len(b) == HEADER_V1_LEN:
         return SNAPSHOT_V1
     if len(b) == HEADER_V1_LEN + 1 and b[-1] == SNAPSHOT_V2:
@@ -397,29 +403,180 @@ def payout(window, total, donation, fee, chain):
     return r if isinstance(r, str) else r[:3]
 
 
-def payout_lists(window, total, chain, limits):
-    """TDR 05 §3: pay, fold payee-only scripts below dust_sats and then the
-    smallest beyond max_outputs into the fallbacks they came through, pay again."""
+def payout_lists(window, total, chain, limits, stats=None):
+    """TDR 05 §3 + ADR-0007 (B1): pay, iteratively fold payee-only scripts below
+    dust_sats and beyond max_outputs into the fallbacks they came through until
+    none remain to fold (maintained incrementally in O(log N) per fold), then
+    cap remaining fallback outputs to max_outputs. `stats` takes the scripts folded
+    and dropped with their weights, and each paid script's weight by fallback."""
+    import heapq
+
     weights, via, fallbacks = window_weights_by_list(window)
+    if stats is None:
+        stats = {}
+    stats.update(folded_scripts=0, folded_weight=0, dropped_scripts=0, dropped_weight=0)
+    dropped = set()
+
+    def folds(w):
+        stats["folded_scripts"] += 1
+        stats["folded_weight"] = min(stats["folded_weight"] + w, U128)
+
     r = pay(weights, total, None, None, chain)
     if isinstance(r, str):
         return r
     outs, _, _, cuts = r
-    amounts = {sc: v for v, sc in outs[cuts:]}
-    remaining = len(amounts)
-    fold = []
-    for v, sc in sorted((v, sc) for sc, v in amounts.items() if sc not in fallbacks):
-        if v < limits["dust_sats"] or remaining > limits["max_outputs"]:
-            fold.append(sc)
-            remaining -= 1
-    if not fold:
-        return r[:3]
-    for sc in fold:
-        weights.pop(sc, None)
-        for f, x in via.pop(sc, {}).items():
-            weights[f] = min(weights.get(f, 0) + x, U128)
-    r = pay(weights, total, None, None, chain)
+    remaining_sats = sum(v for v, _ in outs[cuts:])
+    total_w = 0
+    for wt in weights.values():
+        if wt > 0:
+            total_w = min(total_w + wt, U128)
+    if total_w > 0 and total_w < U128:
+        def floor_of(wt):
+            return (remaining_sats * wt) // total_w
+
+        addr_str = {}
+        active = {}
+        heap = []
+        sum_floors = 0
+        for sc, wt in weights.items():
+            if wt <= 0:
+                continue
+            a = script_address(sc, chain)
+            addr_str[sc] = a
+            active[sc] = wt
+            f = floor_of(wt)
+            sum_floors += f
+            if sc not in fallbacks:
+                heapq.heappush(heap, (f, sc))
+        max_addr_dirty = True
+        last_sc = None
+        folded_any = False
+        while heap:
+            if max_addr_dirty:
+                last_sc = max(active.keys(), key=lambda s: addr_str[s])
+                max_addr_dirty = False
+            rem = max(remaining_sats - sum_floors, 0)
+            last_is_payee = last_sc in active and last_sc not in fallbacks
+            last_entry = (floor_of(active[last_sc]) + rem, last_sc) if last_is_payee else None
+            remaining = len(active)
+            folded = []
+            popped_last = False
+            while heap or (last_entry is not None and not popped_last):
+                # Skip stale heap entries (e.g. last_sc if already handled or already folded).
+                while heap and (heap[0][1] not in active or (last_is_payee and heap[0][1] == last_sc)):
+                    heapq.heappop(heap)
+                p_top = heap[0] if heap else None
+                l_top = last_entry if (last_entry is not None and not popped_last) else None
+                if p_top is None and l_top is None:
+                    break
+                take_last = l_top is not None and (p_top is None or l_top < p_top)
+                if take_last:
+                    if l_top[0] < limits["dust_sats"] or remaining > limits["max_outputs"]:
+                        folded.append(l_top[1])
+                        popped_last = True
+                        remaining -= 1
+                    else:
+                        break
+                else:
+                    if p_top[0] < limits["dust_sats"] or remaining > limits["max_outputs"]:
+                        heapq.heappop(heap)
+                        folded.append(p_top[1])
+                        remaining -= 1
+                    else:
+                        break
+            if not folded:
+                break
+            folded_any = True
+            if last_is_payee and not popped_last:
+                # Re-ensure last_sc stays in heap for future passes where another addr may be last.
+                heapq.heappush(heap, (floor_of(active[last_sc]), last_sc))
+            for sc in folded:
+                w_p = active.pop(sc, 0)
+                folds(w_p)
+                weights.pop(sc, None)
+                sum_floors -= floor_of(w_p)
+                if sc == last_sc:
+                    max_addr_dirty = True
+                for fb, x in via.pop(sc, {}).items():
+                    if x <= 0:
+                        continue
+                    prev = active.get(fb, 0)
+                    if prev > 0:
+                        sum_floors -= floor_of(prev)
+                        nxt = min(prev + x, U128)
+                        active[fb] = nxt
+                        weights[fb] = nxt
+                        sum_floors += floor_of(nxt)
+                    else:
+                        active[fb] = x
+                        weights[fb] = x
+                        sum_floors += floor_of(x)
+                        if fb not in addr_str:
+                            try:
+                                addr_str[fb] = script_address(fb, chain)
+                            except ValueError:
+                                return f"payout script {fb.hex()} has no address form"
+                        if addr_str[fb] > addr_str[last_sc]:
+                            last_sc = fb
+        if folded_any:
+            r = pay(weights, total, None, None, chain)
+            if isinstance(r, str):
+                return r
+    else:
+        while True:
+            outs, _, _, cuts = r
+            amounts = {sc: v for v, sc in outs[cuts:]}
+            remaining = len(amounts)
+            fold = []
+            for v, sc in sorted((v, sc) for sc, v in amounts.items() if sc not in fallbacks):
+                if v < limits["dust_sats"] or remaining > limits["max_outputs"]:
+                    fold.append(sc)
+                    remaining -= 1
+            if not fold:
+                break
+            for sc in fold:
+                folds(weights.pop(sc, 0))
+                for f, x in via.pop(sc, {}).items():
+                    weights[f] = min(weights.get(f, 0) + x, U128)
+            r = pay(weights, total, None, None, chain)
+            if isinstance(r, str):
+                return r
+    outs, _, _, cuts = r
+    post = outs[cuts:]
+    if len(post) > limits["max_outputs"]:
+        excess = len(post) - limits["max_outputs"]
+        for _, sc in sorted((v, sc) for v, sc in post)[:excess]:
+            dropped.add(sc)
+            stats["dropped_scripts"] += 1
+            stats["dropped_weight"] = min(stats["dropped_weight"] + weights.pop(sc, 0), U128)
+        r = pay(weights, total, None, None, chain)
+    stats.update(weights=weights, via=via, dropped=dropped)
     return r if isinstance(r, str) else r[:3]
+
+
+def through_hub(window, total, chain, limits, hub):
+    """What the coinbase paying a window gives the hub whose shares name `hub` as their
+    fallback: its own output, and with its part of the outputs of the scripts it listed
+    what it owes its miners by. A hub whose own output the cap dropped has neither (B1)."""
+    stats = {}
+    r = payout_lists(window, total, chain, limits, stats)
+    if isinstance(r, str):
+        return r
+    weights, via, dropped = stats.pop("weights"), stats.pop("via"), stats.pop("dropped")
+    paid = {sc: v for v, sc in r[0]}
+    hub_sats = through = paid.get(hub, 0)
+    # No output is not the same as a dropped one: a hub whose lists give its shares' whole
+    # weight away has none either, and the coinbase paid those payees through it.
+    if hub in dropped:
+        through = 0
+    else:
+        for sc, v in paid.items():
+            # A script folded into a fallback came through that fallback.
+            if sc != hub and hub in via.get(sc, {}):
+                through += v * via[sc][hub] // weights[sc]
+    return dict(hub_sats=hub_sats, through_hub=through, folded_scripts=stats["folded_scripts"],
+                folded_weight=str(stats["folded_weight"]), dropped_scripts=stats["dropped_scripts"],
+                dropped_weight=str(stats["dropped_weight"]))
 
 
 def derive_list(leaves, total, fee_bps, project, max_payees):
@@ -942,9 +1099,12 @@ def f_bps(p, m):
     return floor if m is None else min(max(raw_bps(p, m), floor), BPS)
 
 
-def auto_value(chain, mtps, day, p):
+def auto_value(chain, mtps, day, p, lag=1):
     """Day `day`'s value from day - 1's shares; None while that day is not final."""
-    found = auto_day_shares(chain, mtps, day - 1)
+    source = max(0, day - lag)
+    found = (0, 0, []) if day < lag else auto_day_shares(chain, mtps, source)
+    if lag == 2 and day >= lag and found and mtps[found[1] + 10] >= day * DAY_S:
+        return None
     if found is None:
         return None
     lo, hi, shares = found
@@ -952,7 +1112,7 @@ def auto_value(chain, mtps, day, p):
     m = sum(ratio_q64(x["btc_bits"], x["bits"]) for x in kept) // len(kept) if kept else None
     f = f_bps(p, m)
     ref = lambda x: {"height": x["height"], "time": x["time"]}
-    return {"day": day, "from_day": day - 1, "params": p, "lo": lo, "hi": hi, "shares": len(kept),
+    return {"day": day, "from_day": source, "params": p, "lo": lo, "hi": hi, "shares": len(kept),
             "left_out": left_out,
             "first": ref(shares[0]) if shares else None, "last": ref(shares[-1]) if shares else None,
             "mean_q64": None if m is None else str(m),
@@ -971,6 +1131,53 @@ def auto_params_for_day(versions, day):
     return t["seq"], {k: sp[k] for k in ("share_interval_s", "target_blocks_per_month", "floor_bps")}
 
 
+def check_work_v2(v):
+    one = d = 1 << 64
+    d = int(v.get("initial_d", one))
+    scores = {}
+    total = carry = quanta = gen = 0
+    c = v["trace"][0]["header"]["clock"]
+    q, alpha = int(c["q_work"]), int(c["alpha_fp"])
+
+    def advance(start, n):
+        a = alpha
+        while n:
+            if n & 1:
+                start = start * a >> 64
+            a = a * a >> 64
+            n >>= 1
+        return max(1, start)
+
+    for row in v["trace"]:
+        h = row["header"]
+        n, carry = divmod(carry + row["weight"], q)
+        quanta += n
+        event = None
+        if advance(d, n) < 1 << v["threshold"]:
+            crossing, hi = 1, n
+            while crossing < hi:
+                mid = (crossing + hi) // 2
+                if advance(d, mid) < 1 << v["threshold"]:
+                    hi = mid
+                else:
+                    crossing = mid + 1
+            factor = advance(d, crossing)
+            scores = {k: s * factor >> 64 for k, s in scores.items()}
+            event = {"scale_gen_old": gen, "scale_gen_new": gen+1, "factor_fp": str(factor)}
+            gen += 1
+            d, n = one, n - crossing
+        d = advance(d, n)
+        miner = row.get("miner", 0)
+        scores[miner] = scores.get(miner, 0) + (row["weight"] << 64) // d
+        total = sum(scores.values())
+        check(row["rescale"] == event and (gen, d, total) ==
+              (h["scale_gen"], int(h["d_at_snapshot"]), int(h["total_stored"])), "work scores")
+        check(h["clock"] == dict(c, work_carry=str(carry), cum_work_quanta=str(quanta)), "clock")
+        b = header_bytes(h)
+        check(header_version(b) == 2 and b.hex() == row["hex"] and
+              tagged_hash("hubledger/root", b).hex() == row["root"], "work commitment")
+
+
 def check_split_auto(f, hub_sk):
     """fixtures/v1/split-auto.json."""
     chain = f["chain"]
@@ -978,6 +1185,9 @@ def check_split_auto(f, hub_sk):
     mtps = share_mtps(chain)
     check(all(a <= b for a, b in zip(mtps, mtps[1:])), "auto chain median time past never falls")
     kinds = set()
+    check(f["v2"]["method"] == "hb-auto-2", "auto v2 method")
+    for d in f["v2"]["days"]:
+        check(auto_value(chain, mtps, d["day"], d["params"], 2) == d["value"], "auto v2 day")
     for d in f["days"]:
         got = auto_value(chain, mtps, d["day"], d["params"])
         check(got == d["value"], f"auto value of day {d['day']} at {d['params']}")
@@ -1086,10 +1296,17 @@ def key_at(spans, path, seq):
 
 def check_network_params(f):
     """fixtures/v1/network-params.json: a federation's id, its seeds and dns_seeds left out."""
-    params = {k: v for k, v in f["params"].items() if k not in ("seeds", "dns_seeds")}
-    body = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    check(tagged_hash("hubledger/federation", body.encode()).hex() == f["federation_id"],
-          "federation id")
+    ids = set()
+    for case in [f] + f["rulesets"]:
+        params = {k: v for k, v in case["params"].items() if k not in ("seeds", "dns_seeds")}
+        body = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        check(tagged_hash("hubledger/federation", body.encode()).hex() == case["federation_id"],
+              "federation id")
+        ids.add(case["federation_id"])
+    check(len(ids) == 1 + len(f["rulesets"]), "each ruleset has a federation id of its own")
+    check("ruleset_version" not in f["params"] and all(
+        c["params"]["ruleset_version"] == 2 and c["params"]["max_payees"] == 16 for c in f["rulesets"]),
+        "rulesets")
     with_dns = dict(f["params"], dns_seeds=["seed.example:6884"])
     params_dns = {k: v for k, v in with_dns.items() if k not in ("seeds", "dns_seeds")}
     body_dns = json.dumps(params_dns, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -2051,6 +2268,8 @@ def main(d):
     check(schnorr_sign(dg, hub_sk).hex() == rs["sig"], "rescale signature")
 
     sc = load("scoring.json")
+    check_work_v2(sc["work_v2"])
+    check_work_v2(sc["work_v2_production"])
     led = Ledger(int(sc["alpha_fp"]), sc["rescale_log2_threshold"])
     miners = sc["miners"]
     rescales = 0
@@ -2102,12 +2321,18 @@ def main(d):
 
     pl = load("payout-lists.json")
     payees = lambda ps: [(H(x["script"]), x["part"]) for x in ps]
+    list_window = lambda shares: [
+        {"script": H(sh["script"]), "d": int(sh["difficulty"]), "payees": payees(sh.get("payees", [])),
+         "uncles": [{"script": H(u["script"]), "d": int(u["difficulty"]),
+                     "payees": payees(u.get("payees", []))} for u in sh["uncles"]]}
+        for sh in shares]
+    for i, case in enumerate(pl["attributions"]):
+        inp = case["input"]
+        got = through_hub(list_window(inp["window"]), inp["total_sats"], inp["chain"], inp["limits"], H(inp["hub"]))
+        check(got == case["output"], f"attribution {i} ({inp['case']})")
     for i, case in enumerate(pl["windows"]):
         inp, out = case["input"], case["output"]
-        window = [{"script": H(sh["script"]), "d": int(sh["difficulty"]), "payees": payees(sh.get("payees", [])),
-                   "uncles": [{"script": H(u["script"]), "d": int(u["difficulty"]),
-                               "payees": payees(u.get("payees", []))} for u in sh["uncles"]]}
-                  for sh in inp["window"]]
+        window = list_window(inp["window"])
         r = payout_lists(window, inp["total_sats"], inp["chain"], inp["limits"])
         if isinstance(r, str):
             check(out.get("error") == r, f"list window {i} refusal")
@@ -2143,7 +2368,7 @@ def main(d):
     n_receipts = len(load("receipts.json")["receipts"])
     print(f"OK: keys, {len(keys['address_miners'])} address miner ids, {n_receipts} receipts, {len(load('snapshots.json')['snapshots'])} snapshots (versions 1 and 2), "
           f"1 rescale, {len(sc['trace'])}-share trace, {len(sc['compact'])} compact targets, {len(po['cases'])} payout windows, "
-          f"{len(pl['windows'])} payee-list windows, {len(pl['derive'])} hub lists, {len(pl['checks'])} list checks, "
+          f"{len(pl['windows'])} payee-list windows, {len(pl['attributions'])} hub attributions, {len(pl['derive'])} hub lists, {len(pl['checks'])} list checks, "
           f"{len(lab['cases'])} P2Poolv2 lab coinbases, an upstream terms chain, "
           f"{n_rates} daily FPPS rates, {n_obligations} upstream obligations, {n_auto_days} split=auto days"
           f", {n_auto_fractions} auto fractions, {n_auto_filters} Bitcoin-target filters, eHash (NUT-00/02/12 vectors, "

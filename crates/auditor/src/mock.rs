@@ -197,6 +197,7 @@ pub fn snapshot(
 ) -> SnapshotHeader {
     let (_, root) = merkle::build(leaves);
     SnapshotHeader {
+        clock: None,
         hub_npub: key.pubkey(),
         path,
         snapshot_seq: seq,
@@ -371,6 +372,7 @@ pub fn world() -> World {
         hub_npub,
         expected_script: Some(script(1)),
         donation_bps: None,
+        accepted_mode: Default::default(),
         accepted_shares: None,
         grace_blocks: 0,
         credit_tolerance_ppm: 0,
@@ -378,6 +380,7 @@ pub fn world() -> World {
         path: Path::Federation,
         known_terms: vec![],
         federation_id: None,
+        limits: None,
         split: None,
         account: None,
         pool_days_file: None,
@@ -417,6 +420,43 @@ fn an_honest_world_passes() {
     assert_eq!(r.blocks_checked, 1);
     assert!(r.notes.iter().any(|n| n.contains("first run")));
     assert!(r.memory.first_seen.is_some());
+}
+
+/// Without the miner's parameter file an audit holds the share chain to the rules this build
+/// starts one with, so a hub whose federation has others is not audited by them: the miner
+/// is told to name the file. With it, the file's rules hold and the hub's say sets nothing.
+#[test]
+fn a_hub_of_another_ruleset_needs_the_miners_own_parameter_file() {
+    use fed_sidecar::network::NetworkParams;
+    let v1 = include_str!("../../../networks/legacy/testnet4-v1.toml");
+    let v2 = include_str!("../../../networks/testnet4.toml");
+    let on = |text: &str| {
+        let w = world();
+        let mut p = NetworkParams::parse(text).unwrap();
+        p.chain = w.cfg.chain.clone();
+        let mut info = hub_info(&w.hub.key);
+        info["federation_id"] = json!(p.federation_id());
+        w.hub.set("/hub", info);
+        let id = p.federation_id();
+        w.hub
+            .set("/network", json!({ "params": p, "federation_id": id }));
+        (w, p)
+    };
+    let (w, _) = on(v2);
+    assert!(audit(&w.cfg, &w.hub).unwrap().ok());
+
+    let (mut w, p) = on(v1);
+    let e = audit(&w.cfg, &w.hub).unwrap_err().to_string();
+    assert!(e.contains("keeps ruleset 1 (256 payees"), "{e}");
+    assert!(e.contains("network_file"), "{e}");
+    w.cfg.limits = Some(p.limits());
+    w.cfg.federation_id = Some(p.federation_id());
+    assert!(audit(&w.cfg, &w.hub).unwrap().ok());
+
+    // An answer that is no parameter file is the hub's fault, not a pass.
+    let (w, _) = on(v2);
+    w.hub.set("/network", json!({ "params": {} }));
+    assert!(audit(&w.cfg, &w.hub).is_err());
 }
 
 /// `alpha_fp` is a fraction in Q64.64, so below 2^64, and a hub's own config refuses
@@ -476,6 +516,54 @@ fn the_hubs_own_numbers_do_not_excuse_it_from_rule_5() {
     assert!(failed(&r, 5, "underpaid"), "{:?}", r.failures);
 }
 
+/// Amendment 62: two transactions the chain has settle one obligation, as the hub's own list
+/// says. One the chain has not, a fee bump's other candidate, proves nothing.
+#[test]
+fn an_obligation_settled_twice_on_chain_fails_rule_5() {
+    let mut w = world();
+    let mut again = w.hub.payments[0].clone();
+    again.txid = Key32([0x77; 32]);
+    let paid = |txid: &Key32, id: u8| {
+        json!({
+            "txid": hubledger::btc::display_hex(&txid.0),
+            "obligations": [{ "path": "federation", "id": Key32([id; 32]).hex(), "sats": 1 }],
+        })
+    };
+    let list = |second: u8| json!({ "payouts": [paid(&w.hub.payments[0].txid, 1), paid(&again.txid, second)] });
+    let at = format!(
+        "/miner/{}?path=federation&hub={}",
+        w.cfg.miner_npub.hex(),
+        w.cfg.hub_npub.hex()
+    );
+    let (same, other) = (list(1), list(2));
+    w.hub.set(&at, same.clone());
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(r.ok(), "not on chain: {:?}", r.failures);
+    w.hub.payments.push(again);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(failed(&r, 5, "was settled 2 times"), "{:?}", r.failures);
+    assert!(
+        r.notes.iter().any(|n| n.contains("paid more than is due")),
+        "{:?}",
+        r.notes
+    );
+    // Two obligations are two payments: too much, perhaps, and said, but no failure.
+    w.hub.set(&at, other);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(r.ok(), "{:?}", r.failures);
+    assert!(r.notes.iter().any(|n| n.contains("paid more than is due")));
+    // One the hub does not list is said too.
+    w.hub.set(
+        &at,
+        json!({ "payouts": [paid(&w.hub.payments[0].txid, 1)] }),
+    );
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(r
+        .notes
+        .iter()
+        .any(|n| n.contains("not payments the hub lists")));
+}
+
 /// A fee raised after the auditor first saw the hub re-prices history: rule 5 fails
 /// on it, and still computes with the fee first seen.
 #[test]
@@ -496,6 +584,26 @@ fn a_fee_changed_since_the_first_run_fails_rule_5() {
         ..first.memory.clone()
     };
     assert!(audit_with(&w.cfg, &w.hub, &other).unwrap().ok());
+}
+
+/// B1: a block whose window holds the hub's shares and pays it nothing, its output dropped
+/// by the coinbase's cap, is judged, and leaves nothing due. Had it been said to bring the
+/// hub anything, a hub that paid no one would fail.
+#[test]
+fn a_block_that_paid_the_hub_nothing_leaves_nothing_due() {
+    let of = |sats: u64| {
+        let mut w = world();
+        w.hub.payments.clear();
+        let paid = &mut w.hub.blocks[0].hubs[0];
+        paid.sats = 0;
+        paid.shares[0].sats = sats;
+        audit(&w.cfg, &w.hub).unwrap()
+    };
+    let r = of(0);
+    assert!(r.ok(), "{:?}", r.failures);
+    assert_eq!((r.blocks_checked, r.expected_sats), (1, 0));
+    assert_eq!(r.rules[&5], Status::Pass);
+    assert!(failed(&of(1_000_000), 5, "underpaid"));
 }
 
 /// A snapshot one scale generation ahead, with no rescale published to get there,
@@ -1313,7 +1421,7 @@ fn rule_10_judges_a_day_once_it_is_over() {
             ..w.cfg.clone()
         };
         let split = hub_api::split::Split::Fixed(10_000);
-        split::check(&cfg, &keys, &w.hub, 30, split, &fed, &[], None).unwrap()
+        split::check(&cfg, &keys, &w.hub, 30, 30, split, &fed, &[], None).unwrap()
     };
     // Midday: not over.
     let c = judge(day * DAY_MS + DAY_MS / 2);
@@ -1343,6 +1451,7 @@ fn rule_10_judges_a_day_once_it_is_over() {
         &cfg,
         &keys,
         &w.hub,
+        30,
         30,
         hub_api::split::Split::Fixed(10_000),
         &ahead,
@@ -2876,6 +2985,8 @@ fn rule_2_catches_duplicate_recycled_account_receipts_and_excess_parity() {
     let mut w = make(ars);
     // Miner only saw `w.receipts.len()` shares accepted, not +10 extra!
     w.cfg.accepted_shares = Some(w.receipts.len() as u64);
+    assert!(!audit(&w.cfg, &w.hub).unwrap().failed_rules().contains(&2));
+    w.cfg.accepted_mode = crate::AcceptedMode::Exact;
     let r = audit(&w.cfg, &w.hub).unwrap();
     assert_eq!(r.failed_rules(), vec![2], "{:?}", r.failures);
     assert!(
@@ -4178,4 +4289,43 @@ fn a_refused_receipt_fails_rule_12d_after_the_mint_is_gone() {
     hub.set("/hub", info);
     let r = audit(&cfg, hub).unwrap();
     assert!(rule_12(&r, "12(d)"), "{:?}", r.failures);
+}
+
+#[test]
+fn counter_checks_wait_for_the_last_feed_and_use_inclusive_bounds() {
+    let mut w = world();
+    w.hub.signed_at_ms = 121_038;
+    w.cfg.clock = Clock::starting_at(w.hub.signed_at_ms);
+    let (n, mode) = crate::parse_counter("20@1000..61038").unwrap();
+    w.cfg.accepted_mode = mode;
+    w.cfg.accepted_shares = Some(n);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(r.notes.iter().any(|s| s.contains("receipt watermark")));
+    w.hub.signed_at_ms += 1;
+    w.cfg.clock = Clock::starting_at(w.hub.signed_at_ms);
+    assert!(!audit(&w.cfg, &w.hub).unwrap().failed_rules().contains(&2));
+    w.cfg.accepted_shares = Some(15);
+    assert!(audit(&w.cfg, &w.hub).unwrap().failed_rules().contains(&2));
+    w.cfg.accepted_mode = crate::parse_counter("21@61038").unwrap().1;
+    w.cfg.accepted_shares = Some(21);
+    assert!(audit(&w.cfg, &w.hub).unwrap().failed_rules().contains(&2));
+    assert!(crate::parse_counter("0@5..4").is_err());
+    assert!(crate::parse_counter("1@18446744073709551615").is_err());
+}
+
+#[test]
+fn bare_counter_uses_the_miners_own_retention_history() {
+    let mut w = world();
+    let mut info = w.hub.body("/hub");
+    info["receipts_pruned"] = json!(true);
+    info["receipts_retention_days"] = json!(1);
+    w.hub.set("/hub", info);
+    w.cfg.accepted_mode = crate::AcceptedMode::Live;
+    w.cfg.accepted_shares = Some(w.receipts.len() as u64 + 1);
+    w.hub.signed_at_ms = 121_039;
+    w.cfg.clock = Clock::starting_at(w.hub.signed_at_ms);
+    assert!(audit(&w.cfg, &w.hub).unwrap().failed_rules().contains(&2));
+    w.hub.signed_at_ms += 86_400_000;
+    w.cfg.clock = Clock::starting_at(w.hub.signed_at_ms);
+    assert_eq!(audit(&w.cfg, &w.hub).unwrap().rules[&2], Status::NotJudged);
 }

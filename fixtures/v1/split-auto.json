@@ -29539,5 +29539,307 @@
         "terms_seq": 2
       }
     ]
+  },
+  "v2": {
+    "days": [
+      {
+        "day": 0,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 0,
+          "expected_milli": null,
+          "f_bps": 1000,
+          "first": null,
+          "from_day": 0,
+          "hi": 0,
+          "last": null,
+          "left_out": 0,
+          "lo": 0,
+          "mean_q64": null,
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 0,
+          "upstream_bps": 9000
+        }
+      },
+      {
+        "day": 1,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 1,
+          "expected_milli": null,
+          "f_bps": 1000,
+          "first": null,
+          "from_day": 0,
+          "hi": 0,
+          "last": null,
+          "left_out": 0,
+          "lo": 0,
+          "mean_q64": null,
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 0,
+          "upstream_bps": 9000
+        }
+      },
+      {
+        "day": 20500,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": null
+      },
+      {
+        "day": 20501,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20501,
+          "expected_milli": null,
+          "f_bps": 1000,
+          "first": null,
+          "from_day": 20499,
+          "hi": 0,
+          "last": null,
+          "left_out": 0,
+          "lo": 0,
+          "mean_q64": null,
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 0,
+          "upstream_bps": 9000
+        }
+      },
+      {
+        "day": 20502,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20502,
+          "expected_milli": 4319,
+          "f_bps": 4319,
+          "first": {
+            "height": 0,
+            "time": 1771221600
+          },
+          "from_day": 20500,
+          "hi": 545,
+          "last": {
+            "height": 539,
+            "time": 1771286280
+          },
+          "left_out": 0,
+          "lo": 0,
+          "mean_q64": "307443133011871",
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 540,
+          "upstream_bps": 5681
+        }
+      },
+      {
+        "day": 20503,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20503,
+          "expected_milli": 5259,
+          "f_bps": 5259,
+          "first": {
+            "height": 540,
+            "time": 1771286400
+          },
+          "from_day": 20501,
+          "hi": 1985,
+          "last": {
+            "height": 1979,
+            "time": 1771372740
+          },
+          "left_out": 0,
+          "lo": 485,
+          "mean_q64": "374331900940507",
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 1440,
+          "upstream_bps": 4741
+        }
+      },
+      {
+        "day": 20504,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20504,
+          "expected_milli": 6336,
+          "f_bps": 6336,
+          "first": {
+            "height": 1980,
+            "time": 1771372800
+          },
+          "from_day": 20502,
+          "hi": 2705,
+          "last": {
+            "height": 2699,
+            "time": 1771459080
+          },
+          "left_out": 1,
+          "lo": 1865,
+          "mean_q64": "450984681686990",
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 719,
+          "upstream_bps": 3664
+        }
+      },
+      {
+        "day": 20505,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20505,
+          "expected_milli": 41,
+          "f_bps": 1000,
+          "first": {
+            "height": 2700,
+            "time": 1771459200
+          },
+          "from_day": 20503,
+          "hi": 3426,
+          "last": {
+            "height": 3420,
+            "time": 1771545480
+          },
+          "left_out": 0,
+          "lo": 2645,
+          "mean_q64": "2928064985620",
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 720,
+          "upstream_bps": 9000
+        }
+      },
+      {
+        "day": 20506,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20506,
+          "expected_milli": 2057,
+          "f_bps": 2057,
+          "first": {
+            "height": 3421,
+            "time": 1771545600
+          },
+          "from_day": 20504,
+          "hi": 3606,
+          "last": {
+            "height": 3600,
+            "time": 1771631880
+          },
+          "left_out": 0,
+          "lo": 3366,
+          "mean_q64": "146400609213497",
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 180,
+          "upstream_bps": 7943
+        }
+      },
+      {
+        "day": 20507,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": {
+          "day": 20507,
+          "expected_milli": 18446744073709551615,
+          "f_bps": 10000,
+          "first": {
+            "height": 3601,
+            "time": 1771632000
+          },
+          "from_day": 20505,
+          "hi": 4326,
+          "last": {
+            "height": 4320,
+            "time": 1771718280
+          },
+          "left_out": 0,
+          "lo": 3546,
+          "mean_q64": "46117648905568741074989292924245993161",
+          "params": {
+            "floor_bps": 1000,
+            "share_interval_s": 10,
+            "target_blocks_per_month": 10
+          },
+          "shares": 720,
+          "upstream_bps": 0
+        }
+      },
+      {
+        "day": 20508,
+        "params": {
+          "floor_bps": 1000,
+          "share_interval_s": 10,
+          "target_blocks_per_month": 10
+        },
+        "value": null
+      }
+    ],
+    "method": "hb-auto-2"
   }
 }

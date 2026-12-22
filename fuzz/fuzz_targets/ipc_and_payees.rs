@@ -75,6 +75,7 @@ fn limits(u: &mut Unstructured) -> Result<Limits> {
         max_payees: u.int_in_range(0..=300)?,
         max_outputs: u.int_in_range(0..=600)?,
         dust_sats: u.arbitrary()?,
+        ..Limits::TEST
     })
 }
 

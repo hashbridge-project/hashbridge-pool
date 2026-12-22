@@ -10,6 +10,7 @@ use auditor::{
     audit_guarded, AuditConfig, EsploraReader, HttpSources, NodeSources, Report, Sources,
 };
 use clap::{Parser, Subcommand};
+use fed_sidecar::payee::Limits;
 use hubledger::keys::{address_miner_id, parse_pubkey};
 use hubledger::types::Path;
 use hubledger::SigningKey;
@@ -57,7 +58,10 @@ enum Cmd {
     Run {
         /// Shares your miner saw accepted, for the receipt-parity check.
         #[arg(long)]
-        accepted: Option<u64>,
+        accepted: Option<String>,
+        /// Require exact equality for a drained worker.
+        #[arg(long, conflicts_with = "accepted")]
+        accepted_exact: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -284,12 +288,17 @@ struct Loaded {
     state_file: Option<String>,
 }
 
-/// The federation's id and genesis share by the miner's copy of its parameter file.
-fn read_network(file: &str) -> Result<(String, String)> {
-    let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
-    let p = fed_sidecar::network::NetworkParams::parse(&text)
-        .map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
-    Ok((p.federation_id(), p.genesis_share_hash.clone()))
+/// The federation by the miner's copy of its parameter file, which must be for the chain
+/// audited and hold rules this build has: rules 5 to 7 rebuild windows by them.
+fn read_network(file: &str, chain: &str) -> Result<fed_sidecar::network::NetworkParams> {
+    let text = std::fs::read_to_string(expand(file)).map_err(|e| anyhow!("{file}: {e}"))?;
+    let p =
+        fed_sidecar::network::NetworkParams::parse(&text).map_err(|e| anyhow!("{file}: {e}"))?;
+    if p.chain != chain {
+        bail!("{file} is for {}, miner.chain is {chain}", p.chain);
+    }
+    p.check_build().map_err(|e| anyhow!("{file}: {e}"))?;
+    Ok(p)
 }
 
 /// The terms chain kept in `file`, if any.
@@ -427,12 +436,20 @@ fn load(
     let chain = f.miner.chain.clone();
     let (relays, publish) = (f.sources.relays, f.evidence.publish);
     let state_file = f.rules.state_file.as_deref().map(expand);
+    let network = f
+        .rules
+        .network_file
+        .as_deref()
+        .map(|file| read_network(file, &chain))
+        .transpose()?;
+    let limits = network.as_ref().map(|p| p.limits());
     let with_node_api = |src: NodeSources,
                          api: Option<String>,
                          user: Option<String>,
                          password: Option<String>| match api {
         Some(api) => src.with_p2pool(
-            hub_api::p2pool_api::NodeApi::new(&api, user.as_deref(), password.as_deref(), &chain),
+            hub_api::p2pool_api::NodeApi::new(&api, user.as_deref(), password.as_deref(), &chain)
+                .with_limits(limits.unwrap_or_else(|| Limits::for_chain(&chain))),
             Default::default(),
         ),
         None => src,
@@ -493,12 +510,6 @@ fn load(
         }
         _ => bail!("set exactly one of sources.network, sources.bitcoind or sources.esplora"),
     };
-    let network = f
-        .rules
-        .network_file
-        .as_deref()
-        .map(read_network)
-        .transpose()?;
     Ok(Loaded {
         cfg: AuditConfig {
             miner_npub,
@@ -506,13 +517,15 @@ fn load(
             hub_npub: parse_pubkey(&f.hub.hub_npub)?,
             expected_script,
             donation_bps: f.miner.donation_bps,
+            accepted_mode: Default::default(),
             accepted_shares: None,
             grace_blocks: f.rules.grace_blocks,
             credit_tolerance_ppm: f.rules.credit_tolerance_ppm,
             chain: f.miner.chain,
             path: ledger,
             known_terms: read_terms(f.rules.terms_file.as_deref())?,
-            federation_id: network.as_ref().map(|n| n.0.clone()),
+            federation_id: network.as_ref().map(|p| p.federation_id()),
+            limits,
             split,
             account,
             pool_days_file,
@@ -521,7 +534,7 @@ fn load(
             max_interval_days: f.rules.max_interval_days,
             max_settle_days: f.rules.max_settle_days,
             max_outage_secs_per_day: f.rules.max_outage_secs_per_day,
-            genesis_share_hash: network.map(|n| n.1),
+            genesis_share_hash: network.map(|p| p.genesis_share_hash),
             clock: Default::default(),
             ehash_wallet_file,
             max_ehash_hold_days: f.rules.max_ehash_hold_days,
@@ -678,7 +691,15 @@ fn print(r: &Report) {
 }
 
 fn alert(cfg: &AlertsCfg, r: &Report) {
-    if cfg.webhook.is_empty() || r.failures.is_empty() {
+    let has_not_judged = r.rules.values().any(|s| *s == auditor::Status::NotJudged);
+    if cfg.webhook.is_empty() || (r.failures.is_empty() && !has_not_judged) {
+        return;
+    }
+    send_webhook(cfg, r);
+}
+
+fn send_webhook(cfg: &AlertsCfg, r: &Report) {
+    if cfg.webhook.is_empty() {
         return;
     }
     // Written straight to text: a JSON tree (`serde_json::Value`) cannot carry every
@@ -798,8 +819,19 @@ fn main() -> Result<()> {
                 }
             );
         }
-        Cmd::Run { accepted, json } => {
-            cfg.accepted_shares = accepted;
+        Cmd::Run {
+            accepted,
+            accepted_exact,
+            json,
+        } => {
+            if let Some(raw) = accepted {
+                let (n, mode) = auditor::parse_counter(&raw)?;
+                cfg.accepted_mode = mode;
+                cfg.accepted_shares = Some(n);
+            } else if let Some(n) = accepted_exact {
+                cfg.accepted_mode = auditor::AcceptedMode::Exact;
+                cfg.accepted_shares = Some(n);
+            }
             let r = match run(&cfg, src.as_ref(), &mut memory) {
                 Ok(r) => r,
                 Err(e) if auditor::hub_fault(&e) => {
@@ -814,10 +846,8 @@ fn main() -> Result<()> {
                 print(&r);
             }
             alert(&alerts, &r);
-            if !r.failures.is_empty() {
-                exit(2);
-            } else if r.has_not_judged() {
-                exit(3);
+            if let Some(code) = report_exit_code(&r) {
+                exit(code);
             }
         }
         Cmd::Evidence => {
@@ -832,46 +862,89 @@ fn main() -> Result<()> {
             for e in &r.evidence {
                 println!("{}", serde_json::to_string(e)?);
             }
-            if !r.failures.is_empty() {
-                exit(2);
-            } else if r.has_not_judged() {
-                exit(3);
+            if let Some(code) = report_exit_code(&r) {
+                exit(code);
             }
         }
-        Cmd::Watch { interval } => loop {
-            match run(&cfg, src.as_ref(), &mut memory) {
-                Ok(r) => {
-                    if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
-                        cfg.known_terms = r.terms.clone();
+        Cmd::Watch { interval } => {
+            let mut previous = None;
+            loop {
+                match run(&cfg, src.as_ref(), &mut memory) {
+                    Ok(r) => {
+                        if !r.terms.is_empty() && r.rules.get(&8) == Some(&auditor::Status::Pass) {
+                            cfg.known_terms = r.terms.clone();
+                        }
+                        let severity = r.rule7_severity;
+                        let mut intervals: Vec<_> = r
+                            .fallbacks
+                            .iter()
+                            .map(|f| (f.start_ms, f.end_ms, f.snapshots.clone()))
+                            .collect();
+                        intervals.sort();
+                        let changed = previous.as_ref().is_some_and(|(_, old)| *old != intervals);
+                        if changed && r.ok() {
+                            // Even a small newly excluded fallback can be material.
+                            send_webhook(&alerts, &r);
+                        }
+                        if severity.is_none()
+                            || !r.failures.is_empty()
+                            || changed
+                            || previous.as_ref().is_none_or(|(rank, _)| severity > *rank)
+                            || r.rules.iter().any(|(&rule, &status)| {
+                                rule != 7 && status == auditor::Status::NotJudged
+                            })
+                        {
+                            handle_watch_report(&r, &alerts);
+                        }
+                        previous = Some((severity, intervals));
                     }
-                    if r.ok() {
-                        eprintln!(
-                            "ok: {} receipts, {} snapshots, {} blocks",
-                            r.receipts, r.snapshots_checked, r.blocks_checked
-                        );
-                    } else if r.failures.is_empty() {
-                        eprintln!(
-                            "not judged: {} receipts, {} snapshots, {} blocks",
-                            r.receipts, r.snapshots_checked, r.blocks_checked
-                        );
-                    } else {
-                        print(&r);
-                        alert(&alerts, &r);
-                    }
+                    // A panic may have left the sources' state half changed: the next run
+                    // reads with new ones.
+                    Err(e) if e.is::<auditor::Panicked>() => match reload() {
+                        Ok(fresh) => src = fresh.src,
+                        Err(e) => eprintln!("reloading the sources after a panic: {e:#}"),
+                    },
+                    Err(e) if auditor::hub_fault(&e) => {}
+                    Err(e) => eprintln!("audit failed to run: {e:#}"),
                 }
-                // A panic may have left the sources' state half changed: the next run
-                // reads with new ones.
-                Err(e) if e.is::<auditor::Panicked>() => match reload() {
-                    Ok(fresh) => src = fresh.src,
-                    Err(e) => eprintln!("reloading the sources after a panic: {e:#}"),
-                },
-                Err(e) if auditor::hub_fault(&e) => {}
-                Err(e) => eprintln!("audit failed to run: {e:#}"),
+                std::thread::sleep(std::time::Duration::from_secs(interval));
             }
-            std::thread::sleep(std::time::Duration::from_secs(interval));
-        },
+        }
     }
     Ok(())
+}
+
+/// Process exit code for a completed audit report (`Cmd::Run` and `Cmd::Evidence`):
+/// `Some(2)` on any rule failure, `Some(3)` when nothing failed but a rule was
+/// `not_judged`, and `None` (exit 0) when all judged rules passed.
+fn report_exit_code(r: &Report) -> Option<i32> {
+    if !r.failures.is_empty() {
+        Some(2)
+    } else if r.has_not_judged() {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Handle a completed audit report inside `Cmd::Watch`: print status and fire
+/// the configured webhook for both failures and `NotJudged` reports.
+fn handle_watch_report(r: &Report, alerts: &AlertsCfg) {
+    if r.ok() {
+        eprintln!(
+            "ok: {} receipts, {} snapshots, {} blocks",
+            r.receipts, r.snapshots_checked, r.blocks_checked
+        );
+    } else if r.failures.is_empty() {
+        eprintln!(
+            "not judged: {} receipts, {} snapshots, {} blocks",
+            r.receipts, r.snapshots_checked, r.blocks_checked
+        );
+        alert(alerts, r);
+    } else {
+        print(r);
+        alert(alerts, r);
+    }
 }
 
 #[cfg(test)]
@@ -908,6 +981,46 @@ mod tests {
         (url, rx)
     }
 
+    #[test]
+    fn the_parameter_file_is_held_to_the_chain_and_this_build() {
+        let networks = concat!(env!("CARGO_MANIFEST_DIR"), "/../../networks");
+        let live = format!("{networks}/legacy/testnet4-v1.toml");
+        let next = format!("{networks}/testnet4.toml");
+        let read = |file: &str, chain: &str| read_network(file, chain);
+        assert_eq!(
+            read(&live, "testnet4").unwrap().limits(),
+            Limits::legacy("testnet4")
+        );
+        assert_eq!(
+            read(&next, "testnet4").unwrap().limits(),
+            Limits::for_chain("testnet4")
+        );
+        let e = read(&live, "signet").unwrap_err().to_string();
+        assert!(e.contains("is for testnet4, miner.chain is signet"), "{e}");
+        // Rules no build has: an audit by them would judge windows no node pays.
+        let text = std::fs::read_to_string(&next).unwrap();
+        let file = std::env::temp_dir().join(format!("hb-aud-net-{}.toml", std::process::id()));
+        for (from, to, key) in [
+            (
+                "ruleset_version = 2",
+                "ruleset_version = 3",
+                "ruleset_version",
+            ),
+            ("max_payees = 16", "max_payees = 256", "max_payees"),
+            (
+                "window_shares = 120960",
+                "window_shares = 25920",
+                "window_shares",
+            ),
+        ] {
+            assert!(text.contains(from));
+            std::fs::write(&file, text.replace(from, to)).unwrap();
+            let e = read(file.to_str().unwrap(), "testnet4").unwrap_err();
+            assert!(e.to_string().contains(key), "{e}");
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
     /// A report that fails goes to the webhook whatever it holds. One that held a
     /// number a JSON tree cannot carry (a u128 past u64, which a hub's `alpha_fp`
     /// could put in what the run remembers) panicked here instead, after the report
@@ -938,6 +1051,7 @@ mod tests {
             receipts_retention_days: 30,
             interval_s: 0,
             alpha_fp: Some(1u128 << 64),
+            q_work: None,
             rescale_log2_threshold: None,
         });
         let (url, got) = webhook();
@@ -952,5 +1066,111 @@ mod tests {
         let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(sent["failures"][0]["rule"], 5);
         assert_eq!(sent["failures"][0]["detail"], "underpaid");
+    }
+
+    #[test]
+    fn a_not_judged_report_also_reaches_the_webhook() {
+        let r: Report = serde_json::from_value(serde_json::json!({
+            "hub_npub": "11".repeat(32),
+            "miner_npub": "22".repeat(32),
+            "path": "federation",
+            "checked_ms": 1,
+            "rules": { "7": "not_judged" },
+            "failures": [],
+            "receipts": 0,
+            "snapshots_checked": 0,
+            "blocks_checked": 0,
+            "expected_sats": 0,
+            "received_sats": 0,
+            "blocks_before_retention": 0,
+            "evidence": [],
+        }))
+        .unwrap();
+        let (url, got) = webhook();
+        let cfg = AlertsCfg {
+            webhook: url,
+            exit_nonzero_on_violation: false,
+        };
+        alert(&cfg, &r);
+        let body = got
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("NotJudged report must post to webhook");
+        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent["rules"]["7"], "not_judged");
+    }
+
+    /// Y3 / E3: `Cmd::Watch`'s report handler fires the webhook on `NotJudged`
+    /// reports (no failures, but at least one rule `not_judged`).
+    #[test]
+    fn watch_alerts_on_not_judged_report() {
+        let r: Report = serde_json::from_value(serde_json::json!({
+            "hub_npub": "11".repeat(32),
+            "miner_npub": "22".repeat(32),
+            "path": "federation",
+            "checked_ms": 1,
+            "rules": { "7": "not_judged" },
+            "failures": [],
+            "receipts": 0,
+            "snapshots_checked": 0,
+            "blocks_checked": 0,
+            "expected_sats": 0,
+            "received_sats": 0,
+            "blocks_before_retention": 0,
+            "evidence": [],
+        }))
+        .unwrap();
+        assert!(!r.ok() && r.failures.is_empty());
+        let (url, got) = webhook();
+        let cfg = AlertsCfg {
+            webhook: url,
+            exit_nonzero_on_violation: false,
+        };
+        handle_watch_report(&r, &cfg);
+        let body = got
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Cmd::Watch must post NotJudged report to webhook");
+        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent["rules"]["7"], "not_judged");
+    }
+
+    /// Z4 / R5: `report_exit_code` returns `Some(3)` on `NotJudged` (no failures),
+    /// `Some(2)` on rule failure, and `None` (exit 0) on a clean pass.
+    #[test]
+    fn exit_code_is_3_on_not_judged_2_on_failure_and_none_on_pass() {
+        let mk = |rules: serde_json::Value, failures: serde_json::Value| -> Report {
+            serde_json::from_value(serde_json::json!({
+                "hub_npub": "11".repeat(32),
+                "miner_npub": "22".repeat(32),
+                "path": "federation",
+                "checked_ms": 1,
+                "rules": rules,
+                "failures": failures,
+                "receipts": 0,
+                "snapshots_checked": 0,
+                "blocks_checked": 0,
+                "expected_sats": 0,
+                "received_sats": 0,
+                "blocks_before_retention": 0,
+                "evidence": [],
+            }))
+            .unwrap()
+        };
+        let pass = mk(
+            serde_json::json!({ "1": "pass", "7": "n/a" }),
+            serde_json::json!([]),
+        );
+        assert_eq!(report_exit_code(&pass), None);
+
+        let nj = mk(
+            serde_json::json!({ "1": "pass", "7": "not_judged" }),
+            serde_json::json!([]),
+        );
+        assert_eq!(report_exit_code(&nj), Some(3));
+
+        let fail = mk(
+            serde_json::json!({ "5": "fail", "7": "not_judged" }),
+            serde_json::json!([{ "rule": 5, "snapshot_seq": null, "detail": "underpaid" }]),
+        );
+        assert_eq!(report_exit_code(&fail), Some(2));
     }
 }

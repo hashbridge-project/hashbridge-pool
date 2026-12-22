@@ -58,6 +58,7 @@ use serde::{Deserialize, Serialize};
 
 /// The method these functions implement.
 pub const METHOD: &str = "hb-auto-1";
+pub const METHOD_V2: &str = "hb-auto-2";
 pub const DAY_S: u64 = 86_400;
 pub const DAY_MS: u64 = 86_400_000;
 /// The period `E` counts blocks over: 30 days.
@@ -397,6 +398,35 @@ pub fn auto_day(day: u64, p: &AutoParams, prev: &DayShares) -> AutoDay {
         f_bps: f,
         upstream_bps: ALL_BPS - f,
     }
+}
+
+/// V2 uses the second preceding day. The finality witness must predate
+/// midnight, even when an auditor sees a much later tip.
+pub fn compute_v2(
+    src: &mut dyn ShareSource,
+    day: u64,
+    p: &AutoParams,
+) -> Result<Option<AutoDay>, String> {
+    if day < 2 {
+        return Ok(Some(auto_day(
+            day,
+            p,
+            &DayShares {
+                day: 0,
+                lo: 0,
+                hi: 0,
+                shares: vec![],
+            },
+        )));
+    }
+    let Some(prev) = day_shares(src, day - 2)? else {
+        return Ok(None);
+    };
+    let witness = prev.hi.checked_add(FINAL_DEPTH).ok_or("height overflow")?;
+    if u64::from(mtp_at(src, witness)?) >= day.saturating_mul(DAY_S) {
+        return Ok(None);
+    }
+    Ok(Some(auto_day(day, p, &prev)))
 }
 
 /// Day `day`'s value, read from `src`; `None` while day `day − 1` is not final.

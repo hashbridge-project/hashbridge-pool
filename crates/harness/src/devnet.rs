@@ -248,7 +248,10 @@ impl Devnet {
                     rate_limit_rps: 0,
                     ..ApiCfg::default()
                 },
-                storage: StorageCfg::default(),
+                storage: StorageCfg {
+                    simulated_load: true,
+                    ..Default::default()
+                },
                 ehash: match &cfg.ehash {
                     Some(e) => EhashCfg {
                         enabled: true,
@@ -443,6 +446,7 @@ impl Devnet {
             hub_npub: self.hubs[m.hub].key.pubkey(),
             expected_script: Some(m.payout_script.clone()),
             donation_bps: m.donation_bps,
+            accepted_mode: Default::default(),
             accepted_shares: Some(m.stats.accepted.load(Ordering::Relaxed)),
             grace_blocks,
             credit_tolerance_ppm: 0,
@@ -450,6 +454,7 @@ impl Devnet {
             path: hubledger::types::Path::Federation,
             known_terms: vec![],
             federation_id: None,
+            limits: None,
             split: None,
             account: None,
             pool_days_file: None,

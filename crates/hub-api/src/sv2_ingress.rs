@@ -16,6 +16,7 @@ use crate::accounts::{self, AccountGuard, AccountSignal};
 use crate::config::{HubConfig, StratumCfg, Sv2AuthorityKey};
 use crate::engine::{Accepted, JobNotify, SubmitError, Username, VERSION_ROLLING_MASK};
 use crate::split::{self, Serves, Split, ALL_BPS};
+use crate::stratum::RouteEvent;
 use crate::stratum::{
     changed, evicted, get_or_spawn_batcher, is_urgent_share_at, Admission, Admitted, En1Slot,
     Every, Feeds, NotifyDecision, PendingSubmit, Registration, Session, ShareBatcher,
@@ -167,10 +168,20 @@ pub(crate) trait EngineView {
     fn resolve_username(&self, user: &str) -> Result<Username, String>;
     fn split_bps(&self, split: Split) -> u16;
     fn upstream_routes_federation(&self) -> bool;
+    /// Why the worker may not mine the hub's own upstream path (B11).
+    fn operator_refusal(&self, _miner: &Key32, _peer: IpAddr, _split: Split) -> Option<String> {
+        None
+    }
     fn account_routes_federation(&self, _account_id: &Key32) -> bool {
         false
     }
-    fn route_work(&self, workers: &[(Key32, String)]) -> [u128; 2];
+    fn admit(&self, _s: &Session, _ip: IpAddr, _miner: Key32, _cfg: &StratumCfg) -> Option<f64> {
+        Some(0.0)
+    }
+    fn dispatch(&self, s: &mut Session, event: RouteEvent) -> (u16, Option<split::Send>) {
+        let (bps, work) = route_channel(s, s.serves, self);
+        (bps, event.apply(&mut s.router, bps, work))
+    }
     fn note_route(
         &self,
         session_id: u32,
@@ -221,14 +232,28 @@ impl EngineView for SharedEngine {
         self.lock().unwrap().upstream_routes_federation()
     }
 
+    fn operator_refusal(&self, miner: &Key32, peer: IpAddr, split: Split) -> Option<String> {
+        self.lock().unwrap().operator_refusal(miner, peer, split)
+    }
+
     fn account_routes_federation(&self, account_id: &Key32) -> bool {
         self.lock().unwrap().account_routes_federation(account_id)
     }
 
-    fn route_work(&self, workers: &[(Key32, String)]) -> [u128; 2] {
-        self.lock().unwrap().route_work(workers)
+    fn admit(&self, s: &Session, ip: IpAddr, miner: Key32, cfg: &StratumCfg) -> Option<f64> {
+        self.lock().unwrap().open_worker(
+            s.id(),
+            ip,
+            miner,
+            s.split?,
+            s.account_id,
+            cfg.vardiff_target_secs,
+            cfg.path == "split",
+        )
     }
-
+    fn dispatch(&self, s: &mut Session, event: RouteEvent) -> (u16, Option<split::Send>) {
+        s.dispatch(self, event)
+    }
     fn note_route(
         &self,
         session_id: u32,
@@ -384,6 +409,8 @@ pub(crate) struct Conn {
     heard: Instant,
     open_bucket: TokenBucket,
     slot: Option<Admitted>,
+    /// Where it comes from: miners are suspended by address too (B11).
+    peer: Option<IpAddr>,
 }
 
 impl Conn {
@@ -411,6 +438,7 @@ impl Conn {
             heard: now,
             open_bucket: TokenBucket::new(now),
             slot,
+            peer: None,
         }
     }
 
@@ -760,6 +788,16 @@ impl Conn {
         };
 
         let is_account = account_info.is_some();
+        if let (false, true, Some(peer)) = (is_account, self.serves.has(Path::Upstream), self.peer)
+        {
+            if let Some(why) = eng.operator_refusal(&who.miner, peer, split) {
+                tracing::info!(%peer, "upstream channel refused: {why}");
+                return (
+                    None,
+                    vec![open_error(request_id, "upstream-needs-own-pool-account")],
+                );
+            }
+        }
         let needs_u16 = self.serves.has(Path::Upstream) && !is_account;
         let en1_slot = eng.take_en1_slot(needs_u16);
         if needs_u16 && en1_slot.sid().is_none() {
@@ -826,8 +864,18 @@ impl Conn {
             }
         }
 
-        let (bps, work) = route_channel(&mut session, &who, self.serves, eng);
-        let initial_send = session.router.start(bps, work);
+        if let Some(ip) = self.peer {
+            let Some(floor) = eng.admit(&session, ip, who.miner, &self.cfg) else {
+                if !self.channels.is_empty() {
+                    if let Some(slot) = &self.slot {
+                        slot.remove_channel();
+                    }
+                }
+                return (None, vec![open_error(request_id, "conflicting-split")]);
+            };
+            session.diff = session.clamp(session.diff.max(floor), &self.cfg);
+        }
+        let (_, initial_send) = eng.dispatch(&mut session, RouteEvent::Start);
         if let Some(ref send) = initial_send {
             session.set_job_bounds(send, &self.cfg);
         }
@@ -1214,12 +1262,7 @@ impl Conn {
                 continue;
             }
             let started = ch.session.router.current().is_some();
-            let (bps, work) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
-            let send = ch
-                .session
-                .router
-                .on_job(path, job.clone(), bps, work)
-                .or_else(|| ch.session.router.reroute(bps));
+            let (_, send) = eng.dispatch(&mut ch.session, RouteEvent::Job(path, job.clone()));
             let Some(send) = send else {
                 continue;
             };
@@ -1268,12 +1311,7 @@ impl Conn {
             return Vec::new();
         };
         let started = ch.session.router.current().is_some();
-        let (bps, work) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
-        let send = ch
-            .session
-            .router
-            .on_job(Path::Upstream, job, bps, work)
-            .or_else(|| ch.session.router.reroute(bps));
+        let (_, send) = eng.dispatch(&mut ch.session, RouteEvent::Job(Path::Upstream, job));
         let Some(send) = send else {
             return Vec::new();
         };
@@ -1312,8 +1350,8 @@ impl Conn {
         let Some(ch) = self.channels.get_mut(&channel_id) else {
             return Vec::new();
         };
-        let (bps, _) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
-        let Some(send) = ch.session.router.reroute(bps) else {
+        let (_, pending) = eng.dispatch(&mut ch.session, RouteEvent::Tick);
+        let Some(send) = pending else {
             return Vec::new();
         };
         if let Some(split) = ch.session.split {
@@ -1410,8 +1448,8 @@ impl Conn {
             };
             let mut moved = false;
             if self.serves != Serves::One(Path::Federation) {
-                let (bps, _) = route_channel(&mut ch.session, &ch.who, self.serves, eng);
-                if let Some(send) = ch.session.router.reroute(bps) {
+                let (_, pending) = eng.dispatch(&mut ch.session, RouteEvent::Tick);
+                if let Some(send) = pending {
                     if let Some(split) = ch.session.split {
                         let workers = [(ch.who.miner, ch.who.worker.clone())];
                         eng.note_route_with_account(
@@ -1503,9 +1541,8 @@ impl Conn {
 
 fn route_channel(
     session: &mut Session,
-    who: &Username,
     serves: Serves,
-    eng: &dyn EngineView,
+    eng: &(impl EngineView + ?Sized),
 ) -> (u16, [u128; 2]) {
     let routed = match session.account_id {
         Some(aid) => eng.account_routes_federation(&aid),
@@ -1525,8 +1562,7 @@ fn route_channel(
     if bps == 0 || bps >= ALL_BPS {
         return (bps, [0, 0]);
     }
-    let workers = [(who.miner, who.worker.clone())];
-    (bps, eng.route_work(&workers))
+    (bps, [0; 2])
 }
 
 fn hashrate_to_diff(nominal_hash_rate: f32, vardiff_target_secs: u64) -> f64 {
@@ -1727,6 +1763,9 @@ pub async fn serve(
                 continue;
             }
         };
+        if admission.ip_full(addr.ip()) || !engine.lock().unwrap().allow_open(addr.ip()) {
+            continue;
+        }
         let (admitted, evicted) = match admission.admit(addr.ip()) {
             Some(x) => x,
             None => {
@@ -1796,6 +1835,7 @@ async fn handle(
     let (reader, mut writer) = noise::accept(sock, responder, None, HANDSHAKE_TIMEOUT).await?;
 
     let mut conn = Conn::new(cfg, Some(admitted));
+    conn.peer = Some(peer_ip);
     let res = session_loop(
         reader,
         &mut writer,
@@ -2124,9 +2164,6 @@ pub mod fuzz_support {
         fn upstream_routes_federation(&self) -> bool {
             false
         }
-        fn route_work(&self, _workers: &[(Key32, String)]) -> [u128; 2] {
-            [0, 0]
-        }
         fn note_route(&self, _: u32, _: &[(Key32, String)], _: Split, _: u16, _: Path, _: bool) {}
         fn end_route(&self, _: u32, _: &[(Key32, String)]) {}
         fn register_downstream_session(&self, _sid: u16) -> Option<Registration> {
@@ -2374,9 +2411,6 @@ mod tests {
         }
         fn upstream_routes_federation(&self) -> bool {
             false
-        }
-        fn route_work(&self, _workers: &[(Key32, String)]) -> [u128; 2] {
-            [0, 0]
         }
         fn note_route(&self, _: u32, _: &[(Key32, String)], _: Split, _: u16, _: Path, _: bool) {}
         fn end_route(&self, _: u32, _: &[(Key32, String)]) {}
@@ -3224,6 +3258,55 @@ mod tests {
                 assert!(matches!(out.last(), Some(Out::Close(_))));
             }
         }
+    }
+
+    #[test]
+    fn sv2_open_idle_and_new_tip_reserve_the_channel_job() {
+        let clock = hubledger::util::Clock::starting_at(20400 * 86_400_000);
+        let eng = Arc::new(std::sync::Mutex::new(
+            crate::engine::split_auto::test_engine(clock.clone(), Default::default()),
+        ));
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            path: "split".into(),
+            ..Default::default()
+        };
+        let mut c = Conn::new(cfg, None);
+        c.peer = Some("127.0.0.1".parse().unwrap());
+        c.record_initial_job(Path::Federation, sample_job(1, 0x11));
+        c.on_message(setup_msg(0), &eng);
+        let identity = format!(
+            "{}.rig?split=90",
+            hubledger::SigningKey::from_seed("channel").pubkey().hex()
+        );
+        let out = c.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255(&identity),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        assert!(!out.is_empty());
+        let ch = c.channels.values().next().expect("open channel");
+        let sid = ch.session.id();
+        let reservation = || eng.lock().unwrap().reservation(sid);
+        let first = reservation().unwrap();
+        assert_eq!(first.1, Path::Federation);
+        clock.advance_ms(100);
+        assert!(c.on_idle_tick(&eng).is_empty());
+        assert_eq!(reservation().unwrap(), first);
+        assert!(!c
+            .on_feed(Path::Upstream, Some(sample_job(2, 0x22)), &eng)
+            .is_empty());
+        let second = reservation().unwrap();
+        assert_eq!(second.1, Path::Upstream);
+        assert!(second.0 > first.0);
+        c.close_all(&eng);
+        assert!(reservation().is_none());
     }
 
     #[test]

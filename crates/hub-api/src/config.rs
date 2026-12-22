@@ -5,10 +5,13 @@
 
 use crate::split::{Serves, Split, ALL_BPS};
 use anyhow::{bail, Context, Result};
-use hubledger::scoring::DEFAULT_ALPHA_FP;
+use hubledger::scoring::DEFAULT_ALPHA_V2_FP;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use zeroize::Zeroize;
+
+/// Upper bound shared by Stratum target selection and work-clock validation.
+pub(crate) const MAX_DIFFICULTY: u32 = 1_073_000_000;
 
 /// Loaded SV2 Noise authority key pair: 32-byte x-only public key and
 /// 32-byte secret key (zeroized on drop, redacted in `Debug`).
@@ -252,11 +255,11 @@ impl Default for StratumCfg {
             version_rolling: None,
             vardiff_target_secs: 15,
             start_difficulty: 1024.0,
-            min_difficulty: 1.0 / 65536.0,
+            min_difficulty: 1.0,
             max_difficulty: 0.0,
             alias_usernames: true,
             max_sessions: 50_000,
-            max_sessions_per_ip: 0,
+            max_sessions_per_ip: 64,
             max_workers_per_session: 4096,
             authorize_timeout_secs: 60,
             idle_timeout_secs: 600,
@@ -443,6 +446,23 @@ pub struct UpstreamCfg {
     /// Maximum time (seconds) `mining.authorize` / `Open*MiningChannel` waits off the
     /// engine lock for the primary pool to answer a new account's open (1..=30, default 10).
     pub miner_account_open_secs: u64,
+    /// Arrangement 1, the hub's own pool account: the hub is paid by the pool and owes its
+    /// miners FPPS. Unset: offered everywhere but mainnet, where it must be asked for, with
+    /// `max_unsettled_sats` (B11). Off, only miners' own accounts are served.
+    pub allow_operator_fpps: Option<bool>,
+    /// The most the hub may stand to owe for upstream work not settled yet, in sats, valued at
+    /// 5/4 of the last 7 settled days' highest rate. Set, the hub also never owes past what its
+    /// wallet can spend, and stops on its pools' shortfall, on work they do not accept, and on
+    /// miners whose shares miss the pool's target. 0: no limits, and refused on mainnet.
+    pub max_unsettled_sats: u64,
+    /// Sats of the wallet kept for transaction fees, beside what is owed.
+    pub fee_reserve_sats: u64,
+    /// Value unsettled work at this many sats per EH (10^18 hashes) instead. 0: at 5/4 of the
+    /// highest recent rate.
+    pub reserve_rate_cap_sats_per_eh: u64,
+    /// How far what the hub owed for settled days may pass what its pools paid it, ever, in
+    /// sats. 0: `max_unsettled_sats`. Paying miners does not reset it.
+    pub max_realized_shortfall_sats: u64,
 }
 
 impl Default for UpstreamCfg {
@@ -479,6 +499,11 @@ impl Default for UpstreamCfg {
             allowed_miner_accounts: Vec::new(),
             miner_account_idle_secs: 600,
             miner_account_open_secs: 10,
+            allow_operator_fpps: None,
+            max_unsettled_sats: 0,
+            fee_reserve_sats: 50_000,
+            reserve_rate_cap_sats_per_eh: 0,
+            max_realized_shortfall_sats: 0,
         }
     }
 }
@@ -537,6 +562,17 @@ impl std::fmt::Debug for UpstreamCfg {
             .field("allowed_miner_accounts", &self.allowed_miner_accounts.len())
             .field("miner_account_idle_secs", &self.miner_account_idle_secs)
             .field("miner_account_open_secs", &self.miner_account_open_secs)
+            .field("allow_operator_fpps", &self.allow_operator_fpps)
+            .field("max_unsettled_sats", &self.max_unsettled_sats)
+            .field("fee_reserve_sats", &self.fee_reserve_sats)
+            .field(
+                "reserve_rate_cap_sats_per_eh",
+                &self.reserve_rate_cap_sats_per_eh,
+            )
+            .field(
+                "max_realized_shortfall_sats",
+                &self.max_realized_shortfall_sats,
+            )
             .finish()
     }
 }
@@ -888,6 +924,20 @@ impl UpstreamCfg {
         if !(1..=30).contains(&self.miner_account_open_secs) {
             bail!("upstream.miner_account_open_secs must be 1 to 30");
         }
+        if self.max_unsettled_sats == 0
+            && (self.reserve_rate_cap_sats_per_eh > 0 || self.max_realized_shortfall_sats > 0)
+        {
+            bail!(
+                "upstream.reserve_rate_cap_sats_per_eh and max_realized_shortfall_sats need \
+                 upstream.max_unsettled_sats"
+            );
+        }
+        if self.allow_operator_fpps == Some(false) && !self.allow_miner_accounts {
+            bail!(
+                "upstream.allow_operator_fpps = false leaves nothing to offer upstream: set \
+                 allow_miner_accounts = true, or leave [upstream] out"
+            );
+        }
         for (key, v) in [
             ("connect_timeout_secs", self.connect_timeout_secs),
             ("reply_timeout_secs", self.reply_timeout_secs),
@@ -909,13 +959,15 @@ impl UpstreamCfg {
 pub struct LedgerCfg {
     /// Q64.64 decimal string; published in GET /hub so auditors reuse it.
     pub alpha_fp: String,
+    pub q_work: u64,
     pub rescale_log2_threshold: u32,
 }
 
 impl Default for LedgerCfg {
     fn default() -> Self {
         Self {
-            alpha_fp: DEFAULT_ALPHA_FP.to_string(),
+            alpha_fp: DEFAULT_ALPHA_V2_FP.to_string(),
+            q_work: hubledger::scoring::Q_WORK as u64,
             rescale_log2_threshold: 32,
         }
     }
@@ -1004,6 +1056,11 @@ pub struct WalletCfg {
     /// signer to answer with `<kind>-<txid>.signed.psbt` (or `.raw`), which the hub checks
     /// against what it recorded before it sends it.
     pub psbt_dir: Option<String>,
+    /// Each entry of the spend journal is appended here too, before the transaction it
+    /// records leaves: a file on a volume that is not restored with the database, from which
+    /// `hb-hub reconcile` reads what a payment the database lost settled. While it cannot be
+    /// written, nothing is paid.
+    pub witness_file: Option<String>,
 }
 
 impl Default for WalletCfg {
@@ -1029,6 +1086,7 @@ impl Default for WalletCfg {
             descriptor_key_file: None,
             descriptor_passphrase_env: None,
             psbt_dir: None,
+            witness_file: None,
         }
     }
 }
@@ -1252,8 +1310,9 @@ pub struct StorageCfg {
     /// draining queued shares; in-memory databases never sleep.
     pub group_commit_ms: u64,
     /// How long `shares` rows are kept: a duration ("24h", "2d") or
-    /// "max(N windows, <duration>)", where a window is the ledger's decay window of
-    /// 1/(1-alpha) shares. Shares referenced by a hub-share are never pruned.
+    /// "max(N windows, <duration>)". V2 uses the duration alone. Legacy
+    /// ledgers also retain up to 131,072 rows per path for decay windows.
+    /// Shares referenced by a hub-share are kept until the reference expires.
     pub retention_shares: String,
     /// Receipts are deleted this many days after the block that paid their snapshot
     /// matured (Reference schemas `retention.receipts_days_after_maturity`).
@@ -1262,6 +1321,15 @@ pub struct StorageCfg {
     /// keeps them. An auditor cannot check a block older than this, so it starts there.
     /// At least 30: a share can be paid for as long as it is in the window, about 15 days.
     pub hub_share_days: u32,
+    /// No new job is issued while less than this is free where `db_path` is: a block found on
+    /// it could not be recorded. 0: not checked.
+    #[serde(alias = "min_free_disk_mib")]
+    pub min_free_mib: u64,
+    /// Zero derives the remaining receipt budget from free disk above min_free_mib.
+    pub max_receipts_per_day: u64,
+    /// Accelerated in-process regtest fixtures only. Never read from TOML.
+    #[serde(skip)]
+    pub simulated_load: bool,
 }
 
 impl Default for StorageCfg {
@@ -1273,6 +1341,9 @@ impl Default for StorageCfg {
             retention_shares: "max(2 windows, 24h)".into(),
             receipts_days_after_maturity: 30,
             hub_share_days: 90,
+            min_free_mib: 2048,
+            max_receipts_per_day: 0,
+            simulated_load: false,
         }
     }
 }
@@ -1282,6 +1353,17 @@ impl Default for StorageCfg {
 pub struct ShareRetention {
     pub windows: u64,
     pub min_ms: u64,
+}
+
+impl ShareRetention {
+    pub(crate) fn legacy_depth(&self, ledger: &hubledger::scoring::ScoreLedger) -> Option<u64> {
+        if self.windows == 0 || ledger.clock.is_some() {
+            return None;
+        }
+        let one = hubledger::scoring::ONE_FP;
+        let window = one / (one - ledger.alpha_fp).max(1);
+        Some((window.saturating_mul(self.windows.into())).min(131_072) as u64)
+    }
 }
 
 fn parse_duration_ms(s: &str) -> Result<u64> {
@@ -1333,6 +1415,8 @@ pub struct CheatFlags {
     pub drop_share: bool,
     /// Credit only half the share weight (receipts honest about the credit).
     pub undercount: bool,
+    pub wrong_work_decay: bool,
+    pub falsified_work_clock: bool,
     /// Distribute 90% of what is due.
     pub underpay: bool,
     /// Put the hub's own script in every miner's leaf.
@@ -1380,11 +1464,16 @@ pub struct CheatFlags {
     pub ehash_hide_issuance: bool,
     /// Mode B (rule 12 (d)): receipt a redemption in full and queue 90% of it.
     pub ehash_short_redeem: bool,
+    /// Enter no debit for every other distribution, so that the next one settles the same
+    /// obligations again: what a hub restored from an old database would do (rule 5).
+    pub double_settle: bool,
 }
 
 impl CheatFlags {
     pub fn any(&self) -> bool {
         self.drop_share
+            || self.wrong_work_decay
+            || self.falsified_work_clock
             || self.undercount
             || self.underpay
             || self.substitute_script
@@ -1404,6 +1493,7 @@ impl CheatFlags {
             || self.ehash_bad_sig
             || self.ehash_hide_issuance
             || self.ehash_short_redeem
+            || self.double_settle
     }
 }
 
@@ -1416,7 +1506,7 @@ fn d_100() -> u16 {
 
 impl HubConfig {
     pub fn from_toml(s: &str) -> Result<Self> {
-        let cfg: HubConfig = match toml::from_str(s) {
+        let mut cfg: HubConfig = match toml::from_str(s) {
             Ok(cfg) => cfg,
             // The ADR-005 Stratum proxy's keys (ADR-006 step 6 removed it).
             Err(e) if e.message().starts_with("unknown field `stratum_") => {
@@ -1434,6 +1524,23 @@ impl HubConfig {
             }
             Err(e) => return Err(e).context("parsing hub.toml"),
         };
+        if cfg.network.chain == "mainnet" || cfg.network.chain == "regtest" {
+            let raw: toml::Value = toml::from_str(s)?;
+            for (i, port) in cfg.stratum.iter_mut().enumerate() {
+                if raw
+                    .get("stratum")
+                    .and_then(|ports| ports.get(i))
+                    .and_then(|p| p.get("min_difficulty"))
+                    .is_none()
+                {
+                    port.min_difficulty = if cfg.network.chain == "mainnet" {
+                        1024.0
+                    } else {
+                        1.0 / 65536.0
+                    };
+                }
+            }
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1471,6 +1578,18 @@ impl HubConfig {
                     s.path
                 );
             }
+            if !s.min_difficulty.is_finite()
+                || !s.start_difficulty.is_finite()
+                || !s.max_difficulty.is_finite()
+                || s.max_difficulty < 0.0
+                || s.min_difficulty > f64::from(MAX_DIFFICULTY)
+                || s.max_difficulty > f64::from(MAX_DIFFICULTY)
+            {
+                bail!("invalid stratum difficulty for work clock")
+            }
+            if self.network.chain == "mainnet" && s.min_difficulty < 1024.0 {
+                bail!("mainnet min_difficulty must be >= 1024")
+            }
             if s.min_difficulty < 1.0 / 65536.0 {
                 bail!("min_difficulty below 1/65536 gives shares zero weight");
             }
@@ -1499,9 +1618,9 @@ impl HubConfig {
             if self.wallet.descriptor_file.is_none() {
                 bail!("wallet.cold_sweep_address needs wallet.descriptor_file");
             }
-            // A sweep's fee comes out of this, not out of what miners are owed.
+            // A sweep's fee bump comes out of this, not out of what miners are owed.
             if self.wallet.cold_keep_sats < 10_000 {
-                bail!("wallet.cold_keep_sats is under 10,000: a sweep's fee comes out of it");
+                bail!("wallet.cold_keep_sats is under 10,000: a sweep's fee bump comes out of it");
             }
         }
         if !(self.wallet.fallback_fee_sat_vb.is_finite()
@@ -1574,6 +1693,23 @@ impl HubConfig {
         if let Some(u) = &self.upstream {
             u.validate()?;
             self.upstream_payout_script()?;
+            if self.network.chain == "mainnet" {
+                if u.allow_operator_fpps == Some(true) && u.max_unsettled_sats == 0 {
+                    bail!(
+                        "upstream.allow_operator_fpps on mainnet needs max_unsettled_sats: the \
+                         most the hub may owe its miners before a day is settled, which its \
+                         wallet must cover"
+                    );
+                }
+                if u.allow_operator_fpps != Some(true) && !u.allow_miner_accounts {
+                    bail!(
+                        "[upstream] on mainnet: set allow_miner_accounts = true, so that miners \
+                         mine to their own pool accounts and the hub owes them nothing; or \
+                         allow_operator_fpps = true with max_unsettled_sats, and the hub owes \
+                         them FPPS whatever the pool pays it"
+                    );
+                }
+            }
             if !self
                 .stratum
                 .iter()
@@ -1586,12 +1722,27 @@ impl HubConfig {
             bail!("sidecar.node_url needs sidecar.node_token, the token in the node's [hub_ipc]");
         }
         self.ehash.validate(&self.wallet)?;
-        self.alpha_fp()?;
+        if !hubledger::scoring::valid_work_terms(self.ledger.q_work.into(), self.alpha_fp()?) {
+            bail!("ledger.q_work must be in 2^16..=2^40 and ledger.alpha_fp in 2^63..=2^64-2^24");
+        }
         if self.ledger.rescale_log2_threshold > 32 {
             bail!(
                 "ledger.rescale_log2_threshold is {}: must be at most 32",
                 self.ledger.rescale_log2_threshold
             );
+        }
+        // Use exactly the compact target that a capped session can issue.
+        // Truncation makes its weight slightly larger than difficulty << 16.
+        let cap = hubledger::target::diff1_target() / MAX_DIFFICULTY;
+        let required = hubledger::target::share_weight(hubledger::target::to_compact(cap));
+        let max_weight = hubledger::scoring::ScoreLedger::new(
+            self.alpha_fp()?,
+            self.ledger.rescale_log2_threshold,
+        )
+        .with_work_clock(self.ledger.q_work.into())
+        .max_weight();
+        if max_weight < u128::from(required) {
+            bail!("ledger.q_work and ledger.alpha_fp allow weight {max_weight}, below {required} for maximum Stratum difficulty {MAX_DIFFICULTY}");
         }
         if self.bitcoind.template_refresh_secs == 0 || self.bitcoind.template_refresh_secs > 300 {
             bail!(
@@ -1642,6 +1793,15 @@ impl HubConfig {
             }
         }
         c
+    }
+
+    /// Whether arrangement 1 is offered: miners on the hub's own pool account, owed FPPS by it.
+    /// On mainnet only where the operator asks for it (B11).
+    pub fn operator_fpps(&self) -> bool {
+        self.upstream.as_ref().is_some_and(|u| {
+            u.allow_operator_fpps
+                .unwrap_or(self.network.chain != "mainnet")
+        })
     }
 
     /// The script the upstream pool pays the hub: `[upstream] payout_address`,
@@ -1854,7 +2014,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.stratum.len(), 1);
-        assert_eq!(c.alpha_fp().unwrap(), DEFAULT_ALPHA_FP);
+        assert_eq!(c.alpha_fp().unwrap(), DEFAULT_ALPHA_V2_FP);
+        assert_eq!(c.ledger.q_work, 67_108_864);
+        let mut alternate = c;
+        alternate.ledger.q_work *= 2;
+        assert!(alternate.validate().is_ok());
+        alternate.ledger.q_work = 65536;
+        assert!(alternate
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("maximum Stratum difficulty"));
+        alternate.ledger.q_work = 67_108_864;
+        alternate.ledger.alpha_fp = (1u128 << 63).to_string();
+        assert!(alternate
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("maximum Stratum difficulty"));
+        alternate.ledger.q_work = 0;
+        assert!(alternate.validate().is_err());
     }
 
     #[test]
@@ -1985,6 +2164,79 @@ mod tests {
         "authority_pubkey = \"9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72\"",
         "user_identity = \"hub1\"",
     ];
+
+    /// B11: on mainnet the hub owes nobody FPPS unless its operator says so and to what limit.
+    #[test]
+    fn b11_arrangement_1_is_off_on_mainnet_until_asked_for_with_a_limit() {
+        let parse = |chain: &str, extra: &[&str]| {
+            let up: Vec<&str> = POOL.iter().chain(extra).copied().collect();
+            let mut text = vec!["[network]".to_string(), format!("chain = \"{chain}\"")];
+            text.push(
+                [
+                    "[identity]",
+                    "hub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"",
+                    "payout_script = \"00\"",
+                    "[[stratum]]",
+                    "path = \"split\"",
+                    "[split]",
+                    "default = 0",
+                    "[upstream]",
+                ]
+                .join("\n"),
+            );
+            text.extend(up.iter().map(|s| s.to_string()));
+            HubConfig::from_toml(&text.join("\n"))
+        };
+        for (chain, extra, offered) in [
+            ("testnet4", &[][..], true),
+            ("mainnet", &["allow_miner_accounts = true"], false),
+            (
+                "mainnet",
+                &["allow_operator_fpps = true", "max_unsettled_sats = 1"],
+                true,
+            ),
+            (
+                "regtest",
+                &["allow_operator_fpps = false", "allow_miner_accounts = true"],
+                false,
+            ),
+        ] {
+            let c = parse(chain, extra).unwrap_or_else(|e| panic!("{chain} {extra:?}: {e:#}"));
+            assert_eq!(c.operator_fpps(), offered, "{chain} {extra:?}");
+        }
+        for (chain, extra, says) in [
+            ("mainnet", &[][..], "allow_miner_accounts = true"),
+            (
+                "mainnet",
+                &["max_unsettled_sats = 1"],
+                "allow_operator_fpps = true",
+            ),
+            (
+                "mainnet",
+                &["allow_operator_fpps = true"],
+                "max_unsettled_sats",
+            ),
+            (
+                "mainnet",
+                &["allow_operator_fpps = true", "allow_miner_accounts = true"],
+                "max_unsettled_sats",
+            ),
+            (
+                "signet",
+                &["allow_operator_fpps = false"],
+                "nothing to offer",
+            ),
+            (
+                "signet",
+                &["max_realized_shortfall_sats = 1"],
+                "max_unsettled_sats",
+            ),
+            ("signet", &["max_unsettled = 1"], "unknown field"),
+        ] {
+            let e = format!("{:#}", parse(chain, extra).unwrap_err());
+            assert!(e.contains(says), "{chain} {extra:?}: {e}");
+        }
+    }
 
     /// TDR 06 §5.10, steps 3 to 5: `[upstream]` names the pool, its JDS, its
     /// authority key and the hub's account; everything else has a default
@@ -2466,6 +2718,13 @@ mod tests {
                 min_ms: 86_400_000
             }
         );
+        let policy = st.share_retention().unwrap();
+        let v1 = hubledger::scoring::ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        assert_eq!(policy.legacy_depth(&v1), Some(131_072));
+        let v2 = hubledger::scoring::ScoreLedger::new(DEFAULT_ALPHA_V2_FP, 32)
+            .with_work_clock(hubledger::scoring::Q_WORK);
+        assert_eq!(policy.legacy_depth(&v2), None);
+        assert_eq!(policy.min_ms, 86_400_000);
         st.retention_shares = "36h".into();
         assert_eq!(st.share_retention().unwrap().min_ms, 36 * 3_600_000);
         st.retention_shares = "2 days".into();
@@ -2710,5 +2969,19 @@ mod example_tests {
             (e.max_outstanding_sats, e.max_outputs, e.max_inputs),
             (10_000_000, 64, 256)
         );
+    }
+
+    #[test]
+    fn r5_template_refresh_secs_caps_enforced() {
+        let base = include_str!("../../../examples/hub.toml");
+        let with_refresh = |secs: u64| {
+            let mut c = super::HubConfig::from_toml(base).unwrap();
+            c.bitcoind.template_refresh_secs = secs;
+            c.validate()
+        };
+        assert!(with_refresh(0).is_err(), "0s must be rejected");
+        assert!(with_refresh(1).is_ok(), "1s must be accepted");
+        assert!(with_refresh(300).is_ok(), "300s must be accepted");
+        assert!(with_refresh(301).is_err(), "301s must be rejected");
     }
 }

@@ -342,16 +342,19 @@ the same in the hub, the auditor and pyledger:
   final, it reads that day's shares from the node, stores the value with its
   inputs (`split_auto`, database schema 7) and routes auto workers at `1 −
   f_t`. Until then (minutes after midnight at 10-second shares, or a whole
-  day if the share chain stalls) auto routes at the floor; the routing
-  balances the day's whole work, so the day ends near `1 − f_t` once the
-  value comes. `GET /split/auto?from=&to=` serves each day's value, signed,
-  with the range searched, the shares counted and left out, the first and
-  last dated in the day (height and time), the Q64 mean, `E` in thousandths,
-  the parameters and the terms version; `/hub`'s `split` shows today's.
+  day if the share chain stalls) auto carries yesterday's `1 − f_{t−1}`
+  (falling back to the floor only when no prior day exists; amendment 48/52);
+  the routing balances the day's whole work, so the day ends near `1 − f_t`
+  once the value comes. `GET /split/auto?from=&to=` serves each day's value,
+  signed, with the range searched, the shares counted and left out, the first
+  and last dated in the day (height and time), the Q64 mean, `E` in
+  thousandths, the parameters and the terms version; `/hub`'s `split` shows
+  today's.
 - *Known limitations* (§8 item 13). Until a day's value is computed, auto
-  routes at the floor, not at yesterday's `f`; a share chain that does not
-  finalise the day before for the whole day leaves the day at the floor, and
-  rule 10 may fail it against the value computed later. A change of the
+  carries yesterday's `1 − f_{t−1}` (or the floor when no prior day exists);
+  a miner whose day's work falls mostly inside the pending window, or a share
+  chain that stalls across midnight when `|f_t − f_{t−1}| > 200 bps`, may
+  fail rule 10 against the value computed later (ADR-0008). A change of the
   split parameters applies from the first UTC day that starts after its 24 h
   delay. A day's value is computed once and stored: a share chain
   reorganisation deeper than 10 shares after that makes the hub's value and
@@ -960,12 +963,13 @@ coinbase-only, so the hub declares its whole template.
     adapters or a manual import (`hb-hub upstream import-statement`). A
     read-only account view, where a pool offers one, could be listed in the
     terms.
-13. **`split=auto`'s known limitations** (step 6, §5.4 "As built"). *Pending
-    routes at the floor:* until a day's value is computed (minutes after
-    midnight, or all day if the share chain does not finalise the day
-    before), auto routes at the floor rather than at yesterday's `f`, and a
-    day spent wholly pending may fail rule 10 against the value computed
-    later. *Parameters change the day after:* a change of the split terms
+13. **`split=auto`'s known limitations** (step 6, §5.4 "As built", updated
+    amendment 48/52). *Pending carries yesterday's fraction:* until a day's
+    value is computed (minutes after midnight, or longer if the share chain
+    stalls), auto carries yesterday's `1 − f_{t−1}` (falling back to the floor
+    only when no prior day exists), and a miner whose day's work falls mostly
+    inside the pending window may fail rule 10 against `1 − f_t` when
+    `|f_t − f_{t−1}| > 200 bps` (ADR-0008). *Parameters change the day after:* a change of the split terms
     applies from the first UTC day that starts after its 24 h delay, and a
     hub whose terms predate step 6 has no auto parameters until its new
     version is in force. *A value is stored once:* a share chain

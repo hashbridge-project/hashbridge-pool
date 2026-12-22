@@ -60,7 +60,7 @@ const USER: &str = "acct.hub1";
 /// The SV1 primary's password: never served, published or logged.
 const SECRET: &str = "secret-not-leaked";
 /// Receipts each miner has on the second day before its split is measured.
-const DAY_RECEIPTS: i64 = 1_200;
+const DAY_RECEIPTS: i64 = 2_400;
 
 fn port(listen: String, path: &str) -> StratumCfg {
     StratumCfg {
@@ -218,6 +218,14 @@ async fn start(s: Setup, tweak: impl FnOnce(&mut HubConfig)) -> Hub {
     if s.node {
         let stats = Arc::new(Mutex::new(PoolStats::default()));
         let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"sv1 test node"), 3);
+        // Give the next UTC day a finalized t-2 source at the normal 1:8 ratio.
+        {
+            let mut sc = sharechain.lock().unwrap();
+            let midnight = (clock.now_ms() / DAY_MS) as u32 * 86_400;
+            for n in 0..40 {
+                sc.extend_with_targets(n, midnight - 200 + n * 10, 0x1f00_ffff, 0x1e1f_ffe0);
+            }
+        }
         let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = pl.local_addr().unwrap().to_string();
         tokio::spawn(pool_sim::serve_ipc(
@@ -548,6 +556,7 @@ impl Hub {
                 hub_npub,
                 expected_script: Some(script),
                 donation_bps: None,
+                accepted_mode: Default::default(),
                 accepted_shares: Some(accepted),
                 grace_blocks,
                 credit_tolerance_ppm: 0,
@@ -555,6 +564,7 @@ impl Hub {
                 path,
                 known_terms: vec![],
                 federation_id: None,
+                limits: None,
                 split: node_api.as_ref().map(|_| split),
                 account: None,
                 pool_days_file: None,
@@ -1010,9 +1020,13 @@ async fn btcagent_auto_detected_passes_fpps_and_rules_1_to_10() {
 
     // A block-level share on the pool's job goes to the pool, which holds
     // the transactions: the hub counts it and never submits it.
+    // Re-push the easy job if a concurrent federation block's `on_tip` overwrote it
+    // with a normal-difficulty job before the upstream miner submitted a block share.
     pool.push_easy_job(&hub.chain);
-    hub.wait(30, "a block-level share accepted by the pool", |h| {
-        h.rows()
+    let mut last_push = std::time::Instant::now();
+    hub.wait(60, "a block-level share accepted by the pool", |h| {
+        let done = h
+            .rows()
             .iter()
             .any(|r| r.block && r.verdict == PoolVerdict::Accepted)
             && h.pools[0]
@@ -1021,7 +1035,12 @@ async fn btcagent_auto_detected_passes_fpps_and_rules_1_to_10() {
                 .stats()
                 .accepted_shares
                 .iter()
-                .any(|s| s.is_block)
+                .any(|s| s.is_block);
+        if !done && last_push.elapsed() >= Duration::from_secs(5) {
+            pool.push_easy_job(&h.chain);
+            last_push = std::time::Instant::now();
+        }
+        done
     })
     .await;
     {
@@ -1048,9 +1067,8 @@ async fn btcagent_auto_detected_passes_fpps_and_rules_1_to_10() {
     .await;
     let since = hub.clock.now_ms();
     hub.wait(600, "receipts on the second day", |h| {
-        [&half, &auto]
-            .iter()
-            .all(|m| h.work(m, since, u64::MAX / 2).1 >= DAY_RECEIPTS)
+        h.work(&half, since, u64::MAX / 2).1 >= DAY_RECEIPTS
+            && h.work(&auto, since, u64::MAX / 2).1 >= DAY_RECEIPTS
     })
     .await;
     for (who, m, pct) in [("split=50", &half, 50.0), ("split=auto", &auto, 60.0)] {
@@ -1066,13 +1084,25 @@ async fn btcagent_auto_detected_passes_fpps_and_rules_1_to_10() {
     hub.pool_pays(&[&half, &auto]).await;
     for (who, m) in [("split=50", &half), ("split=auto", &auto)] {
         let r = hub.audit(Path::Federation, m, 0).await;
-        assert!(r.ok(), "{who} federation audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} federation audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 6, 10] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
         assert_ne!(r.rules[&7], auditor::Status::Fail, "{who}: rule 7");
         let r = hub.audit(Path::Upstream, m, 0).await;
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 8, 9] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -1430,7 +1460,13 @@ async fn mixed_sv2_and_sv1_failover_make_before_break_failback_and_full_outage()
     hub.stop.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let r = hub.audit(Path::Upstream, &m, 0).await;
-    assert!(r.ok(), "upstream audit: {:?}", r.failures);
+    assert!(
+        r.ok(),
+        "upstream audit: failures={:?} rules={:?} notes={:?}",
+        r.failures,
+        r.rules,
+        r.notes
+    );
     for rule in [1u8, 2, 3, 4, 8] {
         assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
@@ -1612,11 +1648,24 @@ async fn sv1_cheats_caught_by_rules_8_9_and_10() {
     })
     .await;
     let since = hub.clock.now_ms();
-    hub.wait(600, "receipts on the second day", |h| {
-        [&half, &auto]
-            .iter()
-            .all(|m| h.work(m, since, u64::MAX / 2).1 >= DAY_RECEIPTS)
-    })
+    hub.wait(
+        600,
+        "receipts on the second day with skewed ratios outside Rule 10's 2% band",
+        |h| {
+            let check = |m: &Miner, max_pct: f64| {
+                let (_, n_since) = h.work(m, since, u64::MAX / 2);
+                let (w_day, _) = h.work(m, d0 * DAY_MS, (d0 + 1) * DAY_MS);
+                let tot = w_day[0] + w_day[1];
+                let pct = if tot > 0 {
+                    w_day[1] as f64 * 100.0 / tot as f64
+                } else {
+                    100.0
+                };
+                n_since >= DAY_RECEIPTS && pct < max_pct
+            };
+            check(&half, 47.1) && check(&auto, 57.1)
+        },
+    )
     .await;
     hub.stop.store(true, Ordering::SeqCst);
     let next = Clock::starting_at(hub.clock.now_ms() + DAY_MS);
@@ -1638,7 +1687,13 @@ async fn sv1_cheats_caught_by_rules_8_9_and_10() {
             );
         }
         let r = hub.audit(Path::Upstream, m, FAR).await;
-        assert!(r.ok(), "skew_split {who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "skew_split {who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
     }
 }
 
@@ -1753,7 +1808,13 @@ async fn sv1_make_before_break_forward_failover_and_cascade() {
     hub.stop.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let r = hub.audit(Path::Upstream, &m, 0).await;
-    assert!(r.ok(), "upstream audit: {:?}", r.failures);
+    assert!(
+        r.ok(),
+        "upstream audit: failures={:?} rules={:?} notes={:?}",
+        r.failures,
+        r.rules,
+        r.notes
+    );
     for rule in [1u8, 2, 3, 4, 8] {
         assert_eq!(r.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }

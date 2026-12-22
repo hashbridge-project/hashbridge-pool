@@ -236,6 +236,9 @@ pub fn leaves_from_bytes(b: &[u8], version: u8) -> Result<Vec<LedgerLeaf>, Decod
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotHeader {
+    /// Scoring v2 extension, absent on both historical snapshot formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<crate::scoring::WorkClock>,
     pub hub_npub: Key32,
     pub path: Path,
     pub snapshot_seq: u32,
@@ -272,6 +275,13 @@ impl SnapshotHeader {
             .u64(self.taken_at_ms);
         if self.version != SNAPSHOT_V1 {
             w.u8(self.version);
+            if let Some(c) = self.clock {
+                w.u8(2)
+                    .u128(c.q_work)
+                    .u128(c.alpha_fp)
+                    .u128(c.work_carry)
+                    .u128(c.cum_work_quanta);
+            }
         }
         w.into_inner()
     }
@@ -282,6 +292,7 @@ impl SnapshotHeader {
     pub fn from_bytes(b: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(b);
         let mut out = SnapshotHeader {
+            clock: None,
             hub_npub: Key32(r.array()?),
             path: Path::from_byte(r.u8()?)?,
             snapshot_seq: r.u32()?,
@@ -298,6 +309,21 @@ impl SnapshotHeader {
             out.version = r.u8()?;
             if out.version != SNAPSHOT_V2 {
                 return Err(DecodeError::Invalid("snapshot version"));
+            }
+            if r.remaining() > 0 {
+                if r.u8()? != 2 {
+                    return Err(DecodeError::Invalid("scoring version"));
+                }
+                let c = crate::scoring::WorkClock {
+                    q_work: r.u128()?,
+                    alpha_fp: r.u128()?,
+                    work_carry: r.u128()?,
+                    cum_work_quanta: r.u128()?,
+                };
+                if !c.valid() {
+                    return Err(DecodeError::Invalid("work clock"));
+                }
+                out.clock = Some(c);
             }
         }
         r.finish()?;
@@ -407,6 +433,7 @@ mod tests {
 
     fn header(version: u8) -> SnapshotHeader {
         SnapshotHeader {
+            clock: None,
             hub_npub: Key32([1; 32]),
             path: Path::Upstream,
             snapshot_seq: 5,

@@ -15,3 +15,7 @@ lab/two-hubs/.env
 lab/two-hubs/run/
 __pycache__/
 *.pyc
+/.private/
+/_sysdiag/
+/.superpowers/
+/.reviewers/worktrees/

@@ -1,14 +1,17 @@
 # Bitcoin Core from the official release, checked against bitcoincore.org's SHA256SUMS.asc
 # using pinned builder PGP keys from https://github.com/bitcoin-core/guix.sigs/tree/main/builder-keys.
-#   docker build -t hashbridge-bitcoind:28.1 -f docker/bitcoind.Dockerfile docker
+# SHA256SUMS itself is also pinned, to the hash bitcoin-node.Dockerfile pins. Pass
+# SUMS_SHA256= (empty) to build another VERSION without that pin.
+#   docker build -t hashbridge-bitcoind:31.2 -f docker/bitcoind.Dockerfile docker
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-ARG VERSION=28.1
+ARG VERSION=31.2
 ARG MIN_PGP_SIGS=3
+ARG SUMS_SHA256=18c62c92217759b2c10f456b526a86022039ebb85b5a7b245e299edb3793c044
 COPY bitcoin-core-keys /tmp/bitcoin-core-keys
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg && rm -rf /var/lib/apt/lists/* \
  && ARCH="$(uname -m)" && { [ "$ARCH" = aarch64 ] || ARCH=x86_64; } \
  && cd /tmp && TARBALL="bitcoin-${VERSION}-${ARCH}-linux-gnu.tar.gz" \
- && curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/${TARBALL}" \
+ && curl -fsSLO --retry 5 --retry-all-errors "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/${TARBALL}" \
  && curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/SHA256SUMS" \
  && curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/SHA256SUMS.asc" \
  && export GNUPGHOME=/tmp/gnupg && mkdir -m 0700 "$GNUPGHOME" \
@@ -19,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && rm -f /tmp/gpg.status \
  && echo "Verified ${GOOD_SIGS} good builder PGP signature(s) on SHA256SUMS" \
  && [ "$GOOD_SIGS" -ge "${MIN_PGP_SIGS}" ] \
+ && { [ -z "${SUMS_SHA256}" ] || echo "${SUMS_SHA256}  SHA256SUMS" | sha256sum -c -; } \
  && grep " ${TARBALL}\$" SHA256SUMS | sha256sum -c - \
  && tar xzf "${TARBALL}" && install -m 0755 bitcoin-${VERSION}/bin/bitcoind bitcoin-${VERSION}/bin/bitcoin-cli /usr/local/bin/ \
  && rm -rf /tmp/* /root/.gnupg && useradd -r -u 10002 -m bitcoin \

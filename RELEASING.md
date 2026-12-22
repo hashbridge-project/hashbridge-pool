@@ -73,13 +73,14 @@ Ubuntu libc:
    node web/hb.test.js
    docker run --rm -v "$PWD":/work -w /work hashbridge-dev:1.88 bash scripts/test-hub-up.sh
    ```
-3. **Real Bitcoin Core 28.1 regtest & RBF checks:**
+3. **Real Bitcoin Core 31.2 regtest & RBF checks:**
    ```bash
    scripts/regtest-smoke.sh
    BDK=1 scripts/regtest-smoke.sh
    FRAGMENTED=1 scripts/regtest-smoke.sh
    CHEAT=underpay EXPECT_RULE=5 scripts/regtest-smoke.sh
-   docker build -t hashbridge-bitcoind:28.1 -f docker/bitcoind.Dockerfile docker
+   BITCOIN_BIN=/path/to/bitcoin/bin scripts/regtest-faults.sh
+   docker build -t hashbridge-bitcoind:31.2 -f docker/bitcoind.Dockerfile docker
    scripts/core-rbf-check.sh
    ```
    (Plus `RBF=1` / fee-bump tests in `crates/harness/tests/wallet.rs` covering distribution and
@@ -248,7 +249,7 @@ in the optional `--profile relay`) is published upstream as `linux/amd64`-only; 
 want a local relay should build `nostr-rs-relay` from source or point `--relay` at an external
 NIP-01 relay.
 
-Both Bitcoin Core Dockerfiles (`docker/bitcoind.Dockerfile` for 28.1 and
+Both Bitcoin Core Dockerfiles (`docker/bitcoind.Dockerfile` for 31.2 and
 `docker/bitcoin-node.Dockerfile` for 31.2 multiprocess) verify `SHA256SUMS.asc` against the 7 pinned
 Guix builder PGP keys in `docker/bitcoin-core-keys/`, deduplicating by distinct primary key
 fingerprint (`VALIDSIG` `$NF`, `MIN_PGP_SIGS=3`, refusing any `BADSIG` or `REVKEYSIG`) before
@@ -273,3 +274,13 @@ Remaining reproducibility gap: container builds still pull Debian runtime packag
 `curl`, `gnupg`) from unpinned `apt` repos rather than a `snapshot.debian.org` timestamp, and Rust
 release binaries are built with `--locked` but not yet verified bit-for-bit identical across
 independent hosts (e.g. via `--remap-path-prefix` and `SOURCE_DATE_EPOCH`).
+
+## P2 release gate
+
+Set repository variables RELEASE_PGP_PUBLIC_KEY (armored public key) and
+RELEASE_PGP_FINGERPRINT (uppercase primary fingerprint). Protect the v* tag
+namespace against updates. Manual runs also require an existing signed tag.
+Only the verified commit feeds builds, the workspace checks, both independent
+vector readers and the Core smoke suite. Tag pushes verify the cosign signatures
+on the checksum manifest and enabled container digest before publishing the
+release. Self-hosted runners must provide the project signing key.

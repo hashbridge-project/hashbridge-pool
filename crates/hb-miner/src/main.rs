@@ -656,10 +656,12 @@ fn main() -> Result<()> {
             let stop = Arc::new(AtomicBool::new(false));
             let stats = Arc::new(MinerStats::default());
             let s2 = stats.clone();
+            let from = hubledger::util::now_ms();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 tracing::info!(
                     accepted = s2.accepted.load(Ordering::Relaxed),
+                    audit = %format!("--accepted {}@{from}..{}",s2.accepted.load(Ordering::Relaxed),hubledger::util::now_ms()),
                     rejected = s2.rejected.load(Ordering::Relaxed),
                     stale = s2.stale.load(Ordering::Relaxed),
                     mhs = s2.hashes.swap(0, Ordering::Relaxed) as f64 / 10.0 / 1e6,

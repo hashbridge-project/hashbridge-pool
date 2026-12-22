@@ -48,7 +48,7 @@ struct Hub {
 /// tip stays until the test moves it, so its jobs stay.
 async fn start(port: impl Fn(String, &str) -> StratumCfg) -> Hub {
     let chain = Arc::new(SimChain::new(bits_for(1_000.0), 10));
-    let mut cfg = hub_config(None, "normal", 600);
+    let mut cfg = hub_config(None, "normal", 300);
     let fl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ul = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let federation = fl.local_addr().unwrap().to_string();
@@ -548,7 +548,7 @@ async fn group_commit_coalesces_detects_intra_batch_dupes_and_fail_stops_on_comm
     };
 
     let chain = Arc::new(SimChain::new(bits_for(1_000.0), 10));
-    let mut cfg = hub_config(Some(db_path.clone()), "full", 600);
+    let mut cfg = hub_config(Some(db_path.clone()), "full", 300);
     cfg.storage.group_commit_ms = 5;
     let fl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = fl.local_addr().unwrap().to_string();
@@ -576,10 +576,14 @@ async fn group_commit_coalesces_detects_intra_batch_dupes_and_fail_stops_on_comm
         feeds,
     ));
 
-    // Wait for the first job to be issued so all clients get it immediately.
-    loop {
-        if engine.lock().unwrap().current_job().is_some() {
-            break;
+    // Wait for the first job to be issued so all clients get it immediately. A hub
+    // whose disk is under `storage.min_free_mib` issues none until there is more:
+    // say why rather than wait forever.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine.lock().unwrap().current_job().is_none() {
+        if Instant::now() >= deadline {
+            let alerts = engine.lock().unwrap().health_body()["alerts"].clone();
+            panic!("no job within 30 s; alerts: {alerts}");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

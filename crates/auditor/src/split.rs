@@ -8,8 +8,8 @@
 //! upstream share of its work `p = W_up / (W_up + W_fed)` is compared with
 //! the target `s`: the declared percent, or for `split=auto` `1 − f_t`
 //! recomputed from the share chain (`hubledger::split_auto`, method
-//! `hb-auto-1`) under the split parameters of the hub's terms in force
-//! (kind 1383). The rule fails when `|p − s| > 2%` on a day with at least
+//! `hb-auto-2`) under the split parameters of the hub's terms in force
+//! (kind 1383). Outside the one-quantum inconclusive band the rule fails when `|p − s| > 2%` on a day with at least
 //! 500 receipts, or when, over the newest 30 days, the work's upstream share
 //! is more than 0.5% from the work-weighted target with at least 15,000
 //! receipts among them. A day is judged once the auditor's clock has passed
@@ -119,6 +119,47 @@ fn beyond(w_up: u128, w: u128, target_x_work: U256, tolerance_bps: u64) -> bool 
         target_x_work - have
     };
     off > U256::from(w) * U256::from(tolerance_bps)
+}
+
+// 10_000 * Q_step, without rounding to integral work first.
+fn quantum(items: &[(u64, u64)], bps: u16, window: u64) -> U256 {
+    let (mut start, mut sum, mut peak) = (0, 0u128, 0);
+    for &(ms, w) in items {
+        sum += u128::from(w);
+        while ms - items[start].0 >= window {
+            sum -= u128::from(items[start].1);
+            start += 1;
+        }
+        peak = peak.max(sum);
+    }
+    U256::from(peak) * U256::from(bps.max(10_000 - bps))
+}
+
+fn band(up: u128, w: u128, target: U256, tol: u64, q: U256) -> Option<bool> {
+    let got = U256::from(up) * U256::from(ALL_BPS);
+    let off = got.max(target) - got.min(target);
+    let limit = U256::from(w) * U256::from(tol);
+    if off <= limit {
+        Some(false)
+    } else if off <= limit + q {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+#[test]
+fn quantum_is_inconclusive_only_outside_the_exact_limit() {
+    let q = quantum(&[(0, 10), (999, 10), (1000, 10)], 5000, 1000);
+    assert_eq!(q, U256::from(100_000));
+    let target = U256::from(5_000_000);
+    assert_eq!(band(520, 1000, target, 200, q), Some(false));
+    assert_eq!(band(521, 1000, target, 200, q), None);
+    assert_eq!(band(470, 1000, target, 200, q), None);
+    assert_eq!(band(469, 1000, target, 200, q), Some(true));
+    assert_eq!(band(505, 1000, target, 50, q), Some(false));
+    assert_eq!(band(515, 1000, target, 50, q), None);
+    assert_eq!(band(516, 1000, target, 50, q), Some(true));
 }
 
 /// A day's verdict against `s_bps`: `None` with fewer than 500 receipts,
@@ -306,6 +347,7 @@ pub(crate) struct Checked {
     pub failures: Vec<String>,
     /// Days (or the period) judged.
     pub judged: usize,
+    pub uncertain: bool,
     pub report: SplitReport,
 }
 
@@ -323,6 +365,7 @@ pub(crate) fn check(
     keys: &HubKeys,
     src: &dyn Sources,
     retention_days: u64,
+    refresh_secs: u64,
     declared: Split,
     federation: &[Receipt],
     upstream: &[(u64, u32)],
@@ -350,6 +393,17 @@ pub(crate) fn check(
         .map(|r| (r.unix_ms, r.local_target))
         .collect();
     let days = tally(&fed_items, upstream, &left);
+    let mut items = BTreeMap::<u64, Vec<(u64, u64)>>::new();
+    for &(ms, target) in fed_items.iter().chain(upstream) {
+        if !outage::is_left_out(&left, ms) {
+            items
+                .entry(ms / DAY_MS)
+                .or_default()
+                .push((ms, share_weight(target)));
+        }
+    }
+    let mut quanta = BTreeMap::new();
+    let mut uncertain = false;
     let left_ms = outage::per_day(
         &left
             .iter()
@@ -391,6 +445,7 @@ pub(crate) fn check(
     };
     let mut with_target: Vec<(u64, Tally, u16)> = Vec::new();
     for (&day, t) in &days {
+        let mut before_terms = false;
         let (target, f) = if day < oldest {
             report.notes.push(format!(
                 "{}: older than the hub's {retention}-day receipt retention, not judged",
@@ -403,17 +458,18 @@ pub(crate) fn check(
                 (Split::Auto, None) => (None, None),
                 (Split::Auto, Some(vs)) => match sa::params_for_day(vs, day) {
                     None => {
+                        before_terms = true;
                         report.notes.push(format!(
                             "{}: no terms in force publish split parameters",
                             label(day)
                         ));
                         (None, None)
                     }
-                    Some((_, p)) => match sa::compute(&mut shares, day, &p) {
+                    Some((_, p)) => match sa::compute_v2(&mut shares, day, &p) {
                         Ok(Some(v)) => (Some(v.upstream_bps), Some(v.f_bps)),
                         Ok(None) => {
                             report.notes.push(format!(
-                                "{}: the day before is not final on the share chain read",
+                                "{}: day t-2 lacked a finality witness at midnight",
                                 label(day)
                             ));
                             (None, None)
@@ -436,7 +492,38 @@ pub(crate) fn check(
                 .notes
                 .push(format!("{}: not over yet, not judged", label(day)));
         }
-        let fails = target.filter(|_| over).and_then(|s| day_fails(t, s));
+        if over
+            && day >= oldest
+            && t.receipts >= DAY_MIN_RECEIPTS
+            && !before_terms
+            && target.is_none()
+        {
+            uncertain = true;
+        }
+        let fails = target.filter(|_| over).and_then(|s| {
+            let rows = items.entry(day).or_default();
+            rows.sort_unstable();
+            let q = quantum(rows, s, refresh_secs.clamp(1, 300) * 1000);
+            quanta.insert(day, q);
+            if t.receipts < DAY_MIN_RECEIPTS {
+                return None;
+            }
+            let verdict = band(
+                t.work[1],
+                w,
+                U256::from(w) * U256::from(s),
+                DAY_TOLERANCE_BPS,
+                q,
+            );
+            if verdict.is_none() {
+                uncertain = true;
+                report.notes.push(format!(
+                    "{}: within the routing quantum (10000 Q_step = {q}), not judged",
+                    label(day)
+                ));
+            }
+            verdict
+        });
         if let Some(s) = target.filter(|_| over) {
             with_target.push((day, *t, s));
         }
@@ -446,16 +533,16 @@ pub(crate) fn check(
             judged += 1;
             if f {
                 failures.push(format!(
-                    "{}: {:.2}% of the miner's work went upstream ({} receipts{}), its split is {:.2}%{}",
+                    "{}: {} bps of the miner's work went upstream ({} receipts{}), its split is {} bps{}",
                     label(day),
-                    bps_of(t.work[1], w).unwrap_or(0) as f64 / 100.0,
+                    bps_of(t.work[1], w).unwrap_or(0),
                     t.receipts,
                     if t.left_out > 0 {
                         format!(", {} in outages left out", t.left_out)
                     } else {
                         String::new()
                     },
-                    target.unwrap_or(0) as f64 / 100.0,
+                    target.unwrap_or(0),
                     if outage_secs > cap_secs {
                         format!(
                             "; the hub listed {outage_secs} s of outage that day, \
@@ -498,16 +585,30 @@ pub(crate) fn check(
             tw += U256::from(d) * U256::from(*s);
         }
         let target = (w > 0).then(|| (tw / U256::from(w)).low_u64() as u16);
-        let fails = period_fails(&window);
+        let fails = if n >= PERIOD_MIN_RECEIPTS {
+            let q = quanta
+                .range(first..=last)
+                .fold(U256::zero(), |acc, (_, v)| acc + *v);
+            let verdict = band(w_up, w, tw, PERIOD_TOLERANCE_BPS, q);
+            if verdict.is_none() {
+                uncertain = true;
+                report
+                    .notes
+                    .push("30-day split within summed routing quanta, not judged".into());
+            }
+            verdict
+        } else {
+            None
+        };
         if let Some(f) = fails {
             judged += 1;
             if f {
                 failures.push(format!(
-                    "{} to {}: {:.2}% of the miner's work went upstream ({n} receipts), its split averages {:.2}%",
+                    "{} to {}: {} bps of the miner's work went upstream ({n} receipts), its split averages {} bps",
                     label(first),
                     label(last),
-                    bps_of(w_up, w).unwrap_or(0) as f64 / 100.0,
-                    target.unwrap_or(0) as f64 / 100.0
+                    bps_of(w_up, w).unwrap_or(0),
+                    target.unwrap_or(0)
                 ));
             }
         }
@@ -522,6 +623,7 @@ pub(crate) fn check(
     }
     Ok(Checked {
         failures,
+        uncertain,
         judged,
         report,
     })

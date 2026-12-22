@@ -8,7 +8,7 @@ on:
     inputs:
       tag:
         description: "Release tag to dry-run (e.g. v0.2.0-rc1)"
-        required: false
+        required: true
         type: string
 
 permissions:
@@ -19,15 +19,21 @@ jobs:
     name: Verify tag matches workspace version
     runs-on: ubuntu-latest
     outputs:
+      commit: ${{ steps.check.outputs.commit }}
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
       is_prerelease: ${{ steps.check.outputs.is_prerelease }}
       is_tag_push: ${{ steps.check.outputs.is_tag_push }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag) }}
       - name: Validate tag and Cargo.toml workspace version
         id: check
         env:
+          RELEASE_KEY: ${{ vars.RELEASE_PGP_PUBLIC_KEY }}
+          RELEASE_FPR: ${{ vars.RELEASE_PGP_FINGERPRINT }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
@@ -42,6 +48,17 @@ jobs:
             TAG="${INPUT_TAG:-v${CARGO_VERSION}}"
             IS_TAG_PUSH="false"
           fi
+
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+          ref="refs/tags/$TAG"
+          [[ "$(git rev-parse "$ref^{commit}")" == "$(git rev-parse HEAD)" ]]
+          [[ "$(git for-each-ref --format='%(tag)' "$ref")" == "$TAG" ]]
+          export GNUPGHOME="$(mktemp -d)"
+          [[ "$RELEASE_FPR" =~ ^[0-9A-F]{40}$ ]]
+          printf '%s\n' "$RELEASE_KEY" | gpg --batch --import
+          git verify-tag --raw "$ref" 2>sig.status
+          awk -v fp="$RELEASE_FPR" '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==fp {ok=1} END {exit !ok}' sig.status
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
           if [[ "$TAG" != "v${CARGO_VERSION}" && "$TAG" != "v${CARGO_VERSION}-rc"* ]]; then
             echo "Tag '${TAG}' does not match Cargo.toml workspace version '${CARGO_VERSION}' (expected v${CARGO_VERSION} or v${CARGO_VERSION}-rc*)" >&2
@@ -62,9 +79,82 @@ jobs:
             echo "is_tag_push=${IS_TAG_PUSH}"
           } >> "$GITHUB_OUTPUT"
 
+  test-gate:
+    name: Run fmt, clippy, and test gate before release
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-test-gate-bookworm
+      - name: Check formatting, lints, and workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+
+  regtest-smoke:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+      - name: Download and verify Bitcoin Core 31.2
+        run: |
+          set -euo pipefail
+          VER=31.2
+          TARBALL="bitcoin-${VER}-x86_64-linux-gnu.tar.gz"
+          mkdir -p /tmp/btc-dl
+          cd /tmp/btc-dl
+          curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VER}/${TARBALL}"
+          curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VER}/SHA256SUMS"
+          curl -fsSLO "https://bitcoincore.org/bin/bitcoin-core-${VER}/SHA256SUMS.asc"
+          export GNUPGHOME=/tmp/btc-gnupg
+          mkdir -m 0700 "$GNUPGHOME"
+          STATUS_FILE="${RUNNER_TEMP:-/tmp}/gpg.status"
+          gpg --batch --import "${GITHUB_WORKSPACE}/docker/bitcoin-core-keys/"*.gpg
+          gpg --batch --status-file "$STATUS_FILE" --verify SHA256SUMS.asc SHA256SUMS || true
+          if grep -E '^\[GNUPG:\] (BADSIG|REVKEYSIG) ' "$STATUS_FILE" >/dev/null; then
+            echo "Bad or revoked PGP signature detected on SHA256SUMS" >&2
+            exit 1
+          fi
+          GOOD_SIGS="$(awk '/^\[GNUPG:\] VALIDSIG / {print $NF}' "$STATUS_FILE" | sort -u | wc -l)"
+          rm -f "$STATUS_FILE"
+          [ "$GOOD_SIGS" -ge 3 ]
+          grep " ${TARBALL}\$" SHA256SUMS | sha256sum -c -
+          tar xzf "${TARBALL}" -C /tmp
+      - name: Run regtest smoke suites
+        env:
+          BIN: ${{ github.workspace }}/target/debug
+          BITCOIN_BIN: /tmp/bitcoin-31.2/bin
+        run: |
+          python3 -I tools/pyledger/pyledger.py fixtures/v1
+          node web/hb.test.js
+          bash scripts/regtest-smoke.sh
+          BDK=1 bash scripts/regtest-smoke.sh
+          FRAGMENTED=1 bash scripts/regtest-smoke.sh
+          CHEAT=underpay EXPECT_RULE=5 bash scripts/regtest-smoke.sh
+      - name: Build digest-pinned bitcoind image for Core RBF check
+        run: docker build -t hashbridge-bitcoind:31.2 -f docker/bitcoind.Dockerfile docker
+      - name: Run Bitcoin Core 31.2 RBF fee-bump check
+        run: bash scripts/core-rbf-check.sh
+
   build-tarballs:
     name: Build Linux tarball (${{ matrix.target }})
-    needs: verify-tag
+    needs: [verify-tag, test-gate, regtest-smoke]
     runs-on: ${{ matrix.runner }}
     container:
       image: rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0
@@ -78,6 +168,8 @@ jobs:
             runner: ${{ vars.ARM64_RUNNER || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-bookworm-${{ matrix.target }}
@@ -86,6 +178,7 @@ jobs:
           cargo build --release --locked --target "${{ matrix.target }}" \
             --bin hb-hub --bin auditor --bin hb-miner
       - name: Package release tarball
+        shell: bash
         env:
           TAG: ${{ needs.verify-tag.outputs.tag }}
           TARGET: ${{ matrix.target }}
@@ -112,10 +205,12 @@ jobs:
 
   sbom:
     name: Generate SBOMs (CycloneDX + SPDX)
-    needs: verify-tag
+    needs: [verify-tag, test-gate, regtest-smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
       - name: Generate CycloneDX JSON SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
@@ -137,7 +232,7 @@ jobs:
 
   container:
     name: Build and push multi-arch container image
-    needs: verify-tag
+    needs: [verify-tag, test-gate, regtest-smoke]
     if: vars.ENABLE_GHCR == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -150,6 +245,8 @@ jobs:
       HAS_COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Extract Docker metadata
@@ -182,11 +279,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Install cosign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true'
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Sign container image digest (key-based or GitHub OIDC keyless)
         id: sign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true'
         env:
           IMAGE_NAME: ${{ fromJson(steps.meta.outputs.json).tags[0] }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
@@ -196,9 +293,15 @@ jobs:
           set -euo pipefail
           IMAGE_REPO="${IMAGE_NAME%:*}"
           if [ -n "${COSIGN_PRIVATE_KEY}" ]; then
+            cosign public-key --key env://COSIGN_PRIVATE_KEY > project.pub
             cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE_REPO}@${IMAGE_DIGEST}"
           else
             cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          fi
+          if [ -n "$COSIGN_PRIVATE_KEY" ]; then
+            cosign verify --key project.pub "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          else
+            cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com "${IMAGE_REPO}@${IMAGE_DIGEST}"
           fi
           echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
       - name: Attest container build provenance (GitHub OIDC)
@@ -232,10 +335,10 @@ jobs:
           LC_ALL=C sha256sum hashbridge-pool-*.tar.gz hashbridge-pool-*.json > SHA256SUMS
           cat SHA256SUMS
       - name: Install cosign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true'
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Sign SHA256SUMS with cosign (key-based or GitHub OIDC keyless)
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true'
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
@@ -251,6 +354,13 @@ jobs:
               --output-certificate dist/SHA256SUMS.pem \
               dist/SHA256SUMS
           fi
+          if [ -n "$COSIGN_PRIVATE_KEY" ]; then
+            cosign public-key --key env://COSIGN_PRIVATE_KEY > project.pub
+            cosign verify-blob --key project.pub --signature dist/SHA256SUMS.sig dist/SHA256SUMS
+          else
+            cosign verify-blob --certificate dist/SHA256SUMS.pem --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com --signature dist/SHA256SUMS.sig dist/SHA256SUMS
+          fi
+          (cd dist && sha256sum --check SHA256SUMS)
       - name: Attest SHA256SUMS and tarballs build provenance (GitHub OIDC)
         if: needs.verify-tag.outputs.is_tag_push == 'true' && github.server_url == 'https://github.com'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2

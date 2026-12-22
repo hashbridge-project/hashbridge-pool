@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! The HashBridge hub (spec §4): share engine with signed receipts and ledger
 //! snapshots, Stratum V1 ingress, the signed HTTP API (spec §9 / Reference
 //! schemas), a link to the federation sidecar, the link to an upstream pool
@@ -9,13 +10,16 @@ pub mod api;
 pub mod bitcoind;
 pub mod chain;
 pub mod config;
+pub mod core_wallet;
 pub mod ehash;
 pub mod engine;
 pub mod fedwatch;
 pub mod nip98;
+pub mod node_health;
 pub mod node_link;
 pub mod p2pool_api;
 pub mod pools;
+pub mod reconcile;
 pub mod relay;
 pub mod sidecar;
 pub mod split;

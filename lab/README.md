@@ -3,7 +3,7 @@
 A HashBridge hub on a private signet that any Stratum V1 miner can point at:
 Bitaxe, Antminer, Whatsminer, or `hb-miner` on a CPU. Everything runs in Docker:
 
-- `bitcoind`: Bitcoin Core 28.1, official binaries verified against `SHA256SUMS`.
+- `bitcoind`: Bitcoin Core 31.2, official binaries verified against `SHA256SUMS`.
   Private signet with `signetchallenge=51`: anyone can mine, no signet signature,
   difficulty starts at signet's minimum and retargets every 2,016 blocks.
 - `hub`: `hb-hub` in standalone mode. Stratum, signed receipts, a snapshot per job

@@ -6,8 +6,9 @@
 //! pays through [`crate::wallet`] instead.
 
 use crate::chain::{
-    Bump, ChainBackend, Consolidation, PaidFee, PaymentState, Template, TooManyInputs,
-    CONSOLIDATION_MAX_INPUTS,
+    anchor_outputs, tx_inputs, AnchorSeen, AnchorSpend, Bump, ChainBackend, Consolidation,
+    OutPoint, PaidFee, PaymentState, ScanAsk, Template, TooManyInputs, WalletBalances, WalletScan,
+    WalletSpend, ANCHOR_SATS, CONSOLIDATION_MAX_INPUTS,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -27,7 +28,17 @@ pub struct BitcoindRpc {
     wallet: Option<String>,
     chain: String,
     fees: Mutex<HashMap<Hash32, PaidFee>>,
+    /// The wallet's anchor script, once derived.
+    anchor: Mutex<Option<Vec<u8>>>,
+    /// The wallet is only looked at: nothing is asked of it that changes it.
+    inspecting: bool,
 }
+
+/// `scantxoutset` reads every unspent output there is: minutes on mainnet.
+const UTXO_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1_800);
+
+/// The most outpoints asked of `gettxspendingprevout` at once.
+const PREVOUTS_PER_CALL: usize = 1_000;
 
 impl BitcoindRpc {
     pub fn new(cfg: &crate::config::BitcoindCfg, chain: &str) -> Result<Self> {
@@ -48,7 +59,17 @@ impl BitcoindRpc {
             wallet: cfg.wallet.clone(),
             chain: chain.to_string(),
             fees: Mutex::new(HashMap::new()),
+            anchor: Mutex::new(None),
+            inspecting: false,
         })
+    }
+
+    /// This client, for a dry run: it takes no address from the wallet, not even the anchor's.
+    pub fn inspecting(self) -> Self {
+        Self {
+            inspecting: true,
+            ..self
+        }
     }
 
     /// The display hash of the main-chain block at `height`, `None` above the tip.
@@ -112,7 +133,8 @@ impl BitcoindRpc {
             json!([inputs, outputs, 0, true]),
             false,
         )?;
-        let funded = match self.call("fundrawtransaction", json!([unfunded, options]), true) {
+        let funded = match self.call_amounts("fundrawtransaction", json!([unfunded, options]), true)
+        {
             Ok(funded) => funded,
             Err(e) if too_many_inputs(&e.to_string()) => {
                 return Err(TooManyInputs(e.to_string()).into())
@@ -189,6 +211,9 @@ impl BitcoindRpc {
         if script == avoid_script {
             bail!("bitcoind's wallet gave the payout address {address} as a change address");
         }
+        if script == self.anchor_address()?.0 {
+            bail!("bitcoind's wallet gave the anchor address {address} as a change address");
+        }
         let inputs: Vec<&Value> = coins.iter().map(|(c, _)| c).collect();
         let mut output = serde_json::Map::new();
         output.insert(
@@ -207,6 +232,268 @@ impl BitcoindRpc {
             raw,
             inputs: coins.len(),
         })
+    }
+
+    /// Where the anchor output `a` stands: in the UTXO set or the mempool, spent by
+    /// `in_mempool` or by one of the wallet's `spends`, or neither.
+    fn anchor_seen(
+        &self,
+        a: &OutPoint,
+        in_mempool: Option<Hash32>,
+        spends: &BTreeMap<Hash32, Option<u32>>,
+    ) -> Result<AnchorSeen> {
+        if let Some(by) = in_mempool {
+            return Ok(AnchorSeen::SpentBy(by));
+        }
+        let out = self.call(
+            "gettxout",
+            json!([display_hex(&a.txid), a.vout, true]),
+            false,
+        )?;
+        if !out.is_null() {
+            return Ok(AnchorSeen::Unspent);
+        }
+        for txid in spends.keys() {
+            let t = match self.call("gettransaction", json!([display_hex(txid)]), true) {
+                Ok(t) => t,
+                Err(e) if e.to_string().contains("-5") => continue,
+                Err(e) => return Err(e),
+            };
+            let raw = hex::decode(t["hex"].as_str().unwrap_or("")).unwrap_or_default();
+            if tx_inputs(&raw).is_some_and(|i| i.contains(a)) {
+                return Ok(AnchorSeen::SpentBy(*txid));
+            }
+        }
+        Ok(AnchorSeen::Missing)
+    }
+
+    /// The mempool's transactions spending any of `coins` (`{"txid", "vout"}`), with the coin.
+    fn spending_of(&self, coins: &[Value]) -> Result<Vec<(OutPoint, Hash32)>> {
+        let mut out = Vec::new();
+        for some in coins.chunks(PREVOUTS_PER_CALL) {
+            let r = self.call("gettxspendingprevout", json!([some]), false)?;
+            for s in r
+                .as_array()
+                .ok_or_else(|| anyhow!("gettxspendingprevout: not a list"))?
+            {
+                let Some(by) = s["spendingtxid"].as_str() else {
+                    continue;
+                };
+                let of = OutPoint {
+                    txid: from_display_hex(s["txid"].as_str().unwrap_or(""))?,
+                    vout: s["vout"].as_u64().unwrap_or(0) as u32,
+                };
+                out.push((of, from_display_hex(by)?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The mempool's transactions spending any of `coins`, with the coin.
+    pub fn spending(&self, coins: &[OutPoint]) -> Result<Vec<(OutPoint, Hash32)>> {
+        let coins: Vec<Value> = coins
+            .iter()
+            .map(|c| json!({ "txid": display_hex(&c.txid), "vout": c.vout }))
+            .collect();
+        self.spending_of(&coins)
+    }
+
+    /// A transaction the wallet knows, or the node still finds, and its block's height.
+    pub fn wallet_tx(&self, txid: &Hash32) -> Result<Option<(Vec<u8>, Option<u32>)>> {
+        let id = display_hex(txid);
+        let (raw, height) = match self.call("gettransaction", json!([id]), true) {
+            Ok(t) => {
+                let mined = t["confirmations"].as_i64().unwrap_or(0) > 0;
+                let height = t["blockheight"].as_u64().filter(|_| mined);
+                (t["hex"].as_str().map(str::to_string), height)
+            }
+            Err(e) if e.to_string().contains("-5") => {
+                match self.call("getrawtransaction", json!([id, 0]), false) {
+                    Ok(t) => (t.as_str().map(str::to_string), None),
+                    Err(e) if e.to_string().contains("-5") => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let raw = raw.ok_or_else(|| anyhow!("{id}: no transaction"))?;
+        Ok(Some((hex::decode(raw)?, height.map(|h| h as u32))))
+    }
+
+    /// Whether the wallet can spend an output paying `script`.
+    pub fn script_is_mine(&self, script: &[u8]) -> Result<bool> {
+        let Ok(address) = script_to_address(script, &self.chain) else {
+            return Ok(false);
+        };
+        let info = self.call("getaddressinfo", json!([address]), true)?;
+        Ok(info["ismine"].as_bool() == Some(true))
+    }
+
+    /// The transactions with an unspent output paying `script` (`scantxoutset`).
+    pub fn paying_txids(&self, script: &[u8]) -> Result<Vec<Hash32>> {
+        let found = self.call_for(
+            "scantxoutset",
+            json!(["start", [format!("raw({})", hex::encode(script))]]),
+            false,
+            Some(UTXO_SCAN_TIMEOUT),
+            false,
+        )?;
+        found["unspents"]
+            .as_array()
+            .ok_or_else(|| anyhow!("scantxoutset: no unspents"))?
+            .iter()
+            .map(|u| Ok(from_display_hex(u["txid"].as_str().unwrap_or(""))?))
+            .collect()
+    }
+
+    /// The wallet's anchor script and address: `Internal, 0` of its active P2WPKH descriptor
+    /// (P2TR where it has none). An index the wallet has yet to give out is taken here, so
+    /// that it is never a payment's change (a dry run leaves it).
+    fn anchor_address(&self) -> Result<(Vec<u8>, String)> {
+        if let Some(s) = self.anchor.lock().unwrap().clone() {
+            let a = script_to_address(&s, &self.chain)?;
+            return Ok((s, a));
+        }
+        let listed = self.call("listdescriptors", json!([false]), true)?;
+        let internal: Vec<&Value> = listed["descriptors"]
+            .as_array()
+            .ok_or_else(|| anyhow!("listdescriptors: no descriptors"))?
+            .iter()
+            .filter(|d| {
+                d["active"].as_bool() == Some(true) && d["internal"].as_bool() == Some(true)
+            })
+            .collect();
+        let of = |kind: &str| {
+            internal
+                .iter()
+                .find(|d| d["desc"].as_str().is_some_and(|s| s.starts_with(kind)))
+        };
+        let (d, change) = match (of("wpkh("), of("tr(")) {
+            (Some(d), _) => (d, "bech32"),
+            (None, Some(d)) => (d, "bech32m"),
+            _ => bail!(
+                "bitcoind's wallet has no active internal wpkh or tr descriptor to derive the \
+                 payment anchor from"
+            ),
+        };
+        let derived = self.call("deriveaddresses", json!([d["desc"], [0, 0]]), false)?;
+        let address = derived[0]
+            .as_str()
+            .ok_or_else(|| anyhow!("deriveaddresses returned no address"))?
+            .to_string();
+        let script = hubledger::btc::address_to_script(&address, Some(&self.chain))
+            .map_err(|e| anyhow!("deriveaddresses {address}: {e:?}"))?;
+        if !self.inspecting && d["next_index"].as_u64().or(d["next"].as_u64()) == Some(0) {
+            self.call("getrawchangeaddress", json!([change]), true)?;
+        }
+        *self.anchor.lock().unwrap() = Some(script.clone());
+        Ok((script, address))
+    }
+
+    /// Lock every coin at the anchor's address, so that `fundrawtransaction` never picks one:
+    /// a distribution names the one it spends itself. The wallet's locks are in its memory, so
+    /// they are put back before each transaction it funds.
+    fn lock_anchor_coins(&self) -> Result<()> {
+        let (_, address) = self.anchor_address()?;
+        let coins = self.coins_at(&address, 0)?;
+        if !coins.is_empty() {
+            self.call("lockunspent", json!([false, coins]), true)?;
+        }
+        Ok(())
+    }
+
+    /// What `getbalances` counts as trusted of the coins at the anchor's address: the wallet's, and
+    /// no payment's to spend but the anchor's own. They are locked, which `listunspent` leaves
+    /// out and `listaddressgroupings`, an address's part of the trusted balance, does not.
+    fn anchor_sats(&self) -> Result<u64> {
+        let (_, address) = self.anchor_address()?;
+        let groups = self.call_amounts("listaddressgroupings", json!([]), true)?;
+        groups
+            .as_array()
+            .ok_or_else(|| anyhow!("listaddressgroupings: not a list"))?
+            .iter()
+            .flat_map(|g| g.as_array().into_iter().flatten())
+            .find(|a| a[0].as_str() == Some(&address))
+            .map_or(Ok(0), |a| {
+                rpc_sats(&a[1]).ok_or_else(|| anyhow!("listaddressgroupings: no amount"))
+            })
+    }
+
+    /// The wallet's unlocked coins at `address`, `minconf` deep.
+    fn coins_at(&self, address: &str, minconf: u32) -> Result<Vec<Value>> {
+        let listed = self.call(
+            "listunspent",
+            json!([minconf, 9_999_999, [address], true]),
+            true,
+        )?;
+        Ok(listed
+            .as_array()
+            .ok_or_else(|| anyhow!("listunspent: not a list"))?
+            .iter()
+            .map(|c| json!({ "txid": c["txid"], "vout": c["vout"] }))
+            .collect())
+    }
+
+    /// Pay [`ANCHOR_SATS`] to the anchor at output 0 and `payouts` after it, spending
+    /// `inputs` and what else it needs, its change last.
+    fn fund_anchored(
+        &self,
+        inputs: Vec<Value>,
+        payouts: &BTreeMap<String, u64>,
+        avoid_script: &[u8],
+        extra: Value,
+        replaced: Option<&Value>,
+    ) -> Result<(Hash32, Vec<u8>)> {
+        self.lock_anchor_coins()?;
+        let (anchor, address) = self.anchor_address()?;
+        if payouts.contains_key(&address) {
+            bail!("a payout to the wallet's own anchor address {address}");
+        }
+        let one = |a: &String, s: u64| {
+            let mut o = serde_json::Map::new();
+            o.insert(a.clone(), rpc_btc(s));
+            Value::Object(o)
+        };
+        let mut outputs = vec![one(&address, ANCHOR_SATS)];
+        outputs.extend(payouts.iter().map(|(a, s)| one(a, *s)));
+        let mut options = json!({
+            "add_inputs": true,
+            "changePosition": outputs.len(),
+            "lockUnspents": true,
+            "replaceable": true,
+        });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            options[k] = v.clone();
+        }
+        let n = outputs.len();
+        let first = inputs.first().cloned();
+        let (txid, raw) =
+            self.fund_and_sign_keeping(json!(inputs), json!(outputs), options, replaced)?;
+        // The anchor first, spent and made, and at most one output more than was asked for,
+        // the change, to neither the anchor nor the payout script.
+        let tx = crate::chain::tx_of(&raw).ok_or_else(|| anyhow!("signed bytes not a tx"))?;
+        let spent = tx_inputs(&raw).unwrap_or_default();
+        let spends_first = first.is_none_or(|f| {
+            spent.first().is_some_and(|i| {
+                f["txid"].as_str() == Some(&display_hex(&i.txid))
+                    && f["vout"].as_u64() == Some(u64::from(i.vout))
+            })
+        });
+        let good = anchor_outputs(&raw, &anchor) == [0]
+            && tx.outputs.iter().filter(|o| o.script == anchor).count() == 1
+            && tx.outputs.len() <= n + 1
+            && tx.outputs.iter().skip(n).all(|o| o.script != avoid_script)
+            && spends_first;
+        if !good {
+            let undone = self
+                .call("decoderawtransaction", json!([hex::encode(&raw)]), false)
+                .and_then(|t| self.unlock_inputs_but(&t, replaced));
+            if let Err(e) = undone {
+                tracing::warn!("unlocking the coins of a payment refused: {e:#}");
+            }
+            bail!("bitcoind's wallet signed a payment that does not keep the anchor");
+        }
+        Ok((txid, raw))
     }
 
     /// Unlock the coins a decoded transaction (`decoderawtransaction`'s) spends.
@@ -259,6 +546,31 @@ impl BitcoindRpc {
             .iter()
             .map(|i| json!({ "txid": i["txid"], "vout": i["vout"], "sequence": 0xffff_fffdu32 }))
             .collect();
+        if bump.anchor.is_some() {
+            let kept = self.outputs_by_address(bump.payouts)?;
+            // As below: coins it adds are confirmed ones.
+            let (txid, raw) = self.fund_anchored(
+                inputs,
+                &kept,
+                bump.avoid_script,
+                json!({ "minconf": 1, "fee_rate": rate }),
+                Some(tx),
+            )?;
+            let signed = crate::chain::tx_of(&raw)
+                .map(|t| t.outputs)
+                .unwrap_or_default();
+            if !crate::chain::outputs_cover_distribution(&signed, bump.payouts)
+                && !bump.payouts.is_empty()
+            {
+                if let Err(e) = self.release_bump(&raw, bump.raw) {
+                    tracing::warn!("unlocking the coins of a fee bump refused: {e:#}");
+                }
+                bail!(
+                    "bitcoind's wallet signed a fee bump that does not pay what the original paid"
+                );
+            }
+            return Ok((txid, raw));
+        }
         let (outputs, options, kept) = if bump.payouts.is_empty() {
             let out = tx["vout"]
                 .as_array()
@@ -302,7 +614,8 @@ impl BitcoindRpc {
             self.fund_and_sign_keeping(json!(inputs), outputs, options, Some(tx))?;
         // What was signed pays each payout exactly, and its change, if any, not to the payout
         // address.
-        let signed = self.call("decoderawtransaction", json!([hex::encode(&raw)]), false)?;
+        let signed =
+            self.call_amounts("decoderawtransaction", json!([hex::encode(&raw)]), false)?;
         let mut paid: BTreeMap<String, u64> = BTreeMap::new();
         for o in signed["vout"].as_array().into_iter().flatten() {
             let a = o["scriptPubKey"]["address"]
@@ -326,16 +639,52 @@ impl BitcoindRpc {
     }
 
     fn call(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
+        self.call_for(method, params, use_wallet, None, false)
+    }
+
+    /// [`Self::call`] for an answer with amounts in it: every number of its that is no integer is
+    /// the string it was written as, for [`rpc_sats`].
+    fn call_amounts(&self, method: &str, params: Value, use_wallet: bool) -> Result<Value> {
+        self.call_for(method, params, use_wallet, None, true)
+    }
+
+    /// [`Self::call`], given `timeout` in all where one is named, its decimals kept as strings
+    /// with `amounts`.
+    fn call_for(
+        &self,
+        method: &str,
+        params: Value,
+        use_wallet: bool,
+        timeout: Option<std::time::Duration>,
+        amounts: bool,
+    ) -> Result<Value> {
         let url = match (&self.wallet, use_wallet) {
             (Some(w), true) => format!("{}/wallet/{}", self.url, w),
             _ => self.url.clone(),
         };
         let body = json!({ "jsonrpc": "1.0", "id": "hb", "method": method, "params": params });
-        let resp = crate::http()
+        // The process's agent gives up on a read after two minutes.
+        let slow;
+        let agent = match timeout {
+            Some(t) => {
+                slow = ureq::AgentBuilder::new()
+                    .timeout_connect(crate::HTTP_CONNECT_TIMEOUT)
+                    .timeout_read(t)
+                    .build();
+                &slow
+            }
+            None => crate::http(),
+        };
+        let resp = agent
             .post(&url)
             .set("Authorization", &self.auth)
             .send_json(body);
         let v: Value = match resp {
+            Ok(r) if amounts => {
+                let mut text = String::new();
+                r.into_reader().read_to_string(&mut text)?;
+                serde_json::from_str(&quote_decimals(&text))?
+            }
             Ok(r) => r.into_json()?,
             Err(ureq::Error::Status(_, r)) => {
                 r.into_json().map_err(|e| anyhow!("{method}: {e}"))?
@@ -361,16 +710,84 @@ fn too_many_inputs(error: &str) -> bool {
     error.contains("maximum weight") || error.contains("Transaction too large")
 }
 
-/// A JSON-RPC amount in BTC, in sats.
-fn rpc_sats(btc: &Value) -> Option<u64> {
-    btc.as_f64()
-        .filter(|b| *b >= 0.0)
-        .map(|b| (b * 100_000_000.0).round() as u64)
+/// `text`, a JSON document, with every number that is no integer in quotes, as it was written:
+/// `serde_json` would read it as a float.
+fn quote_decimals(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let (mut at, mut kept) = (0, 0);
+    while at < b.len() {
+        match b[at] {
+            b'"' => {
+                at += 1;
+                while at < b.len() && b[at] != b'"' {
+                    at += if b[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let from = at;
+                while at < b.len()
+                    && matches!(b[at], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    at += 1;
+                }
+                if b[from..at].iter().any(|c| matches!(c, b'.' | b'e' | b'E')) {
+                    out.push_str(&text[kept..from]);
+                    out.push('"');
+                    out.push_str(&text[from..at]);
+                    out.push('"');
+                    kept = at;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    out.push_str(&text[kept..]);
+    out
 }
 
-/// A JSON-RPC amount in BTC.
+/// A decimal number of BTC, such as `0.00001000` or `1e-5`, in sats, by integers alone. `None`
+/// for one below zero, finer than a satoshi, or no number.
+fn btc_sats(s: &str) -> Option<u64> {
+    let (mantissa, exp) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{part}");
+    if digits.is_empty() || digits.len() > 30 || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u128 = digits.parse().ok()?;
+    if n == 0 {
+        return Some(0);
+    }
+    let shift = exp
+        .checked_add(8)?
+        .checked_sub(i32::try_from(part.len()).ok()?)?;
+    let by = 10u128.checked_pow(shift.unsigned_abs())?;
+    let sats = if shift >= 0 {
+        n.checked_mul(by)?
+    } else {
+        (n % by == 0).then_some(n / by)?
+    };
+    u64::try_from(sats).ok()
+}
+
+/// A JSON-RPC amount in BTC, in sats: an integer, or a decimal as [`BitcoindRpc::call_amounts`]
+/// keeps it. A float is none.
+fn rpc_sats(btc: &Value) -> Option<u64> {
+    match btc {
+        Value::String(s) => btc_sats(s),
+        Value::Number(n) => n.as_u64()?.checked_mul(100_000_000),
+        _ => None,
+    }
+}
+
+/// A JSON-RPC amount in BTC, which Bitcoin Core takes as a string too, to the satoshi.
 fn rpc_btc(sats: u64) -> Value {
-    json!(sats as f64 / 100_000_000.0)
+    json!(format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000))
 }
 
 pub use hubledger::btc::script_to_address;
@@ -539,6 +956,7 @@ impl ChainBackend for BitcoindRpc {
         if self.wallet.is_none() {
             bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
         }
+        self.lock_anchor_coins()?;
         let obj: serde_json::Map<String, Value> = self
             .outputs_by_address(outputs)?
             .into_iter()
@@ -551,17 +969,177 @@ impl ChainBackend for BitcoindRpc {
         )
     }
 
+    fn anchor_script(&self) -> Result<Option<Vec<u8>>> {
+        if self.wallet.is_none() {
+            bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
+        }
+        Ok(Some(self.anchor_address()?.0))
+    }
+
+    fn sign_anchored(
+        &self,
+        from_script: &[u8],
+        outputs: &[TxOut],
+        anchor: &AnchorSpend<'_>,
+    ) -> Result<(Hash32, Vec<u8>)> {
+        if self.anchor_address()?.0 != anchor.script {
+            bail!("bitcoind's wallet is not the one whose anchor the hub holds");
+        }
+        let o = anchor.outpoint;
+        let input = json!({ "txid": display_hex(&o.txid), "vout": o.vout });
+        let payouts = self.outputs_by_address(outputs)?;
+        self.fund_anchored(vec![input], &payouts, from_script, json!({}), None)
+    }
+
+    fn sign_anchor_init(
+        &self,
+        anchor_script: &[u8],
+        avoid_script: &[u8],
+    ) -> Result<(Hash32, Vec<u8>)> {
+        let (script, address) = self.anchor_address()?;
+        if script != anchor_script {
+            bail!("bitcoind's wallet is not the one whose anchor the hub holds");
+        }
+        // Coins already there were locked by an earlier try; they are this one's to spend.
+        let locked: Vec<Value> = self
+            .call("listlockunspent", json!([]), true)?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for l in &locked {
+            let out = self.call("gettxout", json!([l["txid"], l["vout"], true]), false)?;
+            if out["scriptPubKey"]["address"].as_str() == Some(&address) {
+                self.call("lockunspent", json!([true, [l]]), true)?;
+            }
+        }
+        let coins = self.coins_at(&address, 1)?;
+        self.fund_anchored(coins, &BTreeMap::new(), avoid_script, json!({}), None)
+    }
+
+    /// The wallet's own record of its transactions (`listsinceblock`), which its chain scan and
+    /// the mempool feed, with each unspent coin checked for a spender in the mempool
+    /// (`gettxspendingprevout`) and the anchor looked up in the UTXO set.
+    fn scan_wallet(&self, ask: &ScanAsk) -> Result<WalletScan> {
+        let info = self.call("getblockchaininfo", json!([]), false)?;
+        let (blocks, headers) = (
+            info["blocks"].as_u64().unwrap_or(0),
+            info["headers"].as_u64().unwrap_or(0),
+        );
+        if blocks < headers
+            || (self.chain == "mainnet" && info["initialblockdownload"].as_bool() != Some(false))
+        {
+            bail!("bitcoind is still reading the chain ({blocks} of {headers} blocks)");
+        }
+        let wallet = self.call("getwalletinfo", json!([]), true)?;
+        if wallet["scanning"].is_object() {
+            bail!("bitcoind's wallet is still scanning the chain");
+        }
+        let tip = blocks as u32;
+        let tip_hash = from_display_hex(info["bestblockhash"].as_str().unwrap_or(""))
+            .context("getblockchaininfo: bestblockhash")?;
+        let from = match ask.since {
+            Some(h) => self
+                .block_hash(h.min(tip))?
+                .ok_or_else(|| anyhow!("no block at height {h}"))?,
+            None => String::new(),
+        };
+        let (script, address) = self.anchor_address()?;
+        if script != ask.anchor_script {
+            bail!("bitcoind's wallet is not the one whose anchor the hub holds");
+        }
+        // include_watchonly, include_removed, include_change: a transfer to the wallet itself
+        // is a spend too.
+        let listed = self.call("listsinceblock", json!([from, 1, true, false, true]), true)?;
+        let mut spends: BTreeMap<Hash32, Option<u32>> = BTreeMap::new();
+        let mut touched: std::collections::BTreeSet<Hash32> = Default::default();
+        for t in listed["transactions"]
+            .as_array()
+            .ok_or_else(|| anyhow!("listsinceblock: no transactions"))?
+        {
+            let txid = from_display_hex(t["txid"].as_str().unwrap_or(""))
+                .context("listsinceblock: a txid")?;
+            if t["address"].as_str() == Some(&address) {
+                touched.insert(txid);
+            }
+            // One a block's transaction conflicts with spends nothing.
+            let confirmations = t["confirmations"].as_i64().unwrap_or(0);
+            if t["category"].as_str() == Some("send") && confirmations >= 0 {
+                let height = t["blockheight"].as_u64().map(|h| h as u32);
+                spends.insert(txid, height.filter(|_| confirmations > 0));
+            }
+        }
+        let unspent = self.call("listunspent", json!([0, 9_999_999, [], true]), true)?;
+        let mut coins: Vec<Value> = unspent
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| json!({ "txid": c["txid"], "vout": c["vout"] }))
+            .collect();
+        if let Some(a) = ask.anchor {
+            coins.push(json!({ "txid": display_hex(&a.txid), "vout": a.vout }));
+        }
+        let mut anchor_spender = None;
+        for (of, by) in self.spending_of(&coins)? {
+            spends.entry(by).or_insert(None);
+            if Some(of) == ask.anchor {
+                anchor_spender = Some(by);
+            }
+        }
+        if ask.history {
+            // What pays the script now, whatever the wallet's birthday made it miss: each
+            // distribution leaves an anchor behind it, so the chain of them always ends in one.
+            touched.extend(self.paying_txids(&script)?);
+        }
+        let anchor = match ask.anchor {
+            None => None,
+            Some(a) => Some(self.anchor_seen(&a, anchor_spender, &spends)?),
+        };
+        Ok(WalletScan {
+            tip,
+            tip_hash,
+            spends: spends
+                .into_iter()
+                .map(|(txid, height)| WalletSpend { txid, height })
+                .collect(),
+            touched: touched.into_iter().collect(),
+            anchor,
+        })
+    }
+
+    fn wallet_balances(&self) -> Result<Option<WalletBalances>> {
+        if self.wallet.is_none() {
+            return Ok(None);
+        }
+        let b = self.call_amounts("getbalances", json!([]), true)?;
+        let sats =
+            |k: &str| rpc_sats(&b["mine"][k]).ok_or_else(|| anyhow!("getbalances: no mine.{k}"));
+        let trusted = sats("trusted")?;
+        Ok(Some(WalletBalances {
+            total: trusted
+                .saturating_add(sats("untrusted_pending")?)
+                .saturating_add(sats("immature")?),
+            spendable: trusted.saturating_sub(self.anchor_sats()?),
+            coinbases_to: b["lastprocessedblock"]["height"]
+                .as_u64()
+                .and_then(|h| u32::try_from(h).ok())
+                .map(|h| h.saturating_sub(100)),
+        }))
+    }
+
     /// From `listunspent`: confirmed, spendable and unlocked coins, immature coinbases left out.
     fn sign_consolidation(&self, sats: u64, avoid_script: &[u8]) -> Result<Vec<Consolidation>> {
         if self.wallet.is_none() {
             bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
         }
-        let listed = self.call("listunspent", json!([1, 9_999_999, [], false]), true)?;
+        self.lock_anchor_coins()?;
+        let anchor = self.anchor_address()?.1;
+        let listed = self.call_amounts("listunspent", json!([1, 9_999_999, [], false]), true)?;
         let mut coins: Vec<(Value, u64)> = listed
             .as_array()
             .ok_or_else(|| anyhow!("listunspent: not a list"))?
             .iter()
             .filter(|c| c["spendable"].as_bool() == Some(true))
+            .filter(|c| c["address"].as_str() != Some(&anchor))
             .filter_map(|c| {
                 let outpoint = json!({ "txid": c["txid"], "vout": c["vout"] });
                 Some((outpoint, rpc_sats(&c["amount"])?))
@@ -630,6 +1208,93 @@ impl ChainBackend for BitcoindRpc {
         })
     }
 
+    fn check_replacement(
+        &self,
+        txid: &Hash32,
+        expected: &[TxOut],
+    ) -> Result<crate::chain::ReplacementCheck> {
+        use crate::chain::{outputs_cover_distribution, ReplacementCheck, PAYMENT_FINALITY};
+        let id = display_hex(txid);
+        let t = match self.call("gettransaction", json!([id]), true) {
+            Ok(t) => t,
+            Err(e) if e.to_string().contains("-5") => return Ok(ReplacementCheck::Pending),
+            Err(e) => return Err(e),
+        };
+        let confirmations = t["confirmations"].as_i64().unwrap_or(0);
+        if confirmations >= 0 {
+            return Ok(ReplacementCheck::Pending);
+        }
+        // Check every wallet conflict first: if a confirmed replacement (e.g. an operator
+        // `bumpfee`) paid every expected output, record it as the payment instead of re-crediting!
+        // R2: Never return `NotPaid` unless `walletconflicts` is present AND every conflict was
+        // read and parsed cleanly without paying `expected`. Any RPC error propagates as `Err`,
+        // and any unreadable/malformed conflict keeps the distribution `Pending`.
+        let Some(conflicts) = t["walletconflicts"].as_array() else {
+            return Ok(ReplacementCheck::Pending);
+        };
+        // The anchor the recorded transaction spends, if it is one that does.
+        let script = self.anchor_address()?.0;
+        let anchor_in = t["hex"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|raw| !anchor_outputs(raw, &script).is_empty())
+            .and_then(|raw| tx_inputs(&raw)?.first().copied());
+        let mut unreadable = false;
+        for cid_val in conflicts {
+            let Some(cid) = cid_val.as_str() else {
+                unreadable = true;
+                continue;
+            };
+            let ct = self.call("gettransaction", json!([cid]), true)?;
+            if ct["confirmations"].as_i64().unwrap_or(0) <= 0 {
+                continue;
+            }
+            let Some(height) = ct["blockheight"].as_u64() else {
+                unreadable = true;
+                continue;
+            };
+            let Some(hex_s) = ct["hex"].as_str() else {
+                unreadable = true;
+                continue;
+            };
+            let Ok(raw) = hex::decode(hex_s) else {
+                unreadable = true;
+                continue;
+            };
+            let Some(parsed) = crate::chain::tx_of(&raw) else {
+                unreadable = true;
+                continue;
+            };
+            let spends_anchor =
+                anchor_in.is_some_and(|a| tx_inputs(&raw).is_none_or(|inputs| inputs.contains(&a)));
+            if spends_anchor || parsed.outputs.iter().any(|o| o.script == script) {
+                return Ok(ReplacementCheck::Anchored {
+                    txid: parsed.txid,
+                    raw,
+                    height: height as u32,
+                });
+            }
+            if outputs_cover_distribution(&parsed.outputs, expected) {
+                return Ok(ReplacementCheck::PaidByReplacement {
+                    txid: parsed.txid,
+                    raw,
+                    height: height as u32,
+                });
+            }
+        }
+        if unreadable {
+            return Ok(ReplacementCheck::Pending);
+        }
+        // Only declare NotPaid once every conflict was verified non-paying AND the conflict
+        // is at least PAYMENT_FINALITY (6) blocks deep.
+        let depth = (-confirmations) as u32;
+        if depth < PAYMENT_FINALITY {
+            Ok(ReplacementCheck::Pending)
+        } else {
+            Ok(ReplacementCheck::NotPaid)
+        }
+    }
+
     fn payment_fee(&self, raw: &[u8]) -> Result<Option<PaidFee>> {
         let Some(tx) = crate::chain::tx_of(raw) else {
             return Ok(None);
@@ -646,7 +1311,7 @@ impl ChainBackend for BitcoindRpc {
         if self.wallet.is_none() {
             bail!("no bitcoind wallet configured for distribution (bitcoind.wallet)");
         }
-        let tx = self.call(
+        let tx = self.call_amounts(
             "decoderawtransaction",
             json!([hex::encode(bump.raw)]),
             false,
@@ -659,6 +1324,7 @@ impl ChainBackend for BitcoindRpc {
         }
         // BIP-125's rules are reckoned from the fee it replaces: not known, no bump. (A merge's
         // fee comes from its one output: taking it as 0 would pay the new fee twice.)
+        self.lock_anchor_coins()?;
         let prev_fee = bump
             .prev_fee_sats
             .ok_or_else(|| anyhow!("the fee of {txid} is not known: it is not bumped"))?;
@@ -778,10 +1444,342 @@ mod tests {
 
     #[test]
     fn rpc_amounts_are_exact() {
-        assert_eq!(rpc_sats(&json!(0.3)), Some(30_000_000));
-        assert_eq!(rpc_sats(&json!(62051.12345678)), Some(6_205_112_345_678));
-        assert_eq!(rpc_sats(&json!(-1.0)), None);
-        assert_eq!(rpc_btc(30_000_000).to_string(), "0.3");
-        assert_eq!(rpc_btc(6_205_112_345_678).to_string(), "62051.12345678");
+        for (text, sats) in [
+            ("0.30000000", Some(30_000_000)),
+            ("0.3", Some(30_000_000)),
+            ("1e-08", Some(1)),
+            ("1.5E+2", Some(15_000_000_000)),
+            ("0E-8", Some(0)),
+            // More digits than a float holds.
+            ("90071992.54740993", Some(9_007_199_254_740_993)),
+            ("20999999.97690001", Some(2_099_999_997_690_001)),
+            // No amount of satoshis: refused, not rounded.
+            ("0.000000015", None),
+            ("-1.00000000", None),
+            ("1e99", None),
+            ("1e-400", None),
+            ("", None),
+            (".", None),
+            ("1.2.3", None),
+            ("NaN", None),
+            ("184467440738.00000000", None),
+        ] {
+            assert_eq!(rpc_sats(&json!(text)), sats, "{text}");
+        }
+        assert_eq!(rpc_sats(&json!(2)), Some(200_000_000));
+        assert_eq!(rpc_sats(&json!(0.3)), None, "a float is not read");
+        for sats in [0, 1, 30_000_000, 6_205_112_345_678, 9_007_199_254_740_993] {
+            assert_eq!(rpc_sats(&rpc_btc(sats)), Some(sats));
+        }
+        assert_eq!(rpc_btc(30_000_001), json!("0.30000001"));
+        // What the answer says in strings, escapes and all, is left alone.
+        let raw = r#"{"a":90071992.54740993,"b":[-1.5,2,1e-8],"c":"x \\\" 1.5 {","d":7}"#;
+        let v: Value = serde_json::from_str(&quote_decimals(raw)).unwrap();
+        assert_eq!(v["a"], "90071992.54740993");
+        assert_eq!(v["b"], json!(["-1.5", 2, "1e-8"]));
+        assert_eq!(v["c"], "x \\\" 1.5 {");
+        assert_eq!(v["d"], 7);
+    }
+
+    /// R2: If `bitcoind` fails or returns unparseable data when looking up a transaction in
+    /// `walletconflicts`, `BitcoindRpc::check_replacement` must NEVER return `Ok(NotPaid)`
+    /// even when `-confirmations >= PAYMENT_FINALITY` (6).
+    #[test]
+    fn r2_check_replacement_fail_closed_on_rpc_error_or_unreadable_conflict() {
+        use crate::chain::ReplacementCheck;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Build a minimal valid legacy transaction paying 100_000 sats to `miner_script`.
+        let miner_script = vec![
+            0x00, 0x14, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        ];
+        let mut paying_tx = Vec::new();
+        paying_tx.extend_from_slice(&2u32.to_le_bytes()); // version
+        paying_tx.push(1); // 1 input
+        paying_tx.extend_from_slice(&[0xaa; 32]); // prevout txid
+        paying_tx.extend_from_slice(&0u32.to_le_bytes()); // prevout vout
+        paying_tx.push(0); // scriptSig len
+        paying_tx.extend_from_slice(&0xffff_fffdu32.to_le_bytes()); // sequence
+        paying_tx.push(1); // 1 output
+        paying_tx.extend_from_slice(&100_000u64.to_le_bytes());
+        paying_tx.push(miner_script.len() as u8);
+        paying_tx.extend_from_slice(&miner_script);
+        paying_tx.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        let paying_hex = hex::encode(&paying_tx);
+
+        // Mode 0 = paying conflict, 1 = HTTP 503 on conflict lookup, 2 = malformed hex on conflict.
+        let mode = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode_srv = mode.clone();
+        let paying_hex_srv = paying_hex.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut req_bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut hdr_end: Option<usize> = None;
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (hdr_end, content_len) {
+                        if req_bytes.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
+                let orig_id = "11".repeat(32);
+                let conf_id = "22".repeat(32);
+                let m = mode_srv.load(Ordering::SeqCst);
+                let wpkh = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+                let (status, body) = if req.contains("listdescriptors") {
+                    let d = json!({ "desc": "wpkh(x)#y", "active": true, "internal": true,
+                        "next_index": 1 });
+                    let r = json!({ "result": { "descriptors": [d] }, "error": null, "id": 1 });
+                    ("200 OK", r.to_string())
+                } else if req.contains("deriveaddresses") {
+                    let r = json!({ "result": [wpkh], "error": null, "id": 1 });
+                    ("200 OK", r.to_string())
+                } else if req.contains(&orig_id) {
+                    (
+                        "200 OK",
+                        json!({
+                            "result": {
+                                "confirmations": -7,
+                                "walletconflicts": [conf_id]
+                            },
+                            "error": null,
+                            "id": 1
+                        })
+                        .to_string(),
+                    )
+                } else if m == 1 {
+                    (
+                        "503 Service Unavailable",
+                        "work queue depth exceeded".into(),
+                    )
+                } else if m == 2 {
+                    (
+                        "200 OK",
+                        json!({
+                            "result": {
+                                "confirmations": 7,
+                                "blockheight": 100,
+                                "hex": "not-valid-hex!!"
+                            },
+                            "error": null,
+                            "id": 1
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "result": {
+                                "confirmations": 7,
+                                "blockheight": 100,
+                                "hex": paying_hex_srv
+                            },
+                            "error": null,
+                            "id": 1
+                        })
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let cfg = crate::config::BitcoindCfg {
+            rpc_url: format!("http://{addr}"),
+            rpc_user: Some("u".into()),
+            rpc_password: Some("p".into()),
+            wallet: Some("hub".into()),
+            ..Default::default()
+        };
+        let rpc = BitcoindRpc::new(&cfg, "regtest").unwrap();
+        let orig = [0x11; 32];
+        let expected = vec![TxOut {
+            value: 100_000,
+            script: miner_script,
+        }];
+
+        // Mode 0: valid paying replacement -> PaidByReplacement.
+        mode.store(0, Ordering::SeqCst);
+        let r0 = rpc.check_replacement(&orig, &expected).unwrap();
+        assert!(
+            matches!(r0, ReplacementCheck::PaidByReplacement { height: 100, .. }),
+            "expected PaidByReplacement, got {r0:?}"
+        );
+
+        // Mode 1: HTTP 503 on conflict lookup -> MUST NOT return Ok(NotPaid)!
+        mode.store(1, Ordering::SeqCst);
+        let r1 = rpc.check_replacement(&orig, &expected);
+        assert!(
+            !matches!(r1, Ok(ReplacementCheck::NotPaid)),
+            "HTTP 503 on conflict lookup must never return NotPaid, got {r1:?}"
+        );
+        assert!(r1.is_err(), "expected Err on HTTP 503, got {r1:?}");
+
+        // Mode 2: malformed conflict hex -> MUST return Pending (never NotPaid)!
+        mode.store(2, Ordering::SeqCst);
+        let r2 = rpc.check_replacement(&orig, &expected).unwrap();
+        assert_eq!(
+            r2,
+            ReplacementCheck::Pending,
+            "unreadable conflict hex must return Pending"
+        );
+    }
+
+    /// A node answering each request with `answer`'s result, as JSON, for its method and params.
+    fn node(answer: impl Fn(&str, &Value) -> String + Send + 'static) -> BitcoindRpc {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let mut r = BufReader::new(s);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    let l = line.trim().to_ascii_lowercase();
+                    if let Some(n) = l.strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    if l.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let q: Value = serde_json::from_slice(&body).unwrap();
+                let result = answer(q["method"].as_str().unwrap(), &q["params"]);
+                let body = format!(r#"{{"result":{result},"error":null,"id":"hb"}}"#);
+                let _ = write!(
+                    r.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let cfg = crate::config::BitcoindCfg {
+            rpc_url: format!("http://{addr}"),
+            rpc_user: Some("u".into()),
+            rpc_password: Some("p".into()),
+            wallet: Some("hub".into()),
+            ..Default::default()
+        };
+        BitcoindRpc::new(&cfg, "regtest").unwrap()
+    }
+
+    /// A wallet of more coins than fit in twenty calls: every one is asked about, and the spend
+    /// of the last is found. A dry run takes no address from the wallet to read it.
+    #[test]
+    fn a_wallet_of_many_coins_is_scanned_whole() {
+        use std::sync::{Arc, Mutex};
+        const COINS: usize = 20_501;
+        let asked: Arc<Mutex<Vec<String>>> = Default::default();
+        let log = asked.clone();
+        let rpc = node(move |method, params| {
+            log.lock().unwrap().push(method.to_string());
+            let result: Value = match method {
+                "getblockchaininfo" => {
+                    json!({ "blocks": 9, "headers": 9, "bestblockhash": "0b".repeat(32) })
+                }
+                "getwalletinfo" => json!({ "scanning": false }),
+                "listdescriptors" => json!({ "descriptors": [{ "desc": "wpkh(x)#y",
+                    "active": true, "internal": true, "next_index": 0 }] }),
+                "deriveaddresses" => json!(["bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"]),
+                "listsinceblock" => json!({ "transactions": [] }),
+                "listunspent" => (0..COINS)
+                    .map(|n| json!({ "txid": "0c".repeat(32), "vout": n }))
+                    .collect(),
+                "gettxspendingprevout" => params[0]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let mut c = c.clone();
+                        if c["vout"].as_u64() == Some(COINS as u64 - 1) {
+                            c["spendingtxid"] = json!("0d".repeat(32));
+                        }
+                        c
+                    })
+                    .collect(),
+                other => panic!("{other}"),
+            };
+            result.to_string()
+        })
+        .inspecting();
+        let (script, _) = rpc.anchor_address().unwrap();
+        let scan = rpc
+            .scan_wallet(&ScanAsk {
+                anchor_script: script,
+                since: None,
+                anchor: None,
+                history: false,
+            })
+            .unwrap();
+        assert_eq!((scan.tip, scan.tip_hash), (9, [0x0b; 32]));
+        assert_eq!(scan.spends.len(), 1);
+        assert_eq!(scan.spends[0].txid, [0x0d; 32]);
+        let asked = asked.lock().unwrap();
+        let calls = asked.iter().filter(|m| *m == "gettxspendingprevout");
+        assert_eq!(calls.count(), 21);
+        assert!(!asked.iter().any(|m| m == "getrawchangeaddress"));
+    }
+
+    /// The balances as the node wrote them, to the satoshi, past what a float holds.
+    #[test]
+    fn balances_are_read_to_the_satoshi() {
+        let script = [&[0x00, 0x14][..], &[7; 20]].concat();
+        let answers = std::sync::Arc::new(std::sync::Mutex::new("[]".to_string()));
+        let groups = answers.clone();
+        let rpc = node(move |method, _| match method {
+            "getbalances" => r#"{ "mine": { "trusted": 90071992.54740993,
+                "untrusted_pending": 1e-8, "immature": 6.25000000 },
+                "lastprocessedblock": { "height": 200 } }"#
+                .to_string(),
+            "listaddressgroupings" => groups.lock().unwrap().clone(),
+            m => panic!("{m}"),
+        });
+        *rpc.anchor.lock().unwrap() = Some(script.clone());
+        let b = rpc.wallet_balances().unwrap().unwrap();
+        assert_eq!(b.coinbases_to, Some(100));
+        assert_eq!(b.spendable, 9_007_199_254_740_993);
+        assert_eq!(b.total - b.spendable, 625_000_001);
+        // The anchor, and what others sent to its address, are no payment's to spend.
+        let anchor = script_to_address(&script, &rpc.chain).unwrap();
+        *answers.lock().unwrap() =
+            format!(r#"[[["other", 5.00000000, ""]], [["a", 1.0], ["{anchor}", 0.00001546]]]"#);
+        let b = rpc.wallet_balances().unwrap().unwrap();
+        assert_eq!(b.spendable, 9_007_199_254_740_993 - 1_546);
+        assert_eq!(b.total - b.spendable, 625_000_001 + 1_546);
     }
 }

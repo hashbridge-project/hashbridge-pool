@@ -352,6 +352,11 @@
     $('login-nsec-form').onsubmit = async (ev) => {
       ev.preventDefault();
       const input = $('nsec');
+      if (!window.isSecureContext) {
+        input.value = '';
+        showLogin('Entering an nsec requires HTTPS (or localhost). Use HTTPS or a NIP-07 extension.');
+        return;
+      }
       let sk;
       try {
         sk = HB.parseSecret(input.value);

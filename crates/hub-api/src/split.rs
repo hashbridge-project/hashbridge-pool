@@ -25,7 +25,7 @@ pub const ALL_BPS: u16 = 10_000;
 const DAY_MS: u64 = 86_400_000;
 
 /// A worker's split: how much of its work goes to the upstream path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Split {
     /// A fixed upstream fraction in basis points: `split=<0..100>`,
     /// `path=federation` (0) or `path=upstream` (all).
@@ -235,8 +235,9 @@ pub fn choose(bps: u16, work: [u128; 2], current: Option<Path>) -> Path {
         return Path::Upstream;
     }
     let (fed, up) = (work[0], work[1]);
-    let have = up.saturating_mul(ALL_BPS as u128);
-    let want = (bps as u128).saturating_mul(fed.saturating_add(up));
+    use hubledger::target::U256;
+    let have = U256::from(up) * U256::from(ALL_BPS);
+    let want = U256::from(bps) * (U256::from(fed) + U256::from(up));
     match have.cmp(&want) {
         std::cmp::Ordering::Less => Path::Upstream,
         std::cmp::Ordering::Greater => Path::Federation,
@@ -246,6 +247,12 @@ pub fn choose(bps: u16, work: [u128; 2], current: Option<Path>) -> Path {
             Path::Federation
         }),
     }
+}
+
+/// Choose the nearest post-job split using the midpoint of the two possible
+/// allocations. The daily budget bounds both totals far below u128::MAX.
+pub fn reserve_path(bps: u16, work: [u128; 2], quantum: u128) -> Path {
+    choose(bps, work.map(|x| 2 * x + quantum), None)
 }
 
 /// Accepted work over the current UTC day: it starts again from zero at

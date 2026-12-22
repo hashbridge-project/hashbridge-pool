@@ -52,6 +52,168 @@ pub fn tx_of(raw: &[u8]) -> Option<BlockTx> {
     txs.into_iter().next()
 }
 
+/// A transaction output's place: its txid (internal byte order) and index. Written as
+/// explorers show it, `txid:vout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OutPoint {
+    pub txid: Hash32,
+    pub vout: u32,
+}
+
+impl std::fmt::Display for OutPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            hubledger::btc::display_hex(&self.txid),
+            self.vout
+        )
+    }
+}
+
+impl OutPoint {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (txid, vout) = s.split_once(':')?;
+        Some(OutPoint {
+            txid: hubledger::btc::from_display_hex(txid).ok()?,
+            vout: vout.parse().ok()?,
+        })
+    }
+}
+
+/// What the wallet's anchor output holds. Every distribution spends the one the last made and
+/// makes the next, so that no two of them, whatever database they were made from, can both
+/// confirm (B9).
+pub const ANCHOR_SATS: u64 = 1_000;
+
+/// Which outputs of `raw` are the anchor: [`ANCHOR_SATS`] to `script`.
+pub fn anchor_outputs(raw: &[u8], script: &[u8]) -> Vec<u32> {
+    tx_of(raw)
+        .into_iter()
+        .flat_map(|t| t.outputs.into_iter().enumerate())
+        .filter(|(_, o)| o.value == ANCHOR_SATS && o.script == script)
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+fn read_compact(b: &[u8], at: &mut usize) -> Option<u64> {
+    let first = *b.get(*at)?;
+    *at += 1;
+    let n = match first {
+        0xfd => 2,
+        0xfe => 4,
+        0xff => 8,
+        v => return Some(u64::from(v)),
+    };
+    let bytes = b.get(*at..at.checked_add(n)?)?;
+    *at += n;
+    let mut v = [0u8; 8];
+    v[..n].copy_from_slice(bytes);
+    Some(u64::from_le_bytes(v))
+}
+
+/// The outputs a serialized transaction spends, in order; `None` if it is not one.
+pub fn tx_inputs(raw: &[u8]) -> Option<Vec<OutPoint>> {
+    let mut at = 4;
+    // The segwit marker and flag, where a legacy transaction has its input count.
+    if raw.get(4) == Some(&0) && raw.get(5) == Some(&1) {
+        at = 6;
+    }
+    let n = read_compact(raw, &mut at)?;
+    // An input is 41 bytes or more.
+    if n > (raw.len() / 41) as u64 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let o = raw.get(at..at + 36)?;
+        out.push(OutPoint {
+            txid: o[..32].try_into().ok()?,
+            vout: u32::from_le_bytes(o[32..].try_into().ok()?),
+        });
+        at += 36;
+        let script = usize::try_from(read_compact(raw, &mut at)?).ok()?;
+        at = at.checked_add(script)?.checked_add(4)?;
+        if at > raw.len() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The unsigned transaction a serialized PSBT (BIP-174) carries first; `None` for bytes that
+/// are not one.
+pub fn unsigned_tx_of_psbt(b: &[u8]) -> Option<Vec<u8>> {
+    if b.get(..5)? != b"psbt\xff" || b.get(5..7)? != [1, 0] {
+        return None;
+    }
+    let mut at = 7;
+    let n = usize::try_from(read_compact(b, &mut at)?).ok()?;
+    b.get(at..at.checked_add(n)?).map(<[u8]>::to_vec)
+}
+
+/// The anchor a distribution spends and makes again.
+#[derive(Debug, Clone, Copy)]
+pub struct AnchorSpend<'a> {
+    pub outpoint: OutPoint,
+    pub script: &'a [u8],
+}
+
+/// A transaction spending the wallet's coins, as the wallet has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletSpend {
+    pub txid: Hash32,
+    /// `None`: in the mempool, or in no block.
+    pub height: Option<u32>,
+}
+
+/// Where the anchor output the hub holds stands on the chain and in the mempool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorSeen {
+    Unspent,
+    /// Spent, by this transaction.
+    SpentBy(Hash32),
+    /// Neither there nor seen spent: the transaction that made it is in no block now.
+    Missing,
+}
+
+/// What the payment guard asks of the wallet ([`ChainBackend::scan_wallet`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanAsk {
+    pub anchor_script: Vec<u8>,
+    /// The height every earlier spend is accounted for to; `None` for all of them.
+    pub since: Option<u32>,
+    /// The anchor output the hub holds.
+    pub anchor: Option<OutPoint>,
+    /// Look for every transaction that ever paid the anchor's script, too.
+    pub history: bool,
+}
+
+/// The wallet and the chain, read whole before the hub pays from it ([`ChainBackend::scan_wallet`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletScan {
+    pub tip: u32,
+    /// The hash of the block at `tip`.
+    pub tip_hash: Hash32,
+    /// Everything spending a coin of the wallet's in a block after the height asked from, and
+    /// everything in no block.
+    pub spends: Vec<WalletSpend>,
+    /// Every transaction, of any age, that pays the anchor's script ([`ScanAsk::history`]).
+    pub touched: Vec<Hash32>,
+    /// `None` when no anchor was asked about.
+    pub anchor: Option<AnchorSeen>,
+}
+
+/// What the wallet holds, in sats ([`ChainBackend::wallet_balances`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalletBalances {
+    pub total: u64,
+    pub spendable: u64,
+    /// The highest block whose coinbase `spendable` counts, by the blocks the wallet had read:
+    /// Bitcoin Core's wallet spends one at 101 confirmations, BDK's at 100.
+    pub coinbases_to: Option<u32>,
+}
+
 /// A main-chain block's hash and what the FPPS rate reads from its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderInfo {
@@ -68,6 +230,63 @@ pub enum PaymentState {
     Pending,
     /// A transaction spending the same coins confirmed: this one never will.
     Conflicted,
+}
+
+/// What happened to a distribution transaction whose inputs were spent by a conflicting
+/// transaction on chain (Q2): an external fee bump (such as operator `bitcoin-cli bumpfee`)
+/// pays the same recipients and must be recorded as the payment rather than re-credited;
+/// a non-paying conflict is only re-credited once the conflicting transaction is at least
+/// [`PAYMENT_FINALITY`] blocks deep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementCheck {
+    /// Conflict is not yet final (`< PAYMENT_FINALITY` confirmations) or cannot yet be
+    /// inspected; keep the distribution in flight and re-check on the next tick.
+    Pending,
+    /// A confirmed conflicting transaction covers every expected payout output.
+    PaidByReplacement {
+        txid: Hash32,
+        raw: Vec<u8>,
+        height: u32,
+    },
+    /// A conflicting transaction confirmed to [`PAYMENT_FINALITY`] depth without paying the
+    /// distribution's outputs: safe to re-credit the affected miners.
+    NotPaid,
+    /// A confirmed conflicting transaction spends the anchor output, or makes one: it is a
+    /// distribution of this wallet's, from a database other than this one unless the hub
+    /// recorded it. What it paid is not known here, so nothing is re-credited (B9).
+    Anchored {
+        txid: Hash32,
+        raw: Vec<u8>,
+        height: u32,
+    },
+}
+
+/// Whether `actual` transaction outputs cover every expected payout `(script, sats)` in
+/// `expected`: for each distinct script, total output value in `actual` is at least the sum
+/// of expected payouts to that script (matching how wallets may aggregate outputs to the
+/// same script, while allowing an extra change output).
+pub fn outputs_cover_distribution(actual: &[TxOut], expected: &[TxOut]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let mut need: HashMap<&[u8], u64> = HashMap::new();
+    for o in expected {
+        *need.entry(o.script.as_slice()).or_default() = need
+            .get(o.script.as_slice())
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(o.value);
+    }
+    let mut have: HashMap<&[u8], u64> = HashMap::new();
+    for o in actual {
+        *have.entry(o.script.as_slice()).or_default() = have
+            .get(o.script.as_slice())
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(o.value);
+    }
+    need.into_iter()
+        .all(|(script, sats)| have.get(script).copied().unwrap_or(0) >= sats)
 }
 
 /// A payment that needs more of the wallet's coins than one standard transaction can spend
@@ -115,6 +334,9 @@ pub struct Bump<'a> {
     /// `[wallet] max_feerate_sat_vb`: no try of the bump pays more, however BIP-125 rule 4
     /// would raise it ([`rule4_retry_rate`]).
     pub max_feerate_sat_vb: u64,
+    /// The anchor's script, for a distribution or `anchor_init` that makes one: kept, with the
+    /// one `raw` spends.
+    pub anchor: Option<&'a [u8]>,
 }
 
 /// What a signed transaction pays in fees ([`ChainBackend::payment_fee`]).
@@ -161,11 +383,6 @@ pub fn rbf_next_feerate(
 /// re-keys it to the one the new chain has, or sends it again and bumps it.
 pub const PAYMENT_FINALITY: u32 = 6;
 
-/// The most distribution transactions signed in one round. Each may spend the change of the one
-/// before it, and Bitcoin Core relays no chain of more than 25 unconfirmed transactions; the rest
-/// are paid at the next block.
-pub const MAX_TXS_PER_ROUND: usize = 24;
-
 /// BIP-125 rule 4: a replacement pays at least the fee of what it replaces plus 1 sat/vB of its
 /// own size (the default incremental relay fee). Whether `new_fee` for `new_vsize` does.
 pub fn pays_for_replacement(prev_fee: u64, new_fee: u64, new_vsize: u64) -> bool {
@@ -183,41 +400,49 @@ pub fn rule4_retry_rate(prev_fee: u64, vsize: u64, rate: f64, max: u64) -> Optio
     (next.is_finite() && next <= max as f64).then_some(next)
 }
 
-/// Where each of `outs` (script, sats) is among the outputs of `raw`: an output of the same
-/// script and amount not taken by another, or else the one output paying that script. `None`
-/// when `raw` is not a transaction, one is not found, or two would share an index (miners on one
-/// script, whose amounts `bitcoind`'s wallet adds into one output).
+/// The bits of a stored output index that are the output's: more than a transaction of the most
+/// weight a block takes can have. Above them is which of the miners that output pays a row is,
+/// since `distribution_outputs` holds one miner an index.
+const VOUT_BITS: u32 = 17;
+
+/// The transaction's output that a stored index ([`match_vouts`]) names.
+pub fn real_vout(stored: u32) -> u32 {
+    stored & ((1 << VOUT_BITS) - 1)
+}
+
+/// Where each of `outs` (script, sats) is among the outputs of `raw`, as it is stored: an output
+/// of the same script and amount not taken by another, or else the one paying that script. Miners
+/// on one script, whose amounts `bitcoind`'s wallet adds into one output, all name that output
+/// ([`real_vout`]), each with an index of its own. `None` when `raw` is not a transaction, or
+/// pays one of them nothing.
 pub fn match_vouts(raw: &[u8], outs: &[(&[u8], u64)]) -> Option<Vec<u32>> {
     let tx = tx_of(raw)?;
-    let mut taken = vec![false; tx.outputs.len()];
-    let mut vouts = Vec::with_capacity(outs.len());
+    let mut exact = vec![false; tx.outputs.len()];
+    let mut vouts: Vec<Option<usize>> = Vec::with_capacity(outs.len());
     for (script, sats) in outs {
-        let exact = tx
+        let i = tx
             .outputs
             .iter()
             .enumerate()
-            .position(|(i, o)| !taken[i] && o.script == *script && o.value == *sats);
-        let i = match exact {
-            Some(i) => i,
-            None => {
-                let mut paying = tx
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| o.script == *script);
-                match (paying.next(), paying.next()) {
-                    (Some((i, _)), None) => i,
-                    _ => return None,
-                }
-            }
-        };
-        if taken[i] {
-            return None;
+            .position(|(i, o)| !exact[i] && o.script == *script && o.value == *sats);
+        if let Some(i) = i {
+            exact[i] = true;
         }
-        taken[i] = true;
-        vouts.push(i as u32);
+        vouts.push(i);
     }
-    Some(vouts)
+    let mut shares = vec![0u32; tx.outputs.len()];
+    outs.iter()
+        .zip(vouts)
+        .map(|((script, _), vout)| {
+            let paying = |i: &usize| tx.outputs[*i].script == *script;
+            let i = vout
+                .or_else(|| (0..exact.len()).find(|i| !exact[*i] && paying(i)))
+                .or_else(|| (0..exact.len()).find(paying))?;
+            let share = shares[i];
+            shares[i] += 1;
+            (share < 1 << (u32::BITS - VOUT_BITS)).then_some(i as u32 | share << VOUT_BITS)
+        })
+        .collect()
 }
 
 /// The most coins one transaction of [`ChainBackend::sign_consolidation`] merges: well under
@@ -240,6 +465,39 @@ pub trait ChainBackend: Send + Sync {
         from_script: &[u8],
         outputs: &[TxOut],
     ) -> anyhow::Result<(Hash32, Vec<u8>)>;
+    /// The script of the wallet's anchor output, `Internal, 0` of its descriptors (B9).
+    /// `None` only for a simulated chain whose payments are not real: a wallet that cannot
+    /// say is an error, and the hub then pays nothing.
+    fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::bail!("this chain backend derives no anchor")
+    }
+    /// [`Self::sign_payments`] spending `anchor` first and making the next one at output 0.
+    fn sign_anchored(
+        &self,
+        _from_script: &[u8],
+        _outputs: &[TxOut],
+        _anchor: &AnchorSpend<'_>,
+    ) -> anyhow::Result<(Hash32, Vec<u8>)> {
+        anyhow::bail!("this chain backend spends no anchor")
+    }
+    /// The first anchor: the wallet paying itself [`ANCHOR_SATS`] at output 0, with any coin
+    /// already at the anchor's script spent into it. Its change never goes to `avoid_script`.
+    fn sign_anchor_init(
+        &self,
+        _anchor_script: &[u8],
+        _avoid_script: &[u8],
+    ) -> anyhow::Result<(Hash32, Vec<u8>)> {
+        anyhow::bail!("this chain backend makes no anchor")
+    }
+    /// Read what [`ScanAsk`] asks of the wallet and the chain. An error while the node or its
+    /// wallet is still catching up: what they have not read, they cannot rule out.
+    fn scan_wallet(&self, _ask: &ScanAsk) -> anyhow::Result<WalletScan> {
+        anyhow::bail!("this chain backend cannot read its wallet's spends")
+    }
+    /// What the wallet holds; `None` where there is no wallet to ask.
+    fn wallet_balances(&self) -> anyhow::Result<Option<WalletBalances>> {
+        Ok(None)
+    }
     /// For a payment of `sats` that [`Self::sign_payments`] refused with [`TooManyInputs`]:
     /// the wallet's largest confirmed coins until they cover it, merged at most
     /// [`CONSOLIDATION_MAX_INPUTS`] to a transaction, each paying all it spends, less its fee,
@@ -277,6 +535,19 @@ pub trait ChainBackend: Send + Sync {
     /// a payment (the first, and each fee bump) to learn which one a block has.
     fn payment_status(&self, _txid: &Hash32) -> anyhow::Result<PaymentState> {
         anyhow::bail!("this chain backend does not follow its payments")
+    }
+    /// When every recorded transaction for a distribution is `Conflicted`, inspect the
+    /// conflicting transaction(s) on chain before re-crediting miners (Q2): returns
+    /// `PaidByReplacement` if a confirmed replacement already paid `expected`, `Pending` if
+    /// the conflict is not yet [`PAYMENT_FINALITY`] blocks deep, or `NotPaid` once final.
+    fn check_replacement(
+        &self,
+        _txid: &Hash32,
+        _expected: &[TxOut],
+    ) -> anyhow::Result<ReplacementCheck> {
+        // R2: Fail-closed default so a backend that has not implemented replacement
+        // inspection can never re-credit miners without checking the chain.
+        Ok(ReplacementCheck::Pending)
     }
     /// What the signed payment `raw` pays in fees, if the backend knows.
     fn payment_fee(&self, _raw: &[u8]) -> anyhow::Result<Option<PaidFee>> {
@@ -457,6 +728,79 @@ mod tests {
             ..cfg
         };
         assert_eq!(rbf_next_feerate(&off, 2.0, 100, 1_000), None);
+    }
+
+    /// What the payment guard reads of a transaction: its anchors, its inputs with a witness or
+    /// without, and the transaction inside a PSBT. Damaged bytes read as nothing.
+    #[test]
+    fn a_transaction_is_read_for_its_anchor_and_inputs() {
+        use bdk_wallet::bitcoin::{
+            absolute, consensus::serialize, hashes::Hash as _, transaction, Amount, OutPoint as Op,
+            Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+        };
+        let anchor = vec![0x51, 0x20, 7];
+        let out = |sats, s: &[u8]| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: ScriptBuf::from_bytes(s.to_vec()),
+        };
+        let tx = |witness: bool| Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: (0..2u8)
+                .map(|i| TxIn {
+                    previous_output: Op::new(Txid::from_byte_array([i + 1; 32]), i.into()),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: if witness {
+                        Witness::from_slice(&[[9u8; 64]])
+                    } else {
+                        Witness::new()
+                    },
+                })
+                .collect(),
+            output: vec![
+                out(ANCHOR_SATS, &anchor),
+                out(ANCHOR_SATS, &[0x51]),
+                out(ANCHOR_SATS + 1, &anchor),
+                out(ANCHOR_SATS, &anchor),
+            ],
+        };
+        let spent = vec![
+            OutPoint {
+                txid: [1; 32],
+                vout: 0,
+            },
+            OutPoint {
+                txid: [2; 32],
+                vout: 1,
+            },
+        ];
+        for witness in [false, true] {
+            let raw = serialize(&tx(witness));
+            assert_eq!(tx_inputs(&raw), Some(spent.clone()));
+            assert_eq!(anchor_outputs(&raw, &anchor), vec![0, 3]);
+            assert_eq!(unsigned_tx_of_psbt(&raw), None);
+            for cut in 0..raw.len().min(90) {
+                tx_inputs(&raw[..cut]);
+                anchor_outputs(&raw[..cut], &anchor);
+            }
+            assert_eq!(tx_inputs(&raw[..50]), None);
+        }
+        let psbt = Psbt::from_unsigned_tx(tx(false)).unwrap().serialize();
+        assert_eq!(unsigned_tx_of_psbt(&psbt), Some(serialize(&tx(false))));
+        for cut in 0..psbt.len().min(90) {
+            assert_eq!(unsigned_tx_of_psbt(&psbt[..cut]), None);
+        }
+        // An input count no transaction this long could have.
+        assert_eq!(
+            tx_inputs(&[2, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0xff, 0, 0]),
+            None
+        );
+        let o = spent[1];
+        assert_eq!(OutPoint::parse(&o.to_string()), Some(o));
+        for bad in ["", "00:1", "x", &format!("{}:-1", "00".repeat(32))] {
+            assert_eq!(OutPoint::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

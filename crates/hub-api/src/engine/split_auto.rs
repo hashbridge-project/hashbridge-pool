@@ -1,5 +1,5 @@
 //! `split=auto` (TDR 06 §5.4, build step 6): the federation fraction `f_t`
-//! from the share chain (`hubledger::split_auto`, method `hb-auto-1`).
+//! from the share chain (`hubledger::split_auto`, method `hb-auto-2`).
 //!
 //! - **Which hubs.** `split=auto` is offered on a split port when the hub has
 //!   `[upstream]`, whose terms (kind 1383) publish the parameters
@@ -8,16 +8,12 @@
 //!   Without them a split port's default cannot be auto and `split=auto` is
 //!   refused at authorize ([`crate::config::HubConfig::auto_offered`]).
 //! - **One value a day.** UTC day `t` routes auto workers to `s = 1 − f_t`,
-//!   `f_t` from day `t − 1`'s main-chain shares, once that day is final (the
+//!   `f_t` from day `t − 2`'s main-chain shares, once that day is final (the
 //!   share chain's median time past has passed its end, with ten shares on
 //!   top), under the split parameters of the terms in force at day `t`'s
 //!   start. The hub computes it once, stores it (`split_auto`, schema 7) and
 //!   serves it at `GET /split/auto`. Until it has today's value (just after
-//!   00:00 UTC, or while the share chain stalls) auto carries the prior day's
-//!   fraction `f_{t-1}` clamped to the floor (or routes at the floor,
-//!   `s = 1 − floor`, before any day has been computed); the routing balances
-//!   the day's work, so the day still ends near `1 − f_t` once the value
-//!   arrives.
+//!   00:00 UTC, or while the share chain stalls) auto uses the floor.
 //! - **Off the engine lock.** The share chain reads run in a loop ([`run`])
 //!   that plans under the lock, reads the node's API without it and applies
 //!   the result under it, dropping it if the day moved meanwhile, as the FPPS
@@ -105,15 +101,12 @@ impl Engine {
                 f_bps: r.auto.f_bps,
                 upstream_bps: r.auto.upstream_bps,
             },
-            prior => match self.auto_params_for(day) {
+            _ => match self.auto_params_for(day) {
                 Some((_, p)) => {
                     let floor = p.floor_bps.min(ALL_BPS);
-                    let f_carried = match prior {
-                        Some(r) if r.auto.day < day => r.auto.f_bps.max(floor).min(ALL_BPS),
-                        _ => floor,
-                    };
+
                     AutoToday::Pending {
-                        upstream_bps: ALL_BPS - f_carried,
+                        upstream_bps: ALL_BPS - floor,
                     }
                 }
                 None => AutoToday::NoTerms {
@@ -185,16 +178,7 @@ impl Engine {
                 return;
             }
             Err(e) => {
-                let fallback = if self
-                    .auto
-                    .latest
-                    .as_ref()
-                    .is_some_and(|r| r.auto.day < plan.day)
-                {
-                    "carrying the prior day's fraction"
-                } else {
-                    "routing at the floor"
-                };
+                let fallback = "routing at the floor";
                 let msg = format!(
                     "split=auto for {}: reading the share chain: {e}; auto is {fallback} meanwhile",
                     sv2_upstream::day_label(plan.day)
@@ -234,7 +218,7 @@ impl Engine {
             let day = self.now() / DAY_MS;
             json!({
                 "available": true,
-                "method": sa::METHOD,
+                "method": sa::METHOD_V2,
                 "share_interval_s": p.share_interval_s,
                 "target_blocks_per_month": p.target_blocks_per_month,
                 "floor_bps": p.floor_bps,
@@ -287,7 +271,7 @@ impl Engine {
             .map_err(|e| ApiError::Internal(format!("{e:#}")))?;
         let day = self.now() / DAY_MS;
         Ok(json!({
-            "method": sa::METHOD,
+            "method": sa::METHOD_V2,
             "params": self.cfg.split.auto_params(),
             "today": self.auto_today_json(day),
             "from_ms": from_ms,
@@ -319,6 +303,7 @@ pub fn auto_row_json(r: &AutoDayRow) -> Value {
         "day": a.day,
         "label": sv2_upstream::day_label(a.day),
         "from_day": a.from_day,
+        "method": if a.day>=2 && a.from_day==a.day-1 {sa::METHOD} else {sa::METHOD_V2},
         "terms_seq": r.terms_seq,
         "params": a.params,
         "range": { "lo": a.lo, "hi": a.hi },
@@ -334,11 +319,11 @@ pub fn auto_row_json(r: &AutoDayRow) -> Value {
     })
 }
 
-/// Step 2 of the loop, outside the engine lock: day `plan.day − 1`'s shares
+/// Step 2 of the loop, outside the engine lock: day `plan.day − 2`'s shares
 /// from the node's read API and the value they give; `Ok(None)` while that
 /// day is not final.
 pub fn read_auto(plan: &AutoPlan, api: &mut NodeApi) -> Result<Option<AutoDay>, String> {
-    sa::compute(api, plan.day, &plan.params)
+    sa::compute_v2(api, plan.day, &plan.params)
 }
 
 /// The split=auto loop, beside the drivers on a hub that offers it: each
@@ -397,6 +382,9 @@ pub(crate) fn test_engine_on(
 ) -> Engine {
     struct OneBlock;
     impl ChainBackend for OneBlock {
+        fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
         fn template(&self) -> anyhow::Result<Template> {
             Ok(Template {
                 height: 1,
@@ -459,11 +447,11 @@ mod tests {
 
     const D: u64 = 20_400;
 
-    /// A share every 10 s from 06:00 on day `D − 1` to 01:00 on day `D`, its
+    /// A share every 10 s from 06:00 on day `D − 2` to 01:00 on day `D`, its
     /// target eight times its Bitcoin header's (T_b / T_s = 1/8).
     fn shares() -> MemShares {
         let mut list = Vec::new();
-        let mut t = (D - 1) * 86_400 + 21_600;
+        let mut t = (D - 2) * 86_400 + 21_600;
         while t < D * 86_400 + 3_600 {
             list.push((t as u32, 0x1f00_ffff, 0x1e1f_ffe0));
             t += 10;
@@ -504,7 +492,7 @@ mod tests {
         let plan = e.auto_plan().unwrap();
         // A ratio of 1/8 at 10 s shares is 32,400 blocks a month: a target
         // of 81,000 gives f = 40%.
-        let value = sa::compute(&mut shares(), D, &plan.params)
+        let value = sa::compute_v2(&mut shares(), D, &plan.params)
             .unwrap()
             .unwrap();
         assert_eq!((value.f_bps, value.upstream_bps), (4_000, 6_000));
@@ -537,25 +525,25 @@ mod tests {
                 day["from_day"].as_u64(),
                 day["terms_seq"].as_u64()
             ),
-            (Some(D), Some(D - 1), Some(1))
+            (Some(D), Some(D - 2), Some(1))
         );
         assert_eq!(day["shares"], value.shares);
         assert_eq!(day["mean_q64"], json!((1u128 << 61).to_string()));
         assert!(e.metrics_text().contains("hb_split_auto_upstream_bps 6000"));
-        // The next day: carries yesterday's 1 - f_{t-1} (60%) while Pending;
+        // The next day: uses the floor while Pending;
         // a read that finishes after the day ended is dropped.
         clock.advance_ms(DAY_MS as i64);
         assert_eq!(
             e.auto_today(),
             AutoToday::Pending {
-                upstream_bps: 6_000
+                upstream_bps: 9_000
             }
         );
-        assert_eq!(e.split_bps(Split::Auto), 6_000);
+        assert_eq!(e.split_bps(Split::Auto), 9_000);
         let hub = e.hub_body();
         assert_eq!(hub["split"]["auto"]["today"]["status"], "pending");
         assert_eq!(hub["split"]["auto"]["today"]["f_bps"], Value::Null);
-        assert_eq!(hub["split"]["auto"]["today"]["upstream_bps"], 6_000);
+        assert_eq!(hub["split"]["auto"]["today"]["upstream_bps"], 9_000);
         let plan = e.auto_plan().unwrap();
         assert_eq!(plan.day, D + 1);
         clock.advance_ms(DAY_MS as i64);
@@ -576,19 +564,12 @@ mod tests {
         e.auto.next_try_ms = 0;
         e.apply_auto(&plan, Err("the node is down".into()));
         assert_eq!(e.alerts.len(), alerts + 1);
-        assert!(e
-            .alerts
-            .last()
-            .unwrap()
-            .contains("carrying the prior day's fraction"));
+        assert!(e.alerts.last().unwrap().contains("routing at the floor"));
     }
 
-    /// Startup loads `auto.latest` from `split_auto`, carries `f_{t-1}`
-    /// across midnight while Pending, clamps to `floor_bps` if the prior
-    /// day's `f` was lower than the floor, and switches to `1 - f_t` once
-    /// finalized.
+    /// A new UTC day never borrows the previous fraction, even after a restart.
     #[test]
-    fn midnight_carry_persists_across_restart_and_clamps_to_floor() {
+    fn midnight_restart_never_carries_yesterdays_fraction() {
         let p = std::env::temp_dir().join(format!(
             "hb-split-auto-carry-{}-{}.sqlite",
             std::process::id(),
@@ -621,24 +602,24 @@ mod tests {
                 }
             );
             let plan = e.auto_plan().unwrap();
-            let value = sa::compute(&mut shares(), D, &plan.params)
+            let value = sa::compute_v2(&mut shares(), D, &plan.params)
                 .unwrap()
                 .unwrap();
             assert_eq!(value.f_bps, 4_000);
             e.apply_auto(&plan, Ok(Some(value)));
         }
 
-        // Advance past midnight and restart from SQLite: carries f_{t-1} = 4,000.
+        // Advance past midnight and restart from SQLite: the previous 4,000 bps no longer apply.
         clock.advance_ms(DAY_MS as i64);
         {
             let mut e = open(&clock);
             assert_eq!(
                 e.auto_today(),
                 AutoToday::Pending {
-                    upstream_bps: 6_000
+                    upstream_bps: 9_000
                 }
             );
-            // If a prior day somehow stored f_bps below the floor, carrying clamps to floor.
+            // A lower previous fraction has no effect either.
             e.auto.latest.as_mut().unwrap().auto.f_bps = 500;
             assert_eq!(
                 e.auto_today(),
@@ -646,11 +627,11 @@ mod tests {
                     upstream_bps: 9_000
                 }
             );
-            // Finalizing day D + 1 replaces the carried fraction with the new day's 1 - f_t.
+            // Finalizing day D + 1 replaces the floor with the new day's 1 - f_t.
             let plan = e.auto_plan().unwrap();
             let day2 = AutoDay {
                 day: D + 1,
-                from_day: D,
+                from_day: D - 1,
                 params: plan.params,
                 lo: 0,
                 hi: 0,

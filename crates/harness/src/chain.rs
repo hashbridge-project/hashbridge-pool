@@ -19,7 +19,7 @@ use auditor::Payment;
 use fed_sidecar::federation::ChainView;
 use hub_api::chain::{
     witness_commitment_script, Bump, ChainBackend, Consolidation, PaidFee, PaymentState, Template,
-    TooManyInputs, CONSOLIDATION_MAX_INPUTS,
+    TooManyInputs, WalletBalances, CONSOLIDATION_MAX_INPUTS,
 };
 use hubledger::btc::{self, TxOut};
 use hubledger::fpps::{median_time_past, BlockFacts};
@@ -144,6 +144,11 @@ struct Inner {
     /// Payments a block will never have: one of their group (a fee bump, or what it
     /// replaced) confirmed.
     conflicted: HashSet<Key32>,
+    /// Height at which a non-paying conflicting tx confirmed (Q2 finality check).
+    conflict_height: HashMap<Key32, u32>,
+    /// External paying replacements (e.g. operator `bumpfee`): conflicted txid ->
+    /// `(replacement_txid, raw_bytes, confirmed_height)`.
+    external_replacements: HashMap<Key32, (Key32, Vec<u8>, u32)>,
     /// Each signed payment's fee rate, by txid.
     feerates: HashMap<Key32, f64>,
     /// Every payment signed, by txid, for a reorganisation to put back ([`SimChain::reorg_payments`]).
@@ -236,6 +241,8 @@ impl Inner {
 
 pub struct SimChain {
     inner: Mutex<Inner>,
+    /// What `wallet_balances` answers: nothing until a test says so.
+    wallet: Mutex<Option<WalletBalances>>,
 }
 
 impl SimChain {
@@ -283,12 +290,24 @@ impl SimChain {
                 min_feerate: 0.0,
                 stalled: vec![],
                 conflicted: HashSet::new(),
+                conflict_height: HashMap::new(),
+                external_replacements: HashMap::new(),
                 feerates: HashMap::new(),
                 history: HashMap::new(),
                 shuffle: false,
                 reorgs: 0,
             }),
+            wallet: Mutex::new(None),
         }
+    }
+
+    /// The hub's wallet holds `sats`, all of it spendable, the next time it is read.
+    pub fn set_wallet(&self, sats: u64) {
+        *self.wallet.lock().unwrap() = Some(WalletBalances {
+            total: sats,
+            spendable: sats,
+            coinbases_to: None,
+        });
     }
 
     /// The chain's difficulty bits.
@@ -516,6 +535,80 @@ impl SimChain {
         }
         g.payments
             .extend(p.recs.into_iter().map(|r| PaymentRec { txid, height, ..r }));
+    }
+
+    /// B10/Q2 test helper: simulate an external transaction spending a stalled payment's
+    /// inputs at the current tip height so `payment_status` and `resend_payment` report
+    /// `PaymentState::Conflicted` without paying the distribution's recipients.
+    /// `check_replacement` will return `Pending` until `PAYMENT_FINALITY` (6) confirmations.
+    pub fn conflict_stalled(&self, txid: &Key32) {
+        let mut g = self.inner.lock().unwrap();
+        let height = g.blocks.len() as u32 - 1;
+        if let Some(i) = g.stalled.iter().position(|(t, _)| t == txid) {
+            let (id, p) = g.stalled.remove(i);
+            let group = p.group;
+            let siblings: Vec<Key32> = g
+                .stalled
+                .iter()
+                .filter(|(_, s)| s.group == group)
+                .map(|(t, _)| *t)
+                .collect();
+            g.stalled.retain(|(_, s)| s.group != group);
+            g.signed.retain(|_, s| s.group != group);
+            g.conflicted.insert(id);
+            g.conflict_height.insert(id, height);
+            for s in siblings {
+                g.conflicted.insert(s);
+                g.conflict_height.insert(s, height);
+            }
+        } else {
+            g.conflicted.insert(*txid);
+            g.conflict_height.insert(*txid, height);
+        }
+    }
+
+    /// Q2 test helper: simulate an operator running `bitcoin-cli bumpfee` outside the hub,
+    /// replacing the stalled payment `txid` with a new confirmed transaction that pays the
+    /// exact same outputs. Returns the replacement txid.
+    pub fn replace_stalled_with_paying_tx(&self, txid: &Key32) -> Key32 {
+        let mut g = self.inner.lock().unwrap();
+        let i = g
+            .stalled
+            .iter()
+            .position(|(t, _)| t == txid)
+            .expect("a waiting payment to externally bump");
+        let (id, p) = g.stalled.remove(i);
+        let group = p.group;
+        let siblings: Vec<Key32> = g
+            .stalled
+            .iter()
+            .filter(|(_, s)| s.group == group)
+            .map(|(t, _)| *t)
+            .collect();
+        g.stalled.retain(|(_, s)| s.group != group);
+        g.signed.retain(|_, s| s.group != group);
+        let k = g.signed_count;
+        g.signed_count += 1;
+        let outs: Vec<(Vec<u8>, u64)> = p.recs.iter().map(|r| (r.script.clone(), r.sats)).collect();
+        let mut seed = b"external-bump".to_vec();
+        seed.extend_from_slice(&id.0);
+        let raw = sim_tx(&seed, &outs, k as u32);
+        let rep_txid = Key32(hubledger::sha256d(&raw));
+        let height = g.blocks.len() as u32 - 1;
+        g.payments.extend(p.recs.into_iter().map(|r| PaymentRec {
+            txid: rep_txid,
+            height,
+            ..r
+        }));
+        g.conflicted.insert(id);
+        g.external_replacements
+            .insert(id, (rep_txid, raw.clone(), height));
+        for s in siblings {
+            g.conflicted.insert(s);
+            g.external_replacements
+                .insert(s, (rep_txid, raw.clone(), height));
+        }
+        rep_txid
     }
 
     /// Into the block at `height`: the waiting payments that now pay the minimum.
@@ -757,6 +850,12 @@ impl SimChain {
 }
 
 impl ChainBackend for SimChain {
+    fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn wallet_balances(&self) -> Result<Option<WalletBalances>> {
+        Ok(*self.wallet.lock().unwrap())
+    }
     fn template(&self) -> Result<Template> {
         let g = self.inner.lock().unwrap();
         let tip = g.blocks.last().unwrap();
@@ -1113,6 +1212,41 @@ impl ChainBackend for SimChain {
             return Ok(PaymentState::Conflicted);
         }
         Ok(PaymentState::Pending)
+    }
+
+    fn check_replacement(
+        &self,
+        txid: &Hash32,
+        expected: &[TxOut],
+    ) -> Result<hub_api::chain::ReplacementCheck> {
+        use hub_api::chain::{
+            outputs_cover_distribution, tx_of, ReplacementCheck, PAYMENT_FINALITY,
+        };
+        let g = self.inner.lock().unwrap();
+        let tip = g.blocks.len() as u32 - 1;
+        if let Some((rep_txid, raw, height)) = g.external_replacements.get(&Key32(*txid)) {
+            if *height <= tip {
+                if let Some(tx) = tx_of(raw) {
+                    if outputs_cover_distribution(&tx.outputs, expected) {
+                        return Ok(ReplacementCheck::PaidByReplacement {
+                            txid: rep_txid.0,
+                            raw: raw.clone(),
+                            height: *height,
+                        });
+                    }
+                }
+            }
+            return Ok(ReplacementCheck::Pending);
+        }
+        if let Some(&h) = g.conflict_height.get(&Key32(*txid)) {
+            let confs = tip.saturating_add(1).saturating_sub(h);
+            return Ok(if confs >= PAYMENT_FINALITY {
+                ReplacementCheck::NotPaid
+            } else {
+                ReplacementCheck::Pending
+            });
+        }
+        Ok(ReplacementCheck::Pending)
     }
 
     fn payment_fee(&self, raw: &[u8]) -> Result<Option<PaidFee>> {

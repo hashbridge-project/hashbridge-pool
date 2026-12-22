@@ -3,7 +3,7 @@
 name: hashbridge-lab
 services:
   bitcoind:
-    image: hashbridge-bitcoind:28.1
+    image: hashbridge-bitcoind:31.2
     build: { context: ../docker, dockerfile: bitcoind.Dockerfile }
     # It has listen=0, so it dials the SV2 pool's node. On the command line, since a
     # recreated container forgets an RPC addnode and the pool's chain goes stale.

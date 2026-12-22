@@ -237,7 +237,7 @@ async fn session_inner(
                 let (out, switch, watchdog, standby_plan, suggest) = on_engine(engine, move |e| {
                     let watchdog = e.upstream_sv1_watchdog();
                     let standby_plan = if watchdog.is_none() && !standby_busy {
-                        e.upstream_standby_due()
+                        e.upstream_standby_due_cached()
                     } else {
                         None
                     };

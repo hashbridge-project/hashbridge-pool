@@ -159,6 +159,7 @@ fn main() -> Result<()> {
                 .map(|(l, b)| (l.stored_score, *b))
                 .collect();
             let header = SnapshotHeader {
+                clock: None,
                 hub_npub: hub.pubkey(),
                 path: Path::Federation,
                 snapshot_seq,
@@ -234,6 +235,8 @@ fn main() -> Result<()> {
             "alpha_fp": alpha.to_string(),
             "rescale_log2_threshold": 32,
             "miners": miners.iter().map(|m| m.pubkey()).collect::<Vec<_>>(),
+            "work_v2":work_vectors(),
+            "work_v2_production": production_work_vectors(),
             "trace": trace,
             "final_scores": ledger.scores.iter().map(|(k, s)| json!([k, s.0.to_string()])).collect::<Vec<_>>(),
             "final_total": ledger.total_stored.to_string(),
@@ -264,6 +267,9 @@ fn main() -> Result<()> {
     let windows: Vec<Value> = fed_sidecar::payee::list_cases(0x4842_5031, 40)
         .into_iter()
         .chain(fed_sidecar::payee::address_list_cases(0x4842_5034, 20))
+        .chain(fed_sidecar::payee::fallback_cap_cases())
+        // Ruleset 2 (amendment 61). Those above are ruleset 1's, and stay.
+        .chain(fed_sidecar::payee::ruleset_2_cases(0x4842_5035, 20))
         .map(|c| {
             let r = c.run();
             json!({ "input": c, "output": r })
@@ -271,6 +277,7 @@ fn main() -> Result<()> {
         .collect();
     let checks: Vec<Value> = fed_sidecar::payee::check_cases()
         .into_iter()
+        .chain(fed_sidecar::payee::ruleset_2_checks())
         .map(|c| {
             let output = match c.run() {
                 Ok(()) => json!({ "ok": true }),
@@ -281,6 +288,7 @@ fn main() -> Result<()> {
         .collect();
     let derive: Vec<Value> = fed_sidecar::payee::derive_cases(0x4842_5032, 60)
         .into_iter()
+        .chain(fed_sidecar::payee::ruleset_2_derive_cases(0x4842_5036, 20))
         .map(|c| {
             let list = fed_sidecar::payee::derive_list(
                 &c.leaves,
@@ -299,12 +307,21 @@ fn main() -> Result<()> {
             json!({ "input": c, "output": output })
         })
         .collect();
+    // What a window gives one hub, down to nothing for the 501st (B1).
+    let attributions: Vec<Value> = fed_sidecar::payee::attribution_cases()
+        .into_iter()
+        .map(|c| {
+            let r = c.run().expect("the fixture's windows pay");
+            json!({ "input": c, "output": r })
+        })
+        .collect();
     write(
         &dir,
         "payout-lists.json",
         &json!({
-            "seeds": [0x4842_5031u64, 0x4842_5032u64, 0x4842_5034u64],
+            "seeds": [0x4842_5031u64, 0x4842_5032u64, 0x4842_5034u64, 0x4842_5035u64, 0x4842_5036u64],
             "windows": windows,
+            "attributions": attributions,
             "derive": derive,
             "checks": checks,
         }),
@@ -1709,10 +1726,10 @@ fn compact_vectors() -> Vec<Value> {
         .collect()
 }
 
-/// A parameter file and the federation's id. The id leaves its seeds out.
+/// A parameter file and the federation's id, which leaves its seeds out: one from before
+/// rulesets, and under `rulesets` ones that name theirs, which the id then commits.
 fn network_params() -> Value {
-    let params = fed_sidecar::network::NetworkParams::parse(
-        r#"
+    let legacy = r#"
         schema = 1
         chain = "testnet4"
         share_interval_secs = 10
@@ -1727,13 +1744,19 @@ fn network_params() -> Value {
         genesis_time = 1792472400
         genesis_share_hash = "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184"
         seeds = ["/dns4/seed.example/tcp/6884"]
-        "#,
-    )
-    .expect("the fixture's parameter file");
-    serde_json::json!({
-        "params": params,
-        "federation_id": params.federation_id(),
-    })
+        "#;
+    let of = |text: &str| {
+        let params =
+            fed_sidecar::network::NetworkParams::parse(text).expect("the fixture's parameter file");
+        json!({ "params": params, "federation_id": params.federation_id() })
+    };
+    let ruleset_2 = |max_uncles: usize| {
+        let rules = format!("ruleset_version = 2\nmax_uncles = {max_uncles}\nmax_payees = 16");
+        of(&legacy.replace("max_payees = 256", &rules))
+    };
+    let mut out = of(legacy);
+    out["rulesets"] = json!([ruleset_2(3), ruleset_2(0)]);
+    out
 }
 
 fn key_rotation() -> Value {
@@ -2485,6 +2508,7 @@ fn split_auto(hub: &SigningKey) -> Value {
 
     json!({
         "method": sa::METHOD,
+        "v2":{"method":sa::METHOD_V2,"days":([0,1].into_iter().chain(D..=D+8).map(|day|json!({"day":day,"params":a,"value":sa::compute_v2(&mut chain,day,&a).unwrap()})).collect::<Vec<_>>())},
         "rules": {
             "day": "[day * 86400, (day + 1) * 86400), UTC; a share is dated by its own time",
             "mtp": "the share chain's median time past at height h: the median (sorted, index len / 2) of the share times of heights max(0, h - 10) ..= h",
@@ -2510,4 +2534,43 @@ fn split_auto(hub: &SigningKey) -> Value {
             "legacy": legacy,
         },
     })
+}
+
+fn work_vectors() -> Value {
+    let mut l = ScoreLedger::new(3 << 62, 60).with_work_clock(100);
+    let miner = hubledger::util::Key32([7; 32]);
+    let rows:Vec<_>=[1,98,1,501,399,101,820,150].into_iter().map(|w|{
+        let o=l.credit(miner,w);
+        let header=SnapshotHeader{clock:l.clock,version:SNAPSHOT_V2,hub_npub:miner,path:Path::Federation,snapshot_seq:1,
+            scale_gen:l.scale_gen,d_at_snapshot:l.d_fp,total_stored:l.total_stored,leaf_count:0,tree_root:miner,
+            donation_bps_committed:0,taken_at_ms:1};
+        assert_eq!(SnapshotHeader::from_bytes(&header.to_bytes()).unwrap(),header);
+        json!({"weight":w,"header":header,"hex":hex::encode(header.to_bytes()),"root":hex::encode(header.hub_ledger_root()),"rescale":o.rescale})
+    }).collect();
+    json!({"threshold":60,"trace":rows})
+}
+
+/// Start just above the production threshold to exercise a crossing without
+/// including the preceding billion quanta. Two distinct floors lose a unit.
+fn production_work_vectors() -> Value {
+    use hubledger::scoring::{DEFAULT_ALPHA_V2_FP, Q_WORK};
+    let mut l = ScoreLedger::new(DEFAULT_ALPHA_V2_FP, 32).with_work_clock(Q_WORK);
+    let initial_d = (1u128 << 32) + 32;
+    l.d_fp = initial_d;
+    let hub = hubledger::util::Key32([7; 32]);
+    let mut witnessed = false;
+    let rows:Vec<_>=[1,3,Q_WORK as u64, 901 * Q_WORK as u64+37].into_iter().enumerate().map(|(i,w)|{
+        let miner = (i%2) as u8;
+        let before = l.total_stored;
+        let o=l.credit(hubledger::util::Key32([miner;32]),w);
+        if let Some(r) = o.rescale {
+            witnessed = hubledger::scoring::mul_q64(before,r.factor_fp) != o.total_after-o.credit;
+        }
+        let header=SnapshotHeader{clock:l.clock,version:SNAPSHOT_V2,hub_npub:hub,path:Path::Federation,snapshot_seq:i as u32+1,
+            scale_gen:l.scale_gen,d_at_snapshot:l.d_fp,total_stored:l.total_stored,leaf_count:2,tree_root:hub,
+            donation_bps_committed:0,taken_at_ms:1};
+        json!({"miner":miner,"weight":w,"header":header,"hex":hex::encode(header.to_bytes()),"root":hex::encode(header.hub_ledger_root()),"rescale":o.rescale})
+    }).collect();
+    assert!(witnessed);
+    json!({"initial_d":initial_d.to_string(),"threshold":32,"trace":rows})
 }

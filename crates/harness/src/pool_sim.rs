@@ -21,10 +21,12 @@
 //! **The read API** ([`serve_api`]): `/chain_info`, `/shares`, `/share_headers`
 //! and `/share?hash=` in P2Poolv2 v0.16.2's JSON shapes, as far as
 //! `hub_api::p2pool_api` reads them; `/share_headers` gives each share's own
-//! `time`, which `split=auto` orders the share chain by (TDR 06 §5.4).
+//! `time`, which `split=auto` orders the share chain by (TDR 06 §5.4). `/health` is
+//! well unless a test says otherwise ([`Sharechain::unwell`]).
 
 use crate::chain::{SimChain, SUBSIDY};
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use fed_sidecar::node_ipc;
@@ -57,6 +59,28 @@ pub const SIM_PARAMS: WindowParams = WindowParams {
 };
 const CHAIN: &str = "regtest";
 
+/// Rule 7 needs 32 expected hub-shares between snapshots visible to the
+/// auditor. NodeSources sees the shares in paying windows only.
+/// In this short trace D stays at one, so stored score equals raw work.
+pub fn enough_work_for_rule7(e: &hub_api::Engine, hub_share_diff: f64) -> bool {
+    let weight =
+        hubledger::target::share_weight(to_compact(target_from_difficulty(hub_share_diff)));
+    let committed: u64 = e
+        .store()
+        .conn()
+        .query_row(
+            "SELECT coalesce(
+            (SELECT total_stored FROM snapshots WHERE path='federation' AND snapshot_seq=
+              (SELECT max(snapshot_seq) FROM payout_shares))
+           -(SELECT total_stored FROM snapshots WHERE path='federation' AND snapshot_seq=
+              (SELECT min(snapshot_seq) FROM payout_shares)), 0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    committed >= 32 * weight
+}
+
 /// Payee of the shares the sim adds itself.
 pub fn other_address() -> String {
     let mut script = vec![0x00, 0x14];
@@ -82,6 +106,9 @@ pub struct PoolStats {
     pub split_frames: bool,
     /// Refuse every share, as a share chain does that cannot keep up with its hashrate.
     pub refuse_shares: bool,
+    /// End each link with this `Error`, at its handshake or once it is up, as a node does
+    /// that cannot follow a heavier fork.
+    pub fault: Option<String>,
 }
 
 /// A share as the API serves it.
@@ -100,6 +127,11 @@ struct SimShare {
 pub struct Sharechain {
     /// The genesis hash this node reports.
     pub genesis: String,
+    /// Why `/health` says the node is not well; `None`: it is.
+    pub unwell: Option<String>,
+    /// The rules `/health` says the node was built with; `None`: it says nothing of them,
+    /// as one from before it did.
+    pub rules: Option<Limits>,
     genesis_script: Vec<u8>,
     other_every: u32,
     shares: Vec<SimShare>,
@@ -111,6 +143,8 @@ impl Sharechain {
     pub fn new(genesis_script: Vec<u8>, other_every: u32) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             genesis: "00".repeat(32),
+            unwell: None,
+            rules: None,
             genesis_script,
             other_every,
             shares: vec![],
@@ -166,6 +200,23 @@ impl Sharechain {
             nonce,
         };
         self.push(other_address(), header, 0x207f_ffff, vec![]);
+    }
+
+    /// Seed an already finalized sharechain day for split-auto tests.
+    pub fn extend_with_targets(&mut self, nonce: u32, time: u32, bits: u32, btc_bits: u32) {
+        self.push(
+            other_address(),
+            Header {
+                version: 0x2000_0000,
+                prev_hash: [0; 32],
+                merkle_root: [0; 32],
+                time,
+                bits: btc_bits,
+                nonce,
+            },
+            bits,
+            vec![],
+        );
     }
 
     /// `extend`, by a peer naming its miner `address`: on any network and in any
@@ -497,6 +548,10 @@ async fn ipc_session(
             return ipc_send(&mut w, 0, refusal).await;
         }
     };
+    let fault = || stats.lock().unwrap().fault.clone();
+    if let Some(message) = fault() {
+        return ipc_send(&mut w, 0, Msg::Error { message }).await;
+    }
     let welcome = Msg::Welcome {
         extranonce1: hex::encode(en1),
         extranonce2_size: EN2 as u8,
@@ -566,6 +621,9 @@ async fn ipc_session(
                 }
             }
             _ = poll.tick() => {
+                if let Some(message) = fault() {
+                    return ipc_send(&mut w, 0, Msg::Error { message }).await;
+                }
                 let parent = sharechain.lock().unwrap().tip().map(|t| t.share.hash);
                 match jobs.last() {
                     Some(last) if chain.tip()?.1 == last.prev && last.parent == parent => {}
@@ -629,6 +687,24 @@ async fn chain_info(State(sc): State<Shared>) -> Json<Value> {
         "chain_tip_height": sc.tip().map(|t| t.share.height),
         "chain_tip_blockhash": sc.tip().map(|t| display_hex(&t.share.hash.0)),
     }))
+}
+
+async fn health(State(sc): State<Shared>) -> (StatusCode, Json<Value>) {
+    let (reason, rules) = {
+        let sc = sc.lock().unwrap();
+        (sc.unwell.clone(), sc.rules)
+    };
+    let status = match reason {
+        None => StatusCode::OK,
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let mut body = json!({ "ok": reason.is_none(), "reason": reason });
+    if let Some(r) = rules {
+        body["ruleset_version"] = json!(r.ruleset_version);
+        body["max_payees"] = json!(r.max_payees);
+        body["max_uncles"] = json!(r.max_uncles);
+    }
+    (status, Json(body))
 }
 
 async fn shares(State(sc): State<Shared>, Query(q): Query<RangeQ>) -> Json<Value> {
@@ -714,6 +790,7 @@ fn payees_json(list: &[Payee]) -> Value {
 pub async fn serve_api(listener: TcpListener, sharechain: Shared) {
     let app = Router::new()
         .route("/chain_info", get(chain_info))
+        .route("/health", get(health))
         .route("/shares", get(shares))
         .route("/share_headers", get(share_headers))
         .route("/share", get(share))

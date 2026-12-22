@@ -9,6 +9,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
+use fed_sidecar::network::BuiltRules;
 use fed_sidecar::p2pool::{NodeShare, ShareIndex};
 use fed_sidecar::payee::{check_list, Limits, Payee};
 use hubledger::btc::{any_address_to_script, from_display_hex, Header};
@@ -16,6 +17,7 @@ use hubledger::split_auto::{ShareFacts, ShareSource};
 use hubledger::Key32;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::Read as _;
 
 /// `MAX_NUM_SHARES_IN_RESPONSE` in P2Poolv2's API.
 const PAGE: u32 = 100;
@@ -23,10 +25,15 @@ const PAGE: u32 = 100;
 /// (uncles are at most 3 deep) replaces what was indexed.
 pub const REORG_DEPTH: u32 = 10;
 
+/// How many payee addresses are remembered. Peers choose them, and a hub runs for months.
+const ADDRESSES: usize = 200_000;
+
 pub struct NodeApi {
     base: String,
     auth: Option<String>,
     chain: String,
+    /// The share chain's: a share that breaks them is unreadable.
+    limits: Limits,
     /// Each payee address read so far, `None` for one that could not be decoded.
     scripts: HashMap<String, Option<Vec<u8>>>,
 }
@@ -53,7 +60,11 @@ fn num(v: &Value, what: &str) -> Result<u64> {
 /// and the node will have it). `Ok(Err(why))` for a list that cannot be used: one
 /// entry unreadable, or a rule the node's `check_payees` would have refused it by
 /// broken. That share alone is then unreadable ([`NodeApi::fallback`]).
-fn payees(v: &Value, what: &str, chain: &str) -> Result<std::result::Result<Vec<Payee>, String>> {
+fn payees(
+    v: &Value,
+    what: &str,
+    limits: &Limits,
+) -> Result<std::result::Result<Vec<Payee>, String>> {
     let list = match v.get("payees") {
         None => return Ok(Ok(vec![])),
         Some(Value::Null) => bail!("{what}: the node has no payee list for it"),
@@ -71,9 +82,54 @@ fn payees(v: &Value, what: &str, chain: &str) -> Result<std::result::Result<Vec<
     let Some(list) = entries.iter().map(read).collect::<Option<Vec<Payee>>>() else {
         return Ok(Err("a payee is not a hex script and a part".into()));
     };
-    Ok(check_list(&list, &Limits::for_chain(chain))
+    Ok(check_list(&list, limits)
         .map(|()| list)
         .map_err(|e| e.to_string()))
+}
+
+/// The uncles a share names. More than the chain allows make the share unreadable, as
+/// the list `payees` read would be, and none of them is fetched.
+fn uncles(
+    v: &Value,
+    payees: &mut std::result::Result<Vec<Payee>, String>,
+    limits: &Limits,
+) -> Result<Vec<Key32>> {
+    let named = v["uncles"].as_array().map_or(&[][..], Vec::as_slice);
+    if named.len() > limits.max_uncles {
+        *payees = Err(format!(
+            "{} uncles, more than {}",
+            named.len(),
+            limits.max_uncles
+        ));
+        return Ok(vec![]);
+    }
+    named.iter().map(|u| key(u, "uncle")).collect()
+}
+
+/// What a node says of itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Health {
+    Well,
+    /// And why, in the node's words.
+    Unwell(String),
+    /// A P2Poolv2 node may have no `/health`.
+    Unknown,
+}
+
+/// An answer to `/health` is a line of JSON.
+const HEALTH_BYTES: u64 = 4096;
+
+fn read_health(body: &str) -> Result<(Health, BuiltRules)> {
+    if body.trim().eq_ignore_ascii_case("ok") {
+        return Ok((Health::Well, BuiltRules::default()));
+    }
+    let v: Value = serde_json::from_str(body).context("/health is not JSON")?;
+    let health = match v["ok"].as_bool().context("/health has no ok")? {
+        true => Health::Well,
+        false => Health::Unwell(v["reason"].as_str().unwrap_or("no reason given").into()),
+    };
+    let rules = serde_json::from_value(v).context("the rules /health gives")?;
+    Ok((health, rules))
 }
 
 impl NodeApi {
@@ -95,8 +151,38 @@ impl NodeApi {
             base,
             auth,
             chain: chain.to_string(),
+            limits: Limits::for_chain(chain),
             scripts: HashMap::new(),
         }
+    }
+
+    /// For a share chain with other limits than this build starts one with.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Whether the node follows the share chain, and the rules it was built with. The answer is small and wanted soon, so
+    /// a node that hangs is given up on in seconds.
+    pub fn health(&self) -> Result<(Health, BuiltRules)> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(5))
+            .build();
+        let mut req = agent.get(&format!("{}/health", self.base));
+        if let Some(a) = &self.auth {
+            req = req.set("Authorization", a);
+        }
+        let answer = match req.call() {
+            Ok(r) | Err(ureq::Error::Status(503, r)) => r,
+            Err(ureq::Error::Status(404, _)) => {
+                return Ok((Health::Unknown, BuiltRules::default()))
+            }
+            Err(e) => return Err(anyhow!("p2pool api /health: {e}")),
+        };
+        let mut body = String::new();
+        let mut reader = answer.into_reader().take(HEALTH_BYTES);
+        reader.read_to_string(&mut body)?;
+        read_health(&body)
     }
 
     pub fn chain(&self) -> &str {
@@ -126,6 +212,9 @@ impl NodeApi {
         let s = any_address_to_script(addr)
             .map_err(|e| tracing::warn!("the node names a share's payee {addr:?}: {e}"))
             .ok();
+        if self.scripts.len() >= ADDRESSES {
+            self.scripts.clear();
+        }
         self.scripts.insert(addr.to_string(), s.clone());
         s
     }
@@ -279,7 +368,8 @@ impl NodeApi {
         };
         // `/share` prints the header time as a date, so take the hash it gives.
         let b = &s["bitcoin_header"];
-        let list = payees(s, &path, &self.chain)?;
+        let mut list = payees(s, &path, &self.limits)?;
+        let uncles = uncles(s, &mut list, &self.limits)?;
         let (payee, payees) = self.fallback(&s["miner_bitcoin_address"], list, &path);
         Ok(Some(NodeShare {
             hash: key(&s["blockhash"], "blockhash")?,
@@ -289,10 +379,7 @@ impl NodeApi {
             bits: num(&s["bits"], "bits")? as u32,
             payee,
             payees,
-            uncles: s["uncles"]
-                .as_array()
-                .map(|a| a.iter().map(|u| key(u, "uncle")).collect())
-                .unwrap_or(Ok(vec![]))?,
+            uncles,
             btc_hash: key(&b["block_hash"], "bitcoin block_hash")?,
             time: 0,
         }))
@@ -314,7 +401,7 @@ impl NodeApi {
         for s in shares["shares"].as_array().into_iter().flatten() {
             let h = s["height"].as_u64().unwrap_or(u64::MAX) as u32;
             let what = format!("/shares{q} at {h}");
-            let list = payees(s, &what, &self.chain)?;
+            let list = payees(s, &what, &self.limits)?;
             hash_at.insert(h, (key(&s["blockhash"], "blockhash")?, list));
         }
         let mut out = Vec::new();
@@ -325,10 +412,11 @@ impl NodeApi {
             .enumerate()
         {
             let height = from + i as u32;
-            let (hash, list) = hash_at
+            let (hash, mut list) = hash_at
                 .remove(&height)
                 .ok_or_else(|| anyhow!("/shares{q} has no share at {height}"))?;
             let what = format!("/shares{q} at {height}");
+            let uncles = uncles(h, &mut list, &self.limits)?;
             let (payee, payees) = self.fallback(&h["miner_bitcoin_address"], list, &what);
             out.push(NodeShare {
                 hash,
@@ -337,10 +425,7 @@ impl NodeApi {
                 bits: num(&h["bits"], "bits")? as u32,
                 payee,
                 payees,
-                uncles: h["uncles"]
-                    .as_array()
-                    .map(|a| a.iter().map(|u| key(u, "uncle")).collect())
-                    .unwrap_or(Ok(vec![]))?,
+                uncles,
                 btc_hash: Self::btc_hash(&h["bitcoin_header"])
                     .with_context(|| format!("share at {height}"))?,
                 time: h["time"].as_u64().unwrap_or(0) as u32,
@@ -405,7 +490,9 @@ impl NodeApi {
     /// height) to the tip, and every uncle they name. Returns the tip. A reorg can
     /// reach below that overlap, when a partition heals: the shares that replaced
     /// older ones would be missing for good, and every window over them with them
-    /// (lab, 2026-11-03). So it goes on down until the chain joins what is indexed.
+    /// (lab, 2026-11-03). So it goes on down until the chain joins what is indexed as
+    /// confirmed: a share that had left the chain before, and is back, joins nothing. `from`
+    /// is as far down as it goes, after the first sync the lowest height indexed.
     pub fn sync(
         &mut self,
         index: &mut ShareIndex,
@@ -422,7 +509,7 @@ impl NodeApi {
             let Some(bottom) = self.confirmed(h, 1)?.pop() else {
                 break;
             };
-            if index.get(&bottom.prev).is_some() {
+            if index.is_confirmed(&bottom.prev) {
                 break;
             }
             let lower = h.saturating_sub(step).max(from);
@@ -668,6 +755,77 @@ mod tests {
     }
 
     fn payees_of(v: &Value) -> Result<std::result::Result<Vec<Payee>, String>> {
-        payees(v, "t", "regtest")
+        payees(v, "t", &Limits::for_chain("regtest"))
+    }
+
+    /// A list or uncles past the share chain's own limits make the share unreadable, and
+    /// the limits are the chain's: a legacy one still takes 256 payees.
+    #[test]
+    fn a_share_is_held_to_its_chains_limits() {
+        let list = |n: u32| -> Value {
+            let mut scripts: Vec<String> = (0..n)
+                .map(|i| format!("0014{:08x}{}", i, "07".repeat(16)))
+                .collect();
+            scripts.sort();
+            let entries = scripts.iter().map(|s| json!({ "script": s, "part": 1 }));
+            json!({ "payees": entries.collect::<Vec<_>>() })
+        };
+        let (now, legacy) = (Limits::for_chain("regtest"), Limits::legacy("regtest"));
+        assert!(payees(&list(16), "t", &now).unwrap().is_ok());
+        assert!(payees(&list(17), "t", &now).unwrap().is_err());
+        assert!(payees(&list(256), "t", &legacy).unwrap().is_ok());
+
+        let named = |n: usize| json!({ "uncles": vec!["11".repeat(32); n] });
+        let read = |n: usize, limits: &Limits| {
+            let mut list = Ok(vec![]);
+            let uncles = uncles(&named(n), &mut list, limits).unwrap();
+            (uncles.len(), list.is_ok())
+        };
+        assert_eq!(read(3, &now), (3, true));
+        assert_eq!(read(4, &now), (0, false));
+        let none = Limits {
+            max_uncles: 0,
+            ..now
+        };
+        assert_eq!(read(0, &none), (0, true));
+        assert_eq!(read(1, &none), (0, false));
+        assert!(uncles(&json!({}), &mut Ok(vec![]), &none)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_nodes_health_is_read_in_every_form_it_takes() {
+        let silent = BuiltRules::default();
+        assert_eq!(read_health("OK").unwrap(), (Health::Well, silent));
+        assert_eq!(
+            read_health(r#"{"ok":true,"reason":null}"#).unwrap(),
+            (Health::Well, silent)
+        );
+        // A node that is not well says its rules too.
+        let forked = r#"{"ok":false,"reason":"unresolvable_heavier_fork","ruleset_version":2,
+                         "max_payees":16,"max_uncles":3}"#;
+        let rules = BuiltRules {
+            ruleset_version: Some(2),
+            max_payees: Some(16),
+            max_uncles: Some(3),
+        };
+        assert_eq!(
+            read_health(forked).unwrap(),
+            (Health::Unwell("unresolvable_heavier_fork".into()), rules)
+        );
+        assert!(matches!(
+            read_health(r#"{"ok":false,"reason":null}"#).unwrap(),
+            (Health::Unwell(_), _)
+        ));
+        for bad in [
+            "",
+            "<html>",
+            "{}",
+            r#"{"ok":"yes"}"#,
+            r#"{"ok":true,"ruleset_version":"2"}"#,
+        ] {
+            read_health(bad).unwrap_err();
+        }
     }
 }

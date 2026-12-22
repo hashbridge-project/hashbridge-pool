@@ -7,10 +7,10 @@
 # on a bump's added coins: a round's leaf, spending the unconfirmed change of the transaction
 # before it, is bumped keeping that input, and a bump needing more coins never takes another
 # payment's unconfirmed change (the live soak's hub-b). Needs the image
-#   docker build -t hashbridge-bitcoind:28.1 -f docker/bitcoind.Dockerfile docker
+#   docker build -t hashbridge-bitcoind:31.2 -f docker/bitcoind.Dockerfile docker
 # and python3 on the host to read the JSON.
 set -euo pipefail
-IMAGE="${HB_BITCOIND_IMAGE:-hashbridge-bitcoind:28.1}"
+IMAGE="${HB_BITCOIND_IMAGE:-hashbridge-bitcoind:31.2}"
 PY="${PYTHON:-$(command -v python3 || command -v python || echo python3)}"
 NAME="hb-rbf-check-$$"
 export MSYS_NO_PATHCONV=1

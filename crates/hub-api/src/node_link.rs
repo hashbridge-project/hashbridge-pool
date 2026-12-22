@@ -8,7 +8,9 @@
 //! The node sends no work until the hub has named a root, and each `Work`
 //! names the snapshot it commits; the share chain target arrives as compact
 //! bits with the work; and each `SubmitResult` says whether the share went onto
-//! the share chain. While the link is down the engine serves standalone jobs.
+//! the share chain. While the link is down the engine serves standalone jobs, and so it
+//! does after an `Error` that names a heavier fork the node cannot follow (B6), until the
+//! node is well again.
 //!
 //! A TCP connection can die with no word to either end, and the kernel takes up to half
 //! an hour to say so. A node has always something to say: `Work` for each root, sent
@@ -186,7 +188,10 @@ async fn session(
             tracing::info!(%extranonce1, %network, %genesis, "node link accepted");
             (hex::decode(&extranonce1)?, version_mask)
         }
-        Msg::Error { message } => bail!("node refused the link: {message}"),
+        Msg::Error { message } => {
+            node_error(engine, &message).await?;
+            bail!("node refused the link: {message}")
+        }
         other => bail!("expected Welcome, got {other:?}"),
     };
     let e = engine.clone();
@@ -257,7 +262,10 @@ async fn session(
                             tokio::task::spawn_blocking(move || e.lock().unwrap().node_ack(&share_hash, share, reason)).await?;
                         }
                     }
-                    Msg::Error { message } => bail!("node: {message}"),
+                    Msg::Error { message } => {
+                        node_error(engine, &message).await?;
+                        bail!("node: {message}")
+                    }
                     other => bail!("unexpected message from the node: {other:?}"),
                 }
             }
@@ -312,6 +320,16 @@ async fn session(
     }
 }
 
+/// An error that says the node cannot follow the federation's share chain is more than a
+/// lost link: the hub takes no work from it until it is well (B6).
+async fn node_error(engine: &SharedEngine, message: &str) -> Result<()> {
+    if message.starts_with(node_ipc::UNRESOLVABLE_FORK) {
+        let (e, message) = (engine.clone(), message.to_string());
+        tokio::task::spawn_blocking(move || e.lock().unwrap().node_fork_seen(&message)).await?;
+    }
+    Ok(())
+}
+
 /// Hand the node's work to the engine and broadcast the resulting job.
 async fn publish(
     engine: &SharedEngine,
@@ -321,9 +339,11 @@ async fn publish(
 ) -> Result<()> {
     let e = engine.clone();
     match tokio::task::spawn_blocking(move || e.lock().unwrap().node_job(&n, &en1)).await? {
-        Ok(job) => {
+        Ok(Some(job)) => {
             let _ = jobs.send(Some(Arc::new(job)));
         }
+        // Said once, when the hub learned of the fork.
+        Ok(None) => tracing::debug!("node work not taken: its share chain is on a lost fork"),
         Err(e) => tracing::warn!("node work not served: {e:#}"),
     }
     Ok(())

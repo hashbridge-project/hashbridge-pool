@@ -23,6 +23,7 @@
 #   --project-address A   where the project donation goes; without it none is charged
 #   --bdk-wallet          pay from a wallet of the hub's own, config/wallet.desc, not Core's
 #   --cold-address A      with --bdk-wallet: sweep what is not owed to miners to this address
+#   --no-node-api         disable the federated HTTPS read gateway
 #   --tls                 Caddy in front of the API, on ports 80 and 443
 #   --share-interval S    seconds between a worker's shares (vardiff), 15 by default; the
 #                         database grows with the share rate (docs/operator.md, Sizing)
@@ -41,6 +42,9 @@
 #   --split-default S     with --pool: the split of a worker whose password names none,
 #                         auto or the upstream percent 0 to 100; auto on a federated hub,
 #                         100 on a standalone one, where auto is not offered
+#   --max-unsettled-sats N  with --pool: the most the hub may stand to owe its miners for
+#                         work the pools have yet to pay it for. Past it, or past what its
+#                         wallet holds, that work goes to the federation. Mainnet needs it
 #   --node-commit SHA     expected hashbridge-node git commit (or 'any' for a local branch)
 #   --mint                experimental (amendment 54): the hub mints eHash for miners bound
 #                         mode B, and a Cashu mintd runs beside it in the mint profile. It
@@ -57,7 +61,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="e0f8dc465acd25b39fee2b4219207b15aa7ce419"
+DEFAULT_NODE_COMMIT="e77e01af117a1622c768b3ffc55376687462cb04"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true
@@ -68,13 +72,19 @@ NODE_SRC_EXPLICIT=false
 [ -z "${NODE_SRC:-}" ] || NODE_SRC_EXPLICIT=true
 
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); DNS_SEEDS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
-OWN_RELAY=false; PROJECT=""; TLS=false; START=true; BDK=false; COLD=""
+OWN_RELAY=false; PROJECT=""; TLS=false; NO_NODE_API=false; START=true; BDK=false; COLD=""
 SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
-POOL_ARGS=(); SPLIT_DEFAULT=""; MINT=false
+POOL_ARGS=(); SPLIT_DEFAULT=""; MAX_UNSETTLED=""; MINT=false
 # The upstream pools chosen, in order (the primary first), and whether one was entered by hand.
 UP_NAME=(); UP_URL=(); UP_JDS=(); UP_KEY=(); UP_FEE=(); UP_ACCT=(); UP_PROTO=(); UP_CUSTOM=false
 usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 die() { echo "$*" >&2; exit 1; }
+# The parameter file of a chain's federation. The live Testnet4 chain keeps ruleset 1 until
+# it is started again (phase 3), and networks/testnet4.toml is for the one after it.
+LIVE_TESTNET4=networks/legacy/testnet4-v1.toml
+default_params() {
+  case "$1" in testnet4) echo "$LIVE_TESTNET4" ;; *) echo "networks/$1.toml" ;; esac
+}
 # What follows goes into TOML strings, .env and URLs: no spaces, quotes or backslashes.
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 dns_seed_ok() {
@@ -139,8 +149,10 @@ while [ $# -gt 0 ]; do
     --project-address) PROJECT="$2"; shift 2 ;;
     --bdk-wallet) BDK=true; shift ;;
     --cold-address) COLD="$2"; shift 2 ;;
+    --no-node-api) NO_NODE_API=true; shift ;;
     --tls) TLS=true; shift ;;
     --pool) POOL_ARGS+=("$2"); shift 2 ;;
+    --max-unsettled-sats) MAX_UNSETTLED="$2"; shift 2 ;;
     --split-default) SPLIT_DEFAULT="$2"; shift 2 ;;
     --node-commit) NODE_COMMIT="$2"; NODE_COMMIT_EXPLICIT=true; shift 2 ;;
     --mint) MINT=true; shift ;;
@@ -276,7 +288,7 @@ wizard() {
       ask PARAMS "The new network's parameter file (scripts/new-network.sh writes one)" "$PARAMS" ;;
     *)
       FIRST=false; STANDALONE=false
-      ask peer "A federation node to dial, as a multiaddr (Enter for the seeds in networks/$CHAIN.toml)" ""
+      ask peer "A federation node to dial, as a multiaddr (Enter for the seeds in $(default_params "$CHAIN"))" ""
       [ -z "$peer" ] || PEERS+=("$peer") ;;
   esac
   # The pools in --pool's order are the defaults; each later one is a backup.
@@ -298,6 +310,11 @@ wizard() {
     pick_pool "$def" "$acct" || break
   done
   POOL_ARGS=()
+  if [ ${#UP_NAME[@]} -gt 0 ]; then
+    [ "$CHAIN" = mainnet ] || MAX_UNSETTLED="${MAX_UNSETTLED:-0}"
+    ask MAX_UNSETTLED "The most sats the hub may owe for upstream work not yet settled (it stops there; 0: no limit, not on mainnet)" "$MAX_UNSETTLED"
+    [ "$MAX_UNSETTLED" != 0 ] || MAX_UNSETTLED=""
+  fi
   echo
   echo "A private farm is a hub whose miners are all yours: nobody else needs a month of receipts"
   echo "to audit it, and fewer, larger shares cut the database to about a twentieth."
@@ -336,6 +353,7 @@ wizard() {
   if [ "$UP_CUSTOM" = false ] && [ ${#UP_NAME[@]} -gt 0 ]; then
     for ((i = 0; i < ${#UP_NAME[@]}; i++)); do cmd+=(--pool "${UP_NAME[i]}=${UP_ACCT[i]}"); done
     [ -z "$SPLIT_DEFAULT" ] || cmd+=(--split-default "$SPLIT_DEFAULT")
+    [ -z "$MAX_UNSETTLED" ] || cmd+=(--max-unsettled-sats "$MAX_UNSETTLED")
   fi
   [ "$PRIVATE" = false ] || cmd+=(--private-farm)
   [ -z "$SHARE_INTERVAL" ] || cmd+=(--share-interval "$SHARE_INTERVAL")
@@ -347,6 +365,7 @@ wizard() {
   [ "$OWN_RELAY" = false ] || cmd+=(--own-relay)
   for r in "${RELAYS[@]+"${RELAYS[@]}"}"; do [ -z "$r" ] || cmd+=(--relay "$r"); done
   [ "$TLS" = false ] || cmd+=(--tls)
+  [ "$NO_NODE_API" = false ] || cmd+=(--no-node-api)
   [ "$MINT" = false ] || cmd+=(--mint)
   [ "$NODE_COMMIT_EXPLICIT" = false ] && [ "$NODE_COMMIT" = "$DEFAULT_NODE_COMMIT" ] || cmd+=(--node-commit "$NODE_COMMIT")
   SAME="$(printf '%q ' "${cmd[@]}")"
@@ -478,6 +497,16 @@ if [ ! -f config/hub.toml ] && [ ${#UP_NAME[@]} -gt 1 ]; then
     fi
   done
 fi
+# The hub pays its miners for a pool's work before the pool pays it: on mainnet, no further than
+# a limit the operator names (amendment 62).
+if [ -n "$MAX_UNSETTLED" ]; then
+  [ ${#UP_NAME[@]} -gt 0 ] || die "--max-unsettled-sats needs an upstream pool (--pool)"
+  [[ "$MAX_UNSETTLED" =~ ^[0-9]{1,16}$ ]] && [ $((10#$MAX_UNSETTLED)) -gt 0 ] ||
+    die "--max-unsettled-sats takes a number of sats over 0"
+  MAX_UNSETTLED=$((10#$MAX_UNSETTLED))
+elif [ "$CHAIN" = mainnet ] && [ ${#UP_NAME[@]} -gt 0 ] && [ ! -f config/hub.toml ]; then
+  die "with --pool the hub owes its miners FPPS before the pool pays it: on mainnet say how much it may owe, with --max-unsettled-sats N, and keep at least that in its wallet"
+fi
 # With a pool, port 3333 splits each worker's work by its password; [split] default is the
 # split of one whose password names none. split=auto reads the node's share chain.
 STRATUM_PATH=federation
@@ -498,7 +527,10 @@ if [ ${#UP_NAME[@]} -gt 0 ]; then
   [ ! -f config/hub.toml ] ||
     echo "config/hub.toml exists and is kept: add [upstream] and [split] there (examples/hub.toml), and restart the hub." >&2
 fi
-[ -n "$PARAMS" ] || PARAMS="networks/$CHAIN.toml"
+# An install keeps the file it was made with, whatever the chain's file says by now.
+if [ -z "$PARAMS" ]; then
+  if [ "$STANDALONE" = false ] && [ -f config/network.toml ]; then PARAMS=config/network.toml; else PARAMS="$(default_params "$CHAIN")"; fi
+fi
 [ -f "$PARAMS" ] || { echo "no parameter file $PARAMS" >&2; exit 1; }
 grep -q "^chain = \"$CHAIN\"" "$PARAMS" || { echo "$PARAMS is not for $CHAIN" >&2; exit 1; }
 param() { sed -n "s/^$1 = \"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$PARAMS" | tr -d '\r'; }
@@ -507,6 +539,37 @@ GENESIS_TIME="$(param genesis_time)"
 FLOOR_BITS="$(param floor_bits)"
 [[ "$GENESIS_TIME" =~ ^[0-9]{1,12}$ ]] || die "$PARAMS: genesis_time must be whole seconds, not $GENESIS_TIME"
 [[ "$FLOOR_BITS" =~ ^[0-9a-f]{8}$ ]] || die "$PARAMS: floor_bits must be 8 lowercase hex digits, not $FLOOR_BITS"
+# A file from before rulesets names none: that is ruleset 1, with its three uncles.
+RULESET="$(param ruleset_version)"; RULESET="${RULESET:-1}"
+MAX_PAYEES="$(param max_payees)"
+MAX_UNCLES="$(param max_uncles)"; MAX_UNCLES="${MAX_UNCLES:-3}"
+[[ "$RULESET" =~ ^[12]$ ]] || die "$PARAMS: ruleset_version must be 1 or 2, not $RULESET"
+[[ "$MAX_PAYEES" =~ ^[1-9][0-9]{0,2}$ ]] || die "$PARAMS: max_payees must be 1 to 999, not $MAX_PAYEES"
+[[ "$MAX_UNCLES" =~ ^[0-3]$ ]] || die "$PARAMS: max_uncles must be 0 to 3, not $MAX_UNCLES"
+if [ "$STANDALONE" = false ]; then
+  # A genesis hash commits no ruleset, so nodes of both rulesets would meet on one chain and
+  # refuse each other's shares.
+  LIVE_GENESIS="$(PARAMS="$LIVE_TESTNET4"; param genesis_share_hash)"
+  if [ "$RULESET" != 1 ] && [ "$(param genesis_share_hash)" = "$LIVE_GENESIS" ]; then
+    die "$PARAMS is ruleset $RULESET with the genesis of the live Testnet4 chain, which keeps ruleset 1. Join that one with $LIVE_TESTNET4 (the default for --chain testnet4), or start a chain with scripts/new-network.sh."
+  fi
+  # config/network.toml and .env are written once: another chain's file would reach neither
+  # the hub nor the node's build.
+  if [ -f config/network.toml ]; then
+    for k in genesis_share_hash ruleset_version max_payees max_uncles; do
+      [ "$(param "$k")" = "$(PARAMS=config/network.toml; param "$k")" ] ||
+        die "config/network.toml is kept, and its $k is not $PARAMS's: this install is on another share chain. Set up a hub on that one in a fresh checkout."
+    done
+  fi
+  if [ -f .env ]; then
+    env_val() { sed -n "s/^$1='\(.*\)'\$/\1/p" .env | tail -n1; }
+    # docker-compose.yml builds ruleset 1 where .env names none, with that ruleset's limits.
+    WAS="$(env_val HB_RULESET_VERSION)"; WAS="${WAS:-1}"
+    WAS_PAYEES="$(env_val HB_MAX_PAYEES)"; WAS_UNCLES="$(env_val HB_MAX_UNCLES)"
+    [ "$WAS ${WAS_PAYEES:-$MAX_PAYEES} ${WAS_UNCLES:-$MAX_UNCLES}" = "$RULESET $MAX_PAYEES $MAX_UNCLES" ] ||
+      die ".env is kept, and builds the node with ruleset $WAS, where $PARAMS is ruleset $RULESET (max_payees $MAX_PAYEES, max_uncles $MAX_UNCLES): set HB_RULESET_VERSION, HB_MAX_PAYEES and HB_MAX_UNCLES there to the file's."
+  fi
+fi
 if [ "$STANDALONE" = false ]; then
   while IFS= read -r s; do
     [ -n "$s" ] || continue
@@ -538,6 +601,11 @@ fi
 
 # A chain started long after its genesis time stays at the floor until its height catches up.
 if [ "$FIRST" = true ] && [ $(( $(date +%s) - 10#$GENESIS_TIME )) -gt 3600 ]; then
+  if [ "$CHAIN" = mainnet ] && [ $(( $(date +%s) - 10#$GENESIS_TIME )) -gt 86400 ] && [ "${HB_ALLOW_OLD_GENESIS:-}" != 1 ]; then
+    echo "Refusing --first-node on mainnet: $PARAMS has placeholder genesis_time=$GENESIS_TIME (>24h old)." >&2
+    echo "Generate a fresh mainnet parameter file at launch with scripts/new-network.sh (or set HB_ALLOW_OLD_GENESIS=1 to override)." >&2
+    exit 1
+  fi
   echo "Warning: $PARAMS starts its chain at $GENESIS_TIME, long ago. To start a new one" >&2
   echo "now, run scripts/new-network.sh and pass its file with --params." >&2
 fi
@@ -568,6 +636,13 @@ if [ ! -f .env ]; then
   {
     printf "RPCAUTH='hb:%s\$%s'\n" "$SALT" "$HMAC"
     printf "RPCPASS='%s'\n" "$PASS"
+    if [ "$STANDALONE" = false ]; then
+      NODE_PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      NODE_SALT="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      NODE_HMAC="$(printf '%s' "$NODE_PASS" | openssl dgst -sha256 -mac HMAC -macopt "key:$NODE_SALT" | awk '{print $NF}')"
+      printf "NODE_RPCAUTH='hbnode:%s\$%s'\n" "$NODE_SALT" "$NODE_HMAC"
+      printf "NODE_RPCPASS='%s'\n" "$NODE_PASS"
+    fi
     printf "GRAFANA_PASSWORD='%s'\n" "$GRAFANA"
     printf "HB_HOST='%s'\n" "$HOST"
     if [ -n "${NODE_SRC:-}" ]; then printf "NODE_SRC='%s'\n" "$NODE_SRC"; fi
@@ -578,6 +653,7 @@ if [ ! -f .env ]; then
     # would change the genesis target as well, which a test network's floor does.
     printf "HB_GENESIS_TIME='%s'\n" "$GENESIS_TIME"
     if [ "$FLOOR_BITS" != 1b384bd7 ]; then printf "HB_SHARE_FLOOR_BITS='%s'\n" "$FLOOR_BITS"; fi
+    printf "HB_RULESET_VERSION='%s'\nHB_MAX_PAYEES='%s'\nHB_MAX_UNCLES='%s'\n" "$RULESET" "$MAX_PAYEES" "$MAX_UNCLES"
     if [ -n "${HB_STRATUM_PORT:-}" ]; then printf "HB_STRATUM_PORT='%s'\n" "$HB_STRATUM_PORT"; fi
     if [ -n "${HB_API_PORT:-}" ]; then printf "HB_API_PORT='%s'\n" "$HB_API_PORT"; fi
     if [ -n "${HB_API_BIND:-}" ] && [ "$TLS" = false ]; then printf "HB_API_BIND='%s'\n" "$HB_API_BIND"; fi
@@ -589,6 +665,14 @@ if [ ! -f .env ]; then
   chmod 600 .env
 fi
 RPCPASS="$(grep '^RPCPASS=' .env | cut -d"'" -f2)"
+export HB_NODE_API=false
+if [ "$STANDALONE" = false ] && [ "$TLS" = true ] && [ "$NO_NODE_API" = false ]; then
+  export HB_NODE_API=true
+fi
+sed -i '/^HB_NODE_API=/d' .env
+printf "HB_NODE_API='%s'\n" "$HB_NODE_API" >> .env
+NODE_RPCAUTH="$(grep '^NODE_RPCAUTH=' .env | cut -d"'" -f2 || true)"
+NODE_RPCPASS="$(grep '^NODE_RPCPASS=' .env | cut -d"'" -f2 || true)"
 # The hub's container runs as you (compose's user:), so the files holding its key, its
 # wallet and the RPC password can be yours alone. Run as root, it is the image's user,
 # 10001, which then owns them. Under rootless Docker your files are root's in a container
@@ -728,6 +812,7 @@ fallbackfee=0.0001
 listen=1
 # Leave ~100k WU of headroom for up to 500 P2TR federation coinbase payout outputs.
 blockmaxweight=3900000
+$( if [ "$STANDALONE" = false ] && [ -n "${NODE_RPCAUTH:-}" ]; then printf '# Dedicated wallet-less RPC user for hashbridge-node (E2: no wallet/spend RPCs).\nrpcwhitelistdefault=0\nrpcauth=%s\nrpcwhitelist=hbnode:getblocktemplate,submitblock,getblockchaininfo,getblockcount,getblockhash,getblockheader,getblock,getrawtransaction,getnetworkinfo,estimatesmartfee,getmempoolinfo,getdifficulty\n' "$NODE_RPCAUTH"; fi )
 CONF
     [ -z "$PRUNE" ] || echo "prune=$PRUNE"
     [ "$CHAIN" = mainnet ] || echo "[$CHAIN]"
@@ -832,6 +917,7 @@ CONF
 [[stratum]]
 path = "$STRATUM_PATH"
 listen = "0.0.0.0:3333"
+$( [ "$CHAIN" != mainnet ] || echo 'min_difficulty = 1024.0' )
 $( [ -z "$SHARE_INTERVAL" ] || echo "vardiff_target_secs = $SHARE_INTERVAL" )
 
 [wallet]
@@ -876,6 +962,9 @@ default = $SPLIT_TOML
 # payout_address. The hub owes its miners FPPS for this work (TDR 06b, pools/README.md).
 [upstream]
 CONF
+      # Its limit on what it owes (amendment 62): past it, or its wallet, this work stops.
+      [ -z "$MAX_UNSETTLED" ] ||
+        printf 'allow_operator_fpps = true\nmax_unsettled_sats = %s\n' "$MAX_UNSETTLED"
       for ((i = 0; i < ${#UP_NAME[@]}; i++)); do
         [ "$i" = 0 ] || printf '\n[[upstream.backup]]\n'
         if [ "${UP_PROTO[i]:-sv2}" = sv1 ]; then
@@ -944,8 +1033,8 @@ pool_signature = "HashBridge-node/36-bytes/HBR1+root.."
 
 [bitcoinrpc]
 url = "http://bitcoind:$RPCPORT"
-username = "hb"
-password = "$RPCPASS"
+username = "$( [ -n "${NODE_RPCPASS:-}" ] && echo hbnode || echo hb )"
+password = "${NODE_RPCPASS:-$RPCPASS}"
 
 [logging]
 file = "/p2poolv2/logs/p2pool.log"
@@ -955,6 +1044,7 @@ level = "info"
 [api]
 hostname = "0.0.0.0"
 port = 46884
+trusted_proxies = $(if [ "$HB_NODE_API" = true ]; then echo '["10.233.248.2/32"]'; else echo '[]'; fi)
 auth_user = "hb"
 auth_token = "$(cat config/node-api-token)"
 
@@ -965,9 +1055,11 @@ wait_for_chain_sync = $SYNC
 CONF
 fi
 if [ "$STANDALONE" = false ] && [ -f config/node.toml ] && ! grep -q '^auth_token[[:space:]]*=' config/node.toml; then
-  echo "Note: existing config/node.toml has no [api] auth_token (open node API on the compose network)." >&2
-  echo "To enable Basic auth, add auth_user = \"hb\" and auth_token = \"$(cat config/node-api-token)\" under [api] in config/node.toml," >&2
-  echo "and api_user = \"hb\" and api_password = \"$(cat config/node-api-password)\" under [sidecar] in config/hub.toml, then restart node and hub." >&2
+  echo "Note: existing config/node.toml has no [api] auth_token (admin routes open on the compose network)." >&2
+  echo "Secure admin routes before starting the node. Keep credentials private." >&2
+fi
+if [ "$HB_NODE_API" = true ] && ! grep -qxF 'trusted_proxies = ["10.233.248.2/32"]' config/node.toml; then
+  echo 'Check [api] in existing config/node.toml. Set trusted_proxies = ["10.233.248.2/32"] for per-client audit limits behind Caddy.' >&2
 fi
 # The RPC password and the node's token are in these: yours alone (both the hub and node
 # run as HB_UID), on a first run as on an older install's.

@@ -418,73 +418,91 @@ async fn run(cheat: Cheat, ident: Ident) {
     // The miner's auditor, from the chain, the node's API and the hub's signed
     // answers: every hub share in each paid window proves the root of the
     // snapshot that paid it, and the miner was paid what those snapshots owe.
-    let report = {
-        let (chain, node_api, miner, miner_script) = (
-            chain.clone(),
-            node_api.clone(),
-            miner.clone(),
-            miner_script.clone(),
-        );
-        let accepted = mstats.accepted.load(Ordering::Relaxed);
-        let miner_user = miner_user.clone();
-        tokio::task::spawn_blocking(move || {
-            if ident == Ident::Address {
-                // The address names the miner in the API too, and its page
-                // needs no NIP-98: the address is public on the chain.
-                let get = |path: String| -> hubledger::canon::Envelope {
-                    ureq::get(&format!("{hub_api_url}{path}"))
-                        .call()
-                        .unwrap()
-                        .into_json()
-                        .unwrap()
-                };
-                let page = get(format!("/miner/{miner_user}"));
-                assert!(page.verify());
-                assert_eq!(page.body["binding"]["addr"], miner_user.as_str());
-                let by_addr = get(format!("/receipts/{miner_user}?limit=5"));
-                let by_id = get(format!("/receipts/{}?limit=5", miner_id.hex()));
-                assert!(!by_addr.body["receipts"].as_array().unwrap().is_empty());
-                assert_eq!(by_addr.body["receipts"], by_id.body["receipts"]);
-            }
-            let src = auditor::NodeSources::new(hub_api_url, chain, Some(miner_script.clone()), 0)
-                .with_p2pool(
-                    hub_api::p2pool_api::NodeApi::new(&node_api, None, None, "regtest"),
-                    pool_sim::SIM_PARAMS,
-                );
-            auditor::audit(
-                &auditor::AuditConfig {
-                    miner_npub: miner_id,
-                    // An address miner has no key, so its evidence is unsigned.
-                    miner_key: (ident == Ident::Npub).then_some(miner),
-                    hub_npub,
-                    expected_script: Some(miner_script),
-                    donation_bps: None,
-                    accepted_shares: Some(accepted),
-                    grace_blocks: 0,
-                    credit_tolerance_ppm: 0,
-                    chain: "regtest".into(),
-                    path: Path::Federation,
-                    known_terms: vec![],
-                    federation_id: None,
-                    split: None,
-                    account: None,
-                    pool_days_file: None,
-                    account_since_ms: None,
-                    max_unpaid_sats: None,
-                    max_interval_days: None,
-                    max_settle_days: None,
-                    max_outage_secs_per_day: None,
-                    genesis_share_hash: None,
-                    ehash_wallet_file: None,
-                    max_ehash_hold_days: None,
-                    clock: Default::default(),
-                },
-                &src,
-            )
-        })
-        .await
-        .unwrap()
-        .unwrap()
+    // Rule 7 judges a span only once its credited work implies more than about 32
+    // hub-shares (its lower bound must be positive), and how much of the work mined
+    // falls inside the span it can judge varies from run to run: an honest run on a
+    // busy machine can reach its blocks with too little. While that is all that is
+    // missing, the miner mines on and the audit runs again; a failure ends it at once.
+    let audit_end = std::time::Instant::now() + Duration::from_secs(300);
+    let report = loop {
+        let report = {
+            let (chain, node_api, miner, miner_script) = (
+                chain.clone(),
+                node_api.clone(),
+                miner.clone(),
+                miner_script.clone(),
+            );
+            let accepted = mstats.accepted.load(Ordering::Relaxed);
+            let miner_user = miner_user.clone();
+            let hub_api_url = hub_api_url.clone();
+            tokio::task::spawn_blocking(move || {
+                if ident == Ident::Address {
+                    // The address names the miner in the API too, and its page
+                    // needs no NIP-98: the address is public on the chain.
+                    let get = |path: String| -> hubledger::canon::Envelope {
+                        ureq::get(&format!("{hub_api_url}{path}"))
+                            .call()
+                            .unwrap()
+                            .into_json()
+                            .unwrap()
+                    };
+                    let page = get(format!("/miner/{miner_user}"));
+                    assert!(page.verify());
+                    assert_eq!(page.body["binding"]["addr"], miner_user.as_str());
+                    let by_addr = get(format!("/receipts/{miner_user}?limit=5"));
+                    let by_id = get(format!("/receipts/{}?limit=5", miner_id.hex()));
+                    assert!(!by_addr.body["receipts"].as_array().unwrap().is_empty());
+                    assert_eq!(by_addr.body["receipts"], by_id.body["receipts"]);
+                }
+                let src =
+                    auditor::NodeSources::new(hub_api_url, chain, Some(miner_script.clone()), 0)
+                        .with_p2pool(
+                            hub_api::p2pool_api::NodeApi::new(&node_api, None, None, "regtest"),
+                            pool_sim::SIM_PARAMS,
+                        );
+                auditor::audit(
+                    &auditor::AuditConfig {
+                        miner_npub: miner_id,
+                        // An address miner has no key, so its evidence is unsigned.
+                        miner_key: (ident == Ident::Npub).then_some(miner),
+                        hub_npub,
+                        expected_script: Some(miner_script),
+                        donation_bps: None,
+                        accepted_mode: Default::default(),
+                        accepted_shares: Some(accepted),
+                        grace_blocks: 0,
+                        credit_tolerance_ppm: 0,
+                        chain: "regtest".into(),
+                        path: Path::Federation,
+                        known_terms: vec![],
+                        federation_id: None,
+                        limits: None,
+                        split: None,
+                        account: None,
+                        pool_days_file: None,
+                        account_since_ms: None,
+                        max_unpaid_sats: None,
+                        max_interval_days: None,
+                        max_settle_days: None,
+                        max_outage_secs_per_day: None,
+                        genesis_share_hash: None,
+                        ehash_wallet_file: None,
+                        max_ehash_hold_days: None,
+                        clock: Default::default(),
+                    },
+                    &src,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let undecided =
+            report.failures.is_empty() && report.rules.get(&7) == Some(&auditor::Status::NotJudged);
+        if cheat != Cheat::None || !undecided || std::time::Instant::now() >= audit_end {
+            break report;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     };
     match cheat {
         Cheat::ShortList => {
@@ -497,7 +515,16 @@ async fn run(cheat: Cheat, ident: Ident) {
         }
         Cheat::None => {}
     }
-    assert!(report.ok(), "audit failed: {:?}", report.failures);
+    // Read before the assert: a guard held while it panics would poison the
+    // engine for the tasks still running.
+    let alerts = engine.lock().unwrap().health_body()["alerts"].clone();
+    assert!(
+        report.ok(),
+        "audit failed: failures={:?} rules={:?} notes={:?} alerts={alerts}",
+        report.failures,
+        report.rules,
+        report.notes
+    );
     for rule in [3u8, 5, 6] {
         assert_eq!(report.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
@@ -524,4 +551,334 @@ async fn run(cheat: Cheat, ident: Ident) {
     }
     stop.store(true, Ordering::SeqCst);
     assert_eq!(mstats.rejected.load(Ordering::Relaxed), 0);
+}
+
+/// Z2: When an honest federated hub restarts and refreshes once before its
+/// sharechain node delivers the first work, it declares a brief standalone
+/// fallback between committed snapshots. If work is credited during that
+/// stretch, Rule 7 reports `NotJudged` (`!report.ok()`, `report.failures.is_empty()`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn honest_federated_hub_restart_triggers_rule_7_not_judged() {
+    let db = std::env::temp_dir().join(format!(
+        "hb-z2-restart-{}-{}.sqlite",
+        std::process::id(),
+        hubledger::util::now_ms()
+    ));
+    let db_str = db.to_string_lossy().into_owned();
+
+    let chain = Arc::new(SimChain::new(bits_for(1.0 / 1024.0), 2));
+    let pool_script = harness::devnet::p2wpkh_for(b"z2-restart-pool");
+    let stats = Arc::new(Mutex::new(PoolStats::default()));
+    let sharechain = pool_sim::Sharechain::new(pool_script, 32);
+    let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pl.local_addr().unwrap().to_string();
+    let pool_task = tokio::spawn(pool_sim::serve_ipc(
+        pl,
+        chain.clone(),
+        sharechain.clone(),
+        1.0 / 2048.0,
+        stats.clone(),
+        TOKEN.into(),
+    ));
+    let al_node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_api = al_node.local_addr().unwrap().to_string();
+    let node_api_task = tokio::spawn(pool_sim::serve_api(al_node, sharechain));
+
+    let make_cfg = |stratum_listen: String| {
+        let mut cfg = hub_config(Some(db_str.clone()), "normal", 2);
+        cfg.stratum[0].listen = stratum_listen;
+        cfg.stratum[0].start_difficulty = 1.0 / 16384.0;
+        cfg.stratum[0].min_difficulty = 1.0 / 16384.0;
+        cfg.stratum[0].max_difficulty = 1.0 / 16384.0;
+        cfg.sidecar.node_url = Some(pool_addr.clone());
+        cfg.sidecar.node_token = Some(TOKEN.into());
+        cfg.wallet.coinbase_maturity = 2;
+        cfg.validate().unwrap();
+        cfg
+    };
+
+    let miner = hubledger::SigningKey::from_seed("z2-restart-miner");
+    let miner_script = harness::devnet::p2wpkh_for(b"z2-restart-miner");
+    let miner_id = miner.pubkey();
+    let miner_user = miner.npub();
+
+    // --- Phase 1: Start hub, bind miner, mine until >= 2 hub-shares accepted ---
+    let sl1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stratum1 = sl1.local_addr().unwrap().to_string();
+    let cfg1 = make_cfg(stratum1.clone());
+    let key1 = cfg1.hub_key().unwrap();
+    let hub_npub = key1.pubkey();
+    let hub_user = pool_sim::address_for(&cfg1.payout_script().unwrap());
+    let engine1 = Arc::new(Mutex::new(
+        Engine::new(cfg1.clone(), key1, chain.clone(), None, None).unwrap(),
+    ));
+    let binding = hb_miner::binding_event(
+        &miner,
+        &hb_miner::BindingSpec {
+            hub: Some(hub_npub),
+            payout_script: &miner_script,
+            address: None,
+            donation_bps: None,
+            alias: None,
+            chain: "regtest",
+            public: false,
+        },
+        hubledger::util::now_ms() / 1000,
+    );
+    engine1.lock().unwrap().apply_binding(&binding).unwrap();
+
+    let (tx1, rx1) = tokio::sync::watch::channel(None);
+    let t_nl1 = tokio::spawn(node_link::run(
+        engine1.clone(),
+        tx1.clone(),
+        node_link::NodeLinkCfg {
+            url: pool_addr.clone(),
+            token: TOKEN.into(),
+            payout_address: hub_user.clone(),
+        },
+    ));
+    let t_fw1 = tokio::spawn(fedwatch::run(
+        engine1.clone(),
+        fedwatch::FedWatchCfg {
+            api_url: node_api.clone(),
+            api_user: None,
+            api_password: None,
+            params: pool_sim::SIM_PARAMS,
+            poll_ms: 200,
+        },
+    ));
+    let t_dr1 = tokio::spawn(stratum::run_driver(engine1.clone(), tx1, 100));
+    let t_sv1 = tokio::spawn(stratum::serve(
+        engine1.clone(),
+        sl1,
+        cfg1.stratum[0].clone(),
+        stratum::Feeds::single(Path::Federation, rx1),
+    ));
+
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let mstats1 = Arc::new(hb_miner::client::MinerStats::default());
+    {
+        let mcfg = hb_miner::client::MinerConfig {
+            url: stratum1,
+            user: format!("{miner_user}.cpu0"),
+            password: "x".into(),
+            threads: 2,
+        };
+        let (stop, mstats) = (stop1.clone(), mstats1.clone());
+        std::thread::spawn(move || hb_miner::client::mine_forever(&mcfg, stop, mstats));
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let acked = engine1
+            .lock()
+            .unwrap()
+            .hub_share_rows()
+            .iter()
+            .filter(|r| r.accepted == Some(true))
+            .count();
+        if acked >= 2 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let alerts = engine1.lock().unwrap().health_body()["alerts"].clone();
+            panic!("phase 1: expected >= 2 accepted hub-shares, got {acked}; alerts: {alerts}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Stop phase 1 hub cleanly.
+    stop1.store(true, Ordering::SeqCst);
+    t_nl1.abort();
+    t_fw1.abort();
+    t_dr1.abort();
+    t_sv1.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(engine1);
+
+    // --- Phase 2: Restart hub on same DB; refresh once before node connects (startup fallback) ---
+    let sl2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stratum2 = sl2.local_addr().unwrap().to_string();
+    let cfg2 = make_cfg(stratum2.clone());
+    let key2 = cfg2.hub_key().unwrap();
+    let engine2 = Arc::new(Mutex::new(
+        Engine::new(cfg2.clone(), key2, chain.clone(), None, None).unwrap(),
+    ));
+    // Trigger the startup standalone refresh before node_link connects, and credit
+    // one share on that fallback job (simulating a miner submitting during startup).
+    let fallback_seq = {
+        let mut e = engine2.lock().unwrap();
+        e.refresh().unwrap();
+        assert!(
+            !e.store().fallbacks().unwrap().is_empty(),
+            "refresh before node connects must declare a standalone fallback"
+        );
+        let job = e.current_job().cloned().unwrap();
+        let target =
+            hubledger::target::normalize(hubledger::target::target_from_difficulty(1.0 / 65536.0));
+        let params = harness::load::grind(&job, [0, 0, 0, 9], 1, target);
+        e.submit(miner_id, "cpu0", &params).unwrap();
+        job.snapshot_seq
+    };
+
+    let (tx2, rx2) = tokio::sync::watch::channel(None);
+    let t_nl2 = tokio::spawn(node_link::run(
+        engine2.clone(),
+        tx2.clone(),
+        node_link::NodeLinkCfg {
+            url: pool_addr,
+            token: TOKEN.into(),
+            payout_address: hub_user,
+        },
+    ));
+    let t_fw2 = tokio::spawn(fedwatch::run(
+        engine2.clone(),
+        fedwatch::FedWatchCfg {
+            api_url: node_api.clone(),
+            api_user: None,
+            api_password: None,
+            params: pool_sim::SIM_PARAMS,
+            poll_ms: 200,
+        },
+    ));
+    let t_dr2 = tokio::spawn(stratum::run_driver(engine2.clone(), tx2, 100));
+    let t_sv2 = tokio::spawn(stratum::serve(
+        engine2.clone(),
+        sl2,
+        cfg2.stratum[0].clone(),
+        stratum::Feeds::single(Path::Federation, rx2),
+    ));
+    let al2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_api_url = format!("http://{}", al2.local_addr().unwrap());
+    let t_api2 = tokio::spawn(api::serve(engine2.clone(), al2));
+
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let mstats2 = Arc::new(hb_miner::client::MinerStats::default());
+    {
+        let mcfg = hb_miner::client::MinerConfig {
+            url: stratum2,
+            user: format!("{miner_user}.cpu0"),
+            password: "x".into(),
+            threads: 2,
+        };
+        let (stop, mstats) = (stop2.clone(), mstats2.clone());
+        std::thread::spawn(move || hb_miner::client::mine_forever(&mcfg, stop, mstats));
+    }
+
+    // Q5: Wait until Phase 2 has accepted at least one hub-share AFTER `fallback_seq`
+    // AND a subsequent block window payout completes, guaranteeing the audited window
+    // spans snapshots on both sides of the restart fallback (`< fallback_seq` and `> fallback_seq`).
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(180);
+    let mut paid_at_resume: Option<u64> = None;
+    loop {
+        let (acked_before, acked_after, paid) = {
+            let e = engine2.lock().unwrap();
+            let mut before = 0usize;
+            let mut after = 0usize;
+            for r in e
+                .hub_share_rows()
+                .iter()
+                .filter(|r| r.accepted == Some(true))
+            {
+                if r.snapshot_seq < fallback_seq {
+                    before += 1;
+                } else if r.snapshot_seq > fallback_seq {
+                    after += 1;
+                }
+            }
+            (before, after, e.metrics.node_window_payouts)
+        };
+        if acked_before >= 1 && acked_after >= 1 {
+            let baseline = *paid_at_resume.get_or_insert(paid);
+            if paid > baseline {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "phase 2: expected accepted hub-shares on both sides of fallback_seq={fallback_seq} & a subsequent window payout, got before={acked_before} after={acked_after} paid={paid} baseline={paid_at_resume:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    stop2.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let report = {
+        let chain = chain.clone();
+        let node_api = node_api.clone();
+        tokio::task::spawn_blocking(move || {
+            let src = auditor::NodeSources::new(hub_api_url, chain, Some(miner_script.clone()), 0)
+                .with_p2pool(
+                    hub_api::p2pool_api::NodeApi::new(&node_api, None, None, "regtest"),
+                    pool_sim::SIM_PARAMS,
+                );
+            auditor::audit(
+                &auditor::AuditConfig {
+                    miner_npub: miner_id,
+                    miner_key: Some(miner),
+                    hub_npub,
+                    expected_script: Some(miner_script),
+                    donation_bps: None,
+                    accepted_mode: Default::default(),
+                    accepted_shares: None,
+                    grace_blocks: 0,
+                    credit_tolerance_ppm: 0,
+                    chain: "regtest".into(),
+                    path: Path::Federation,
+                    known_terms: vec![],
+                    federation_id: None,
+                    limits: None,
+                    split: None,
+                    account: None,
+                    pool_days_file: None,
+                    account_since_ms: None,
+                    max_unpaid_sats: None,
+                    max_interval_days: None,
+                    max_settle_days: None,
+                    max_outage_secs_per_day: None,
+                    genesis_share_hash: None,
+                    ehash_wallet_file: None,
+                    max_ehash_hold_days: None,
+                    clock: Default::default(),
+                },
+                &src,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+
+    t_nl2.abort();
+    t_fw2.abort();
+    t_dr2.abort();
+    t_sv2.abort();
+    t_api2.abort();
+    pool_task.abort();
+    node_api_task.abort();
+    for s in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{db_str}{s}"));
+    }
+
+    assert!(
+        report.failures.is_empty(),
+        "honest restart must not fail any rule: failures={:?} rules={:?} notes={:?}",
+        report.failures,
+        report.rules,
+        report.notes
+    );
+    assert!(
+        !report.ok(),
+        "Rule 7 NotJudged makes report.ok() false: rules={:?} notes={:?}",
+        report.rules,
+        report.notes
+    );
+    assert_eq!(
+        report.rules[&7],
+        auditor::Status::NotJudged,
+        "honest hub restart fallback between committed snapshots yields Rule 7 NotJudged: rules={:?} notes={:?}",
+        report.rules,
+        report.notes
+    );
 }

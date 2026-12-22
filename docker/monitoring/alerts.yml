@@ -28,6 +28,13 @@ groups:
           summary: "No ledger snapshot for two template refreshes"
           description: "New jobs commit a snapshot, so the hub has stopped issuing fresh work."
 
+      - alert: NodeUnresolvableFork
+        expr: hb_node_unresolvable_fork == 1
+        labels: { severity: critical }
+        annotations:
+          summary: "The node cannot follow the federation's share chain"
+          description: "Miners are on standalone jobs until the node is resynced beside the old one: docs/operator.md, Resyncing a node. Never delete the hub's database for it."
+
       - alert: StandaloneFallback
         expr: hb_standalone_fallback == 1
         for: 5m
@@ -61,6 +68,13 @@ groups:
           summary: "The hub's wallet holds less than its ledger owes"
           description: "Immature coinbases included. Distributions will fail until it is funded. Look at the last cold sweep, and at what the hub spent."
 
+      - alert: PaymentsFrozen
+        expr: hb_payments_frozen == 1
+        labels: { severity: critical }
+        annotations:
+          summary: "The hub has frozen its payments"
+          description: "Its wallet spent something its database does not know: the database was restored from a backup, or the wallet was used outside the hub. /health's payments says what. Stop the hub and run hb-hub reconcile (docs/operator.md)."
+
       - alert: DistributionHeld
         expr: hb_distribution_failing == 1
         for: 1h
@@ -68,6 +82,14 @@ groups:
         annotations:
           summary: "A distribution is due and the hub cannot sign it"
           description: "Miners are not being paid. /health's distribution says why. Merging the wallet's coins takes a block or two; longer means the wallet cannot fund it."
+
+      - alert: UpstreamExposureStopped
+        expr: hb_upstream_exposure_stopped == 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The hub takes no more upstream work: it could not pay for it"
+          description: "Its unsettled work, its pools' shortfall or their refusals are over [upstream]'s limits, or its wallet is short. /health says which. Miners mine the federation meanwhile."
 
       - alert: UpstreamLinkDown
         expr: hb_upstream_link_up == 0

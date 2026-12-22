@@ -5,8 +5,10 @@
 //! the paying share by Bitcoin header hash, rebuilds the window and splits the
 //! hub's output across its shares ([`fed_sidecar::p2pool::attribute`]). Once the
 //! block reaches coinbase maturity and is still in the main chain, the parts go
-//! to [`Engine::apply_node_payout`]. HTTP and RPC calls run outside the
-//! engine lock.
+//! to [`Engine::start_node_payout`](crate::Engine::start_node_payout). HTTP and RPC calls
+//! run outside the engine lock, so each pass is made in one view of the node's share chain
+//! ([`Engine::node_view`](crate::Engine::node_view)): if the hub leaves the node meanwhile,
+//! nothing decided in it is entered, and the blocks are decided again when it is back.
 //!
 //! A Bitcoin reorganisation can put a block that pays the hub at a height the watcher has
 //! read already. It keeps the hashes of the heights it read, as deep as coinbase maturity,
@@ -25,17 +27,21 @@
 //! branch, the blocks found since are decided again, and those that pay other hub-shares
 //! now are corrected ([`Engine::start_reattribution`](crate::Engine::start_reattribution)):
 //! what an auditor reads later is the chain as it ends up.
+//!
+//! The index keeps the shares a window to come can need ([`ShareIndex::trim`]) and those of
+//! the blocks still waiting, and reads older ones again when a block needs them.
 
 use crate::chain::ChainBackend;
 use crate::p2pool_api::NodeApi;
 use crate::SharedEngine;
 use anyhow::Result;
 use fed_sidecar::p2pool::{
-    attribute, attribute_no_share, Attribution, NoShareBlock, ShareIndex, WindowParams,
+    attribute, attribute_no_share, Attribution, NoShareBlock, NodeShare, ShareIndex, WindowParams,
 };
+use fed_sidecar::payee::Limits;
 use hubledger::btc::TxOut;
 use hubledger::Key32;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 /// A block's tip can be up to 600 s older than the block, and a block's time a minute off
@@ -102,16 +108,23 @@ pub struct Watch {
     saved: Option<(u32, Option<(u32, Key32)>)>,
     /// Blocks already alerted on, so a persistent problem alerts once.
     warned: HashSet<Key32>,
+    /// The lowest share each block still to be decided needs, once that is known.
+    needs: HashMap<Key32, u32>,
+    /// Blocks that could not be decided for so long that the index let their windows go:
+    /// tried again when the hub restarts.
+    shelved: HashSet<Key32>,
 }
 
 impl Watch {
-    pub fn new(cfg: FedWatchCfg, chain: &str) -> Self {
+    /// `limits` are the share chain's ([`Engine::limits`](crate::Engine::limits)).
+    pub fn new(cfg: FedWatchCfg, chain: &str, limits: Limits) -> Self {
         let api = NodeApi::new(
             &cfg.api_url,
             cfg.api_user.as_deref(),
             cfg.api_password.as_deref(),
             chain,
-        );
+        )
+        .with_limits(limits);
         Self {
             cfg,
             api,
@@ -125,6 +138,8 @@ impl Watch {
             redone: (0, 0),
             saved: None,
             warned: HashSet::new(),
+            needs: HashMap::new(),
+            shelved: HashSet::new(),
         }
     }
 
@@ -140,7 +155,14 @@ impl Watch {
     }
 
     /// One pass: sync the sharechain, scan new blocks, pay matured ones.
+    ///
+    /// Nothing while the node is on a branch of the share chain the federation has left
+    /// (B6), or keeps other rules: its windows are not what an auditor will read. The pass
+    /// after it is well takes up where this one was.
     pub fn step(&mut self, engine: &SharedEngine) -> Result<()> {
+        let Some(view) = engine.lock().unwrap().node_view() else {
+            return Ok(());
+        };
         let (chain, hub_script, chain_name, maturity, first_height, standalone, resume) = {
             let e = engine.lock().unwrap();
             let first = e.first_hub_share_height();
@@ -174,11 +196,16 @@ impl Watch {
 
         // The whole window of the oldest block still to pay must be indexed. On a
         // first sync that is the chain back to the window's depth below the tip.
-        let depth = self.cfg.params.maturity_skip + self.cfg.params.window_shares;
+        let depth = self.cfg.params.depth();
         let from = match (self.synced, self.api.tip()?) {
             (_, None) => return Ok(()),
-            (Some(_), Some(_)) => 0,
-            (None, Some(tip)) => tip.saturating_sub(depth),
+            (Some(_), Some(tip)) if tip >= self.indexed_from => self.indexed_from,
+            // Shorter than what is indexed is deep: another chain, read from its start.
+            (_, Some(tip)) => {
+                self.index = ShareIndex::default();
+                self.synced = None;
+                tip.saturating_sub(depth)
+            }
         };
         if let Some(tip) = self.api.sync(&mut self.index, self.synced, from)? {
             if self.synced.is_none() {
@@ -288,6 +315,8 @@ impl Watch {
         }
         self.next_height = Some(h);
 
+        // Said before any is decided: deciding one can fail, and the wallet spends it meanwhile.
+        self.note_undecided(engine, &hub_script);
         let heights: Vec<u32> = self.pending.keys().copied().collect();
         for height in heights {
             let p = self.pending[&height].clone();
@@ -296,13 +325,14 @@ impl Watch {
             // read its list).
             let done = {
                 let e = engine.lock().unwrap();
+                e.check_view(Some(view))?;
                 e.window_paid(&p.hash) || e.own_block(&p.hash)
             };
             if done {
                 self.pending.remove(&height);
                 continue;
             }
-            if tip < height + maturity {
+            if tip < height + maturity || self.shelved.contains(&p.hash) {
                 continue;
             }
             // Its header says whether it is still there, and a pruned node keeps every
@@ -327,6 +357,7 @@ impl Watch {
                         .map(|o| o.value)
                         .sum();
                     let mut e = engine.lock().unwrap();
+                    e.check_view(Some(view))?;
                     e.metrics.node_unattributed_sats += sats;
                     e.alert(format!(
                         "block {} at {height} paid the hub {sats} sats, and it has no share \
@@ -338,15 +369,15 @@ impl Watch {
                     continue;
                 }
             };
-            tracing::info!(block = %p.hash.short(), height, sats = att.hub_sats, shares = att.parts.len(), "federated block attributed");
+            tracing::info!(block = %p.hash.short(), height, sats = att.hub_sats, shares = att.parts.len(), folded = att.fold.folded_scripts, dropped = att.fold.dropped_scripts, "federated block attributed");
             // The lock goes between steps: miners should not wait on a block's split.
             let split = engine
                 .lock()
                 .unwrap()
-                .start_node_payout(p.hash, height, &att);
+                .start_node_payout(view, p.hash, height, &att)?;
             if let Some(mut split) = split {
                 while engine.lock().unwrap().payout_step(&mut split, SPLIT_STEP) {}
-                engine.lock().unwrap().finish_payout(split);
+                engine.lock().unwrap().finish_payout(split)?;
             }
             self.pending.remove(&height);
         }
@@ -379,7 +410,9 @@ impl Watch {
                 }
             };
             let p = Pending { hash, coinbase };
-            let att = match self.decide(engine, &*chain, &hub_script, &chain_name, height, &p)? {
+            let decided = self.decide(engine, &*chain, &hub_script, &chain_name, height, &p)?;
+            engine.lock().unwrap().check_view(Some(view))?;
+            let att = match decided {
                 Decision::Paid(att) => att,
                 Decision::Wait => continue,
                 Decision::Unexplained | Decision::Failed => {
@@ -390,10 +423,10 @@ impl Watch {
             let split = engine
                 .lock()
                 .unwrap()
-                .start_reattribution(hash, height, &att);
+                .start_reattribution(view, hash, height, &att)?;
             if let Some(mut split) = split {
                 while engine.lock().unwrap().payout_step(&mut split, SPLIT_STEP) {}
-                let credited = engine.lock().unwrap().finish_reattribution(split);
+                let credited = engine.lock().unwrap().finish_reattribution(split)?;
                 self.redone.0 += 1;
                 self.redone.1 += credited;
             }
@@ -417,7 +450,65 @@ impl Watch {
                 self.saved = Some((from, last));
             }
         }
+        self.note_undecided(engine, &hub_script);
+        self.trim(engine);
         Ok(())
+    }
+
+    /// Tell the engine which blocks paid the hub and are not split yet.
+    fn note_undecided(&self, engine: &SharedEngine, hub_script: &[u8]) {
+        let blocks = self
+            .pending
+            .iter()
+            .map(|(height, p)| {
+                let ours = p.coinbase.iter().filter(|o| o.script == hub_script);
+                let sats = ours.fold(0u64, |n, o| n.saturating_add(o.value));
+                (*height, p.hash, sats)
+            })
+            .collect();
+        engine.lock().unwrap().set_undecided(blocks);
+    }
+
+    /// Let go of the shares no block needs any more. One that is still not decided when its
+    /// window is twice as deep as the index otherwise goes would hold it open for good.
+    fn trim(&mut self, engine: &SharedEngine) {
+        let waiting: HashMap<Key32, u32> = self
+            .pending
+            .iter()
+            .map(|(height, p)| (p.hash, *height))
+            .chain(self.redo.iter().map(|(height, hash)| (*hash, *height)))
+            .collect();
+        self.needs.retain(|hash, _| waiting.contains_key(hash));
+        self.shelved.retain(|hash| waiting.contains_key(hash));
+        let deepest = self
+            .synced
+            .map_or(0, |tip| tip.saturating_sub(2 * self.cfg.params.kept()));
+        let too_deep: Vec<Key32> = self
+            .needs
+            .iter()
+            .filter(|(_, lowest)| **lowest < deepest)
+            .map(|(hash, _)| *hash)
+            .collect();
+        for hash in too_deep {
+            self.needs.remove(&hash);
+            self.shelved.insert(hash);
+            engine.lock().unwrap().alert(format!(
+                "block {} at {} paid the hub and could not be attributed since: its window is \
+                 let go, and it is tried again when the hub restarts",
+                hash.short(),
+                waiting[&hash]
+            ));
+        }
+        let wanted = self.needs.values().min().copied();
+        let params = self.cfg.params;
+        if self.index.trim(&mut self.indexed_from, params, wanted) {
+            tracing::info!(
+                from = self.indexed_from,
+                shares = self.index.len(),
+                scripts = self.index.scripts_len(),
+                "share index trimmed"
+            );
+        }
     }
 
     /// Where the chain parted from what this watcher read, if it has: the first height to
@@ -471,36 +562,8 @@ impl Watch {
         height: u32,
         p: &Pending,
     ) -> Result<Decision> {
-        let depth = self.cfg.params.maturity_skip + self.cfg.params.window_shares;
         if let Some(paying) = self.index.on_chain_by_btc_hash(&p.hash).cloned() {
-            self.api.index_range_down(
-                &mut self.index,
-                &mut self.indexed_from,
-                paying.height.saturating_sub(depth),
-            )?;
-            return Ok(
-                match attribute(
-                    &self.index,
-                    &paying,
-                    &p.coinbase,
-                    hub_script,
-                    chain_name,
-                    self.cfg.params,
-                ) {
-                    Ok(a) => Decision::Paid(a),
-                    Err(e) => {
-                        self.warn(
-                            engine,
-                            p.hash,
-                            format!(
-                                "block {} at {height}: window not attributed: {e}",
-                                p.hash.short()
-                            ),
-                        );
-                        Decision::Failed
-                    }
-                },
-            );
+            return self.decide_share(engine, hub_script, chain_name, height, p, &paying);
         }
         // No share: found below the share target, by this hub or another, or on a branch
         // that lost. Wait until the chain has gone past it, so the tips around it are
@@ -511,8 +574,19 @@ impl Watch {
         if !self.index.is_past(time) {
             return Ok(Decision::Wait);
         }
+        let depth = self.cfg.params.depth();
+        let had = self.indexed_from;
         self.api
             .index_to_time(&mut self.index, &mut self.indexed_from, time, depth)?;
+        if let Some(tip) = self.index.height_at_time(time) {
+            self.needs.insert(p.hash, tip.saturating_sub(depth));
+        }
+        // Or its share was deeper than the index went.
+        if self.indexed_from < had {
+            if let Some(paying) = self.index.on_chain_by_btc_hash(&p.hash).cloned() {
+                return self.decide_share(engine, hub_script, chain_name, height, p, &paying);
+            }
+        }
         let own = engine.lock().unwrap().hub_share_seq(&p.hash).is_some();
         Ok(attribute_no_share(
             &self.index,
@@ -528,14 +602,57 @@ impl Watch {
         )
         .map_or(Decision::Unexplained, Decision::Paid))
     }
+
+    /// [`Self::decide`], for a block whose share `paying` is on the chain.
+    fn decide_share(
+        &mut self,
+        engine: &SharedEngine,
+        hub_script: &[u8],
+        chain_name: &str,
+        height: u32,
+        p: &Pending,
+        paying: &NodeShare,
+    ) -> Result<Decision> {
+        let params = self.cfg.params;
+        let lowest = paying.height.saturating_sub(params.depth());
+        self.needs.insert(p.hash, lowest);
+        self.api
+            .index_range_down(&mut self.index, &mut self.indexed_from, lowest)?;
+        Ok(
+            match attribute(
+                &self.index,
+                paying,
+                &p.coinbase,
+                hub_script,
+                chain_name,
+                params,
+            ) {
+                Ok(a) => Decision::Paid(a),
+                Err(e) => {
+                    self.warn(
+                        engine,
+                        p.hash,
+                        format!(
+                            "block {} at {height}: window not attributed: {e}",
+                            p.hash.short()
+                        ),
+                    );
+                    Decision::Failed
+                }
+            },
+        )
+    }
 }
 
 /// Run the watcher until the process ends.
 pub async fn run(engine: SharedEngine, cfg: FedWatchCfg) {
-    let chain = engine.lock().unwrap().cfg.network.chain.clone();
+    let (chain, limits) = {
+        let e = engine.lock().unwrap();
+        (e.cfg.network.chain.clone(), e.limits())
+    };
     let poll = Duration::from_millis(cfg.poll_ms.max(100));
     let mut wait = poll;
-    let mut watch = Some(Watch::new(cfg.clone(), &chain));
+    let mut watch = Some(Watch::new(cfg.clone(), &chain, limits));
     loop {
         let e = engine.clone();
         let mut w = watch.take().unwrap();
@@ -561,7 +678,7 @@ pub async fn run(engine: SharedEngine, cfg: FedWatchCfg) {
                     "fedwatch step panicked, starting over in {} s: {err}",
                     wait.as_secs()
                 );
-                watch = Some(Watch::new(cfg.clone(), &chain));
+                watch = Some(Watch::new(cfg.clone(), &chain, limits));
             }
         }
         tokio::time::sleep(wait).await;

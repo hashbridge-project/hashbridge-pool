@@ -2,6 +2,24 @@
 	# Keep unauthenticated Prometheus metrics off the public reverse proxy.
 	respond /metrics 403
 
+	@audit {
+		method GET HEAD
+		path /node/health /node/chain_info /node/shares /node/share_headers /node/share
+		expression `"{$HB_NODE_API:false}" == "true" && {http.request.orig_uri}.matches("^/node/(health|chain_info|shares|share_headers|share)([?].*)?$")`
+	}
+	handle @audit {
+		uri strip_prefix /node
+		reverse_proxy node-audit:46884 {
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up -Authorization
+			header_up -Proxy-Authorization
+		}
+	}
+	@node path /node*
+	handle @node {
+		respond 404
+	}
+
 	# Optional public Nostr relay endpoint when --own-relay is enabled.
 	handle_path /relay* {
 		reverse_proxy relay:8080

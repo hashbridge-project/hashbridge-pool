@@ -30,6 +30,7 @@ case " \$* " in *" exec "*) cat >/dev/null ;; esac
 case " \$* " in
   *" getblockcount "*) echo 1 ;;
   *" getnewaddress "*) echo $ADDR ;;
+  *" genesis "*) printf 'ab%.0s' {1..32}; echo ;;
 esac
 exit 0
 EOF
@@ -168,6 +169,7 @@ ANSWERS=(
   hubacct                                                 # its account
   2 ''                                                    # a backup: vetB, the same account
   ''                                                      # no more backups
+  ''                                                      # no limit on what it owes
   "${REST[@]}" w                                          # write only
 )
 run b "$T/pools" --wizard "${BASE[@]}" < <(printf '%s\n' "${ANSWERS[@]}")
@@ -366,6 +368,82 @@ for bad_dns in 'bad-no-port' 'x|w/tmp/pwned:1' 'a&b:1' '-bad.example:6884' 'user
 done
 echo "ok k: dns_seeds propagation, dedupe, and validation"
 
+# (k2) The node is built with the file's ruleset. That file names none, so it is ruleset 1;
+# the shipped one is ruleset 2. A value the node would not take is refused.
+build_args() {
+  local want
+  for want in "HB_RULESET_VERSION='$2'" "HB_MAX_PAYEES='$3'" "HB_MAX_UNCLES='$4'"; do
+    grep -qxF "$want" "$T/$1/.env" || fail "$1/.env does not have $want"
+  done
+}
+build_args k_dns 1 256 3
+build_args k_dns_only 2 16 3
+for bad in 's/^max_uncles = .*/max_uncles = 4/' 's/^ruleset_version = .*/ruleset_version = 3/' 's/^max_payees = .*/max_payees = x/'; do
+  sed "$bad" "$REPO/networks/signet.toml" > "$T/bad-ruleset.toml"
+  run k_bad_ruleset "$T/pools" "${BASE[@]}" --params "$T/bad-ruleset.toml" --first-node
+  [ "$RC" != 0 ] || fail "hub-up.sh accepted $bad"
+done
+RC=0
+DOCKER_LOG="$T/docker-nn.log" bash "$REPO/scripts/new-network.sh" --chain signet --out "$T/nn.toml" --max-uncles 0 --genesis-time 1776855600 > "$T/nn.out" 2>&1 || RC=$?
+[ "$RC" = 0 ] || { cat "$T/nn.out" >&2; fail "new-network.sh failed"; }
+for want in RULESET_VERSION=2 MAX_PAYEES=16 MAX_UNCLES=0; do
+  grep -q -- "--build-arg HASHBRIDGE_$want " "$T/docker-nn.log" || fail "new-network.sh did not build with $want"
+done
+grep -qx 'max_uncles = 0' "$T/nn.toml" && grep -qx 'ruleset_version = 2' "$T/nn.toml" || fail "new-network.sh wrote another ruleset"
+run k_no_uncles "$T/pools" "${BASE[@]}" --params "$T/nn.toml" --first-node
+written
+build_args k_no_uncles 2 16 0
+! bash "$REPO/scripts/new-network.sh" --chain signet --out "$T/nn4.toml" --max-uncles 4 >/dev/null 2>&1 || fail "new-network.sh accepted --max-uncles 4"
+echo "ok k2: the node is built with the file's ruleset"
+
+# (k3) The live Testnet4 chain keeps ruleset 1, and shares its genesis with the ruleset-2 file
+# for the chain after it: --chain testnet4 is the live chain's file, and a ruleset-2 file on
+# that genesis joins nothing, whatever peers are named with it.
+T4=(--chain testnet4 --host h.example --no-start)
+LIVE=networks/legacy/testnet4-v1.toml
+run k_t4 "$T/pools" "${T4[@]}"
+written
+cmp -s "$D/config/network.toml" "$REPO/$LIVE" || fail "--chain testnet4 did not take $LIVE"
+build_args k_t4 1 256 3
+grep -qxF 'dial_peers = ["/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]' "$D/config/node.toml" || fail "the live chain's seeds are not dialled"
+for how in "--peer /dns4/hub1.testnet4.hashbridge.io/tcp/6884" --first-node; do
+  # shellcheck disable=SC2086
+  run k_t4_next "$T/pools" "${T4[@]}" --params networks/testnet4.toml $how
+  [ "$RC" != 0 ] || fail "hub-up.sh took the ruleset-2 file onto the live chain ($how)"
+  said "keeps ruleset 1"
+  [ ! -e "$D/.env" ] && [ ! -e "$D/config/network.toml" ] || fail "configs written ($how)"
+done
+! grep -q hashbridge.io "$REPO/networks/testnet4.toml" || fail "networks/testnet4.toml names the live chain's seeds"
+
+# An install keeps its own file: run again without --params it goes on with that one, another
+# chain's file is refused, and so is a .env that builds the node by other rules.
+again() {
+  RC=0
+  HB_POOLS_DIR="$T/pools" bash "$D/scripts/hub-up.sh" "$@" > "$D/out" 2>&1 || RC=$?
+}
+CASE=k_again; D="$T/k_no_uncles"
+again "${BASE[@]}" --first-node
+[ "$RC" = 0 ] || fail "hub-up.sh did not go on with the install's own parameter file"
+cmp -s "$D/config/network.toml" "$T/nn.toml" || fail "config/network.toml changed"
+again "${BASE[@]}" --params networks/signet.toml --first-node
+[ "$RC" != 0 ] || fail "hub-up.sh took another chain's file on an existing install"
+said "config/network.toml is kept"
+sed -i "s/^HB_MAX_UNCLES=.*/HB_MAX_UNCLES='3'/" "$D/.env"
+again "${BASE[@]}" --first-node
+[ "$RC" != 0 ] || fail "hub-up.sh took a .env of other rules than the file's"
+said ".env is kept"
+# From before rulesets, .env names none: ruleset 1, which is right on the live chain.
+D="$T/k_t4"
+sed -i '/^HB_RULESET_VERSION=/d; /^HB_MAX_PAYEES=/d; /^HB_MAX_UNCLES=/d' "$D/.env"
+again "${T4[@]}"
+[ "$RC" = 0 ] || fail "hub-up.sh refused an install of the live chain from before rulesets"
+D="$T/k_dns_only"
+sed -i '/^HB_RULESET_VERSION=/d; /^HB_MAX_PAYEES=/d; /^HB_MAX_UNCLES=/d' "$D/.env"
+again "${BASE[@]}" --dns-seed solo-dns.example:6884
+[ "$RC" != 0 ] || fail "hub-up.sh would build a ruleset-1 node on a ruleset-2 chain"
+said "ruleset 1"
+echo "ok k3: the live Testnet4 chain keeps its own file, and an install its own"
+
 # (l) scripts/join.sh --no-start preflight checks and hub-up.sh forwarding.
 run_join() {
   CASE="$1"; D="$T/$1"
@@ -391,13 +469,14 @@ run_join l_noseeds "$T/pools" --no-start --chain signet --host h.example
 said "Pass --peer"
 [ ! -f "$D/config/hub.toml" ] || fail "hub.toml written when no seeds existed"
 
-# Succeeds with default chain testnet4 (uses networks/testnet4.toml seeds + CLI --peer/--dns-seed).
+# Succeeds with default chain testnet4 (the live chain's file, its seeds + CLI --peer/--dns-seed).
 run_join l_ok "$T/pools" --no-start --host h.example --peer /dns4/t4.example/tcp/6884 --dns-seed t4dns.example:6884
 written
 has 'chain = "testnet4"' 'params_file = "/etc/hashbridge/network.toml"'
 grep -qxF 'dial_peers = ["/dns4/t4.example/tcp/6884", "/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]' "$D/config/node.toml" || fail "join.sh missing dial_peers"
 grep -qxF 'dns_seeds = ["t4dns.example:6884", "seed.testnet4.hashbridge.io:6884"]' "$D/config/node.toml" || fail "join.sh missing dns_seeds"
 said '/ui/#/federation'
+build_args l_ok 1 256 3
 check
 
 # --params https://... + --seed-api matching genesis_share_hash succeeds; mismatch fails.
@@ -479,6 +558,7 @@ ANSWERS=(
   hubacct                                                 # its account
   1 ''                                                    # a backup: vetV1, the same account
   ''                                                      # no more backups
+  ''                                                      # no limit on what it owes
   "${REST[@]}" w                                          # write only
 )
 run m_wizard "$T/pools-sv1" --wizard "${BASE[@]}" < <(printf '%s\n' "${ANSWERS[@]}")
@@ -583,3 +663,55 @@ written
 grep -qxF "HB_ALLOW_MAINNET_EHASH='1'" "$D/.env" || fail ".env has no HB_ALLOW_MAINNET_EHASH='1'"
 grep -qxF 'network = "bitcoin"' "$D/config/mintd.toml" || fail "mainnet mintd.toml is not on network bitcoin"
 echo "ok n: --mint writes the mint's seed, section, gate and mintd's files"
+
+# p) On mainnet a pool takes a limit on what the hub may owe for its work (amendment 62).
+cp "$T/pools/signet.toml" "$T/pools/mainnet.toml"
+P_MAIN=(--no-start --chain mainnet --host h.example --standalone --pool vetA=acct1)
+HB_ALLOW_MAINNET=1 run p_none "$T/pools" "${P_MAIN[@]}"
+[ "$RC" != 0 ] || fail "a mainnet pool without --max-unsettled-sats"
+said '--max-unsettled-sats'
+[ ! -e "$D/config/hub.toml" ] || fail "hub.toml written for a refused mainnet pool"
+HB_ALLOW_MAINNET=1 run p_main "$T/pools" "${P_MAIN[@]}" --max-unsettled-sats 5000000
+written
+has '[upstream]' 'allow_operator_fpps = true' 'max_unsettled_sats = 5000000'
+for n in 0 x -5; do
+  run p_bad "$T/pools" "${BASE[@]}" --standalone --pool vetA=acct1 --max-unsettled-sats $n
+  [ "$RC" != 0 ] || fail "--max-unsettled-sats $n taken"
+done
+run p_nopool "$T/pools" "${BASE[@]}" --standalone --max-unsettled-sats 5
+[ "$RC" != 0 ] || fail "--max-unsettled-sats without a pool"
+run p_signet "$T/pools" "${BASE[@]}" --standalone --pool vetA=acct1 --pool vetB=acct2 --max-unsettled-sats 70000
+written
+has 'max_unsettled_sats = 70000'
+check
+echo "ok p: a limit on what the hub owes for pools' work, needed on mainnet"
+
+# o) Upgrade hint when an existing federated config/node.toml lacks [api] auth_token (Z4 / R5).
+run o "$T/pools" "${BASE[@]}" --first-node
+written
+sed -i '/^auth_token[[:space:]]*=/d' "$D/config/node.toml"
+run o "$T/pools" "${BASE[@]}" --first-node
+written
+said "existing config/node.toml has no [api] auth_token"
+echo "ok o: upgrade hint printed when existing node.toml lacks auth_token"
+
+for mode in tls plain disabled solo; do
+  expected=false
+  case "$mode" in
+    tls) opts=(--first-node --tls); expected=true ;;
+    plain) opts=(--first-node) ;;
+    disabled) opts=(--first-node --tls --no-node-api) ;;
+    solo) opts=(--standalone --tls) ;;
+  esac
+  run "gateway_$mode" "$T/pools" "${BASE[@]}" "${opts[@]}"
+  [ "$RC" = 0 ] || fail "gateway $mode"
+  grep -qx "HB_NODE_API='$expected'" "$D/.env" || fail "gateway env $mode"
+  proxies='[]'
+  [ "$expected" = false ] || proxies='["10.233.248.2/32"]'
+  [ "$mode" = solo ] || grep -qxF "trusted_proxies = $proxies" "$D/config/node.toml" || fail "proxy $mode"
+done
+grep -qF 'ipv4_address: 10.233.248.2' "$REPO/docker-compose.yml" || fail "Caddy trusted IP"
+grep -qF 'aliases: [node-audit]' "$REPO/docker-compose.yml" || fail "audit network alias"
+grep -qF 'reverse_proxy node-audit:46884' "$REPO/docker/Caddyfile" || fail "audit proxy network"
+grep -qF 'header_up X-Forwarded-For {http.request.remote.host}' "$REPO/docker/Caddyfile" || fail "audit client address"
+echo "ok V6 gateway profile matrix"

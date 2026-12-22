@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use hub_api::bitcoind::BitcoindRpc;
 use hub_api::store::Store;
+use hub_api::wallet::HubWallet;
 use hub_api::{api, stratum, Engine, HubConfig};
 use hubledger::SigningKey;
 use std::sync::{Arc, Mutex};
@@ -91,6 +92,36 @@ enum Cmd {
     Run,
     /// Validate the config and print it resolved, its passwords and tokens blanked.
     ConfigCheck,
+    /// Lift a miner's suspension from the hub's upstream path, or, without `--miner`, start
+    /// the 24 h over in which the pool must accept what the hub sends it: for a stop whose
+    /// cause is mended. Stop the hub first.
+    UpstreamReset {
+        /// The miner's public key, 64 hex digits, as the alert names it.
+        #[arg(long)]
+        miner: Option<String>,
+    },
+    /// Hold what the wallet spent to the database, and account for what it lacks. For a hub
+    /// that froze its payments: its database is older than its wallet (a backup restored), or
+    /// the wallet was used outside it. Stop the hub first. Without an option that writes, it
+    /// says what is unaccounted for.
+    Reconcile {
+        /// Say what the other options would do, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write back each payment the chain has and the database lost, debiting its miners.
+        #[arg(long)]
+        adopt: bool,
+        /// Credit back this recorded payment, whose coins another transaction has spent.
+        #[arg(long, value_name = "TXID")]
+        void_conflicted: Vec<String>,
+        /// This spend of the wallet's coins was yours, and paid no miner.
+        #[arg(long, value_name = "TXID")]
+        ignore_operator_spend: Vec<String>,
+        /// The highest snapshot number a relay or an auditor holds from this hub: the next one
+        /// is numbered past it.
+        #[arg(long, value_name = "SEQ")]
+        snapshot_seq: Option<u32>,
+    },
     /// Hand the hub to a new signing key (kind 1382). Stop the hub first; it then
     /// runs on the new key, and from each path's next snapshot on only that key signs.
     RotateKey {
@@ -203,6 +234,58 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RotateKey { new_key_file } => rotate_key(&cfg, &new_key_file),
+        Cmd::UpstreamReset { miner } => {
+            let miner = miner
+                .map(|m| {
+                    hubledger::Key32::from_hex(&m)
+                        .map_err(|e| anyhow::anyhow!("--miner {m}: 64 hex digits: {e}"))
+                })
+                .transpose()?;
+            let db = cfg
+                .storage
+                .db_path
+                .as_deref()
+                .context("storage.db_path is not set: this hub keeps nothing to reset")?;
+            // A running hub keeps these in memory, and would write over this.
+            let _lock = hub_api::store::lock_database(db)?;
+            let mut store =
+                Store::open(Some(db), &cfg.storage.synchronous, cfg.hub_key()?.pubkey())?;
+            println!(
+                "{}",
+                match (store.reset_upstream(miner.as_ref())?, &miner) {
+                    (true, Some(m)) => format!("miner {} may mine upstream again", m.hex()),
+                    (false, Some(m)) => format!("nothing is held against miner {}", m.hex()),
+                    (_, None) => "the pool's 24 h start over".to_string(),
+                }
+            );
+            Ok(())
+        }
+        Cmd::Reconcile {
+            dry_run,
+            adopt,
+            void_conflicted,
+            ignore_operator_spend,
+            snapshot_seq,
+        } => {
+            let txids = |l: Vec<String>| -> Result<Vec<hubledger::Key32>> {
+                l.iter()
+                    .map(|s| {
+                        hubledger::btc::from_display_hex(s)
+                            .map(hubledger::Key32)
+                            .map_err(|e| anyhow::anyhow!("{s} is not a txid: {e:?}"))
+                    })
+                    .collect()
+            };
+            let ask = hub_api::reconcile::Ask {
+                dry_run,
+                adopt,
+                void_conflicted: txids(void_conflicted)?,
+                ignore_operator_spend: txids(ignore_operator_spend)?,
+                snapshot_seq,
+            };
+            // The RPC client and the wallet block.
+            tokio::task::spawn_blocking(move || reconcile(&cfg, &ask)).await?
+        }
         Cmd::NewWallet { .. }
         | Cmd::EncryptWallet { .. }
         | Cmd::SignPsbt { .. }
@@ -222,6 +305,80 @@ async fn main() -> Result<()> {
             run(cfg).await
         }
     }
+}
+
+fn reconcile(cfg: &HubConfig, ask: &hub_api::reconcile::Ask) -> Result<()> {
+    let db = cfg
+        .storage
+        .db_path
+        .as_deref()
+        .context("storage.db_path is not set: this hub keeps nothing to reconcile")?;
+    anyhow::ensure!(
+        std::path::Path::new(db).exists(),
+        "{db} does not exist: nothing to reconcile"
+    );
+    // A running hub keeps its ledger in memory, and would write over this.
+    let _lock = (!ask.dry_run)
+        .then(|| hub_api::store::lock_database(db))
+        .transpose()?;
+    // A dry run reads: it neither upgrades the database nor writes the wallet's own files.
+    let hub = cfg.hub_key()?.pubkey();
+    let mut store = if ask.dry_run {
+        Store::open_inspect(db, hub)?
+    } else {
+        Store::open(Some(db), &cfg.storage.synchronous, hub)?
+    };
+    let now_ms = hubledger::util::now_ms();
+    store.set_witness_file(cfg.wallet.witness_file.as_ref().map(Into::into));
+    let fresh = hubledger::scoring::ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+    let (mut state, meta) = store.load(fresh)?;
+    let payout = cfg.payout_script()?;
+    let cold = cfg
+        .wallet
+        .cold_sweep_address
+        .as_deref()
+        .map(|a| hubledger::btc::address_to_script(a, Some(&cfg.network.chain)))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("wallet.cold_sweep_address: {e:?}"))?;
+    let own = hub_api::reconcile::Own {
+        payout_script: &payout,
+        cold_script: cold.as_deref(),
+        witness_file: cfg.wallet.witness_file.as_deref().map(std::path::Path::new),
+        now_ms,
+    };
+    let node = BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?;
+    let report = if cfg.wallet.descriptor_file.is_some() {
+        let upstream = cfg.upstream_payout_script()?;
+        let (w, chain, upstream) = (&cfg.wallet, &cfg.network.chain, upstream.as_deref());
+        let node = Arc::new(node);
+        if ask.dry_run {
+            let mut seen = HubWallet::open_inspect(w, chain, &payout, upstream, node)?;
+            seen.wallet.sync()?;
+            hub_api::reconcile::reconcile(&mut store, &mut state, meta, &seen.wallet, &own, ask)?
+        } else {
+            let mut wallet = HubWallet::open(w, chain, &payout, upstream, node)?;
+            wallet.sync()?;
+            hub_api::reconcile::reconcile(&mut store, &mut state, meta, &wallet, &own, ask)?
+        }
+    } else if ask.dry_run {
+        let node = node.inspecting();
+        hub_api::reconcile::reconcile(&mut store, &mut state, meta, &node, &own, ask)?
+    } else {
+        hub_api::reconcile::reconcile(&mut store, &mut state, meta, &node, &own, ask)?
+    };
+    for l in &report.lines {
+        println!("{l}");
+    }
+    if report.open.is_empty() {
+        if ask.dry_run {
+            println!("Nothing was written.");
+        }
+        return Ok(());
+    }
+    for o in &report.open {
+        println!("STILL OPEN: {o}");
+    }
+    anyhow::bail!("{} things are unaccounted for", report.open.len())
 }
 
 fn rotate_key(cfg: &HubConfig, new_key_file: &std::path::Path) -> Result<()> {
@@ -250,6 +407,7 @@ fn rotate_key(cfg: &HubConfig, new_key_file: &std::path::Path) -> Result<()> {
             );
         }
     }
+    let _lock = hub_api::store::lock_database(db)?;
     let mut store = Store::open(Some(db), &cfg.storage.synchronous, old.pubkey())?;
     // A running hub would keep signing with the old key past the line drawn here. It
     // takes a snapshot every refresh, which shows from any container or machine.
@@ -423,6 +581,13 @@ async fn run(cfg: HubConfig) -> Result<()> {
         );
     }
     let sv2_authority = cfg.sv2_authority_key()?;
+    // Held until the process ends.
+    let _db_lock = cfg
+        .storage
+        .db_path
+        .as_deref()
+        .map(hub_api::store::lock_database)
+        .transpose()?;
     let chain = Arc::new(BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?);
     tracing::info!(npub = %key.npub(), chain = %cfg.network.chain, "starting hub");
     let engine = Arc::new(Mutex::new(Engine::new_with_sv2_pubkey(
@@ -433,6 +598,9 @@ async fn run(cfg: HubConfig) -> Result<()> {
         None,
         sv2_authority.as_ref().map(|k| k.encode_pubkey()),
     )?));
+    // Nothing is paid, or signed anew, until the wallet and the relays were asked whether this
+    // database is as new as the hub (B9).
+    engine.lock().unwrap().hold_until_reconciled();
 
     if cfg.wallet.descriptor_file.is_some() {
         let node = Arc::new(BitcoindRpc::new(&cfg.bitcoind, &cfg.network.chain)?);
@@ -471,16 +639,15 @@ async fn run(cfg: HubConfig) -> Result<()> {
         match &cfg.sidecar.api_url {
             Some(api_url) => {
                 tracing::info!(%api_url, "paying federated blocks from the node's window");
-                tokio::spawn(hub_api::fedwatch::run(
-                    engine.clone(),
-                    hub_api::fedwatch::FedWatchCfg {
-                        api_url: api_url.clone(),
-                        api_user: cfg.sidecar.api_user.clone(),
-                        api_password: cfg.sidecar.api_password.clone(),
-                        params: Default::default(),
-                        poll_ms: 5_000,
-                    },
-                ));
+                let watch = hub_api::fedwatch::FedWatchCfg {
+                    api_url: api_url.clone(),
+                    api_user: cfg.sidecar.api_user.clone(),
+                    api_password: cfg.sidecar.api_password.clone(),
+                    params: Default::default(),
+                    poll_ms: 5_000,
+                };
+                tokio::spawn(hub_api::node_health::run(engine.clone(), watch.clone()));
+                tokio::spawn(hub_api::fedwatch::run(engine.clone(), watch));
             }
             None => {
                 tracing::warn!("sidecar.api_url is not set: federated blocks will not be paid out")
@@ -495,6 +662,11 @@ async fn run(cfg: HubConfig) -> Result<()> {
     if engine.lock().unwrap().upstream_enabled() {
         match &cfg.upstream {
             // The pool's custom jobs, with solo jobs in its outages (TDR 06 §5.2).
+            // Miners' own accounts have links of their own (`accounts`).
+            Some(_) if !cfg.operator_fpps() => tracing::info!(
+                "serving the upstream path to miners' own pool accounts only: the hub mines for \
+                 no account of its own, and owes nobody FPPS (allow_operator_fpps)"
+            ),
             Some(u) => {
                 tracing::info!(pool = %u.pool, jds = %u.jds, "serving the upstream path: custom jobs for the SV2 pool");
                 tokio::spawn(hub_api::sv2_upstream::run(engine.clone(), up_tx.clone()));
@@ -566,9 +738,25 @@ async fn run(cfg: HubConfig) -> Result<()> {
         tracing::warn!("{warning}");
     }
     let api = tokio::spawn(api::serve(engine.clone(), l));
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
     tokio::select! {
         r = api => { r??; }
-        _ = tokio::signal::ctrl_c() => { tracing::info!("shutting down"); }
+        _ = shutdown => { tracing::info!("shutting down"); }
         _ = hub_api::poisoned(engine.clone(), std::time::Duration::from_secs(1)) => {
             // A panic under the engine's lock: every task that takes it now
             // panics too. Exit, so that the restart policy brings the hub back
@@ -577,6 +765,7 @@ async fn run(cfg: HubConfig) -> Result<()> {
             std::process::exit(70);
         }
     }
+    engine.lock().unwrap().stop_block_submitter();
     engine.lock().unwrap().persist();
     Ok(())
 }

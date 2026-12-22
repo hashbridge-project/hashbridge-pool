@@ -9,10 +9,9 @@
 //! difficulty 1/2048, Bitcoin at 1/256), so with 10-second shares the
 //! federation expects 32,400 blocks a month, and the hub's
 //! `auto_target_blocks_per_month = 81,000` puts `f` at 40%: an auto worker
-//! mines 60% upstream. The day before the clock starts has no shares, so the
-//! first day takes the floor (10%: 90% upstream); once the share chain's
-//! median time past passes midnight, the hub reads the first day's shares
-//! from the node's API and routes the second day at 60%.
+//! mines 60% upstream. The initial day uses the floor because its source
+//! is empty. At midnight the hub switches to the seeded t-2 share history
+//! whose finality witness already predates that midnight.
 //!
 //! - `an_honest_hub_passes_rules_1_to_10_for_split_and_auto_miners`: the day's
 //!   value at `/split/auto` and `/hub`, each worker's work on the second day
@@ -104,6 +103,14 @@ async fn start(cheats: CheatFlags, at_ms: u64) -> Hub {
     .unwrap();
     let node = Arc::new(Mutex::new(PoolStats::default()));
     let sharechain = pool_sim::Sharechain::new(p2wpkh_for(b"split auto node"), 3);
+    // Seed day t-2 and its finality witness before either miner starts.
+    {
+        let mut sc = sharechain.lock().unwrap();
+        let previous = (at_ms / DAY_MS) as u32 * 86_400;
+        for n in 0..40 {
+            sc.extend_with_targets(n, previous - 200 + n * 10, 0x1f00_ffff, 0x1e1f_ffe0);
+        }
+    }
     let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_addr = pl.local_addr().unwrap().to_string();
     tokio::spawn(pool_sim::serve_ipc(
@@ -322,6 +329,7 @@ impl Hub {
                     hub_npub,
                     expected_script: Some(script),
                     donation_bps: None,
+                    accepted_mode: Default::default(),
                     accepted_shares: Some(accepted),
                     grace_blocks,
                     credit_tolerance_ppm: 0,
@@ -329,6 +337,7 @@ impl Hub {
                     path,
                     known_terms: vec![],
                     federation_id: None,
+                    limits: None,
                     split: Some(split),
                     account: None,
                     pool_days_file: None,
@@ -364,6 +373,14 @@ fn upstream_pct(w: [u128; 2]) -> f64 {
 /// it. Returns the hub, the miners and the second day.
 async fn mine_into_the_second_day(cheats: CheatFlags) -> (Hub, Miner, Miner, u64) {
     let d0 = hubledger::util::now_ms() / DAY_MS + 1;
+    // Rule 7 needs 32 expected hub-shares between the first and last
+    // commitments. With 32 local units per hub-share and a 40-50% federation
+    // split, leave room for short first/last windows and pool rejections.
+    let required = if cheats.skew_split {
+        DAY_RECEIPTS
+    } else {
+        2_000
+    };
     let hub = start(cheats, d0 * DAY_MS - 150_000).await;
     let half = hub.miner(b"auto-test-split-miner", "split=50", Split::Fixed(5_000));
     let auto = hub.miner(b"auto-test-auto-miner", "split=auto", Split::Auto);
@@ -376,8 +393,8 @@ async fn mine_into_the_second_day(cheats: CheatFlags) -> (Hub, Miner, Miner, u64
             .is_some_and(|r| r.auto.day == d0 - 1 && r.auto.f_bps == 1_000)
     })
     .await;
-    // Past midnight, the share chain finalises the first day and the hub
-    // reads its shares: 40%.
+    // Day t uses the already final t-2 source.
+    hub.clock.advance_ms(151_000);
     hub.wait(240, "the second day's value", |h| {
         let e = h.engine.lock().unwrap();
         e.store()
@@ -390,7 +407,7 @@ async fn mine_into_the_second_day(cheats: CheatFlags) -> (Hub, Miner, Miner, u64
     hub.wait(600, "receipts on the second day", |h| {
         [&half, &auto]
             .iter()
-            .all(|m| h.work(m, since, u64::MAX / 2).1 >= DAY_RECEIPTS)
+            .all(|m| h.work(m, since, u64::MAX / 2).1 >= required)
     })
     .await;
     (hub, half, auto, d0)
@@ -400,7 +417,7 @@ async fn mine_into_the_second_day(cheats: CheatFlags) -> (Hub, Miner, Miner, u64
 async fn an_honest_hub_passes_rules_1_to_10_for_split_and_auto_miners() {
     let (hub, half, auto, d0) = mine_into_the_second_day(CheatFlags::default()).await;
 
-    // The day's value as served: the node's shares of the first day, an
+    // The day's value as served: the node's shares from t-2, an
     // eighth of a block each, f = 40%.
     let sa = hub
         .get(&format!("/split/auto?from={}", (d0 - 1) * DAY_MS))
@@ -422,7 +439,7 @@ async fn an_honest_hub_passes_rules_1_to_10_for_split_and_auto_miners() {
             today["from_day"].as_u64(),
             today["terms_seq"].as_u64()
         ),
-        (Some(d0), Some(d0 - 1), Some(1))
+        (Some(d0), Some(d0 - 2), Some(1))
     );
     assert!(today["shares"].as_u64().unwrap() > 0, "{today}");
     assert_eq!(today["mean_q64"], (1u128 << 61).to_string());
@@ -506,7 +523,13 @@ async fn an_honest_hub_passes_rules_1_to_10_for_split_and_auto_miners() {
 
     for (who, m) in [("split=50", &half), ("split=auto", &auto)] {
         let r = hub.audit(Path::Federation, m, 0).await;
-        assert!(r.ok(), "{who} federation audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} federation audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 6, 10] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -521,7 +544,13 @@ async fn an_honest_hub_passes_rules_1_to_10_for_split_and_auto_miners() {
         }
         assert!(sp.outages.is_empty());
         let r = hub.audit(Path::Upstream, m, 0).await;
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         for rule in [1u8, 2, 3, 4, 5, 8, 9] {
             assert_eq!(r.rules[&rule], auditor::Status::Pass, "{who}: rule {rule}");
         }
@@ -537,6 +566,37 @@ async fn skew_split_is_caught_by_rule_10() {
         ..Default::default()
     };
     let (hub, half, auto, d0) = mine_into_the_second_day(cheats).await;
+    // The old 1,200-receipt cutoff can leave the injected three-point skew
+    // inside the inconclusive band on fast CPUs. Mine until one refresh
+    // accounts for at most 1% of the day and both paths have converged.
+    // The port fixes the share weight at one and refreshes every second.
+    hub.wait(600, "a measurable skew beyond one routing quantum", |h| {
+        [(&half, 4_700u128), (&auto, 5_700)]
+            .into_iter()
+            .all(|(m, target)| {
+                let (w, n) = h.work(m, d0 * DAY_MS, u64::MAX / 2);
+                let total = w[0] + w[1];
+                if total == 0 || (10_000 * w[1]).abs_diff(target * total) > 20 * total {
+                    return false;
+                }
+                let peak: i64 = h
+                    .engine
+                    .lock()
+                    .unwrap()
+                    .store()
+                    .conn()
+                    .query_row(
+                        "SELECT max(n) FROM (SELECT count(*) OVER (ORDER BY unix_ms
+                 RANGE BETWEEN 999 PRECEDING AND CURRENT ROW) AS n FROM receipts
+                 WHERE npub=?1 AND unix_ms>=?2)",
+                        (&m.id.0[..], d0 * DAY_MS),
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                peak * 100 <= n
+            })
+    })
+    .await;
     for (who, m, pct) in [("split=50", &half, 47.0), ("split=auto", &auto, 57.0)] {
         let (w, n) = hub.work(m, d0 * DAY_MS, u64::MAX / 2);
         let got = upstream_pct(w);
@@ -569,28 +629,28 @@ async fn skew_split_is_caught_by_rule_10() {
             .unwrap();
         assert_eq!(second.fails, Some(true), "{who}");
         let r = hub.audit(Path::Upstream, m, FAR).await;
-        assert!(r.ok(), "{who} upstream audit: {:?}", r.failures);
+        assert!(
+            r.ok(),
+            "{who} upstream audit: failures={:?} rules={:?} notes={:?}",
+            r.failures,
+            r.rules,
+            r.notes
+        );
         assert_eq!(r.rules[&8], auditor::Status::Pass, "{who}");
     }
 }
 
-/// Across 00:00 UTC, while day `t`'s sharechain window is still Pending,
-/// `split=auto` carries yesterday's `1 − f_{t-1}` (60% upstream) instead of
-/// dropping to `1 − floor_bps` (90%), switches to `1 − f_t` once finalized,
-/// falls back to `1 − floor_bps` only when no prior day exists, and passes
-/// Audit Rules 1-10.
+/// The second preceding day was final before the routing day began.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10() {
+async fn midnight_uses_final_t_minus_two_and_passes_rule_10() {
     use hub_api::engine::split_auto::AutoToday;
 
     let d0 = hubledger::util::now_ms() / DAY_MS + 1;
     let hub = start(CheatFlags::default(), d0 * DAY_MS - 300_000).await;
-    // Day 1 (d0 - 1) before any prior day exists: falls back to 1 - floor_bps (90%).
+    // A pending or already computed first day takes the floor.
     assert_eq!(
-        hub.engine.lock().unwrap().auto_today(),
-        AutoToday::Pending {
-            upstream_bps: 9_000
-        }
+        hub.engine.lock().unwrap().auto_today().upstream_bps(),
+        9_000
     );
 
     let _half = hub.miner(b"carry-split-miner", "split=50", Split::Fixed(5_000));
@@ -603,6 +663,14 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
             .split_auto_latest()
             .unwrap()
             .is_some_and(|r| r.auto.day == d0 - 1 && r.auto.f_bps == 1_000)
+    })
+    .await;
+    // If d0 - 1 already reached enough receipts for Rule 10 (>= 500), let the
+    // split router balance within 1% of 90% before advancing past midnight so
+    // an in-flight federation batch cannot skew d0 - 1 outside Rule 10's 2% band.
+    hub.wait(60, "d0 - 1 balanced if judged", |h| {
+        let (w, n) = h.work(&auto, (d0 - 1) * DAY_MS, d0 * DAY_MS);
+        n < 400 || (upstream_pct(w) - 90.0).abs() <= 1.0
     })
     .await;
     if hub.clock.now_ms() < d0 * DAY_MS {
@@ -619,50 +687,20 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
             .is_some_and(|r| r.auto.day == d0 && r.auto.f_bps == 4_000)
     })
     .await;
-    hub.wait(300, "receipts on d0", |h| {
-        h.work(&auto, d0 * DAY_MS, (d0 + 1) * DAY_MS).1 >= DAY_RECEIPTS
+    let d0_computed_ms = hub.clock.now_ms();
+    // Wait for DAY_RECEIPTS *after* d0 is computed AND for the day-long ratio to
+    // converge within 1% of 60% (balancing out receipts mined at the 90% floor
+    // while d0 was pending).
+    hub.wait(300, "receipts on d0 balanced at 60%", |h| {
+        let post = h.work(&auto, d0_computed_ms, (d0 + 1) * DAY_MS).1;
+        let (w_all, _) = h.work(&auto, d0 * DAY_MS, (d0 + 1) * DAY_MS);
+        post >= DAY_RECEIPTS && (upstream_pct(w_all) - 60.0).abs() <= 1.0
     })
     .await;
 
-    // Cross midnight into d0 + 1: d0 is not final yet, so auto_today() must
-    // be Pending carrying 1 - f_{d0} = 6_000 (not 9_000!).
+    // Midnights no longer carry the preceding fraction.
     let d1 = d0 + 1;
     hub.clock.advance_ms(DAY_MS as i64);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    {
-        let e = hub.engine.lock().unwrap();
-        assert_eq!(
-            e.auto_today(),
-            AutoToday::Pending {
-                upstream_bps: 6_000
-            },
-            "must carry 1 - f_{{t-1}} while d0+1 is pending"
-        );
-    }
-    let hubv = hub.get("/hub").await;
-    assert_eq!(hubv.body["split"]["auto"]["today"]["status"], "pending");
-    assert_eq!(
-        hubv.body["split"]["auto"]["today"]["f_bps"],
-        serde_json::Value::Null
-    );
-    assert_eq!(hubv.body["split"]["auto"]["today"]["upstream_bps"], 6_000);
-
-    // Mine receipts while d0 + 1 is Pending (NOT_FINAL_RETRY_MS is 10 s).
-    hub.wait(90, "receipts on d0 + 1 while pending", |h| {
-        h.work(&auto, d1 * DAY_MS, (d1 + 1) * DAY_MS).1 >= 40
-    })
-    .await;
-    {
-        let (w, n) = hub.work(&auto, d1 * DAY_MS, (d1 + 1) * DAY_MS);
-        let pct = upstream_pct(w);
-        assert!(
-            (pct - 60.0).abs() <= 15.0,
-            "pending day routed at carried 60%, got {pct:.2}% over {n} receipts"
-        );
-    }
-
-    // Once d0 finalizes on the sharechain, d0 + 1 computes f_t = 40% and
-    // finishes the day at 60% upstream.
     hub.wait(480, "d0 + 1 finalized and computed", |h| {
         h.engine
             .lock()
@@ -719,7 +757,13 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
     .await;
 
     let r_fed = hub.audit(Path::Federation, &auto, 0).await;
-    assert!(r_fed.ok(), "federation audit: {:?}", r_fed.failures);
+    assert!(
+        r_fed.ok(),
+        "federation audit: failures={:?} rules={:?} notes={:?}",
+        r_fed.failures,
+        r_fed.rules,
+        r_fed.notes
+    );
     for rule in [1u8, 2, 3, 4, 5, 6, 10] {
         assert_eq!(r_fed.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
@@ -732,8 +776,64 @@ async fn midnight_carry_carries_prior_fraction_while_pending_and_passes_rule_10(
         assert_eq!(row.f_bps, Some(4_000), "day {day}");
     }
     let r_up = hub.audit(Path::Upstream, &auto, 0).await;
-    assert!(r_up.ok(), "upstream audit: {:?}", r_up.failures);
+    assert!(
+        r_up.ok(),
+        "upstream audit: failures={:?} rules={:?} notes={:?}",
+        r_up.failures,
+        r_up.rules,
+        r_up.notes
+    );
     for rule in [1u8, 2, 3, 4, 5, 8, 9] {
         assert_eq!(r_up.rules[&rule], auditor::Status::Pass, "rule {rule}");
     }
+}
+
+/// ADR-0008's short connections all run concurrently. A refresh replaces
+/// each reservation by the measured work before the next round starts.
+#[test]
+fn short_connections_share_one_deficit() {
+    for (sessions, rounds, bps) in [
+        (1, 600, 9000),
+        (10, 120, 9000),
+        (20, 60, 9000),
+        (25, 32, 9000),
+        (100, 8, 9000),
+        (50, 12, 9000),
+        (60, 9, 6000),
+    ] {
+        let mut committed = [0u128; 2];
+        for _ in 0..rounds {
+            let mut reserved = [0u128; 2];
+            for _ in 0..sessions {
+                let total = [committed[0] + reserved[0], committed[1] + reserved[1]];
+                let path = hub_api::split::reserve_path(bps, total, 1);
+                reserved[path.byte() as usize] += 1;
+            }
+            committed[0] += reserved[0];
+            committed[1] += reserved[1];
+        }
+        assert_eq!(
+            committed[1] * 10000,
+            u128::from(bps) * committed.iter().sum::<u128>()
+        );
+    }
+}
+
+/// A fabricated full-day outage cannot hide unilateral routing. Only the
+/// first six hours are excluded, leaving 1,080 one-minute samples, far
+/// outside both the daily tolerance and a five-minute quantum.
+#[test]
+fn fake_outage_cannot_hide_a_full_day_of_skew() {
+    use auditor::split::{spans, tally, Outage};
+    let outages = [Outage {
+        start_ms: 0,
+        end_ms: Some(DAY_MS),
+        reason: "fake".into(),
+    }];
+    let (excluded, _) = spans(&outages, 21_600, DAY_MS);
+    let shares: Vec<_> = (0..1440).map(|i| (i * 60_000, 0x1d00_ffff)).collect();
+    let t = tally(&shares, &[], &excluded)[&0];
+    assert_eq!((t.receipts, t.left_out), (1080, 360));
+    assert_eq!(auditor::split::day_fails(&t, 5000), Some(true));
+    assert!(5000 * t.work[0] > 200 * t.work[0] + 5000 * 5 * u128::from(share_weight(0x1d00_ffff)));
 }

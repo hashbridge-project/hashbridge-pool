@@ -7,7 +7,7 @@
 //! changes nothing a hub has to agree on.
 
 use crate::p2pool::{COINBASE_MATURITY, WINDOW_SHARES};
-use crate::payee::Limits;
+use crate::payee::{Limits, LEGACY_RULESET, MAX_UNCLES, RULESET};
 use hubledger::canon::canonical_json;
 use hubledger::hash::tagged_hash;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,14 @@ pub struct NetworkParams {
     pub window_shares: u32,
     pub maturity_skip: u32,
     pub uncle_depth: u32,
+    /// The rules the chain keeps, from 2 on. A file without one is for a chain of ruleset 1,
+    /// and its id is what it was before there were others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset_version: Option<u32>,
+    /// How many uncles a share may name, 0 to 3. In every file with a `ruleset_version`, and
+    /// no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uncles: Option<usize>,
     pub max_payees: usize,
     pub max_outputs: usize,
     pub dust_sats: u64,
@@ -120,13 +128,43 @@ impl NetworkParams {
         for seed in &p.dns_seeds {
             validate_dns_seed(seed)?;
         }
-        Ok(p)
+        // One spelling of each ruleset, since the id hashes the file.
+        match (p.ruleset_version, p.max_uncles) {
+            (Some(0 | LEGACY_RULESET), _) => {
+                Err("ruleset_version: leave it and max_uncles out for a chain of ruleset 1".into())
+            }
+            (Some(_), None) => Err("a file with a ruleset_version needs max_uncles".into()),
+            (None, Some(_)) => Err("max_uncles needs a ruleset_version".into()),
+            _ => Ok(p),
+        }
+    }
+
+    /// The limits the chain keeps.
+    pub fn limits(&self) -> Limits {
+        Limits {
+            max_payees: self.max_payees,
+            max_outputs: self.max_outputs,
+            dust_sats: self.dust_sats,
+            ruleset_version: self.ruleset_version.unwrap_or(LEGACY_RULESET),
+            max_uncles: self.max_uncles.unwrap_or(MAX_UNCLES),
+        }
     }
 
     /// This build's payout rule has these compiled in, like the node. A file that
     /// differs is for another release.
     pub fn check_build(&self) -> Result<(), String> {
-        let limits = Limits::for_chain(&self.chain);
+        let limits = match self.limits().ruleset_version {
+            LEGACY_RULESET => Limits::legacy(&self.chain),
+            RULESET => Limits::for_chain(&self.chain),
+            v => {
+                return Err(format!(
+                    "ruleset_version is {v}, this build's are {LEGACY_RULESET} and {RULESET}"
+                ))
+            }
+        };
+        if self.max_uncles.is_some_and(|n| n > MAX_UNCLES) {
+            return Err(format!("max_uncles is more than {MAX_UNCLES}"));
+        }
         let differs = [
             (
                 "window_shares",
@@ -171,6 +209,46 @@ impl NetworkParams {
     }
 }
 
+/// The rules a node says it was built with, in its `GET /health`: what the genesis hash does
+/// not commit, so that two nodes can differ in them and agree on that. A node from before it
+/// said so leaves them out, and nothing is known of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct BuiltRules {
+    pub ruleset_version: Option<u64>,
+    pub max_payees: Option<u64>,
+    pub max_uncles: Option<u64>,
+}
+
+impl BuiltRules {
+    /// Whether the node said which ruleset it has.
+    pub fn said(&self) -> bool {
+        self.ruleset_version.is_some()
+    }
+
+    /// Every rule the node named that is not the chain's.
+    pub fn check(&self, limits: &Limits) -> Result<(), String> {
+        let differs: Vec<String> = [
+            (
+                "ruleset_version",
+                self.ruleset_version,
+                u64::from(limits.ruleset_version),
+            ),
+            ("max_payees", self.max_payees, limits.max_payees as u64),
+            ("max_uncles", self.max_uncles, limits.max_uncles as u64),
+        ]
+        .into_iter()
+        .filter_map(|(key, node, chain)| {
+            let node = node.filter(|n| *n != chain)?;
+            Some(format!("{key} is {node}, the federation's is {chain}"))
+        })
+        .collect();
+        match differs.is_empty() {
+            true => Ok(()),
+            false => Err(differs.join("; ")),
+        }
+    }
+}
+
 /// What a node's Welcome calls this chain (rust-bitcoin's name for mainnet is `bitcoin`).
 pub fn node_network_is(chain: &str, network: &str) -> bool {
     chain == network || (chain == "mainnet" && network == "bitcoin")
@@ -182,6 +260,7 @@ mod tests {
 
     const SIGNET: &str = include_str!("../../../networks/signet.toml");
     const TESTNET4: &str = include_str!("../../../networks/testnet4.toml");
+    const TESTNET4_V1: &str = include_str!("../../../networks/legacy/testnet4-v1.toml");
     const MAINNET: &str = include_str!("../../../networks/mainnet.toml");
 
     #[test]
@@ -194,6 +273,93 @@ mod tests {
             let p = NetworkParams::parse(text).unwrap();
             assert_eq!(p.chain, chain);
             p.check_build().unwrap();
+        }
+    }
+
+    /// The id every hub on the live Testnet4 chain publishes: rulesets came later, and must
+    /// not change it.
+    #[test]
+    fn a_file_without_a_ruleset_keeps_the_id_it_had() {
+        let live = NetworkParams::parse(TESTNET4_V1).unwrap();
+        assert_eq!(
+            live.federation_id(),
+            "d2a73c640c7ac3a6110dc72c4c779b5ca7f8a0675ceb0dfc3cb34756d07dd69e"
+        );
+        live.check_build().unwrap();
+        assert_eq!(live.limits(), Limits::legacy("testnet4"));
+        let next = NetworkParams::parse(TESTNET4).unwrap();
+        assert_eq!(next.limits(), Limits::for_chain("testnet4"));
+        assert_ne!(next.federation_id(), live.federation_id());
+        // Until it has a genesis of its own, nothing in its file leads to the live chain.
+        assert_eq!(next.genesis_share_hash, live.genesis_share_hash);
+        assert!(!live.seeds.is_empty() && !live.dns_seeds.is_empty());
+        assert!(next.seeds.is_empty() && next.dns_seeds.is_empty());
+    }
+
+    #[test]
+    fn a_node_is_held_to_the_rules_it_says_it_has() {
+        let chain = NetworkParams::parse(SIGNET).unwrap().limits();
+        let read = |json: &str| serde_json::from_str::<BuiltRules>(json).unwrap();
+        // As a node says them, beside the rest of its answer.
+        let same =
+            read(r#"{"ok":true,"reason":null,"ruleset_version":2,"max_payees":16,"max_uncles":3}"#);
+        assert!(same.said());
+        same.check(&chain).unwrap();
+        // A node from before it said so.
+        for silent in [r#"{"ok":true}"#, r#"{"ruleset_version":null}"#] {
+            assert!(!read(silent).said());
+            read(silent).check(&chain).unwrap();
+        }
+        let legacy = read(r#"{"ruleset_version":1,"max_payees":256,"max_uncles":3}"#);
+        assert_eq!(
+            legacy.check(&chain).unwrap_err(),
+            "ruleset_version is 1, the federation's is 2; max_payees is 256, the federation's is 16"
+        );
+        legacy.check(&Limits::legacy("signet")).unwrap();
+        same.check(&Limits::legacy("signet")).unwrap_err();
+        let uncles = read(r#"{"ruleset_version":2,"max_payees":16,"max_uncles":0}"#);
+        assert!(uncles.check(&chain).unwrap_err().starts_with("max_uncles"));
+        for bad in [r#"{"max_payees":"16"}"#, r#"{"max_uncles":-1}"#] {
+            serde_json::from_str::<BuiltRules>(bad).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_ruleset_is_part_of_the_id_and_spelled_one_way() {
+        let parse = |from: &str, to: &str| {
+            assert!(SIGNET.contains(from));
+            NetworkParams::parse(&SIGNET.replace(from, to))
+        };
+        let signet = NetworkParams::parse(SIGNET).unwrap();
+        let mut ids = vec![signet.federation_id()];
+        for n in 0..3 {
+            let p = parse("max_uncles = 3", &format!("max_uncles = {n}")).unwrap();
+            p.check_build().unwrap();
+            assert_eq!(p.limits().max_uncles, n);
+            ids.push(p.federation_id());
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+
+        for (from, to) in [
+            ("ruleset_version = 2", "ruleset_version = 1"),
+            ("ruleset_version = 2", ""),
+            ("max_uncles = 3", ""),
+        ] {
+            parse(from, to).unwrap_err();
+        }
+        for (from, to, key) in [
+            (
+                "ruleset_version = 2",
+                "ruleset_version = 3",
+                "ruleset_version",
+            ),
+            ("max_uncles = 3", "max_uncles = 4", "max_uncles"),
+            ("max_payees = 16", "max_payees = 256", "max_payees"),
+        ] {
+            let e = parse(from, to).unwrap().check_build().unwrap_err();
+            assert!(e.contains(key), "{e}");
         }
     }
 

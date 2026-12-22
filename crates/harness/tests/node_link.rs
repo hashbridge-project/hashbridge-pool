@@ -7,7 +7,7 @@ use harness::load::{bits_for, hub_config};
 use harness::pool_sim::{self, PoolStats};
 use hub_api::config::CheatFlags;
 use hub_api::p2pool_api::{NodeApi, REORG_DEPTH};
-use hub_api::{api, fedwatch, node_link, stratum, Engine};
+use hub_api::{api, fedwatch, node_health, node_link, stratum, Engine};
 use hubledger::util::Clock;
 use hubledger::Key32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -551,7 +551,8 @@ async fn audited_hub(others: u32, maturity: u32) -> AuditedHub {
     .await
 }
 
-/// [`audited_hub`], giving up on a silent node after `silence_limit`, with `cheats`.
+/// [`audited_hub`], giving up on a silent node after `silence_limit`, with `cheats`. Its
+/// health poll runs too.
 async fn audited_hub_silenced(
     others: u32,
     maturity: u32,
@@ -588,6 +589,7 @@ async fn audited_hub_silenced(
     cfg.stratum[0].max_difficulty = 1.0 / 65536.0;
     cfg.sidecar.node_url = Some(pool_addr.clone());
     cfg.sidecar.node_token = Some(TOKEN.into());
+    cfg.sidecar.api_url = Some(node_api.clone());
     cfg.validate().unwrap();
     cfg.wallet.coinbase_maturity = maturity;
     cfg.cheats = cheats;
@@ -609,6 +611,7 @@ async fn audited_hub_silenced(
         silence_limit,
     ));
     let watch = tokio::spawn(fedwatch::run(engine.clone(), fedwatch_cfg(&node_api)));
+    tokio::spawn(node_health::run(engine.clone(), fedwatch_cfg(&node_api)));
     tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
     let (_up_tx, up_rx) = tokio::sync::watch::channel(None);
     let feeds = stratum::Feeds::for_listener(&cfg.stratum[0], &rx, &up_rx);
@@ -733,6 +736,7 @@ impl AuditedHub {
                     hub_npub,
                     expected_script: Some(script),
                     donation_bps: None,
+                    accepted_mode: Default::default(),
                     accepted_shares: None,
                     grace_blocks,
                     credit_tolerance_ppm: 0,
@@ -740,6 +744,7 @@ impl AuditedHub {
                     path: hubledger::types::Path::Federation,
                     known_terms: vec![],
                     federation_id: None,
+                    limits: None,
                     split: None,
                     account: None,
                     pool_days_file: None,
@@ -1120,7 +1125,7 @@ async fn the_snapshot_of_a_hub_share_never_answered_is_kept() {
         .filter(|r| {
             r.reason
                 .as_deref()
-                .is_some_and(|w| w.starts_with("node lost"))
+                .is_some_and(|w| w.starts_with("node lost") || w.starts_with("no answer"))
         })
         .collect();
     assert!(!unanswered.is_empty(), "no hub-share went unanswered");
@@ -1140,6 +1145,11 @@ async fn the_snapshot_of_a_hub_share_never_answered_is_kept() {
         newest.snapshot_seq,
         snap.referenced_by
     );
+    // Ensure at least one unreferenced standalone snapshot exists past the
+    // kept window so retention deterministically has something to prune.
+    for _ in 0..3 {
+        let _ = e.refresh();
+    }
     // Its job set is stale, standalone jobs since: retention keeps it all the same.
     let now = e.now();
     e.run_retention_to_end(now + 2 * 3_600_000);
@@ -1246,25 +1256,43 @@ async fn a_block_paid_on_a_branch_that_then_lost_is_decided_again() {
             .filter_map(|height| c.at(height).map(|s| s.btc_hash))
             .collect::<Vec<Key32>>()
     };
-    wait_until("the block decided again", || {
-        h.engine.lock().unwrap().metrics.node_reattributed_blocks >= 1
-    })
-    .await;
+    // S1: Wait for *this* block's payout rows to change from `before` (fedwatch re-decides
+    // affected blocks in height order, one lock hold each, so `node_reattributed_blocks >= 1`
+    // can fire on an earlier block before this last block is re-decided), and for the alert,
+    // which fedwatch raises in a later lock hold, once no block is left to decide.
+    let alerted = |h: &AuditedHub| {
+        let e = h.engine.lock().unwrap();
+        e.alerts.iter().any(|a| a.contains("decided again"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while paid(&h) == before || !alerted(&h) {
+        if std::time::Instant::now() >= deadline {
+            let rows = paid(&h);
+            let e = h.engine.lock().unwrap();
+            let count = e.metrics.node_reattributed_blocks;
+            let all_blocks: Vec<_> = h
+                .stats
+                .lock()
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.short(), e.store().payout_shares(b).unwrap()))
+                .collect();
+            panic!(
+                "timed out waiting for block {} rows to change from {before:?} (now {rows:?}) \
+                 and the \"decided again\" alert; node_reattributed_blocks={count}, \
+                 alerts={:?}, all_blocks={all_blocks:?}",
+                block.short(),
+                e.alerts
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let after = paid(&h);
     assert_ne!(before, after, "it pays what it paid before");
     assert!(
         after.len() == 1 && (after[0] == block || earlier.contains(&after[0])),
         "{after:?}"
-    );
-    assert!(
-        h.engine
-            .lock()
-            .unwrap()
-            .alerts
-            .iter()
-            .any(|a| a.contains("decided again")),
-        "{:?}",
-        h.engine.lock().unwrap().alerts
     );
 
     // Paid, mined in, and audited from the chain that won.
@@ -1301,6 +1329,18 @@ async fn a_hub_restarted_after_its_branch_lost_decides_its_blocks_again() {
         h.engine.lock().unwrap().window_paid(&block)
     })
     .await;
+    let paid_for = |h: &AuditedHub| -> Vec<Key32> {
+        h.engine
+            .lock()
+            .unwrap()
+            .store()
+            .payout_shares(&block)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.share_hash)
+            .collect()
+    };
+    let before = paid_for(&h);
 
     // The watcher stops; the branch loses; a new watcher starts.
     h.fedwatch.lock().unwrap().abort();
@@ -1323,10 +1363,28 @@ async fn a_hub_restarted_after_its_branch_lost_decides_its_blocks_again() {
         }
     }
     h.restart_fedwatch();
-    wait_until("the block decided again", || {
-        h.engine.lock().unwrap().metrics.node_reattributed_blocks >= 1
-    })
-    .await;
+    // S1: Wait for this block's payout rows to change (not just total counter >= 1).
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while paid_for(&h) == before {
+        if std::time::Instant::now() >= deadline {
+            let e = h.engine.lock().unwrap();
+            let count = e.metrics.node_reattributed_blocks;
+            let all_blocks: Vec<_> = h
+                .stats
+                .lock()
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.short(), e.store().payout_shares(b).unwrap()))
+                .collect();
+            panic!(
+                "timed out waiting for block {} rows to change from {before:?} after restart; \
+                 node_reattributed_blocks={count}, all_blocks={all_blocks:?}",
+                block.short()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let miner = hubledger::keys::address_miner_id(&h.script);
     wait_until("the miner's payout", || {
@@ -1377,7 +1435,11 @@ async fn a_block_reorganised_in_where_another_was_read_is_paid(restart: bool) {
     // maturity of every block before it. The watcher reads that chain.
     let taken = h.chain.reorg(1);
     h.chain.advance(2);
-    let mut watch = fedwatch::Watch::new(fedwatch_cfg(&h.node_api), "regtest");
+    let mut watch = fedwatch::Watch::new(
+        fedwatch_cfg(&h.node_api),
+        "regtest",
+        fed_sidecar::payee::Limits::TEST,
+    );
     // Every block before it is matured and settled (a block on the first share pays the
     // share chain's genesis script, not the hub), so a restart would resume above it.
     let end = std::time::Instant::now() + Duration::from_secs(60);
@@ -1405,7 +1467,11 @@ async fn a_block_reorganised_in_where_another_was_read_is_paid(restart: bool) {
     // Its branch wins after all.
     if restart {
         drop(watch);
-        watch = fedwatch::Watch::new(fedwatch_cfg(&h.node_api), "regtest");
+        watch = fedwatch::Watch::new(
+            fedwatch_cfg(&h.node_api),
+            "regtest",
+            fed_sidecar::payee::Limits::TEST,
+        );
     }
     h.chain.reorg(2);
     h.chain.reconnect(taken);
@@ -1444,7 +1510,11 @@ async fn a_watcher_the_node_prunes_from_under_goes_on_paying() {
     h.fedwatch.lock().unwrap().abort();
     let found = || h.stats.lock().unwrap().blocks.clone();
     wait_until("blocks paying the hub", || found().len() >= 2).await;
-    let mut watch = fedwatch::Watch::new(fedwatch_cfg(&h.node_api), "regtest");
+    let mut watch = fedwatch::Watch::new(
+        fedwatch_cfg(&h.node_api),
+        "regtest",
+        fed_sidecar::payee::Limits::TEST,
+    );
     watch = pass(&h.engine, watch).await;
 
     // No pass for a while; the node prunes all but its newest block.
@@ -1542,4 +1612,204 @@ async fn a_hub_restarted_on_a_pruned_node_goes_on_paying() {
     h.restart_fedwatch();
     wait_until("blocks paid again", || paid(&h) >= before + 2).await;
     h.stop.store(true, Ordering::SeqCst);
+}
+
+/// B6: a node that says over `/health` that it cannot follow a heavier fork is mined on
+/// no longer. The hub goes to standalone jobs at once, declares the snapshots they pay and
+/// says so in its own `/health` for as long as it lasts; well again, the node gets its
+/// miners back, and an auditor finds nothing wrong with any of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_a_lost_fork_is_left_for_declared_standalone_work() {
+    const FORK: &str = "unresolvable_heavier_fork";
+    let h = audited_hub(6, 40).await;
+    let mode = || h.engine.lock().unwrap().hub_body()["mode"].clone();
+    let blocks = || h.stats.lock().unwrap().blocks.len();
+    let standalone = || h.engine.lock().unwrap().state.standalone_blocks.len();
+    wait_until("federated blocks", || {
+        mode() == "federated" && blocks() >= 2
+    })
+    .await;
+
+    // Another complaint is not this one: the hub stays on the node's work.
+    h.sharechain.lock().unwrap().unwell = Some("still syncing".into());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(mode(), "federated");
+
+    h.sharechain.lock().unwrap().unwell = Some(FORK.into());
+    wait_until("the hub to leave the node", || {
+        h.engine.lock().unwrap().node_forked()
+    })
+    .await;
+    let before = standalone();
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(
+            e.standalone_fallback && e.node_live,
+            "the link itself is up"
+        );
+        assert_eq!(e.hub_body()["mode"], "standalone");
+    }
+    wait_until("a standalone job", || {
+        let e = h.engine.lock().unwrap();
+        e.current_job().is_some_and(|j| j.node.is_none())
+    })
+    .await;
+    wait_until("standalone blocks", || standalone() >= before + 2).await;
+    // The node goes on offering work, and none of it is served.
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(e.current_job().unwrap().node.is_none());
+        let health = e.health_body();
+        assert_eq!(health["node_fork"]["reason"], FORK);
+        assert!(e.metrics_text().contains("hb_node_unresolvable_fork 1"));
+        let body = e.fallbacks_body().unwrap();
+        let open = body["fallbacks"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert!(open["reason"].as_str().unwrap().starts_with(FORK), "{open}");
+        assert!(!open["snapshots"].as_array().unwrap().is_empty(), "{open}");
+    }
+    // A day later, behind a crowd of other alerts, it is still the first thing said.
+    {
+        let mut e = h.engine.lock().unwrap();
+        for n in 0..20 {
+            e.alert(format!("something else {n}"));
+        }
+        e.clock.advance_ms(2 * 86_400_000);
+        let alerts = e.health_body()["alerts"].clone();
+        assert!(alerts[0].as_str().unwrap().contains(FORK), "{alerts}");
+        assert_eq!(alerts.as_array().unwrap().len(), 1, "{alerts}");
+        e.clock.advance_ms(-2 * 86_400_000);
+        let alerts = e.health_body()["alerts"].clone();
+        assert!(alerts[0].as_str().unwrap().contains(FORK), "{alerts}");
+        assert_eq!(alerts.as_array().unwrap().len(), 10, "{alerts}");
+    }
+
+    h.sharechain.lock().unwrap().unwell = None;
+    wait_until("the node's work again", || mode() == "federated").await;
+    let after = blocks();
+    wait_until("federated blocks again", || blocks() >= after + 2).await;
+    h.stop.store(true, Ordering::SeqCst);
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(e.health_body()["node_fork"].is_null());
+        assert!(e.metrics_text().contains("hb_node_unresolvable_fork 0"));
+        assert!(e.metrics_text().contains("hb_window_dropped_scripts 0"));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Rule 7 leaves the declared stretch out, and may be left with too little to judge.
+    let r = h.audit().await;
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.rules[&3], auditor::Status::Pass);
+}
+
+/// A node of another ruleset can have the federation's genesis, so the link comes up: what
+/// it says in `/health` it was built with is what tells them apart. The hub leaves it for
+/// declared standalone work, pays no block from its share chain, and is back when the node
+/// is built again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_built_with_other_rules_is_not_mined_on() {
+    use fed_sidecar::payee::Limits;
+    let h = audited_hub(6, 2).await;
+    let mode = || h.engine.lock().unwrap().hub_body()["mode"].clone();
+    // Blocks paid from the node's share chain. The hub's own standalone ones are paid too,
+    // whatever the node is, and are not counted.
+    let paid = || {
+        let e = h.engine.lock().unwrap();
+        let rows = e.state.window_payouts.iter();
+        rows.filter(|w| !e.own_block(&w.block_hash)).count()
+    };
+    let from_node = || h.engine.lock().unwrap().metrics.node_window_payouts;
+    let rules = |r: Limits| h.sharechain.lock().unwrap().rules = Some(r);
+    // A node that says nothing of its rules is taken as it is, and so is one that agrees.
+    wait_until("federated blocks paid", || {
+        mode() == "federated" && paid() >= 1
+    })
+    .await;
+    rules(Limits::for_chain("regtest"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(mode(), "federated");
+
+    rules(Limits::legacy("regtest"));
+    wait_until("the hub to leave the node", || {
+        h.engine.lock().unwrap().node_refused()
+    })
+    .await;
+    wait_until("a standalone job", || {
+        let e = h.engine.lock().unwrap();
+        e.current_job().is_some_and(|j| j.node.is_none())
+    })
+    .await;
+    let (before, node_before) = (paid(), from_node());
+    let start = h.chain.height();
+    wait_until("blocks past maturity", || h.chain.height() >= start + 4).await;
+    assert_eq!(paid(), before, "no block is paid from another rule's chain");
+    assert_eq!(from_node(), node_before);
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(!e.node_forked());
+        assert_eq!(e.hub_body()["mode"], "standalone");
+        let health = e.health_body();
+        let reason = health["node_rules"]["reason"].as_str().unwrap();
+        assert!(reason.contains("ruleset_version is 1"), "{reason}");
+        assert!(reason.contains("max_payees is 256"), "{reason}");
+        assert!(health["alerts"][0].as_str().unwrap().contains(reason));
+        assert!(e.metrics_text().contains("hb_node_other_rules 1"));
+        let named = |a: &&String| a.contains("other rules than the federation's");
+        assert_eq!(e.alerts.iter().filter(named).count(), 1, "said once");
+        let body = e.fallbacks_body().unwrap();
+        let open = body["fallbacks"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert!(
+            open["reason"].as_str().unwrap().contains("other rules"),
+            "{open}"
+        );
+    }
+
+    rules(Limits::for_chain("regtest"));
+    wait_until("the node's work again", || mode() == "federated").await;
+    wait_until("the blocks held are paid", || paid() > before).await;
+    assert!(h.engine.lock().unwrap().health_body()["node_rules"].is_null());
+    h.stop.store(true, Ordering::SeqCst);
+}
+
+/// The same, said by the link: an `Error` that names the fork. Without the node's read API
+/// there is no `/health` to ask, so the node is taken back when it delivers work again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_fork_named_on_the_link_is_the_same() {
+    let h = linked_hub(false, Duration::from_secs(60)).await;
+    let mode = || h.engine.lock().unwrap().hub_body()["mode"].clone();
+    until("the node's work", || mode() == "federated").await;
+
+    let said = "unresolvable_heavier_fork: 12 shares behind";
+    h.stats.lock().unwrap().fault = Some(said.into());
+    until("the hub to leave the node", || {
+        h.engine.lock().unwrap().node_forked()
+    })
+    .await;
+    // Refused at each new link, it is one fork and one alert.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let start = h.chain.height();
+    until("blocks on standalone jobs", || {
+        h.chain.height() >= start + 2
+    })
+    .await;
+    {
+        let e = h.engine.lock().unwrap();
+        assert_eq!(e.hub_body()["mode"], "standalone");
+        let named = |a: &&String| a.contains(said) && a.contains("hub.db");
+        assert_eq!(e.alerts.iter().filter(named).count(), 1);
+    }
+
+    h.stats.lock().unwrap().fault = None;
+    until("the node's work again", || mode() == "federated").await;
+    assert!(!h.engine.lock().unwrap().node_forked());
+    h.stop.store(true, Ordering::Relaxed);
 }

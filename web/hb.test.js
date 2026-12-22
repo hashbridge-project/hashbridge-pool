@@ -14,6 +14,30 @@ const test = (name, f) => {
   console.log('ok', name);
 };
 
+test('work clock, scores, rescale and roots', () => {
+  const f = fx('scoring.json');
+  for (const v of [f.work_v2, f.work_v2_production]) {
+    let state = {d:BigInt(v.initial_d || 1n<<64n),carry:0n,quanta:0n,total:0n,gen:0};
+    for (const row of v.trace) {
+      const b = HB.unhex(row.hex), h = HB.decodeHeader(b);
+      assert.deepStrictEqual(h,row.header);
+      assert.strictEqual(HB.hex(HB.hubLedgerRoot(b)),row.root);
+      state = HB.workCredit(state,BigInt(row.weight),BigInt(h.clock.q_work),BigInt(h.clock.alpha_fp),BigInt(v.threshold),row.miner);
+      const {scores, ...result} = state;
+      assert.deepStrictEqual(result,{carry:BigInt(h.clock.work_carry),quanta:BigInt(h.clock.cum_work_quanta),
+        d:BigInt(h.d_at_snapshot),total:BigInt(h.total_stored),gen:h.scale_gen,rescale:row.rescale});
+    }
+  }
+});
+
+test('both split-auto source day rules', () => {
+  const f = fx('split-auto.json');
+  for (const [series, lag] of [[f,1],[f.v2,2]]) {
+    assert.strictEqual(series.method, 'hb-auto-' + lag);
+    for (const d of series.days) assert.deepStrictEqual(HB.autoValue(f.chain,d.day,d.params,lag),d.value);
+  }
+});
+
 test('sha256 empty', () => {
   assert.strictEqual(HB.hex(HB.sha256(new Uint8Array())), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   // Crosses a padding boundary.

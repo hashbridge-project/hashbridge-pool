@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start a new share chain: build the node for it and write its parameter file. The chain's
 # clock starts now, so ASERT has nothing to catch up on. Every node of it builds with the
-# same two values, which scripts/hub-up.sh reads from the file.
+# same values, which scripts/hub-up.sh reads from the file.
 #
 #   scripts/new-network.sh --chain signet --out my-network.toml
 #
@@ -9,6 +9,7 @@
 #   --out FILE          where to write the file
 #   --floor-bits HEX    an easier share floor, for a test network with little hashrate. Eight
 #                       hex digits, the node's compact target
+#   --max-uncles N      how many uncles a share may name, 0 to 3; 0 is a chain without them
 #   --genesis-time T    seconds since the epoch; defaults to now, and must not be in the future
 #   --tag IMAGE         the node image to build (hashbridge-node:0.1)
 #   --seed MULTIADDR    a node to dial; repeat for more
@@ -18,7 +19,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-CHAIN=""; OUT=""; FLOOR=""; TIME=""; TAG=hashbridge-node:0.1; SEEDS=(); DNS_SEEDS=()
+CHAIN=""; OUT=""; FLOOR=""; TIME=""; UNCLES=""; TAG=hashbridge-node:0.1; SEEDS=(); DNS_SEEDS=()
 usage() { sed -n '/^#   scripts/,/^# Environment/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
 dns_seed_ok() {
@@ -39,6 +40,7 @@ while [ $# -gt 0 ]; do
     --chain) CHAIN="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --floor-bits) FLOOR="$2"; shift 2 ;;
+    --max-uncles) UNCLES="$2"; shift 2 ;;
     --genesis-time) TIME="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
     --seed) SEEDS+=("$2"); shift 2 ;;
@@ -65,11 +67,19 @@ FLOOR="$(printf '%s' "$FLOOR" | tr 'A-F' 'a-f')"
   echo "--genesis-time is in the future: no share could follow genesis until then" >&2
   exit 1
 }
+param() { tr -d '\r' < "$BASE" | sed -n "s/^$1 = \([0-9]*\)$/\1/p"; }
+RULESET="$(param ruleset_version)"; PAYEES="$(param max_payees)"
+[ -n "$RULESET" ] && [ -n "$PAYEES" ] || { echo "$BASE names no ruleset_version and max_payees" >&2; exit 1; }
+[ -n "$UNCLES" ] || UNCLES="$(param max_uncles)"
+[[ "$UNCLES" =~ ^[0-3]$ ]] || { echo "--max-uncles must be 0 to 3" >&2; exit 1; }
 SRC="${NODE_SRC:-$ROOT/../hashbridge-node}"
 
 docker build -t "$TAG" \
   --build-arg HASHBRIDGE_SHARE_FLOOR_BITS="$FLOOR" \
   --build-arg HASHBRIDGE_GENESIS_TIME="$TIME" \
+  --build-arg HASHBRIDGE_RULESET_VERSION="$RULESET" \
+  --build-arg HASHBRIDGE_MAX_PAYEES="$PAYEES" \
+  --build-arg HASHBRIDGE_MAX_UNCLES="$UNCLES" \
   -f "$SRC/docker/p2poolv2/Dockerfile" "$SRC"
 
 NETWORK="$CHAIN"; [ "$CHAIN" != mainnet ] || NETWORK=bitcoin
@@ -82,12 +92,13 @@ SEED_LIST="${SEED_LIST%, }"
 DNS_LIST=""
 for s in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do DNS_LIST="$DNS_LIST\"$s\", "; done
 DNS_LIST="${DNS_LIST%, }"
-NEW_TIME="$TIME" NEW_HASH="$HASH" NEW_FLOOR="$FLOOR" SEED_LIST="$SEED_LIST" DNS_LIST="$DNS_LIST" \
+NEW_TIME="$TIME" NEW_HASH="$HASH" NEW_FLOOR="$FLOOR" NEW_UNCLES="$UNCLES" SEED_LIST="$SEED_LIST" DNS_LIST="$DNS_LIST" \
   awk '
     BEGIN { seen_seeds = 0; seen_dns = 0 }
     /^genesis_time[ \t]*=/ { print "genesis_time = " ENVIRON["NEW_TIME"]; next }
     /^genesis_share_hash[ \t]*=/ { print "genesis_share_hash = \"" ENVIRON["NEW_HASH"] "\""; next }
     /^floor_bits[ \t]*=/ && ENVIRON["NEW_FLOOR"] != "" { print "floor_bits = \"" ENVIRON["NEW_FLOOR"] "\""; next }
+    /^max_uncles[ \t]*=/ { print "max_uncles = " ENVIRON["NEW_UNCLES"]; next }
     /^seeds[ \t]*=/ { print "seeds = [" ENVIRON["SEED_LIST"] "]"; seen_seeds = 1; next }
     /^#?[ \t]*dns_seeds[ \t]*=/ {
       seen_dns = 1
@@ -109,4 +120,4 @@ NEW_TIME="$TIME" NEW_HASH="$HASH" NEW_FLOOR="$FLOOR" SEED_LIST="$SEED_LIST" DNS_
       }
     }
   ' "$BASE" > "$OUT"
-echo "Wrote $OUT: chain $CHAIN, genesis $HASH, time $TIME."
+echo "Wrote $OUT: chain $CHAIN, ruleset $RULESET, max_uncles $UNCLES, genesis $HASH, time $TIME."
