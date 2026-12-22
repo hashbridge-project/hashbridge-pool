@@ -8,8 +8,7 @@
 #
 #   --chain NAME          testnet4 (default), signet, or mainnet (needs HB_ALLOW_MAINNET=1)
 #   --host HOST           what miners connect to; also the API's public name (required)
-#   --params FILE_OR_URL  network parameter file or https:// URL (default: networks/CHAIN.toml,
-#                         and for testnet4 the live chain's, networks/legacy/testnet4-v1.toml)
+#   --params FILE_OR_URL  network parameter file or https:// URL (default: networks/CHAIN.toml)
 #   --peer MULTIADDR      a federation node multiaddr to dial; repeat for more
 #   --dns-seed HOST:PORT  a DNS seed endpoint to resolve; repeat for more
 #   --seed-api URL        optional seed node read API (e.g. http://seed:46884); checks
@@ -136,9 +135,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# As scripts/hub-up.sh has it: the live Testnet4 chain keeps ruleset 1 until it is started again.
 if [ -z "$PARAMS" ]; then
-  case "$CHAIN" in testnet4) PARAMS=networks/legacy/testnet4-v1.toml ;; *) PARAMS="networks/$CHAIN.toml" ;; esac
+  PARAMS="networks/$CHAIN.toml"
 fi
 PARAMS_FILE="$PARAMS"
 if [[ "$PARAMS" == https://* ]] || [[ "$PARAMS" == http://* ]]; then

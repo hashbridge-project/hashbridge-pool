@@ -280,20 +280,20 @@ mod tests {
     /// not change it.
     #[test]
     fn a_file_without_a_ruleset_keeps_the_id_it_had() {
-        let live = NetworkParams::parse(TESTNET4_V1).unwrap();
+        let legacy = NetworkParams::parse(TESTNET4_V1).unwrap();
         assert_eq!(
-            live.federation_id(),
+            legacy.federation_id(),
             "d2a73c640c7ac3a6110dc72c4c779b5ca7f8a0675ceb0dfc3cb34756d07dd69e"
         );
-        live.check_build().unwrap();
-        assert_eq!(live.limits(), Limits::legacy("testnet4"));
-        let next = NetworkParams::parse(TESTNET4).unwrap();
-        assert_eq!(next.limits(), Limits::for_chain("testnet4"));
-        assert_ne!(next.federation_id(), live.federation_id());
-        // Until it has a genesis of its own, nothing in its file leads to the live chain.
-        assert_eq!(next.genesis_share_hash, live.genesis_share_hash);
+        legacy.check_build().unwrap();
+        assert_eq!(legacy.limits(), Limits::legacy("testnet4"));
+        let live = NetworkParams::parse(TESTNET4).unwrap();
+        assert_eq!(live.limits(), Limits::for_chain("testnet4"));
+        assert_ne!(live.federation_id(), legacy.federation_id());
+        // Ruleset-2 Testnet4 has its own genesis and active seeds.
+        assert_ne!(live.genesis_share_hash, legacy.genesis_share_hash);
         assert!(!live.seeds.is_empty() && !live.dns_seeds.is_empty());
-        assert!(next.seeds.is_empty() && next.dns_seeds.is_empty());
+        assert!(!legacy.seeds.is_empty() && !legacy.dns_seeds.is_empty());
     }
 
     #[test]

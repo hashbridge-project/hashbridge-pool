@@ -396,24 +396,27 @@ build_args k_no_uncles 2 16 0
 ! bash "$REPO/scripts/new-network.sh" --chain signet --out "$T/nn4.toml" --max-uncles 4 >/dev/null 2>&1 || fail "new-network.sh accepted --max-uncles 4"
 echo "ok k2: the node is built with the file's ruleset"
 
-# (k3) The live Testnet4 chain keeps ruleset 1, and shares its genesis with the ruleset-2 file
-# for the chain after it: --chain testnet4 is the live chain's file, and a ruleset-2 file on
-# that genesis joins nothing, whatever peers are named with it.
+# (k3) --chain testnet4 takes the live ruleset-2 networks/testnet4.toml, while a ruleset-2 file
+# carrying the retired legacy ruleset-1 Testnet4 genesis hash is still refused.
 T4=(--chain testnet4 --host h.example --no-start)
-LIVE=networks/legacy/testnet4-v1.toml
+LIVE=networks/testnet4.toml
+LEGACY=networks/legacy/testnet4-v1.toml
 run k_t4 "$T/pools" "${T4[@]}"
 written
 cmp -s "$D/config/network.toml" "$REPO/$LIVE" || fail "--chain testnet4 did not take $LIVE"
-build_args k_t4 1 256 3
+build_args k_t4 2 16 3
 grep -qxF 'dial_peers = ["/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]' "$D/config/node.toml" || fail "the live chain's seeds are not dialled"
+sed -e 's/^genesis_share_hash = .*/genesis_share_hash = "90e2b7d6bc805f33247c18b2ae5ad3d0e33ca3f0eab647c2c3d895f2c3dd2e26"/' "$REPO/$LIVE" > "$T/bad-r2-on-v1.toml"
 for how in "--peer /dns4/hub1.testnet4.hashbridge.io/tcp/6884" --first-node; do
   # shellcheck disable=SC2086
-  run k_t4_next "$T/pools" "${T4[@]}" --params networks/testnet4.toml $how
-  [ "$RC" != 0 ] || fail "hub-up.sh took the ruleset-2 file onto the live chain ($how)"
+  run k_t4_bad "$T/pools" "${T4[@]}" --params "$T/bad-r2-on-v1.toml" $how
+  [ "$RC" != 0 ] || fail "hub-up.sh took a ruleset-2 file onto the legacy ruleset-1 genesis ($how)"
   said "keeps ruleset 1"
   [ ! -e "$D/.env" ] && [ ! -e "$D/config/network.toml" ] || fail "configs written ($how)"
 done
-! grep -q hashbridge.io "$REPO/networks/testnet4.toml" || fail "networks/testnet4.toml names the live chain's seeds"
+run k_t4_legacy "$T/pools" "${T4[@]}" --params "$LEGACY"
+written
+build_args k_t4_legacy 1 256 3
 
 # An install keeps its own file: run again without --params it goes on with that one, another
 # chain's file is refused, and so is a .env that builds the node by other rules.
@@ -432,11 +435,11 @@ sed -i "s/^HB_MAX_UNCLES=.*/HB_MAX_UNCLES='3'/" "$D/.env"
 again "${BASE[@]}" --first-node
 [ "$RC" != 0 ] || fail "hub-up.sh took a .env of other rules than the file's"
 said ".env is kept"
-# From before rulesets, .env names none: ruleset 1, which is right on the live chain.
-D="$T/k_t4"
+# From before rulesets, .env names none: ruleset 1, which is right on a legacy ruleset-1 install.
+D="$T/k_t4_legacy"
 sed -i '/^HB_RULESET_VERSION=/d; /^HB_MAX_PAYEES=/d; /^HB_MAX_UNCLES=/d' "$D/.env"
 again "${T4[@]}"
-[ "$RC" = 0 ] || fail "hub-up.sh refused an install of the live chain from before rulesets"
+[ "$RC" = 0 ] || fail "hub-up.sh refused an install of the legacy chain from before rulesets"
 D="$T/k_dns_only"
 sed -i '/^HB_RULESET_VERSION=/d; /^HB_MAX_PAYEES=/d; /^HB_MAX_UNCLES=/d' "$D/.env"
 again "${BASE[@]}" --dns-seed solo-dns.example:6884
@@ -469,14 +472,14 @@ run_join l_noseeds "$T/pools" --no-start --chain signet --host h.example
 said "Pass --peer"
 [ ! -f "$D/config/hub.toml" ] || fail "hub.toml written when no seeds existed"
 
-# Succeeds with default chain testnet4 (the live chain's file, its seeds + CLI --peer/--dns-seed).
+# Succeeds with default chain testnet4 (the live ruleset-2 file, its seeds + CLI --peer/--dns-seed).
 run_join l_ok "$T/pools" --no-start --host h.example --peer /dns4/t4.example/tcp/6884 --dns-seed t4dns.example:6884
 written
 has 'chain = "testnet4"' 'params_file = "/etc/hashbridge/network.toml"'
 grep -qxF 'dial_peers = ["/dns4/t4.example/tcp/6884", "/dns4/hub1.testnet4.hashbridge.io/tcp/6884", "/dns4/hub2.testnet4.hashbridge.io/tcp/6884"]' "$D/config/node.toml" || fail "join.sh missing dial_peers"
 grep -qxF 'dns_seeds = ["t4dns.example:6884", "seed.testnet4.hashbridge.io:6884"]' "$D/config/node.toml" || fail "join.sh missing dns_seeds"
 said '/ui/#/federation'
-build_args l_ok 1 256 3
+build_args l_ok 2 16 3
 check
 
 # --params https://... + --seed-api matching genesis_share_hash succeeds; mismatch fails.

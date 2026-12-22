@@ -50,15 +50,16 @@ For every share it accepts, the hub signs a receipt [6] and keeps it for the min
   +------------+     +------------+     +------------+
 ```
 
-Scores favour recent work, so that a miner gains nothing by coming and going [2]. Rather than reduce every score each time a share arrives, the hub keeps one multiplier D, starting at 1, and for each accepted share of weight w:
+Scores favour recent work, so that a miner gains nothing by coming and going [2]. Rather than decay per submitted share—which would shrink the time window under high share rates and reward buffering—the hub advances decay by a fixed work clock. It pins a work quantum Q (difficulty 1,024 on mainnet, matching the share floor) and a multiplier D starting at 1. As accepted work w arrives, every whole quantum Q carried past the clock advances D before the share is credited:
 
 ```
-    D      <-  D * a                  a = 1 - 2^-16
-    credit  =  w / D
-    score  <-  score + credit         (the submitting miner's)
+    (k, carry)  <-  divmod(carry + w, Q)
+    D           <-  D * a^k               a = 1 - 2^-26
+    credit       =  floor(w / D)
+    score       <-  score + credit        (the submitting miner's)
 ```
 
-A miner's real score is its stored score times D. Each share therefore ages all earlier work by the same factor, and half the value of a share is gone after about 45,000 later ones. Stored scores only grow, which makes them simple to check. When D becomes small the hub multiplies it into every score, resets it to 1 and signs a statement of the factor. All of it is done in fixed-point integers, so that any two implementations agree to the last bit.
+A miner's real score is its stored score times D. Decay therefore depends strictly on cumulative work (with a default work window of 2^68 hashes, configurable in the hub's published terms), never on how a miner splits its work into smaller or larger shares. Stored scores only grow, which makes them simple to check. When D becomes small the hub multiplies it into every score, resets it to 1 and signs a statement of the factor. All of it is done in fixed-point integers, so that any two implementations agree to the last bit.
 
 Because a receipt states the score after its share, consecutive receipts must differ by the credit that share was due, once any rescaling the hub signed between them is applied. A miner that keeps its receipts holds a running total signed by the hub at every step.
 
@@ -107,12 +108,14 @@ The steps to run a hub are as follows:
 
 1) The hub freezes its ledger and commits the root in the coinbase of a new job.
 2) Miners work on the job and return shares.
-3) A share that meets Bitcoin's target is a block, and is sent to the Bitcoin network first, before anything else is done with it.
-4) A share that meets the federation's target is a hub-share, and is sent to the share chain before the hub's own accounting runs.
+3) A share that meets Bitcoin's target is a block. A hub-assembled block is written durably to disk with its receipt and sent to the Bitcoin network first (retrying off-lock until accepted or the tip moves, releasing downstream dispatches after the first attempt or 500 ms so no block is lost to a crash or hung node).
+4) An ordinary share that meets the federation's target is a hub-share, and is sent to the share chain before the hub's own accounting runs.
 5) The hub credits the share at the difficulty of the job it was issued for and signs a receipt.
 6) When a block matures, each part of its reward is divided by the ledger committed in the hub-share that earned it, never by the ledger of the day it is paid.
 
-The order matters. A hub that counted first and submitted later could lose a block to a crash, and a hub that divided rewards by its current ledger could pay for work done after the block was found.
+The order matters. Recording the block durably and submitting to Bitcoin first prevents a crash or slow node from losing a block, and dividing rewards by the committed ledger prevents paying for work done after the block was found.
+
+When paying balances out of its own wallet, every distribution transaction spends and recreates a single dedicated on-chain payment anchor output, strictly one distribution in flight at a time, recorded in a hash-chained spend journal before broadcast or PSBT export. Even if an operator restores an older database backup or holds an unbroadcast offline PSBT, two competing payout chains spend the same anchor and cannot both confirm on-chain; any unrecognized anchor spend freezes payouts and new snapshots until reconciled.
 
 If its share chain node stops, a hub carries on alone with its own templates and its own ledger, and declares the stretch publicly so that the work in it is not mistaken for federation work. Nothing a miner has earned depends on the hub being connected when the block is found.
 
@@ -142,7 +145,7 @@ A block is paid according to a window of the last 120,960 shares, about two week
 A node accepts a share from a peer only if:
 
 1) Its proof-of-work meets the share target in force at its parent, and its time is later than the median of the eleven shares before it.
-2) Its parent and its uncles are known, recent, and not already counted.
+2) Its parent and its uncles are known, recent, fully validated (with each uncle's parent on the nephew's own ancestry), and not already counted.
 3) Its payee list is well formed and hashes to the root the share commits.
 4) It names no donation or fee of its own.
 5) The payments in its coinbase are, byte for byte, those the window dictates.
@@ -151,7 +154,7 @@ The last rule is the one that makes a federation. A hub cannot work on the share
 
 The fourth rule keeps the window whole. A hub that could name a cut of its own on the blocks it found would be taxing the miners of every other hub, so a hub's fee and a miner's donation come only out of that hub's own part of the window, as the next section describes.
 
-Shares carry no transactions but their coinbase, and the chain does not grow with hashrate, since more work makes shares harder and not more frequent. A federation is defined by its genesis share and a short file of parameters. To join one, a hub needs the file and the address of one peer.
+Shares carry no transactions but their coinbase, and the chain does not grow with hashrate, since more work makes shares harder and not more frequent. A federation is defined by its genesis share and a short file of parameters (binding ruleset version, payee limit, and uncle limit into the federation identifier). To join one, a hub needs the file and the address of one peer.
 
 ## 6. Payout
 
@@ -184,7 +187,7 @@ When a block is found, the weight of every share in the window is divided among 
 
 A block found by any hub thus pays the miners of every hub, directly, in the transaction that creates the coins. These outputs never pass through a hub, and no hub can stop them.
 
-A coinbase cannot hold an output for everyone. Amounts under a dust limit, and the smallest of the miners' scripts once a block would have more than 500 outputs, are folded into the script of the hub they came through, and the hub owes them from its ledger. For a hub-share worth V in a block, a miner not paid by the coinbase is owed
+A coinbase cannot hold an output for everyone. Amounts under a dust limit, and the smallest of the miners' scripts once a block would have more than 500 outputs, are iteratively folded into the script of the hub they came through, and the hub owes them from its ledger; if distinct fallback scripts alone still exceed 500 after every foldable payee has folded, the smallest excess fallbacks are dropped and redistributed proportionally across the 500 surviving outputs. For a hub-share worth V in a block, a miner not paid by the coinbase is owed
 
 ```
     gross = floor( V * s * (1 - b) / T )
@@ -212,12 +215,12 @@ It is possible to verify a hub without running one. A miner keeps its receipts a
 It applies twelve rules:
 
 1) Recorded. A ledger committed after a receipt credits the miner at least what the receipt states.
-2) Counted. Consecutive receipts differ by the credit each share was due, and there are as many receipts as the miner's own machine saw shares accepted.
+2) Counted. Consecutive receipts differ by the credit each share was due, and the hub has issued at least as many receipts as the miner's own machine saw shares accepted (with two-sided excess checks bounded by a timestamped or drained counter so a live running miner never falsely accuses an honest hub).
 3) Public. The snapshot the hub serves hashes to the root found on the share chain or in the block, and is the same one the hub published to the relays.
 4) Included. The miner's leaf leads by its Merkle branch to the root.
-5) Paid. Payments on the Bitcoin chain to the miner's script cover what the committed ledgers say it is owed, once the blocks have matured.
+5) Paid. Payments on the Bitcoin chain to the miner's script cover what the committed ledgers say it is owed, once the blocks have matured, with no duplicate settlement of the same obligation.
 6) Listed. The payee list of each hub-share gives the miner's script at least the part its committed score dictates, and no block the hub admits to finding pays anything the window does not dictate.
-7) Work conserved. The work the hub credited between two snapshots agrees with the work of the hub-shares the chain shows for that time. Too few shares mean work was credited that nobody did, which dilutes every real miner. Too many mean work was done and credited elsewhere.
+7) Work conserved. The work the hub credited between two snapshots—checked by intersecting the score-derived bracket with the committed work clock—agrees with the work of the hub-shares the chain shows for that time. Too few shares mean work was credited that nobody did, which dilutes every real miner. Too many mean work was done and credited elsewhere. Honest declared fallback stretches are graded explicitly by unverified-work bounds (passing with a note when total unverified work is at most 2% and exiting as not judged above that) rather than issuing false fraud accusations.
 8) Terms. Where a hub sells work to another pool, its terms form a signed hash chain, a change to them takes effect no sooner than a day after it is published, and none is backdated.
 9) Obligation. What the hub owes for that work each day, recomputed from the receipts, the Bitcoin chain, the published terms and the donation rate the ledger commits, is no more than the hub says it owes.
 10) Split. The portion of the miner's work sent to another pool each day is the portion the miner asked for.
@@ -226,7 +229,7 @@ It applies twelve rules:
 
 When a rule fails, the proof is in most cases made of items the hub signed which contradict one another or the chain. The auditor can publish them. A hub's cheating then no longer depends on the word of the miner it cheated, and the evidence outlives the hub. A few checks rest on something only the miner holds, such as the count its own machine kept or the statement of another pool, and there a failure rests on the miner's word as well as the hub's signatures. A statistical rule fails on odds. Its items are signed and anyone can weigh them again, but they show that a hub is very probably cheating and not that it must be.
 
-As such, the verification is reliable as long as the miner's view of the chains is honest, but it has limits. An auditor without its own Bitcoin node reads block headers from a public server and checks their proof-of-work, which a determined attacker with real hashrate could counterfeit. It reads the share chain from a share chain node, and a miner that runs none must read it from another's, which is often its hub's. It counts any payment to the miner's script as the hub's, so a script that receives other money can hide a shortfall. It learns a hub's fee and thresholds the first time it runs and holds the hub to them afterwards, so the first reading is taken on trust. And an audit finds a cheat without undoing it. What a dishonest hub can take is whatever it holds at the time, which the design keeps small. Miners with more at stake will want to run their own hubs.
+As such, the verification is reliable as long as the miner's view of the chains is honest, but it has limits. An auditor without its own Bitcoin node reads block headers from a public server and checks their proof-of-work, which a determined attacker with real hashrate could counterfeit. It reads the share chain from a share chain node: public federated TLS hubs expose a rate-limited read-only audit gateway by default, and miners without their own node should cross-check at least one independent operator's gateway. It counts any payment to the miner's script as the hub's, so a script that receives other money can hide a shortfall. It learns a hub's fee and thresholds the first time it runs and holds the hub to them afterwards, so the first reading is taken on trust. And an audit finds a cheat without undoing it. What a dishonest hub can take is whatever it holds at the time, which the design keeps small. Miners with more at stake will want to run their own hubs.
 
 ## 8. Variance
 
@@ -240,17 +243,17 @@ On this path the hub is paid by the pool and owes its miners, so the debt must n
     due = W * (R / D_net) * (1 - p)
 ```
 
-less the miner's donation and the hub's fee, where W is the miner's receipted work that day in units of difficulty, R the mean reward of the day's blocks, D_net the day's difficulty, the higher where it changes within the day, and p the pool's published fee. Every term comes from the miner's receipts, the Bitcoin chain, or terms the hub published in advance. The hub owes this whether the pool pays it or not.
+less the miner's donation and the hub's fee, where W is the miner's receipted work that day in units of difficulty, R the mean reward of the day's blocks, D_net the day's difficulty, the higher where it changes within the day, and p the pool's published fee. Every term comes from the miner's receipts, the Bitcoin chain, or terms the hub published in advance. The hub owes this whether the pool pays it or not. Because a dishonest miner could withhold pool-target shares on this arrangement, operator-custodied FPPS is disabled by default on mainnet unless an operator explicitly opts in with a funded exposure cap, forwarding-ratio circuit breaker, and per-miner withholding guard.
 
 A hub may also let a miner name an account of its own at the other pool. That part of the miner's work is then sent to the pool under the miner's name, and the pool pays the miner directly. The hub takes no fee on it, holds nothing and owes nothing, and what remains to be checked is that the work was delivered. Each share on this path has a receipt saying whether it met the pool's target and was sent, and the miner sets the total beside the pool's own count.
 
-A miner chooses its split with a word in the password field of its machine. It may fix a proportion, or let the split follow the federation's growth:
+A miner chooses its split with a word in the password field of its machine, balanced across all of a miner's concurrent connections under one shared deficit. It may fix a proportion, or let the split follow the federation's growth:
 
 ```
     f = clamp( E / B, floor, 1 )
 ```
 
-where E is the number of Bitcoin blocks the federation should find in thirty days, read from the previous day's shares on the share chain, B is a target and the floor a least fraction, ten and one tenth unless the hub's published terms say otherwise. A miner's work goes to the federation in proportion f and to the other pool in proportion 1 - f. Anyone can recompute f from the share chain, so a hub cannot quietly keep its miners on the path that pays it better. As the federation grows the fraction rises without anyone deciding it, and when the federation can expect ten blocks a month by itself the other path receives nothing. The upstream path is meant to be removed by the federation's own growth.
+where E is the number of Bitcoin blocks the federation should find in thirty days, read from the finalized share chain two UTC days prior (t - 2, settled a full day before UTC midnight so there is no midnight pending window), B is a target and the floor a least fraction, ten and one tenth unless the hub's published terms say otherwise. A miner's work goes to the federation in proportion f and to the other pool in proportion 1 - f. Anyone can recompute f from the share chain, so a hub cannot quietly keep its miners on the path that pays it better. As the federation grows the fraction rises without anyone deciding it, and when the federation can expect ten blocks a month by itself the other path receives nothing. The upstream path is meant to be removed by the federation's own growth.
 
 If the other pool fails, the hub mines alone on its own templates while it tries its backups, and if none has taken its work within some minutes it sends everything to the federation until one does.
 
@@ -331,7 +334,7 @@ Setting n to its expectation, the hub is caught when
 
 A hub with a tenth of a federation's hashrate finds about 12,000 shares in a window. The bound is loose for a small hub and tightens with the square root of its work toward a margin of one fiftieth. Below 32 expected shares there is too little work to judge.
 
-The expectation is summed between each pair of successive committed snapshots, at the multiplier of the later one, so the decay of section 2 loosens the test only by what scores decay between one hub-share and the next.
+The expectation is summed between each pair of successive committed snapshots by intersecting the score-derived bracket with the committed work clock of section 2, so work-weighted decay tightens the credited-work bound without loosening under high share rates.
 
 This remains the weakest of the rules. The split is allowed two parts in a hundred on a day's work and one in two hundred on a month's, and delivery to another pool five in a hundred and a margin for chance. The other rules do not depend on chance.
 

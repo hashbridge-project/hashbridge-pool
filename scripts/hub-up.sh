@@ -79,11 +79,11 @@ POOL_ARGS=(); SPLIT_DEFAULT=""; MAX_UNSETTLED=""; MINT=false
 UP_NAME=(); UP_URL=(); UP_JDS=(); UP_KEY=(); UP_FEE=(); UP_ACCT=(); UP_PROTO=(); UP_CUSTOM=false
 usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 die() { echo "$*" >&2; exit 1; }
-# The parameter file of a chain's federation. The live Testnet4 chain keeps ruleset 1 until
-# it is started again (phase 3), and networks/testnet4.toml is for the one after it.
-LIVE_TESTNET4=networks/legacy/testnet4-v1.toml
+# The parameter file of a chain's federation. Retired ruleset-1 Testnet4 stays in
+# networks/legacy/testnet4-v1.toml so we refuse mixing ruleset 2 onto that old genesis.
+LEGACY_TESTNET4_V1=networks/legacy/testnet4-v1.toml
 default_params() {
-  case "$1" in testnet4) echo "$LIVE_TESTNET4" ;; *) echo "networks/$1.toml" ;; esac
+  echo "networks/$1.toml"
 }
 # What follows goes into TOML strings, .env and URLs: no spaces, quotes or backslashes.
 plain() { [[ "$1" =~ ^[^[:space:][:cntrl:]]+$ ]] && [[ "$1" != *[\"\'\\]* ]]; }
@@ -549,9 +549,9 @@ MAX_UNCLES="$(param max_uncles)"; MAX_UNCLES="${MAX_UNCLES:-3}"
 if [ "$STANDALONE" = false ]; then
   # A genesis hash commits no ruleset, so nodes of both rulesets would meet on one chain and
   # refuse each other's shares.
-  LIVE_GENESIS="$(PARAMS="$LIVE_TESTNET4"; param genesis_share_hash)"
-  if [ "$RULESET" != 1 ] && [ "$(param genesis_share_hash)" = "$LIVE_GENESIS" ]; then
-    die "$PARAMS is ruleset $RULESET with the genesis of the live Testnet4 chain, which keeps ruleset 1. Join that one with $LIVE_TESTNET4 (the default for --chain testnet4), or start a chain with scripts/new-network.sh."
+  LEGACY_GENESIS="$(PARAMS="$LEGACY_TESTNET4_V1"; param genesis_share_hash)"
+  if [ "$RULESET" != 1 ] && [ "$(param genesis_share_hash)" = "$LEGACY_GENESIS" ]; then
+    die "$PARAMS is ruleset $RULESET with the genesis of the legacy ruleset-1 Testnet4 chain, which keeps ruleset 1. Use $LEGACY_TESTNET4_V1 for that chain, or networks/testnet4.toml for the live ruleset-2 chain."
   fi
   # config/network.toml and .env are written once: another chain's file would reach neither
   # the hub nor the node's build.

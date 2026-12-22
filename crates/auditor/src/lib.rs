@@ -471,7 +471,7 @@ fn check_ruleset(info: &Value, cfg: &AuditConfig, src: &dyn Sources) -> Result<(
             "the hub's federation keeps ruleset {} ({} payees, {} uncles) and this audit would \
              judge it by ruleset {} ({} payees, {} uncles): set [rules] network_file to your \
              copy of the federation's parameter file (networks/legacy/testnet4-v1.toml for the \
-             live Testnet4 chain)",
+             legacy ruleset-1 Testnet4 chain)",
             theirs.ruleset_version,
             theirs.max_payees,
             theirs.max_uncles,
