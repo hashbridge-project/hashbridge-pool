@@ -2700,6 +2700,10 @@ mod tests {
         assert_eq!(c.bitcoind.rpc_password.as_deref(), Some("rpc-secret"));
         for (api, says) in [
             ("trusted_proxies = [\"10.0.0.0/40\"]", "trusted_proxies"),
+            (
+                "trusted_proxies = [\"::ffff:172.18.0.0/16\"]",
+                "trusted_proxies",
+            ),
             ("trusted_proxies = [\"a b\"]", "trusted_proxies"),
             ("public_base_url = \"hub.example\"", "public_base_url"),
         ] {

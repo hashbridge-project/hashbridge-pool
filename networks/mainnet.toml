@@ -13,6 +13,6 @@ max_outputs = 500
 dust_sats = 10000
 floor_bits = "1b384bd7"
 genesis_time = 1776855600
-genesis_share_hash = "96d8f631cdb469dfcb18cf606e9c4dde0f6f998a6b0dbdcbe0010207c9bd3cf2"
+genesis_share_hash = "ffa78e3d63e6fcc8f45749ba56eb63f4d52b87bc749bb0be21969a4bb9c4f6b8"
 seeds = []
 # dns_seeds = []

@@ -64,7 +64,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="b7305ac0a225254e58b5d01a141073fee7ef6215"
+DEFAULT_NODE_COMMIT="d2b6b9e60ce50db232005085b4f1814836724efd"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true
@@ -524,7 +524,7 @@ case "$CHAIN" in
       echo "Set HB_ALLOW_MAINNET=1 if you mean it." >&2
       exit 1
     }
-    RPCPORT=8332; NET=bitcoin ;;
+    RPCPORT=8332; NET=main ;;
   *) echo "--chain must be signet or testnet4" >&2; usage ;;
 esac
 # A hub that minted before mints still: .env says so.

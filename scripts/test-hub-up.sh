@@ -29,7 +29,7 @@ cat > "$T/bin/docker" <<EOF
 case " \$* " in *" exec "*) cat >/dev/null ;; esac
 case " \$* " in
   *" getblockcount "*) echo 1 ;;
-  *" getnewaddress "*) echo $ADDR ;;
+  *" getnewaddress "*) echo "\${STUB_ADDR:-$ADDR}" ;;
   *" genesis "*) printf 'ab%.0s' {1..32}; echo ;;
 esac
 exit 0
@@ -801,3 +801,16 @@ grep -qF 'http://127.0.0.1:8080/health' "$REPO/docker-compose.yml" || fail "Add-
 grep -qF 'http://127.0.0.1:46884/health' "$REPO/docker-compose.yml" || fail "Add-16: missing node healthcheck"
 grep -qF 'profiles: ["node-resync"]' "$REPO/docker-compose.yml" || fail "Add-8: missing node-resync profile"
 echo "ok s: non-zero exit on /health timeout and compose healthchecks/node-resync"
+
+# (t) M1-pool: mainnet --first-node writes network = "main" and url = "http://bitcoind:8332"
+# in config/node.toml, and chain = "mainnet" in config/hub.toml.
+sed "s/^genesis_time = .*/genesis_time = $(date +%s)/" "$REPO/networks/mainnet.toml" > "$T/fresh-mainnet.toml"
+STUB_ADDR=bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq HB_ALLOW_MAINNET=1 \
+  run t_mainnet_node "$T/pools" --no-start --chain mainnet --first-node --params "$T/fresh-mainnet.toml" --host main.example
+written
+has 'chain = "mainnet"' 'payout_address = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"'
+[ -f "$D/config/node.toml" ] || fail "no config/node.toml written"
+grep -qxF 'network = "main"' "$D/config/node.toml" || fail "mainnet node.toml missing network = \"main\""
+grep -qxF 'url = "http://bitcoind:8332"' "$D/config/node.toml" || fail "mainnet node.toml missing url = \"http://bitcoind:8332\""
+check
+echo "ok t: mainnet --first-node writes network = \"main\" in node.toml and chain = \"mainnet\" in hub.toml"

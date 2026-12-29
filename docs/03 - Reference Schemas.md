@@ -250,7 +250,7 @@ path = "/p2poolv2/data/store.db"
 
 [stratum]
 zmqpubhashblock = "tcp://bitcoind:28332"
-network = "bitcoin"                  # bitcoin | testnet4 | signet | regtest
+network = "main"                     # main | testnet4 | signet | regtest
 version_mask = "1fffffe0"
 pool_signature = "HashBridge-node/36-bytes/HBR1+root.."
 

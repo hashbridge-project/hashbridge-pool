@@ -185,7 +185,14 @@ impl TrustedProxy {
                     .filter(|l| *l <= max)
                     .ok_or_else(|| format!("a CIDR block with a prefix of 0 to {max} bits"))?,
             };
-            return Ok(Self::Net(ip, len));
+            let canon = ip.to_canonical();
+            if ip.is_ipv6() && canon.is_ipv4() {
+                let v4_len = len.checked_sub(96).ok_or_else(|| {
+                    "an IPv4-mapped block needs a prefix of 96 to 128 bits".to_string()
+                })?;
+                return Ok(Self::Net(canon, v4_len));
+            }
+            return Ok(Self::Net(canon, len));
         }
         let host_ok = !s.is_empty()
             && s.len() <= 253
@@ -201,11 +208,17 @@ impl TrustedProxy {
 fn net_contains(net: IpAddr, len: u8, ip: IpAddr) -> bool {
     match (net, ip) {
         (IpAddr::V4(n), IpAddr::V4(i)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            let Some(shift) = 32u32.checked_sub(u32::from(len)) else {
+                return false;
+            };
+            let mask = u32::MAX.checked_shl(shift).unwrap_or(0);
             u32::from(n) & mask == u32::from(i) & mask
         }
         (IpAddr::V6(n), IpAddr::V6(i)) => {
-            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            let Some(shift) = 128u32.checked_sub(u32::from(len)) else {
+                return false;
+            };
+            let mask = u128::MAX.checked_shl(shift).unwrap_or(0);
             u128::from(n) & mask == u128::from(i) & mask
         }
         _ => false,
@@ -236,6 +249,7 @@ impl Proxies {
     }
 
     fn trusts(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         self.nets.iter().any(|(n, len)| net_contains(*n, *len, ip))
             || self
                 .resolved
@@ -1246,6 +1260,66 @@ mod tests {
         assert!(net_contains(ip("172.16.0.0"), 12, ip("172.31.255.1")));
         assert!(!net_contains(ip("172.16.0.0"), 12, ip("172.32.0.1")));
         assert!(!net_contains(ip("172.16.0.0"), 12, ip("::1")));
+        assert!(!net_contains(ip("172.18.0.0"), 128, ip("172.18.0.5")));
+        assert!(!net_contains(ip("::1"), 200, ip("::1")));
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_trusted_proxies_do_not_panic_and_match() {
+        assert_eq!(
+            TrustedProxy::parse("::ffff:172.18.0.5").unwrap(),
+            TrustedProxy::Net(ip("172.18.0.5"), 32)
+        );
+        assert_eq!(
+            TrustedProxy::parse("::ffff:172.18.0.5/128").unwrap(),
+            TrustedProxy::Net(ip("172.18.0.5"), 32)
+        );
+        assert_eq!(
+            TrustedProxy::parse("::ffff:172.18.0.0/112").unwrap(),
+            TrustedProxy::Net(ip("172.18.0.0"), 16)
+        );
+        assert_eq!(
+            TrustedProxy::parse("::ffff:0.0.0.0/96").unwrap(),
+            TrustedProxy::Net(ip("0.0.0.0"), 0)
+        );
+        for bad in [
+            "::ffff:172.18.0.0/16",
+            "::ffff:0.0.0.0/64",
+            "::ffff:172.18.0.0/95",
+        ] {
+            assert!(TrustedProxy::parse(bad).is_err(), "{bad}");
+        }
+
+        let single = Proxies::new(&["::ffff:172.18.0.5".into()]);
+        assert!(single.trusts(ip("172.18.0.5")));
+        assert!(single.trusts(ip("::ffff:172.18.0.5")));
+        assert!(!single.trusts(ip("172.18.0.6")));
+        assert!(!single.trusts(ip("::ffff:172.18.0.6")));
+
+        let cidr_112 = Proxies::new(&["::ffff:172.18.0.0/112".into()]);
+        assert!(cidr_112.trusts(ip("172.18.0.5")));
+        assert!(cidr_112.trusts(ip("::ffff:172.18.255.254")));
+        assert!(!cidr_112.trusts(ip("172.19.0.1")));
+        assert!(!cidr_112.trusts(ip("::ffff:172.19.0.1")));
+
+        let all_v6 = Proxies::new(&["::/0".into()]);
+        assert!(!all_v6.trusts(ip("172.18.0.5")));
+        assert!(!all_v6.trusts(ip("::ffff:172.18.0.5")));
+        assert!(all_v6.trusts(ip("2001:db8::1")));
+
+        let v4_net = Proxies::new(&["172.18.0.0/16".into()]);
+        assert!(v4_net.trusts(ip("::ffff:172.18.0.5")));
+        assert!(v4_net.trusts(ip("172.18.0.5")));
+        assert!(!v4_net.trusts(ip("::ffff:172.19.0.5")));
+
+        let dns_proxies = Proxies::new(&["caddy".into()]);
+        let wait = resolve_proxies_once(&dns_proxies, |_| async {
+            Ok(vec![ip("::ffff:172.18.0.5")])
+        })
+        .await;
+        assert_eq!(wait, PROXY_REFRESH_OK);
+        assert!(dns_proxies.trusts(ip("172.18.0.5")));
+        assert!(dns_proxies.trusts(ip("::ffff:172.18.0.5")));
     }
 
     #[tokio::test]
