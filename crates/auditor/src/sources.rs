@@ -72,6 +72,10 @@ pub trait Sources {
     fn relay_rotations(&self, _authors: &[Key32]) -> Vec<Event> {
         Vec::new()
     }
+    /// The upstream terms events (kind 1383) by these authors on the auditor's relays.
+    fn relay_terms(&self, _authors: &[Key32]) -> Vec<Event> {
+        Vec::new()
+    }
     /// The payee list (TDR 05) of the sharechain share whose Bitcoin header
     /// hashes to `share`, from the sharechain; `None` where shares carry none.
     fn share_payees(&self, _share: &Key32) -> Option<Vec<fed_sidecar::payee::Payee>> {

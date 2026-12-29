@@ -24,7 +24,10 @@ const FEES_KEPT: usize = 4_096;
 
 pub struct BitcoindRpc {
     url: String,
-    auth: String,
+    /// The `Authorization` header.
+    auth: Mutex<String>,
+    /// Where `auth` was read from, if from a cookie: `bitcoind` writes a new one at each start.
+    cookie: Option<String>,
     wallet: Option<String>,
     chain: String,
     fees: Mutex<HashMap<Hash32, PaidFee>>,
@@ -42,20 +45,15 @@ const PREVOUTS_PER_CALL: usize = 1_000;
 
 impl BitcoindRpc {
     pub fn new(cfg: &crate::config::BitcoindCfg, chain: &str) -> Result<Self> {
-        let creds = match (&cfg.rpc_cookie, &cfg.rpc_user, &cfg.rpc_password) {
-            (Some(c), _, _) => std::fs::read_to_string(c)
-                .with_context(|| format!("reading cookie {c}"))?
-                .trim()
-                .to_string(),
-            (None, Some(u), Some(p)) => format!("{u}:{p}"),
+        let auth = match (&cfg.rpc_cookie, &cfg.rpc_user, &cfg.rpc_password) {
+            (Some(c), _, _) => cookie_auth(c)?,
+            (None, Some(u), Some(p)) => basic_auth(&format!("{u}:{p}")),
             _ => bail!("set bitcoind.rpc_cookie or rpc_user + rpc_password"),
         };
         Ok(Self {
             url: cfg.rpc_url.trim_end_matches('/').to_string(),
-            auth: format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(creds)
-            ),
+            auth: Mutex::new(auth),
+            cookie: cfg.rpc_cookie.clone(),
             wallet: cfg.wallet.clone(),
             chain: chain.to_string(),
             fees: Mutex::new(HashMap::new()),
@@ -675,11 +673,28 @@ impl BitcoindRpc {
             }
             None => crate::http(),
         };
-        let resp = agent
-            .post(&url)
-            .set("Authorization", &self.auth)
-            .send_json(body);
+        let ask = |auth: &str| {
+            agent
+                .post(&url)
+                .set("Authorization", auth)
+                .send_json(body.clone())
+        };
+        let auth = self.auth.lock().unwrap().clone();
+        let mut resp = ask(&auth);
+        // Refused with a cookie: the node restarted, and wrote another. A request refused did
+        // nothing, so it is made once more, whatever it was.
+        if let (Err(ureq::Error::Status(status @ (401 | 403), _)), Some(path)) =
+            (&resp, &self.cookie)
+        {
+            let new = cookie_auth(path)
+                .with_context(|| format!("{method}: refused with status {status}"))?;
+            self.auth.lock().unwrap().clone_from(&new);
+            resp = ask(&new);
+        }
         let v: Value = match resp {
+            Err(ureq::Error::Status(status @ (401 | 403), _)) => {
+                bail!("{method}: bitcoind refused the hub's credentials (status {status})")
+            }
             Ok(r) if amounts => {
                 let mut text = String::new();
                 r.into_reader().read_to_string(&mut text)?;
@@ -696,6 +711,18 @@ impl BitcoindRpc {
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
+}
+
+fn basic_auth(credentials: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(credentials)
+    )
+}
+
+fn cookie_auth(path: &str) -> Result<String> {
+    let cookie = std::fs::read_to_string(path).with_context(|| format!("reading cookie {path}"))?;
+    Ok(basic_auth(cookie.trim()))
 }
 
 fn already_sent(error: &str) -> bool {
@@ -1753,6 +1780,106 @@ mod tests {
         let calls = asked.iter().filter(|m| *m == "gettxspendingprevout");
         assert_eq!(calls.count(), 21);
         assert!(!asked.iter().any(|m| m == "getrawchangeaddress"));
+    }
+
+    /// Bitcoin Core writes another cookie each time it starts: a hub that outlives one reads the
+    /// new one when the old is refused. A user's password is not read again, and a cookie still
+    /// refused after that is an error.
+    #[test]
+    fn a_new_cookie_is_read_when_the_old_is_refused() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{Arc, Mutex};
+        let b64 = |s: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(s)
+            )
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // What the node takes, the status it refuses others with, and what it was asked with.
+        let takes = Arc::new(Mutex::new((b64("__cookie__:one"), 401)));
+        let asked: Arc<Mutex<Vec<String>>> = Default::default();
+        let (t, a) = (takes.clone(), asked.clone());
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let mut r = BufReader::new(s);
+                let (mut len, mut auth) = (0, String::new());
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    let line = line.trim();
+                    let Some((name, value)) = line.split_once(": ") else {
+                        if line.is_empty() {
+                            break;
+                        }
+                        continue;
+                    };
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => len = value.parse().unwrap(),
+                        "authorization" => auth = value.to_string(),
+                        _ => {}
+                    }
+                }
+                r.read_exact(&mut vec![0; len]).unwrap();
+                a.lock().unwrap().push(auth.clone());
+                let (takes, refusal) = t.lock().unwrap().clone();
+                // Bitcoin Core refuses with no body.
+                let (status, body) = if auth == takes {
+                    (200, r#"{"result":7,"error":null,"id":"hb"}"#)
+                } else {
+                    (refusal, "")
+                };
+                let _ = write!(
+                    r.get_mut(),
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let path = std::env::temp_dir().join(format!("hb-cookie-{}", std::process::id()));
+        std::fs::write(&path, "__cookie__:one\n").unwrap();
+        let cfg = crate::config::BitcoindCfg {
+            rpc_url: url.clone(),
+            rpc_cookie: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let rpc = BitcoindRpc::new(&cfg, "regtest").unwrap();
+        let ask = || rpc.query("getblockcount", json!([]));
+        assert_eq!(ask().unwrap(), json!(7));
+        for (n, refusal) in [("two", 401), ("three", 403)] {
+            let cookie = format!("__cookie__:{n}");
+            *takes.lock().unwrap() = (b64(&cookie), refusal);
+            std::fs::write(&path, &cookie).unwrap();
+            asked.lock().unwrap().clear();
+            assert_eq!(ask().unwrap(), json!(7), "{refusal}");
+            assert_eq!(asked.lock().unwrap().len(), 2);
+            // And kept.
+            assert_eq!(ask().unwrap(), json!(7));
+            assert_eq!(asked.lock().unwrap().len(), 3);
+        }
+        // The file is not the node's: asked twice, no more.
+        *takes.lock().unwrap() = (b64("__cookie__:four"), 401);
+        asked.lock().unwrap().clear();
+        assert!(ask().is_err());
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        // Nor there, as while the node starts: tried again at the next call.
+        std::fs::remove_file(&path).unwrap();
+        assert!(ask().is_err());
+        std::fs::write(&path, "__cookie__:four").unwrap();
+        assert_eq!(ask().unwrap(), json!(7));
+        std::fs::remove_file(&path).unwrap();
+
+        let cfg = crate::config::BitcoindCfg {
+            rpc_url: url,
+            rpc_user: Some("u".into()),
+            rpc_password: Some("p".into()),
+            ..Default::default()
+        };
+        asked.lock().unwrap().clear();
+        let rpc = BitcoindRpc::new(&cfg, "regtest").unwrap();
+        assert!(rpc.query("getblockcount", json!([])).is_err());
+        assert_eq!(*asked.lock().unwrap(), vec![b64("u:p")]);
     }
 
     /// The balances as the node wrote them, to the satoshi, past what a float holds.

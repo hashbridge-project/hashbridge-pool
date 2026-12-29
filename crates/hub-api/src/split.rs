@@ -252,7 +252,14 @@ pub fn choose(bps: u16, work: [u128; 2], current: Option<Path>) -> Path {
 /// Choose the nearest post-job split using the midpoint of the two possible
 /// allocations. The daily budget bounds both totals far below u128::MAX.
 pub fn reserve_path(bps: u16, work: [u128; 2], quantum: u128) -> Path {
-    choose(bps, work.map(|x| 2 * x + quantum), None)
+    reserve_path_of(bps, work, [quantum; 2])
+}
+
+/// [`reserve_path`], where a job is of another size on each path: a job's bounds set the
+/// difficulty it is mined at.
+pub fn reserve_path_of(bps: u16, work: [u128; 2], quanta: [u128; 2]) -> Path {
+    let [fed, up] = work.map(|x| 2 * x);
+    choose(bps, [fed + quanta[0], up + quanta[1]], None)
 }
 
 /// Accepted work over the current UTC day: it starts again from zero at
@@ -340,6 +347,11 @@ impl Router {
     /// The job the session mines now.
     pub fn sent(&self) -> Option<&Arc<JobNotify>> {
         self.sent.as_ref().map(|s| &s.1)
+    }
+
+    /// The newest job on `path`'s feed.
+    pub(crate) fn latest(&self, path: Path) -> Option<&Arc<JobNotify>> {
+        self.latest[idx(path)].as_ref()
     }
 
     /// Keep `path`'s newest job without deciding anything: the session has

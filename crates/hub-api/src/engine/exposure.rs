@@ -961,6 +961,25 @@ mod tests {
         e.submit(MINER, "rig", &share(job, n, false)).map(|_| ())
     }
 
+    /// A merge's fee is the hub's own to pay: not while nobody has read what the wallet can
+    /// spend, and not from what is owed.
+    #[test]
+    fn coins_are_not_merged_before_the_balance_is_read() {
+        let (mut e, _) = engine();
+        let short = |e: &Engine, fees| crate::wallet::merge_takes_what_is_owed(e, fees);
+        assert_eq!(e.wallet_spendable(), None);
+        let why = short(&e, 0).expect("refused").to_string();
+        assert!(why.contains("has not been read"), "{why}");
+        let owed = e.sweep_reserve_sats();
+        e.note_wallet(WalletBalances {
+            total: owed + 1_000,
+            spendable: owed + 1_000,
+            coinbases_to: None,
+        });
+        assert!(short(&e, 1_000).is_none());
+        assert!(short(&e, 1_001).is_some());
+    }
+
     fn owe(e: &mut Engine, sats: i64) {
         e.state.push_entries([crate::state::LedgerEntry {
             npub: MINER,

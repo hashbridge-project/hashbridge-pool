@@ -51,6 +51,9 @@
 #                         writes HB_EXPERIMENTAL_EHASH='1' to .env, config/ehash.seed, an
 #                         [ehash] section and config/mintd.{env,toml}. On mainnet it also
 #                         needs HB_ALLOW_MAINNET_EHASH=1
+#   --build               rebuild container images before starting (default for local builds)
+#   --no-build            skip building container images on start
+#   --pull                pull container images before starting
 #   --no-start            write the configs and stop
 #
 # Environment: HB_STRATUM_PORT, HB_API_PORT, HB_API_BIND, HB_NODE_P2P_PORT, HB_GRAFANA_PORT,
@@ -61,7 +64,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_NODE_COMMIT="e77e01af117a1622c768b3ffc55376687462cb04"
+DEFAULT_NODE_COMMIT="b7305ac0a225254e58b5d01a141073fee7ef6215"
 NODE_COMMIT_EXPLICIT=false
 if [ -n "${NODE_COMMIT:-}" ]; then
   NODE_COMMIT_EXPLICIT=true
@@ -74,7 +77,7 @@ NODE_SRC_EXPLICIT=false
 CHAIN=""; CHALLENGE=""; HOST=""; PEERS=(); DNS_SEEDS=(); FIRST=false; STANDALONE=false; RELAYS=(); PARAMS=""
 OWN_RELAY=false; PROJECT=""; TLS=false; NO_NODE_API=false; START=true; BDK=false; COLD=""
 SHARE_INTERVAL=""; RECEIPT_DAYS=""; PRIVATE=false; PRUNE=""; WIZARD=false; SAME=""
-POOL_ARGS=(); SPLIT_DEFAULT=""; MAX_UNSETTLED=""; MINT=false
+POOL_ARGS=(); SPLIT_DEFAULT=""; MAX_UNSETTLED=""; MINT=false; BUILD_MODE="auto"
 # The upstream pools chosen, in order (the primary first), and whether one was entered by hand.
 UP_NAME=(); UP_URL=(); UP_JDS=(); UP_KEY=(); UP_FEE=(); UP_ACCT=(); UP_PROTO=(); UP_CUSTOM=false
 usage() { sed -n '/^#   scripts/,/^# HB_ROOTLESS/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
@@ -156,12 +159,97 @@ while [ $# -gt 0 ]; do
     --split-default) SPLIT_DEFAULT="$2"; shift 2 ;;
     --node-commit) NODE_COMMIT="$2"; NODE_COMMIT_EXPLICIT=true; shift 2 ;;
     --mint) MINT=true; shift ;;
+    --build) BUILD_MODE="build"; shift ;;
+    --no-build) BUILD_MODE="no-build"; shift ;;
+    --pull) BUILD_MODE="pull"; shift ;;
     --no-start) START=false; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown option $1" >&2; usage ;;
   esac
 done
 for a in "${POOL_ARGS[@]+"${POOL_ARGS[@]}"}"; do [[ "$a" == ?*=?* ]] || die "--pool takes NAME=ACCOUNT, not $a"; done
+
+# Safe KEY=VALUE .env reader/writer (never sources arbitrary shell commands, handles CRLF
+# and single/double/unquoted values; explicit caller env takes precedence).
+env_val() {
+  local key="$1" raw=""
+  [ -f .env ] || return 1
+  raw="$(tr -d '\r' < .env | awk -v k="$key" '
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      s = $0
+      sub(/^[ \t]*(export[ \t]+)?/, "", s)
+      eq = index(s, "=")
+      if (eq > 0 && substr(s, 1, eq - 1) == k) {
+        val = substr(s, eq + 1)
+        seen = 1
+      }
+    }
+    END { if (seen) print val; else exit 1 }
+  ')" || return 1
+  case "$raw" in
+    \'*\') raw="${raw#\'}"; raw="${raw%\'}" ;;
+    \"*\") raw="${raw#\"}"; raw="${raw%\"}" ;;
+    *)
+      raw="${raw%%[[:space:]]#*}"
+      raw="${raw#"${raw%%[![:space:]]*}"}"
+      raw="${raw%"${raw##*[![:space:]]}"}"
+      ;;
+  esac
+  printf '%s' "$raw"
+}
+
+write_atomic() {
+  local target="$1" mode="$2" dir base tmp
+  dir="$(dirname "$target")"
+  base="$(basename "$target")"
+  tmp="$(umask 077 && mktemp "$dir/.${base}.tmp.XXXXXX")"
+  if ! cat > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$target"
+}
+
+env_set() {
+  local key="$1" val="$2"
+  if [ -f .env ]; then
+    {
+      tr -d '\r' < .env | awk -v k="$key" '
+        {
+          s = $0
+          sub(/^[ \t]*(export[ \t]+)?/, "", s)
+          eq = index(s, "=")
+          if (eq > 0 && substr(s, 1, eq - 1) == k) next
+          print
+        }
+      '
+      printf "%s='%s'\n" "$key" "$val"
+    } | write_atomic .env 600
+  else
+    printf "%s='%s'\n" "$key" "$val" | write_atomic .env 600
+  fi
+}
+
+if [ -f .env ]; then
+  if [ "$NODE_COMMIT_EXPLICIT" = false ] && v="$(env_val NODE_COMMIT)" && [ -n "$v" ]; then
+    NODE_COMMIT="$v"
+  fi
+  if [ "$NODE_SRC_EXPLICIT" = false ] && v="$(env_val NODE_SRC)" && [ -n "$v" ]; then
+    NODE_SRC="$v"
+  fi
+  for _ev in HB_ALLOW_MAINNET HB_ALLOW_MAINNET_EHASH HB_EXPERIMENTAL_EHASH \
+             HB_STRATUM_PORT HB_API_PORT HB_API_BIND HB_NODE_P2P_PORT \
+             HB_GRAFANA_PORT HB_PROMETHEUS_PORT HB_RELAY_PORT HB_RELAY_BIND \
+             HB_MINTD_PORT HB_ROOTLESS HB_IMAGE HB_NODE_IMAGE; do
+    if [ -z "${!_ev+x}" ] && v="$(env_val "$_ev")"; then
+      printf -v "$_ev" '%s' "$v"
+      export "$_ev"
+    fi
+  done
+  unset _ev v
+fi
 
 # The wizard: each choice asked in turn, with what was passed or the usual as the default,
 # then the command that makes the same hub without questions.
@@ -383,27 +471,6 @@ wizard() {
 }
 [ "$WIZARD" = false ] || wizard
 
-env_val() {
-  local line
-  line="$(grep -m1 "^$1=" .env 2>/dev/null || true)"
-  [ -n "$line" ] || return 1
-  line="${line#*=}"
-  line="${line%$'\r'}"
-  case "$line" in
-    \'*\') line="${line#\'}"; line="${line%\'}" ;;
-    \"*\") line="${line#\"}"; line="${line%\"}" ;;
-  esac
-  printf '%s' "$line"
-}
-if [ -f .env ]; then
-  if [ "$NODE_COMMIT_EXPLICIT" = false ] && v="$(env_val NODE_COMMIT)" && [ -n "$v" ]; then
-    NODE_COMMIT="$v"
-  fi
-  if [ "$NODE_SRC_EXPLICIT" = false ] && v="$(env_val NODE_SRC)" && [ -n "$v" ]; then
-    NODE_SRC="$v"
-  fi
-fi
-
 # A private farm keeps what auditing it needs and no more; what was given still counts.
 if [ "$PRIVATE" = true ]; then
   SHARE_INTERVAL="${SHARE_INTERVAL:-60}"
@@ -461,7 +528,7 @@ case "$CHAIN" in
   *) echo "--chain must be signet or testnet4" >&2; usage ;;
 esac
 # A hub that minted before mints still: .env says so.
-! grep -q "^HB_EXPERIMENTAL_EHASH='1'" .env 2>/dev/null || MINT=true
+[ "$(env_val HB_EXPERIMENTAL_EHASH || true)" != 1 ] || MINT=true
 if [ "$MINT" = true ] && [ "$CHAIN" = mainnet ] && [ "${HB_ALLOW_MAINNET_EHASH:-}" != 1 ]; then
   echo "Mode B eHash is experimental: its mint holds miners' money as unbacked IOUs." >&2
   echo "Set HB_ALLOW_MAINNET_EHASH=1 (with HB_ALLOW_MAINNET=1) if you mean it on mainnet." >&2
@@ -562,10 +629,9 @@ if [ "$STANDALONE" = false ]; then
     done
   fi
   if [ -f .env ]; then
-    env_val() { sed -n "s/^$1='\(.*\)'\$/\1/p" .env | tail -n1; }
     # docker-compose.yml builds ruleset 1 where .env names none, with that ruleset's limits.
-    WAS="$(env_val HB_RULESET_VERSION)"; WAS="${WAS:-1}"
-    WAS_PAYEES="$(env_val HB_MAX_PAYEES)"; WAS_UNCLES="$(env_val HB_MAX_UNCLES)"
+    WAS="$(env_val HB_RULESET_VERSION || true)"; WAS="${WAS:-1}"
+    WAS_PAYEES="$(env_val HB_MAX_PAYEES || true)"; WAS_UNCLES="$(env_val HB_MAX_UNCLES || true)"
     [ "$WAS ${WAS_PAYEES:-$MAX_PAYEES} ${WAS_UNCLES:-$MAX_UNCLES}" = "$RULESET $MAX_PAYEES $MAX_UNCLES" ] ||
       die ".env is kept, and builds the node with ruleset $WAS, where $PARAMS is ruleset $RULESET (max_payees $MAX_PAYEES, max_uncles $MAX_UNCLES): set HB_RULESET_VERSION, HB_MAX_PAYEES and HB_MAX_UNCLES there to the file's."
   fi
@@ -626,7 +692,7 @@ if [ "$STANDALONE" = false ] && [ "$NODE_COMMIT" != "any" ] && [ -e "$NODE_DIR/.
 fi
 
 mkdir -p config && chmod 755 config
-[ "$STANDALONE" = true ] || [ -f config/network.toml ] || { cp "$PARAMS" config/network.toml; chmod 644 config/network.toml; }
+[ "$STANDALONE" = true ] || [ -f config/network.toml ] || write_atomic config/network.toml 644 < "$PARAMS"
 
 if [ ! -f .env ]; then
   PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -661,18 +727,16 @@ if [ ! -f .env ]; then
     if [ -n "${HB_GRAFANA_PORT:-}" ]; then printf "HB_GRAFANA_PORT='%s'\n" "$HB_GRAFANA_PORT"; fi
     if [ -n "${HB_PROMETHEUS_PORT:-}" ]; then printf "HB_PROMETHEUS_PORT='%s'\n" "$HB_PROMETHEUS_PORT"; fi
     if [ -n "${HB_RELAY_PORT:-}" ]; then printf "HB_RELAY_PORT='%s'\n" "$HB_RELAY_PORT"; fi
-  } > .env
-  chmod 600 .env
+  } | write_atomic .env 600
 fi
-RPCPASS="$(grep '^RPCPASS=' .env | cut -d"'" -f2)"
+RPCPASS="$(env_val RPCPASS || true)"
 export HB_NODE_API=false
 if [ "$STANDALONE" = false ] && [ "$TLS" = true ] && [ "$NO_NODE_API" = false ]; then
   export HB_NODE_API=true
 fi
-sed -i '/^HB_NODE_API=/d' .env
-printf "HB_NODE_API='%s'\n" "$HB_NODE_API" >> .env
-NODE_RPCAUTH="$(grep '^NODE_RPCAUTH=' .env | cut -d"'" -f2 || true)"
-NODE_RPCPASS="$(grep '^NODE_RPCPASS=' .env | cut -d"'" -f2 || true)"
+env_set HB_NODE_API "$HB_NODE_API"
+NODE_RPCAUTH="$(env_val NODE_RPCAUTH || true)"
+NODE_RPCPASS="$(env_val NODE_RPCPASS || true)"
 # The hub's container runs as you (compose's user:), so the files holding its key, its
 # wallet and the RPC password can be yours alone. Run as root, it is the image's user,
 # 10001, which then owns them. Under rootless Docker your files are root's in a container
@@ -687,17 +751,17 @@ case "$(docker info --format '{{.SecurityOptions}}' 2>/dev/null || true)" in
 esac
 [ "$(docker info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" != true ] || ROOTLESS=true
 [ "${HB_ROOTLESS:-}" != 1 ] || ROOTLESS=true
-if ! grep -q '^HB_UID=' .env; then
+if ! env_val HB_UID >/dev/null; then
   if [ "$ROOTLESS" = true ]; then
-    printf "HB_UID='0'\nHB_GID='0'\n" >> .env
+    env_set HB_UID 0; env_set HB_GID 0
   elif [ "$(id -u)" = 0 ]; then
-    printf "HB_UID='10001'\nHB_GID='10001'\n" >> .env
+    env_set HB_UID 10001; env_set HB_GID 10001
   else
-    printf "HB_UID='%s'\nHB_GID='%s'\n" "$(id -u)" "$(id -g)" >> .env
+    env_set HB_UID "$(id -u)"; env_set HB_GID "$(id -g)"
   fi
 fi
-HB_UID="$(grep '^HB_UID=' .env | cut -d"'" -f2)"
-HB_GID="$(grep '^HB_GID=' .env | cut -d"'" -f2)"
+HB_UID="$(env_val HB_UID || true)"
+HB_GID="$(env_val HB_GID || true)"
 if [ "$ROOTLESS" = true ] && [ "$HB_UID" != 0 ]; then
   echo "Note: Docker is rootless here, and .env runs the hub as $HB_UID, which cannot read" >&2
   echo "your files in config/: set HB_UID='0' and HB_GID='0' in .env (docs/operator.md)." >&2
@@ -725,41 +789,41 @@ mnemonic() {
   done
 }
 
-if [ "$CHAIN" = mainnet ] && ! grep -q "^HB_ALLOW_MAINNET=" .env; then
-  printf "HB_ALLOW_MAINNET='1'\n" >> .env
+if [ "$CHAIN" = mainnet ] && ! env_val HB_ALLOW_MAINNET >/dev/null; then
+  env_set HB_ALLOW_MAINNET 1
 fi
-if [ "$OWN_RELAY" = true ] && [ "$TLS" = false ] && ! grep -q "^HB_RELAY_BIND=" .env; then
-  printf "HB_RELAY_BIND='0.0.0.0'\n" >> .env
+if [ "$OWN_RELAY" = true ] && [ "$TLS" = false ] && ! env_val HB_RELAY_BIND >/dev/null; then
+  env_set HB_RELAY_BIND 0.0.0.0
   echo "Note: --own-relay without --tls set HB_RELAY_BIND='0.0.0.0' in .env so miners can reach ws://$HOST:${HB_RELAY_PORT:-7777}." >&2
 fi
 if [ "$MINT" = true ]; then
-  grep -q "^HB_EXPERIMENTAL_EHASH=" .env || printf "HB_EXPERIMENTAL_EHASH='1'\n" >> .env
-  if [ "$CHAIN" = mainnet ] && ! grep -q "^HB_ALLOW_MAINNET_EHASH=" .env; then
-    printf "HB_ALLOW_MAINNET_EHASH='1'\n" >> .env
+  env_val HB_EXPERIMENTAL_EHASH >/dev/null || env_set HB_EXPERIMENTAL_EHASH 1
+  if [ "$CHAIN" = mainnet ] && ! env_val HB_ALLOW_MAINNET_EHASH >/dev/null; then
+    env_set HB_ALLOW_MAINNET_EHASH 1
   fi
-  if [ -n "${HB_MINTD_PORT:-}" ] && ! grep -q "^HB_MINTD_PORT=" .env; then
-    printf "HB_MINTD_PORT='%s'\n" "$HB_MINTD_PORT" >> .env
+  if [ -n "${HB_MINTD_PORT:-}" ] && ! env_val HB_MINTD_PORT >/dev/null; then
+    env_set HB_MINTD_PORT "$HB_MINTD_PORT"
   fi
   if [ ! -f config/ehash.seed ]; then
-    (umask 077; { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } > config/ehash.seed)
+    { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; echo; } | write_atomic config/ehash.seed 600
     echo "Wrote the mint's seed to config/ehash.seed. Back it up with config/hub.nsec (docs/operator.md)."
   fi
   secret config/ehash.seed
   if [ ! -f config/mintd.env ]; then
     M1="$(mnemonic)"; M2="$(mnemonic)"
     while [ "$M2" = "$M1" ]; do M2="$(mnemonic)"; done
-    (umask 077; {
+    {
       echo "# Written by scripts/hub-up.sh --mint: mintd's secrets. Back them up; never share them."
       echo "CDK_MINTD_MNEMONIC=$M1"
       echo "CDK_MINTD_BDK_MNEMONIC=$M2"
       echo "HB_RPC_PASSWORD=$RPCPASS"
-    } > config/mintd.env)
+    } | write_atomic config/mintd.env 600
     unset M1 M2
   fi
   secret config/mintd.env
   if [ ! -f config/mintd.toml ]; then
     case "$CHAIN" in mainnet) BDK_NET=bitcoin ;; *) BDK_NET="$CHAIN" ;; esac
-    cat > config/mintd.toml <<CONF
+    write_atomic config/mintd.toml 644 <<CONF
 # Written by scripts/hub-up.sh --mint: a Cashu mint (cdk-mintd) beside the hub, in the
 # mint profile. Its secrets are in config/mintd.env (env: below). Experimental
 # (amendment 54): docs/operator.md.
@@ -794,7 +858,6 @@ bitcoind_rpc_password = "env:HB_RPC_PASSWORD"
 [database]
 engine = "sqlite"
 CONF
-    chmod 644 config/mintd.toml
   fi
 fi
 
@@ -822,27 +885,26 @@ rpcport=$RPCPORT
 rpcallowip=0.0.0.0/0
 zmqpubhashblock=tcp://0.0.0.0:28332
 CONF
-  } > config/bitcoin.conf
-  chmod 644 config/bitcoin.conf
+  } | write_atomic config/bitcoin.conf 644
 fi
 
 if [ ! -f config/hub.nsec ]; then
-  (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > config/hub.nsec)
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | write_atomic config/hub.nsec 600
   echo "Wrote the hub's key to config/hub.nsec. Back it up with the database (docs/operator.md)."
 fi
 secret config/hub.nsec
 
 if [ "$STANDALONE" = false ] && [ ! -s config/hub-ipc-token ]; then
-  (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > config/hub-ipc-token)
+  head -c 24 /dev/urandom | base64 | tr -d '/+=' | write_atomic config/hub-ipc-token 600
 fi
 if [ "$STANDALONE" = false ] && [ ! -s config/node-api-password ]; then
-  (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > config/node-api-password)
+  head -c 24 /dev/urandom | base64 | tr -d '/+=' | write_atomic config/node-api-password 600
 fi
 if [ "$STANDALONE" = false ] && [ ! -s config/node-api-token ]; then
   NODE_API_PASS="$(cat config/node-api-password)"
   NODE_API_SALT="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   NODE_API_HMAC="$(printf '%s' "$NODE_API_PASS" | openssl dgst -sha256 -hmac "$NODE_API_SALT" | awk '{print $NF}')"
-  (umask 077; printf '%s$%s\n' "$NODE_API_SALT" "$NODE_API_HMAC" > config/node-api-token)
+  printf '%s$%s\n' "$NODE_API_SALT" "$NODE_API_HMAC" | write_atomic config/node-api-token 600
   unset NODE_API_PASS NODE_API_SALT NODE_API_HMAC
 fi
 
@@ -888,7 +950,6 @@ if [ ! -f config/hub.toml ]; then
       ALL_RELAYS+=("ws://$HOST:${HB_RELAY_PORT:-7777}")
     fi
   fi
-  (umask 077; : > config/hub.toml)
   {
     cat <<CONF
 # Written by scripts/hub-up.sh. Every key: examples/hub.toml.
@@ -978,11 +1039,13 @@ CONF
         fi
       done
     fi
-  } > config/hub.toml
+  } | write_atomic config/hub.toml 600
 fi
 # Mode B (--mint): an [ehash] section, in a new hub.toml or one written before.
 if [ "$MINT" = true ] && [ -f config/hub.toml ] && ! grep -q '^\[ehash\]' config/hub.toml; then
-  cat >> config/hub.toml <<CONF
+  {
+    cat config/hub.toml
+    cat <<CONF
 
 # Experimental mode B (amendment 54): the hub mints eHash for miners bound mode B. It runs
 # only with HB_EXPERIMENTAL_EHASH=1 in its environment (.env); see docs/operator.md.
@@ -990,6 +1053,7 @@ if [ "$MINT" = true ] && [ -f config/hub.toml ] && ! grep -q '^\[ehash\]' config
 enabled = true
 seed_file = "/etc/hashbridge/ehash.seed"
 CONF
+  } | write_atomic config/hub.toml 600
 fi
 
 if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
@@ -1000,8 +1064,7 @@ if [ "$STANDALONE" = false ] && [ ! -f config/node.toml ]; then
   for d in "${DNS_SEEDS[@]+"${DNS_SEEDS[@]}"}"; do DNS_DIAL="$DNS_DIAL\"$d\", "; done
   DNS_DIAL="${DNS_DIAL%, }"
   SYNC=true; [ "$FIRST" = false ] || SYNC=false
-  (umask 077; : > config/node.toml)
-  cat > config/node.toml <<CONF
+  write_atomic config/node.toml 600 <<CONF
 # Written by scripts/hub-up.sh: this hub's HashBridge node.
 [network]
 listen_address = "/ip4/0.0.0.0/tcp/6884"
@@ -1063,6 +1126,7 @@ if [ "$HB_NODE_API" = true ] && ! grep -qxF 'trusted_proxies = ["10.233.248.2/32
 fi
 # The RPC password and the node's token are in these: yours alone (both the hub and node
 # run as HB_UID), on a first run as on an older install's.
+[ ! -f .env ] || chmod 600 .env
 for f in config/hub.toml config/node.toml config/wallet.desc config/hub-ipc-token config/node-api-password config/node-api-token config/ehash.seed config/mintd.env; do secret "$f"; done
 
 if [ "$START" = false ]; then
@@ -1079,10 +1143,47 @@ docker compose --profile hub run --rm --no-deps --user 0:0 --entrypoint chown hu
 if [ "$STANDALONE" = false ]; then
   docker compose --profile federation run --rm --no-deps --user 0:0 --entrypoint chown node -R "$HB_UID:$HB_GID" /p2poolv2
 fi
-compose up -d
+UP_ARGS=()
+case "$BUILD_MODE" in
+  build) UP_ARGS+=(--build) ;;
+  no-build) UP_ARGS+=(--no-build) ;;
+  pull)
+    compose pull --ignore-buildable
+    [ -z "${HB_IMAGE:-}" ] || compose pull hub
+    [ "$STANDALONE" = true ] || [ -z "${HB_NODE_IMAGE:-}" ] || compose pull node
+    UP_ARGS+=(--no-build)
+    ;;
+  auto)
+    BUILD_SERVICES=(bitcoind)
+    [ -n "${HB_IMAGE:-}" ] || BUILD_SERVICES+=(hub)
+    if [ "$STANDALONE" = false ] && [ -z "${HB_NODE_IMAGE:-}" ]; then
+      BUILD_SERVICES+=(node)
+    fi
+    if [ -z "${HB_IMAGE:-}" ] && { [ "$STANDALONE" = true ] || [ -z "${HB_NODE_IMAGE:-}" ]; }; then
+      UP_ARGS+=(--build)
+    else
+      compose build "${BUILD_SERVICES[@]}"
+      UP_ARGS+=(--no-build)
+    fi
+    ;;
+esac
+compose up -d "${UP_ARGS[@]+"${UP_ARGS[@]}"}"
 
 API_PORT="${HB_API_PORT:-8080}"
-for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1 && break; sleep 1; done
+HEALTH_WAIT="${HB_HEALTH_WAIT_SECS:-60}"
+HEALTH_OK=false
+for _ in $(seq 1 "$HEALTH_WAIT"); do
+  if curl -sf "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
+    HEALTH_OK=true
+    break
+  fi
+  sleep 1
+done
+if [ "$HEALTH_OK" = false ]; then
+  echo "Error: hub did not become healthy on http://127.0.0.1:$API_PORT/health within ${HEALTH_WAIT}s. Check: docker compose ps && docker compose logs hub" >&2
+  compose ps >&2 || true
+  exit 1
+fi
 NPUB="$(curl -s "http://127.0.0.1:$API_PORT/hub" | python3 -c 'import json,sys; print(json.load(sys.stdin)["body"]["npub"])' 2>/dev/null || echo "(not up yet)")"
 cat <<MSG
 

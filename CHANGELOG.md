@@ -32,8 +32,18 @@ no published binaries or images, and no version here has been reviewed for real 
 - **Window metrics (B1):** `hb_window_folded_*` and `hb_window_dropped_*`, the scripts and weight a
   window's payout folded into hubs' outputs or could not pay at all.
 
+- **A node can refuse a payout list and keep the link (amendment 64):** the hub says why in `/health`
+  (`node_root_refused`, `hb_node_root_refused`), freezes no snapshots for it, and mines standalone after three
+  refusals in a row. A node whose `Welcome` names another ruleset is refused before it is sent anything.
+
 ### Changed
 
+- **A hub-share is not lost with the node link (amendment 64, schema 19):** one the node did not answer for is
+  sent again on the next link, and after a restart, for 10 minutes; a block is on disk before its miner is
+  answered and goes to the node at once. One the node cannot decide yet is undecided (`accepted` null in
+  `/hubshare`), not rejected, until the share chain shows it. A block-level share for an SV1 pool, the
+  hub's own or a miner's account there, is no longer dropped by a full queue. A node that leaves a hub-share
+  unanswered for 90 s is linked again.
 - **Found blocks are on disk before they are sent (Invariant 3, ADR-0010, amendment 62):** a restart submits the
   ones a stopped hub left, none is dropped when many wait, and the sidecar and pool wait at most 500 ms from
   `submitblock`. `[storage] min_free_mib` (256) stops new jobs on a nearly full disk.
@@ -45,10 +55,11 @@ no published binaries or images, and no version here has been reviewed for real 
 - **Schema 16:** an older database is upgraded in place, and older builds refuse it. A newer one is refused
   before anything is written to it.
 - **Rulesets, and 16 payees a share (W6, ADR-0007, amendment 61):** `networks/<chain>.toml` names a
-  `ruleset_version` and `max_uncles`, which `federation_id` commits. **A hub, node or auditor on the
-  Testnet4 chain running now needs `networks/legacy/testnet4-v1.toml`**, which `hub-up.sh --chain testnet4`
-  and `join.sh` take by default: the shipped `testnet4.toml` is for the next genesis, and is refused until
-  it has one. A hub installed by `hub-up.sh` has its own copy of the old file and keeps it.
+  `ruleset_version` and `max_uncles`, which `federation_id` commits. Live public Testnet4 runs
+  ruleset 2 in `networks/testnet4.toml`, which `hub-up.sh --chain testnet4` and `join.sh` take by
+  default; the retired ruleset-1 chain is preserved in `networks/legacy/testnet4-v1.toml` for
+  historical verification and audits. A hub installed by `hub-up.sh` keeps its own copy of its
+  network parameter file.
 - **The hub's and auditor's share index is bounded:** shares and scripts no window needs any more are let
   go, where a long-running process kept every script it had seen.
 - **Attribution on interned scripts (W6):** a full window of 120,960 shares with 7.74 million payee

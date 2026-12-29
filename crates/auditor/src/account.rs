@@ -285,8 +285,14 @@ fn served_account_receipt(
 ) -> Result<AccountReceipt, String> {
     let bytes = hex::decode(row["hex"].as_str().unwrap_or("")).unwrap_or_default();
     let ar = AccountReceipt::from_bytes(&bytes).map_err(|e| format!("does not decode: {e}"))?;
-    if !ar.verify() || !keys.all().contains(&ar.hub_npub) || ar.miner_npub != cfg.miner_npub {
+    if !ar.verify() || !keys.contains(&ar.hub_npub) || ar.miner_npub != cfg.miner_npub {
         return Err("has a bad signature or wrong keys".into());
+    }
+    if !keys.key_valid_at_ms(&ar.hub_npub, ar.unix_ms) {
+        return Err(format!(
+            "is signed by retired hub key {} after key rotation",
+            ar.hub_npub.short()
+        ));
     }
     if ar.share_weight().is_none() {
         return Err(format!("has invalid local_target {:08x}", ar.local_target));
@@ -323,6 +329,7 @@ pub(crate) fn fetch_receipts(
     let hub_hex = hub.hex();
     let mut out = FetchedAccounts::default();
     let mut seen_hashes: HashSet<Key32> = HashSet::new();
+    let mut max_key_idx: usize = 0;
     let mut after = 0u64;
     let mut pages = Pages::new("/upstream/accounts/receipts");
     loop {
@@ -350,12 +357,20 @@ pub(crate) fn fetch_receipts(
             let seq = r["seq"].as_u64().unwrap_or(0);
             match served_account_receipt(cfg, keys, r, out.read_ms) {
                 Ok(ar) => {
-                    if !seen_hashes.insert(ar.share_hash) {
+                    let key_idx = keys.key_index(&ar.hub_npub).unwrap_or(0);
+                    if key_idx < max_key_idx {
+                        out.refused.push(format!(
+                            "account receipt seq {seq} is signed by retired hub key {} after a \
+                             newer hub key was already active",
+                            ar.hub_npub.short()
+                        ));
+                    } else if !seen_hashes.insert(ar.share_hash) {
                         out.refused.push(format!(
                             "account receipt seq {seq} duplicates share_hash {}",
                             ar.share_hash.short()
                         ));
                     } else {
+                        max_key_idx = key_idx;
                         out.receipts.push((seq, ar));
                     }
                 }

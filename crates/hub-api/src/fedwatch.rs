@@ -33,6 +33,7 @@
 
 use crate::chain::ChainBackend;
 use crate::p2pool_api::NodeApi;
+use crate::store::UndecidedAt;
 use crate::SharedEngine;
 use anyhow::Result;
 use fed_sidecar::p2pool::{
@@ -52,6 +53,13 @@ const REDECIDE_MARGIN_S: u32 = 660;
 /// first sync the watcher decides again the blocks paid in the last day, the newest so many.
 const RESTART_RECHECK_MS: u64 = 86_400_000;
 const RESTART_RECHECK_MAX: usize = 500;
+
+/// Undecided hub-shares looked up per hold of the engine's lock, and such pages per pass. The
+/// next pass goes on from there, and starts over after the last.
+const UNDECIDED_PAGE: usize = 250;
+const UNDECIDED_PAGES: usize = 4;
+/// Of those decided, entered per hold of the lock, in one transaction.
+const SETTLE_STEP: usize = 32;
 
 /// Blocks decided again per pass, so that new payouts are not kept waiting behind them.
 const REDO_PER_STEP: usize = 32;
@@ -113,6 +121,13 @@ pub struct Watch {
     /// Blocks that could not be decided for so long that the index let their windows go:
     /// tried again when the hub restarts.
     shelved: HashSet<Key32>,
+    /// Where the next page of undecided hub-shares starts.
+    undecided_after: Option<UndecidedAt>,
+    /// Hub-shares sent no later than this many ms are out of the share chain's reach, and so
+    /// were they when the Bitcoin chain was at this height.
+    passing: Option<(u64, u32)>,
+    /// Those sent no later than this are refused if the share chain does not have them.
+    passed_ms: Option<u64>,
 }
 
 impl Watch {
@@ -140,6 +155,9 @@ impl Watch {
             warned: HashSet::new(),
             needs: HashMap::new(),
             shelved: HashSet::new(),
+            undecided_after: None,
+            passing: None,
+            passed_ms: None,
         }
     }
 
@@ -151,6 +169,74 @@ impl Watch {
     fn warn(&mut self, engine: &SharedEngine, block: Key32, msg: String) {
         if self.warned.insert(block) {
             engine.lock().unwrap().alert(msg);
+        }
+    }
+
+    /// Decide the hub-shares the node had, or may have had, and gave no verdict on, by the Bitcoin
+    /// header hash that is a hub-share's key and an indexed share's [`NodeShare::btc_hash`]:
+    /// accepted once the share is on the chain, itself or as an uncle, and refused once the chain
+    /// has gone a window's depth past the time it was sent without it.
+    ///
+    /// Refused, a hub-share no longer says where the Bitcoin chain is to be read from
+    /// ([`Engine::first_hub_share_height`](crate::Engine::first_hub_share_height)). So every
+    /// block it could have been paid by is read and decided first: those up to `tip`, the
+    /// Bitcoin height at which it was first found out of reach.
+    fn settle_undecided(&mut self, engine: &SharedEngine, view: u64, tip: u32) -> Result<()> {
+        let unsettled = self.pending.keys().next().copied().or(self.next_height);
+        if let Some((ms, at)) = self.passing {
+            if unsettled.is_some_and(|h| h > at) {
+                self.passed_ms = self.passed_ms.max(Some(ms));
+                self.passing = None;
+            }
+        }
+        let mut out_of_reach = None;
+        for _ in 0..UNDECIDED_PAGES {
+            let (rows, next) = engine
+                .lock()
+                .unwrap()
+                .undecided_hub_shares(self.undecided_after, UNDECIDED_PAGE)?;
+            let mut decided = Vec::new();
+            for r in rows {
+                if self.index.on_chain_by_btc_hash(&r.share_hash).is_some() {
+                    decided.push((r.share_hash, true));
+                } else if self.is_out_of_reach(r.sent_ms) {
+                    if self.passed_ms >= Some(r.sent_ms) {
+                        decided.push((r.share_hash, false));
+                    } else {
+                        out_of_reach = out_of_reach.max(Some(r.sent_ms));
+                    }
+                }
+            }
+            for step in decided.chunks(SETTLE_STEP) {
+                let mut e = engine.lock().unwrap();
+                e.check_view(Some(view))?;
+                e.settle_undecided(step);
+            }
+            self.undecided_after = next;
+            if next.is_none() {
+                break;
+            }
+        }
+        if self.passing.is_none() {
+            self.passing = out_of_reach.map(|ms| (ms, tip));
+        }
+        Ok(())
+    }
+
+    /// Whether the share chain is a window's depth past where a share sent at `sent_ms` would
+    /// be: no block to come can pay it.
+    fn is_out_of_reach(&self, sent_ms: u64) -> bool {
+        let Some(tip) = self.synced else {
+            return false;
+        };
+        let by = u32::try_from(sent_ms / 1000).unwrap_or(u32::MAX);
+        match self
+            .index
+            .height_at_time(by.saturating_add(REDECIDE_MARGIN_S))
+        {
+            Some(at) => tip.saturating_sub(self.cfg.params.depth()) > at,
+            // Older than all that is indexed, which is a window's depth or the whole chain.
+            None => self.indexed_from > 0,
         }
     }
 
@@ -314,6 +400,7 @@ impl Watch {
             self.scanned.pop_first();
         }
         self.next_height = Some(h);
+        self.settle_undecided(engine, view, tip)?;
 
         // Said before any is decided: deciding one can fail, and the wallet spends it meanwhile.
         self.note_undecided(engine, &hub_script);
@@ -695,8 +782,206 @@ fn after_panic(last: Duration, poll: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::after_panic;
-    use std::time::Duration;
+    use super::*;
+    use crate::engine::split_auto::test_engine;
+    use hubledger::util::Clock;
+    use std::sync::{Arc, Mutex};
+
+    /// Hub-shares the node gave no verdict on: those the chain has are accepted, as a share or
+    /// as an uncle, those it went a window's depth past are refused once the blocks they could
+    /// have been paid by are read and decided, and one it may still take waits, without holding
+    /// up the ones after it.
+    #[test]
+    fn undecided_hub_shares_are_decided_by_the_share_chain() {
+        const T0: u32 = 1_700_000_000;
+        const TIP: u32 = 100;
+        let cfg = FedWatchCfg {
+            api_url: "127.0.0.1:1".into(),
+            api_user: None,
+            api_password: None,
+            params: WindowParams {
+                maturity_skip: 4,
+                window_shares: 40,
+            },
+            poll_ms: 1,
+        };
+        let key = |tag: u8, n: u32| {
+            let mut k = [tag; 32];
+            k[..4].copy_from_slice(&n.to_be_bytes());
+            Key32(k)
+        };
+        // A share each 1000 s; height 30's share names an uncle.
+        let share = |tag: u8, height: u32| NodeShare {
+            hash: key(tag, height),
+            prev: key(1, height.wrapping_sub(1)),
+            height,
+            bits: 0x207f_ffff,
+            payee: vec![0x51],
+            payees: vec![],
+            uncles: vec![],
+            btc_hash: key(tag + 1, height),
+            time: T0 + height * 1_000,
+        };
+        let mut w = Watch::new(cfg, "regtest", Limits::TEST);
+        w.index.insert(share(3, 29));
+        for height in 0..=TIP {
+            let mut s = share(1, height);
+            if height == 30 {
+                s.uncles = vec![key(3, 29)];
+            }
+            w.index.insert_confirmed(s);
+        }
+        w.synced = Some(TIP);
+
+        let e = test_engine(Clock::starting_at(1_800_000_000_000), Default::default());
+        let sent = [
+            ("on the chain", key(2, 20), 20),
+            ("an uncle", key(4, 29), 29),
+            ("passed by", key(9, 1), 50),
+            ("still to come", key(9, 2), 60),
+            ("passed after it", key(2, 95), 95),
+        ];
+        for (_, hash, height) in &sent {
+            let ms = i64::from(T0 + height * 1_000) * 1_000;
+            let conn = e.store().conn();
+            conn.execute(
+                "INSERT INTO hub_shares (share_hash, snapshot_seq, height, sent_ms) VALUES (?1, 1, 7, ?2)",
+                rusqlite::params![&hash.0[..], ms],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_submits VALUES (?1, 'j', x'', 0, 0, 0, 0, ?2, 'undecided', 1)",
+                rusqlite::params![&hash.0[..], ms],
+            )
+            .unwrap();
+        }
+        let view = e.node_view().unwrap();
+        let engine: SharedEngine = Arc::new(Mutex::new(e));
+        let said = || -> Vec<_> {
+            let e = engine.lock().unwrap();
+            let accepted = |s: &(_, Key32, _)| e.store().hub_share(&s.1).unwrap().unwrap().accepted;
+            sent.iter().map(accepted).collect()
+        };
+        // Found out of reach at block 200, with block 190 still to be decided, then 200 read
+        // and not the one after it.
+        let waits = [Some(true), Some(true), None, None, Some(true)];
+        let block = Pending {
+            hash: key(8, 190),
+            coinbase: vec![],
+        };
+        w.pending.insert(190, block);
+        w.next_height = Some(201);
+        w.settle_undecided(&engine, view, 200).unwrap();
+        w.next_height = Some(206);
+        w.settle_undecided(&engine, view, 205).unwrap();
+        assert_eq!(said(), waits, "block 190 may pay it: {sent:?}");
+        w.pending.clear();
+        w.next_height = Some(200);
+        w.settle_undecided(&engine, view, 205).unwrap();
+        assert_eq!(said(), waits, "block 200 may pay it");
+        w.next_height = Some(201);
+        w.settle_undecided(&engine, view, 205).unwrap();
+        let decided = [Some(true), Some(true), Some(false), None, Some(true)];
+        assert_eq!(said(), decided, "{sent:?}");
+        {
+            let e = engine.lock().unwrap();
+            assert_eq!(e.first_hub_share_height(), Some(7));
+            assert_eq!(e.store().undecided_hub_shares(None, 10).unwrap().0.len(), 1);
+        }
+
+        // Nothing is decided from a chain the hub has left.
+        let last = share(5, 60);
+        w.index.insert_confirmed(NodeShare {
+            btc_hash: sent[3].1,
+            ..last
+        });
+        let mut e = engine.lock().unwrap();
+        e.node_fork_seen("unresolvable_heavier_fork");
+        drop(e);
+        assert!(w.settle_undecided(&engine, view, 205).is_err());
+        let e = engine.lock().unwrap();
+        assert_eq!(e.store().undecided_hub_shares(None, 10).unwrap().0.len(), 1);
+    }
+
+    /// More undecided hub-shares than a pass looks up, none of the oldest decided: the passes
+    /// after it go on to the rest, and then start over.
+    #[test]
+    fn a_backlog_of_undecided_hub_shares_is_read_in_pages() {
+        const T0: u32 = 1_700_000_000;
+        let per_pass = (UNDECIDED_PAGE * UNDECIDED_PAGES) as u32;
+        let cfg = FedWatchCfg {
+            api_url: "127.0.0.1:1".into(),
+            api_user: None,
+            api_password: None,
+            params: WindowParams {
+                maturity_skip: 4,
+                window_shares: 40,
+            },
+            poll_ms: 1,
+        };
+        let key = |n: u32| {
+            let mut k = [7; 32];
+            k[..4].copy_from_slice(&n.to_be_bytes());
+            Key32(k)
+        };
+        let mut w = Watch::new(cfg, "regtest", Limits::TEST);
+        let newest = 2 * per_pass + 9;
+        let share = |height: u32, btc_hash: Key32| NodeShare {
+            hash: key(1_000_000 + height),
+            prev: key(999_999 + height),
+            height,
+            bits: 0x207f_ffff,
+            payee: vec![0x51],
+            payees: vec![],
+            uncles: vec![],
+            btc_hash,
+            time: T0,
+        };
+        w.index.insert_confirmed(share(0, key(newest)));
+        w.synced = Some(0);
+        w.next_height = Some(11);
+
+        let e = test_engine(Clock::starting_at(1_800_000_000_000), Default::default());
+        {
+            let tx = e.store().conn().unchecked_transaction().unwrap();
+            // Several sent in each millisecond, across the pages' ends.
+            for n in 0..=newest {
+                let ms = i64::from(T0) * 1_000 + i64::from(n / 7);
+                let hash = &key(n).0[..];
+                tx.prepare_cached(
+                    "INSERT INTO hub_shares (share_hash, snapshot_seq, height, sent_ms) VALUES (?1, 1, 7, ?2)",
+                )
+                .unwrap()
+                .execute(rusqlite::params![hash, ms])
+                .unwrap();
+                tx.prepare_cached(
+                    "INSERT INTO node_submits VALUES (?1, 'j', x'', 0, 0, 0, 0, ?2, 'undecided', 1)",
+                )
+                .unwrap()
+                .execute(rusqlite::params![hash, ms])
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let view = e.node_view().unwrap();
+        let engine: SharedEngine = Arc::new(Mutex::new(e));
+        let accepted = |n: u32| {
+            let e = engine.lock().unwrap();
+            e.store().hub_share(&key(n)).unwrap().unwrap().accepted
+        };
+        for _ in 0..2 {
+            w.settle_undecided(&engine, view, 10).unwrap();
+            assert_eq!(accepted(newest), None);
+        }
+        w.settle_undecided(&engine, view, 10).unwrap();
+        assert_eq!(accepted(newest), Some(true));
+        assert_eq!(w.undecided_after, None, "from the start again");
+
+        // The oldest, once the chain has it.
+        w.index.insert_confirmed(share(1, key(0)));
+        w.settle_undecided(&engine, view, 10).unwrap();
+        assert_eq!((accepted(0), accepted(1)), (Some(true), None));
+    }
 
     /// A step that panics every time is retried at 30 s, then each wait doubled,
     /// to 10 minutes.

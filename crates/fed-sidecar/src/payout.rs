@@ -238,17 +238,16 @@ pub fn pay(
     let fee_sats = take(fee, &mut remaining);
     let cut_outputs = outputs.len();
 
-    let total_w = payees.iter().fold(0u128, |a, p| a.saturating_add(p.2));
+    let total_w = payees.iter().fold(U256::zero(), |a, p| a + U256::from(p.2));
     let last = payees.len() - 1;
     let mut paid = 0u64;
     for (i, (_, script, w)) in payees.into_iter().enumerate() {
         let value = if i == last {
-            remaining.saturating_sub(paid)
+            remaining - paid
         } else {
-            (U256::from(remaining) * U256::from(w) / U256::from(total_w)).low_u64()
+            (U256::from(remaining) * U256::from(w) / total_w).low_u64()
         };
-        // Only a saturated total weight can make the floors sum past `remaining`.
-        paid = paid.saturating_add(value);
+        paid += value;
         outputs.push(TxOut { value, script });
     }
     Ok(PayoutResult {
@@ -659,5 +658,18 @@ mod tests {
                 .value
         };
         assert!(amt(&b) > amt(&a));
+    }
+
+    #[test]
+    fn three_maximal_weights_preserve_the_remainder() {
+        let mut weights = BTreeMap::new();
+        weights.insert(wpkh(1), u128::MAX);
+        weights.insert(wpkh(2), u128::MAX);
+        weights.insert(wpkh(3), u128::MAX);
+        let r = pay(&weights, 100, None, None, "signet").unwrap();
+        assert_eq!(r.outputs.len(), 3);
+        assert_eq!(r.outputs[0].value, 33);
+        assert_eq!(r.outputs[1].value, 33);
+        assert_eq!(r.outputs[2].value, 34);
     }
 }

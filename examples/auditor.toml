@@ -39,8 +39,9 @@ network = "http://127.0.0.1:3339"
 # [sources.esplora]
 # url = "https://mempool.space/signet/api"
 # from_height = 0
-# anchor_height = 0                          # a block you know is on the chain, and its
-# anchor_hash = "..."                        # hash: difficulty after it is held to its
+# anchor_height = 0                          # optional block you know is on the chain (mainnet
+# anchor_hash = "..."                        # falls back to built-in block 900,000); state_file
+#                                            # rolls retarget anchors forward across runs
 # p2pool_api = "https://hub.example/node"    # as above
 
 # NIP-01 relays (list the hub's, from GET /hub, and your own): rule 3 compares the hub's

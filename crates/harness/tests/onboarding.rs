@@ -209,6 +209,8 @@ fn bindings_are_bounded() {
     refused(&mut e, &signed(tags(&script), "", now - 2), "an hour");
     assert_eq!(e.store().count("bindings").unwrap(), 2);
     clock.advance_ms(3_600_000);
+    // After an hour the tip last read is stale, and a change waits for a fresh one.
+    e.tick();
     e.apply_binding(&signed(tags(&script), "", now - 1))
         .unwrap();
     assert_eq!(e.store().count("bindings").unwrap(), 2);

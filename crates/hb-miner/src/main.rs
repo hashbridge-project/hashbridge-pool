@@ -42,9 +42,15 @@ enum Cmd {
         /// Import an existing key (nsec or hex) instead of generating one.
         #[arg(long)]
         import: Option<String>,
+        /// Overwrite an existing --key-file if --import names a different key.
+        #[arg(long)]
+        force: bool,
         /// Where the key lives.
         #[arg(long)]
         key_file: Option<PathBuf>,
+        /// Override the Stratum port printed in connection instructions.
+        #[arg(long, value_parser = parse_nonzero_port)]
+        stratum_port: Option<u16>,
         #[arg(long, default_value = "worker1")]
         worker: String,
         /// Make your per-miner page public (no NIP-98 needed).
@@ -168,6 +174,16 @@ fn parse_mode(s: &str) -> Result<PayoutMode, String> {
     }
 }
 
+fn parse_nonzero_port(s: &str) -> Result<u16, String> {
+    let p: u16 = s
+        .parse()
+        .map_err(|_| format!("{s:?}: expected a port number 1..=65535"))?;
+    if p == 0 {
+        return Err("port must be 1..=65535".into());
+    }
+    Ok(p)
+}
+
 fn read_key(path: Option<PathBuf>) -> Result<SigningKey> {
     wallet::read_key_file(&path.unwrap_or_else(default_key_file))
 }
@@ -203,26 +219,140 @@ fn default_key_file() -> PathBuf {
     PathBuf::from(home).join(".hashbridge").join("miner.nsec")
 }
 
-fn load_or_create_key(import: Option<String>, path: &PathBuf) -> Result<(SigningKey, bool)> {
+fn set_key_mode_0600(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting mode 0600 on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn write_key_atomic(path: &std::path::Path, key: &SigningKey, force: bool) -> Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} names no file", path.display()))?
+        .to_string_lossy();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut created = None;
+    for attempt in 0..32u32 {
+        let tmp = dir.join(format!(
+            ".{name}.tmp-{}-{nonce}-{attempt}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+        }
+    }
+    let (tmp, mut f) = created.context("could not create a temporary key file")?;
+    let res = (|| -> Result<()> {
+        std::io::Write::write_all(&mut f, key.nsec().as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    let renamed = res.and_then(|_| {
+        #[cfg(windows)]
+        if force {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                }
+                if let Err(e) = std::fs::remove_file(path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(e).with_context(|| format!("removing {}", path.display()));
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = force;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))
+    });
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return renamed;
+    }
+    set_key_mode_0600(path)?;
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+fn load_or_create_key(
+    import: Option<String>,
+    path: &std::path::Path,
+    force: bool,
+) -> Result<(SigningKey, bool)> {
     if let Some(k) = import {
-        return Ok((SigningKey::parse(&k)?, true));
+        let imported = SigningKey::parse(&k).context("parsing --import key")?;
+        if path.symlink_metadata().is_ok() {
+            if !force {
+                let raw = std::fs::read_to_string(path).with_context(|| {
+                    format!(
+                        "key file {} already exists and could not be read; pass --force to overwrite",
+                        path.display()
+                    )
+                })?;
+                match SigningKey::parse(&raw) {
+                    Ok(existing) if existing.pubkey() == imported.pubkey() => {
+                        set_key_mode_0600(path)?;
+                        return Ok((imported, false));
+                    }
+                    Ok(existing) => {
+                        bail!(
+                            "key file {} already exists with a different key ({}); pass --force to overwrite",
+                            path.display(),
+                            existing.npub()
+                        );
+                    }
+                    Err(e) => {
+                        bail!(
+                            "key file {} already exists and is not a valid key ({e}); pass --force to overwrite",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            write_key_atomic(path, &imported, true)?;
+            return Ok((imported, true));
+        }
+        write_key_atomic(path, &imported, false)?;
+        return Ok((imported, true));
     }
     if path.exists() {
         return Ok((SigningKey::parse(&std::fs::read_to_string(path)?)?, false));
     }
     let k = SigningKey::generate();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Created 0600 from the start: never readable by others, even for a moment.
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    std::io::Write::write_all(&mut opts.open(path)?, k.nsec().as_bytes())?;
+    write_key_atomic(path, &k, false)?;
     Ok((k, true))
 }
 
@@ -234,7 +364,9 @@ fn init(
     alias: Option<String>,
     donation_bps: Option<u16>,
     import: Option<String>,
+    force: bool,
     key_file: Option<PathBuf>,
+    stratum_port: Option<u16>,
     worker: String,
     public: bool,
     any_hub: bool,
@@ -267,7 +399,7 @@ fn init(
         _ => bail!("give exactly one of --payout-address or --payout-script"),
     };
     let key_path = key_file.unwrap_or_else(default_key_file);
-    let (key, new) = load_or_create_key(import, &key_path)?;
+    let (key, new) = load_or_create_key(import, &key_path, force)?;
     let now = hubledger::util::now_ms() / 1000;
     let ev = binding_event_with_mode(
         &key,
@@ -301,21 +433,15 @@ fn init(
     }
     let on_relays = hub_api::relay::publish_all(&relays, &ev);
 
-    let stratum = info["stratum"]["federation"]
-        .as_str()
-        .unwrap_or("host:3333");
-    let host = base
-        .split("://")
-        .nth(1)
-        .unwrap_or(&base)
-        .split(['/', ':'])
-        .next()
-        .unwrap_or("hub");
-    let port = stratum.rsplit(':').next().unwrap_or("3333");
+    let (host, port) = stratum_endpoint(&base, info, stratum_port);
     let user = match &alias {
         Some(a) => format!("{a}.{worker}"),
         None => format!("{}.{worker}", key.npub()),
     };
+    let p2pool_api = info["p2pool_api"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     println!(
         "{} key: {}",
         if new { "Saved new" } else { "Using" },
@@ -350,11 +476,62 @@ fn init(
             hub_npub: &hubledger::keys::npub_encode(&hub),
             relays: &relays,
             federated: info["mode"] == "federated" || !info["federation_id"].is_null(),
+            p2pool_api,
             interval_days: info["distribution"]["interval_days"].as_f64(),
             tip: chain_tip(&base),
         })
     );
     Ok(())
+}
+
+fn stratum_host(hub_url: &str) -> String {
+    let without_scheme = hub_url.split_once("://").map_or(hub_url, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((v6, _)) = rest.split_once(']') {
+            return format!("[{v6}]");
+        }
+    }
+    match host_port.rsplit_once(':') {
+        Some((h, port)) if !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            h.to_string()
+        }
+        _ => {
+            if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host_port}]")
+            } else if host_port.is_empty() {
+                "hub".to_string()
+            } else {
+                host_port.to_string()
+            }
+        }
+    }
+}
+
+fn stratum_endpoint(
+    hub_url: &str,
+    info: &serde_json::Value,
+    port_override: Option<u16>,
+) -> (String, u16) {
+    let host = stratum_host(hub_url);
+    let port = port_override
+        .or_else(|| {
+            ["federation", "split", "upstream"]
+                .into_iter()
+                .find_map(|key| {
+                    info["stratum"][key]
+                        .as_str()
+                        .and_then(|listen| listen.rsplit_once(':'))
+                        .and_then(|(_, p)| p.parse::<u16>().ok())
+                        .filter(|&p| p > 0)
+                })
+        })
+        .unwrap_or(3333);
+    (host, port)
 }
 
 /// The chain's height as the hub's `/health` last read it, for where the audit
@@ -381,10 +558,34 @@ struct Printed<'a> {
     relays: &'a [String],
     /// The hub is on a federation (`/hub`'s `mode` or `federation_id`).
     federated: bool,
+    /// The node read API advertised by `/hub` (`p2pool_api`), if any.
+    p2pool_api: Option<&'a str>,
     /// `/hub`'s `distribution.interval_days`.
     interval_days: Option<f64>,
     /// The chain's height now, by the hub.
     tip: Option<u32>,
+}
+
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The blocks after maturity rule 5 waits before an unpaid due fails it: the hub's
@@ -418,7 +619,7 @@ fn auditor_toml(p: &Printed) -> String {
     let donation = p
         .donation_bps
         .map_or(String::new(), |b| format!("donation_bps = {b}\n"));
-    let relays: Vec<String> = p.relays.iter().map(|r| format!("{r:?}")).collect();
+    let relays: Vec<String> = p.relays.iter().map(|r| toml_string(r)).collect();
     let from = match p.tip {
         Some(h) => format!(
             "from_height = {h}            # the chain's tip as you ran init, by the hub (your \
@@ -429,16 +630,23 @@ fn auditor_toml(p: &Printed) -> String {
             .into(),
     };
     let node = if p.federated {
-        "p2pool_api = \"<the HashBridge node read API the operator publishes>\"   # this \
-         hub is federated: without it no federated block is audited\n"
+        match p.p2pool_api.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(api) => format!(
+                "p2pool_api = {}   # HashBridge node read API advertised by /hub\n",
+                toml_string(api)
+            ),
+            None => "# p2pool_api = \"https://hub.example/node\"   # ask this federated hub's \
+                     operator for their HashBridge node read API; without it no federated block is audited\n"
+                .into(),
+        }
     } else {
-        "# p2pool_api = \"<a HashBridge node's read API>\"   # for a federated hub\n"
+        "# p2pool_api = \"<a HashBridge node's read API>\"   # for a federated hub\n".into()
     };
     let grace = grace_blocks(p.interval_days);
     format!(
-        "[miner]\nnpub = \"{}\"\nnsec_file = \"{}\"\npayout_script = \"{}\"\n\
-         chain = \"{}\"\n{donation}\n\
-         [hub]\napi_base = \"{}\"\nhub_npub = \"{}\"\n\n\
+        "[miner]\nnpub = {}\nnsec_file = {}\npayout_script = {}\n\
+         chain = {}\n{donation}\n\
+         [hub]\napi_base = {}\nhub_npub = {}\n\n\
          [sources]\nrelays = [{}]\n\n\
          [sources.bitcoind]              # your own node, the strongest check\n\
          rpc_url = \"http://127.0.0.1:{port}\"\n\
@@ -456,12 +664,12 @@ fn auditor_toml(p: &Printed) -> String {
          [evidence]\n\
          publish = false                 # true once a run has passed: a misconfigured auditor's\n\
          #                                 evidence would accuse the hub falsely\n",
-        p.npub,
-        p.nsec_file,
-        hex::encode(p.script),
-        p.chain,
-        p.hub_api,
-        p.hub_npub,
+        toml_string(p.npub),
+        toml_string(p.nsec_file),
+        toml_string(&hex::encode(p.script)),
+        toml_string(p.chain),
+        toml_string(p.hub_api),
+        toml_string(p.hub_npub),
         relays.join(", "),
     )
 }
@@ -480,7 +688,9 @@ fn main() -> Result<()> {
             alias,
             donation_bps,
             import,
+            force,
             key_file,
+            stratum_port,
             worker,
             public,
             any_hub,
@@ -493,7 +703,9 @@ fn main() -> Result<()> {
             alias,
             donation_bps,
             import,
+            force,
             key_file,
+            stratum_port,
             worker,
             public,
             any_hub,
@@ -700,6 +912,7 @@ mod tests {
             hub_npub: "npub1hub",
             relays: &[],
             federated,
+            p2pool_api: None,
             interval_days: Some(7.0),
             tip,
         }
@@ -727,8 +940,8 @@ mod tests {
     }
 
     /// Rule 5 waits out the hub's distribution and the payment's confirmation, and
-    /// nothing is published before a run has passed. A federated hub's config names
-    /// the node read API, which the auditor refuses until the miner sets it.
+    /// nothing is published before a run has passed. When `/hub` advertises
+    /// `p2pool_api`, it is emitted directly; otherwise `p2pool_api` is commented out.
     #[test]
     fn the_printed_config_waits_for_payments_and_publishes_nothing_yet() {
         let v: toml::Value = toml::from_str(&auditor_toml(&printed(false, None))).unwrap();
@@ -738,11 +951,118 @@ mod tests {
             v["sources"]["bitcoind"]["from_height"].as_integer(),
             Some(0)
         );
-        let toml = auditor_toml(&printed(true, None));
-        let v: toml::Value = toml::from_str(&toml).unwrap();
-        let api = v["sources"]["bitcoind"]["p2pool_api"].as_str().unwrap();
-        assert!(api.starts_with('<'), "{toml}");
+
+        let without_api = auditor_toml(&printed(true, None));
+        let v_without: toml::Value = toml::from_str(&without_api).unwrap();
+        assert!(
+            v_without["sources"]["bitcoind"].get("p2pool_api").is_none(),
+            "missing p2pool_api should be commented out, not invalid literal: {without_api}"
+        );
+        assert!(without_api.contains("# p2pool_api = "), "{without_api}");
+
+        let with_api = auditor_toml(&Printed {
+            p2pool_api: Some("https://hub.example/node"),
+            ..printed(true, None)
+        });
+        let v_with: toml::Value = toml::from_str(&with_api).unwrap();
+        assert_eq!(
+            v_with["sources"]["bitcoind"]["p2pool_api"].as_str(),
+            Some("https://hub.example/node")
+        );
+
         assert_eq!(grace_blocks(Some(0.0)), 144);
         assert_eq!(grace_blocks(Some(1e300)), 30 * 144 + 144);
+    }
+
+    #[test]
+    fn auditor_toml_escapes_windows_paths_and_special_chars() {
+        let win_path = r#"C:\Users\Alice\.hashbridge\"miner".nsec"#;
+        let relays = ["wss://relay.example/\"x\"\n[evil]".to_string()];
+        let toml = auditor_toml(&Printed {
+            nsec_file: win_path,
+            relays: &relays,
+            p2pool_api: Some("https://hub.example/node?a=\"1\"\\b"),
+            ..printed(true, Some(10))
+        });
+        let v: toml::Value = toml::from_str(&toml).unwrap();
+        assert_eq!(v["miner"]["nsec_file"].as_str(), Some(win_path));
+        assert_eq!(v["sources"]["relays"][0].as_str(), Some(relays[0].as_str()));
+        assert_eq!(
+            v["sources"]["bitcoind"]["p2pool_api"].as_str(),
+            Some("https://hub.example/node?a=\"1\"\\b")
+        );
+    }
+
+    #[test]
+    fn import_key_persists_atomically_and_guards_existing_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "hb-miner-import-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nested").join("miner.nsec");
+        let k1 = SigningKey::from_seed("miner-1");
+        let k2 = SigningKey::from_seed("miner-2");
+
+        // Importing into a missing path writes the key file atomically with 0600 on Unix.
+        let (loaded, is_new) = load_or_create_key(Some(k1.nsec()), &path, false).unwrap();
+        assert!(is_new);
+        assert_eq!(loaded.pubkey(), k1.pubkey());
+        assert_eq!(wallet::read_key_file(&path).unwrap().pubkey(), k1.pubkey());
+
+        // Re-importing the same key (even as hex) keeps the file and returns is_new=false.
+        let (loaded_same, is_new_same) =
+            load_or_create_key(Some(hex::encode(k1.secret_bytes())), &path, false).unwrap();
+        assert!(!is_new_same);
+        assert_eq!(loaded_same.pubkey(), k1.pubkey());
+
+        // Importing a different key without --force fails and leaves k1 intact on disk.
+        let err = load_or_create_key(Some(k2.nsec()), &path, false).unwrap_err();
+        assert!(err.to_string().contains("--force"), "{err}");
+        assert_eq!(wallet::read_key_file(&path).unwrap().pubkey(), k1.pubkey());
+
+        // Importing a different key with --force overwrites atomically.
+        let (loaded_forced, is_new_forced) =
+            load_or_create_key(Some(k2.nsec()), &path, true).unwrap();
+        assert!(is_new_forced);
+        assert_eq!(loaded_forced.pubkey(), k2.pubkey());
+        assert_eq!(wallet::read_key_file(&path).unwrap().pubkey(), k2.pubkey());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stratum_endpoint_handles_ipv6_split_upstream_and_override() {
+        let split_info = serde_json::json!({
+            "stratum": {
+                "federation": null,
+                "split": "0.0.0.0:3340",
+                "upstream": null,
+            }
+        });
+        assert_eq!(
+            stratum_endpoint("http://[::1]:8080", &split_info, None),
+            ("[::1]".to_string(), 3340)
+        );
+        assert_eq!(
+            stratum_endpoint("https://[2001:db8::1]/api", &split_info, Some(4444)),
+            ("[2001:db8::1]".to_string(), 4444)
+        );
+
+        let upstream_only = serde_json::json!({
+            "stratum": {
+                "federation": null,
+                "split": null,
+                "upstream": "[::]:3355",
+            }
+        });
+        assert_eq!(
+            stratum_endpoint("https://hub.example:8443", &upstream_only, None),
+            ("hub.example".to_string(), 3355)
+        );
     }
 }

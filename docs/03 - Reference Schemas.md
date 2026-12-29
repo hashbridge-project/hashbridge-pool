@@ -1,6 +1,6 @@
 # Reference schemas
 
-The byte- and key-level contracts between crates, hub, node, miner, auditor, and relays: configuration files, SQLite schema v18, auditor state format v2, the seven Nostr event kinds, and the signed hub HTTP API. Consolidated from the live Rust implementation (`hubledger`, `fed-sidecar`, `hub-api`, `auditor`), `docs/openapi.yaml`, `docs/nip-draft.md`, and Amendments 1–63 (including the ruleset-2 / work-clock / B9 / B11 / V6 folds).
+The byte- and key-level contracts between crates, hub, node, miner, auditor, and relays: configuration files, SQLite schema v19, auditor state format v2, the seven Nostr event kinds, and the signed hub HTTP API. Consolidated from the live Rust implementation (`hubledger`, `fed-sidecar`, `hub-api`, `auditor`), `docs/openapi.yaml`, `docs/nip-draft.md`, and Amendments 1–64 (including the ruleset-2 / work-clock / B9 / B11 / V6 folds).
 
 ## Config schema
 
@@ -200,7 +200,7 @@ witness_file = ""                     # O  optional append-only spend-journal co
 listen = "0.0.0.0:8080"              # O  serves API, /ui/, /health, and /metrics
 public_base_url = "https://hub.example"  # P  http(s) URL announced in /hub; NIP-98 origin fallback
 nip98_for_miner_pages = true         # P  require NIP-98 on /miner/:miner & /upstream/days/:miner
-rate_limit_rps = 20                  # O  requests/s per IPv4 or IPv6 /64 (0 = off)
+rate_limit_rps = 20                  # O  requests/s per IPv4 or IPv6 /48 (/health exempt; 0 = off)
 trusted_proxies = ["caddy"]          # O  IPs, CIDRs, or hostnames (re-resolved every 30 s) for X-Forwarded-For
 
 [storage]
@@ -324,7 +324,7 @@ p2pool_api = "http://hub.example:46884"  # optional; hashbridge-node read API fo
 # [sources.esplora]                  # option B: Esplora HTTP API (rebuilds headers, verifies PoW/retargets/merkle)
 # url = "https://blockstream.info/api"
 # from_height = 880000
-# anchor_height = 880000             # optional known block pinning mainnet/signet difficulty
+# anchor_height = 880000             # optional known block pinning difficulty (mainnet falls back to block 900,000; rolls retargets via state_file)
 # anchor_hash = "<64 hex display order>"
 # p2pool_api = "http://hub.example:46884"
 # p2pool_user = ""
@@ -353,9 +353,9 @@ publish = false                      # publish kind 1381 evidence to [sources] r
 
 ## Database schema
 
-### Hub SQLite schema v18 (`crates/hub-api/src/store.rs`)
+### Hub SQLite schema v19 (`crates/hub-api/src/store.rs`)
 
-SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'18'`). Opening an older database (versions 1–17) upgrades it in place in one transaction; opening a database with a higher version than the binary knows is refused before any write. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, UTXO consolidations (`put_wallet_tx`), fee bumps (`put_bump`), spend-journal rows and allocations (`spend_journal`, `spend_allocations`), PSBTs for the external signer (`put_psbt`) and their signed answers (`finish_psbt`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
+SQLite WAL mode. Schema version is recorded in `hub_meta` (`key = 'schema_version'`, value `'19'`). Opening an older database (versions 1–18) upgrades it in place: tables and indexes it lacks are created first (`IF NOT EXISTS`, so an open that was cut short is safe to repeat), then what depends on its version is changed in one transaction with the new version number; opening a database with a higher version than the binary knows is refused before any write. `u128` values are stored as decimal strings (`TEXT`). Foreign keys are not enforced in DDL because `shares` is pruned well before `receipts` and `hub_shares`. Distributions (`put_distribution`), BDK sweeps, UTXO consolidations (`put_wallet_tx`), fee bumps (`put_bump`), spend-journal rows and allocations (`spend_journal`, `spend_allocations`), PSBTs for the external signer (`put_psbt`) and their signed answers (`finish_psbt`), and block-level shares for the node (`put_node_submit`) or an SV1 pool (`put_sv1_block`, `put_account_sv1_block`) always commit with `PRAGMA synchronous = FULL` regardless of `[storage] synchronous`. Heavy HTTP read endpoints (`/snapshots`, `/hubshares`, `/hubshare/:share`, `/hubshares/proofs`) execute on a second query-only connection (`Store::open_reader`) outside the engine mutex.
 
 ```sql
 -- hub identity, key rotations, metadata
@@ -522,6 +522,41 @@ CREATE TABLE IF NOT EXISTS hub_shares (
   block_hash      BLOB
 );
 CREATE INDEX IF NOT EXISTS hub_shares_seq ON hub_shares (snapshot_seq);
+-- What retention may take, by age: it walks this and never reads one without a verdict.
+CREATE INDEX IF NOT EXISTS hub_shares_prune_idx ON hub_shares (sent_ms)
+  WHERE block_hash IS NULL AND accepted IS NOT NULL;
+-- Hub-shares the node has not had its last word on (version 19): 'queued' ones it is to be
+-- sent (again), 'undecided' ones it has, or may have, and the share chain is yet to show.
+CREATE TABLE IF NOT EXISTS node_submits (
+  share_hash      BLOB PRIMARY KEY,
+  node_job_id     TEXT NOT NULL,
+  extranonce2     BLOB NOT NULL,
+  ntime           INTEGER NOT NULL,
+  nonce           INTEGER NOT NULL,
+  version         INTEGER NOT NULL,
+  is_block        INTEGER NOT NULL,
+  created_ms      INTEGER NOT NULL,
+  state           TEXT NOT NULL CHECK (state IN ('queued', 'undecided'))
+);
+CREATE INDEX IF NOT EXISTS node_submits_state ON node_submits (state, created_ms);
+-- Block-level shares an SV1 pool has yet to answer for (version 19), beside their
+-- `pool_shares` or `account_pool_shares` rows. They are of a running session, the operator's
+-- (`account_id` '') or that of a miner's own account (its id in hex, and its link's `epoch`):
+-- a pool takes no share of another, so what a stopped hub left is closed when the file is
+-- opened. `version_bits` is the header's version XOR the pool job's: the bits the miner
+-- flipped, in both SV1 modes (plain SV1 sends the version's own bits under the mask).
+CREATE TABLE IF NOT EXISTS sv1_submits (
+  share_hash      BLOB PRIMARY KEY,
+  session         INTEGER NOT NULL,
+  pool_job_id     TEXT NOT NULL,
+  extranonce2     BLOB NOT NULL,
+  ntime           INTEGER NOT NULL,
+  nonce           INTEGER NOT NULL,
+  version_bits    INTEGER NOT NULL,
+  created_ms      INTEGER NOT NULL,
+  account_id      TEXT NOT NULL DEFAULT '',
+  epoch           INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS hub_share_proofs (
   share_hash      BLOB PRIMARY KEY,
   header          BLOB NOT NULL,           -- 80-byte Bitcoin header
@@ -963,7 +998,7 @@ CREATE TABLE IF NOT EXISTS upstream_forwarding (
 -- forwarding_since_ms (all TEXT values in hub_meta).
 ```
 
-**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47) -> v14 (`miner_accounts`, `account_receipts`, `account_pool_shares`, `account_outages`, `hub_meta.next_account_receipt_seq`; amendment 53) -> v15 (`bindings.payout_mode`, `ledger_entries.kind` gains `ehash_mint` and `ehash_redeem`: the table is rebuilt by id; `account_positive_since`, seeded for balances above zero at the migration; `ehash_issuances`, `ehash_blinded`, `ehash_spent`, `ehash_redemptions`, `ehash_keysets`; amendment 54) -> v16 (`pending_blocks`, `spend_journal`, `spend_allocations`, `account_settled`, B11 `upstream_open_work` / `upstream_luck` / `upstream_forwarding`, and payment-guard `hub_meta` keys; ADR-0010/B9/B11, amendment 62) -> v17 (`route_groups(day, miner, account, split, fed, up)` daily routing totals, `receipt_counts`, and nullable `ledger_state.work_clock` / `snapshots.work_clock`; work-clock scoring and daily route pins, amendment 63) -> v18 (routing-scope isolation: `route_groups` gains `scope` and primary key `(day, miner, account, scope)`. Signed-binding daily pins use `scope = ''`; unsigned address-only workers use their declared split label, preserving v17 totals while isolating each unsigned split. Share retention is elapsed-time for v2 with a 131,072-row legacy cap, and pruning examines at most one batch per tick; amendment 63). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
+**Schema version progression:** v1 (initial) -> v2 (address-miner bindings with `raw_event = 'null'`) -> v3 (`snapshots.version`) -> v4 (`standalone_blocks.path`, `receipts_npub_path_seq`) -> v5 (`pool_shares`, `upstream_outages`) -> v6 (`upstream_terms`, `upstream_rates`, `upstream_days`, `upstream_payments`, `ledger_entries.period_day`) -> v7 (`split_auto`) -> v8 (`key_rotations`) -> v9 (`distributions.raw`) -> v10 (`federation_fallbacks`, `fallback_snapshots`) -> v11 (`pool_shares.pool`, `upstream_pool_periods`) -> v12 (`account_balances`, `pool_share_day_counts`, pruning indexes `snapshots_path_seq`, `payout_shares_seq`, `upstream_outages_end`, `upstream_pool_periods_end`, `upstream_days_seq`) -> v13 (`tx_candidates`, `wallet_psbts`, `payment_watch`, `distributions.status` gains `'psbt'`: the table is rebuilt in place for its CHECK, rows in their order; amendment 47) -> v14 (`miner_accounts`, `account_receipts`, `account_pool_shares`, `account_outages`, `hub_meta.next_account_receipt_seq`; amendment 53) -> v15 (`bindings.payout_mode`, `ledger_entries.kind` gains `ehash_mint` and `ehash_redeem`: the table is rebuilt by id; `account_positive_since`, seeded for balances above zero at the migration; `ehash_issuances`, `ehash_blinded`, `ehash_spent`, `ehash_redemptions`, `ehash_keysets`; amendment 54) -> v16 (`pending_blocks`, `spend_journal`, `spend_allocations`, `account_settled`, B11 `upstream_open_work` / `upstream_luck` / `upstream_forwarding`, and payment-guard `hub_meta` keys; ADR-0010/B9/B11, amendment 62) -> v17 (`route_groups(day, miner, account, split, fed, up)` daily routing totals, `receipt_counts`, and nullable `ledger_state.work_clock` / `snapshots.work_clock`; work-clock scoring and daily route pins, amendment 63) -> v18 (routing-scope isolation: `route_groups` gains `scope` and primary key `(day, miner, account, scope)`. Signed-binding daily pins use `scope = ''`; unsigned address-only workers use their declared split label, preserving v17 totals while isolating each unsigned split. Share retention is elapsed-time for v2 with a 131,072-row legacy cap, and pruning examines at most one batch per tick; amendment 63) -> v19 (`node_submits`, the hub-shares the node has not decided, and `sv1_submits`, the block-level shares an SV1 pool has not answered for, on the operator's session or a miner's own account; both created empty, and `hub_shares.accepted` is NULL until a share is decided; retention walks the partial index `hub_shares_prune_idx`; amendment 64). Added without version bumps (older builds ignore them): `hub_share_proofs`, `wallet_txs`, `block_rewards`, and indexes `shares_path_id`, `hub_shares_seq`, `entries_block`, `distribution_outputs_npub`, `receipts_upstream_work`, `wallet_txs_unconfirmed`.
 
 **Retention jobs:**
 - **Incremental (100 ms timer, ≤ 50 share rows / 5 snapshots per tick):** deletes `shares` older than `[storage] retention_shares` not referenced by `hub_shares`. V18 examines at most one bounded rowid batch and probes references by hash, so even a long run of referenced hub-shares cannot turn a tick into a full-path scan. V2 ledgers use the elapsed-time portion of `retention_shares` (24 h by default); legacy ledgers may also retain up to 131,072 rows per path for decay windows. Deletes unreferenced `snapshots` whose `template_id` is stale (keeping live, referenced, newest, and each UTC day's closing upstream snapshot while within retention).
@@ -1043,7 +1078,7 @@ Seven provisional NIP-01 event kinds (documented in `docs/nip-draft.md`). Binary
 }
 ```
 
-**`38381` — Snapshot header.** Published for every upstream snapshot and every referenced federation snapshot (unreferenced federation snapshots are skipped after a 10-minute grace window). `content` is canonical `SnapshotHeader` bytes (117 B v1 or 118 B v2) in lowercase hex; `created_at = taken_at_ms / 1000`.
+**`38381` — Snapshot header.** Published for every upstream snapshot and every referenced federation snapshot (unreferenced federation snapshots are skipped after a 10-minute grace window). `content` is canonical `SnapshotHeader` bytes (117 B v1, 118 B v2, or 183 B v2 with the scoring v2 work clock) in lowercase hex; `created_at = taken_at_ms / 1000`.
 
 ```json
 {
@@ -1162,14 +1197,14 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 | `GET /rescales?path=` | `{ path, rescales: [{ scale_gen_old, scale_gen_new, factor_fp, at_snapshot_seq, sig, hex }] }` |
 | `GET /window/{block}` | `{ block_hash, path, height, total_sats, donation_sats, matured: bool, shares: [{ share_hash, snapshot_seq, sats }] }` (`block` = 64 hex internal byte order) |
 | `GET /hubshare/{share}` | `{ share_hash, snapshot_seq, accepted, header_hex, coinbase_hex, branch: [hex] }` (served off engine lock) |
-| `GET /hubshares?from_seq=&to_seq=&after=&offset=` | `{ from_seq, to_seq, truncated, next, hub_shares: [{ share_hash, snapshot_seq, accepted, reason }] }` (max 20,000/page; 410 if `after` cursor pruned; served off engine lock) |
+| `GET /hubshares?from_seq=&to_seq=&after=&offset=` | `{ from_seq, to_seq, truncated, next, hub_shares: [{ share_hash, snapshot_seq, accepted, reason }] }`, `accepted` null while the share is undecided (max 20,000/page; 410 if `after` cursor pruned; served off engine lock) |
 | `POST /hubshares/proofs` | Request `{ shares: [hash_hex] }` (max 500). Body `{ proofs: [HubShareProofJson] }` (omits missing/pruned; served off engine lock) |
 | `GET /federation/fallbacks` | `{ fallbacks: [{ start_ms, end_ms, reason, snapshots: [[lo, hi], ...] }] }` |
 | `GET /upstream/terms` | `{ method: "hb-fpps-1", delay_secs: 86400, in_force, first_day, terms: [{ seq, event_id, created_at, effective_from, status: "in_force"\|"pending"\|"superseded", terms: Terms, event: Event(1383) }] }` (404 without `[upstream]`) |
 | `GET /upstream/days/{miner}?from=&to=` | *(NIP-98 if private)* `{ miner, method: "hb-fpps-1", first_day, settled_through, from_ms, to_ms, days: [{ day, label, rate: DayRate, obligations: [{ terms_seq, work, receipts, snapshot_seq, donation_bps, value_sats, gross_sats, donation_sats, hub_fee_sats, net_sats, settled_ms }], entries: [{ kind, sats, snapshot_seq, created_ms }], credited_sats }] }` |
 | `GET /upstream/accounts/{miner}?from=&to=` | *(NIP-98 if private; served off engine lock; never exposes raw `pool_user`)* `{ miner, from_ms, to_ms, accounts: [{ account_id, pool, status, first_seen_ms, last_seen_ms }], days: [{ day, label, account_id, pool, work, receipts, pool_shares: { pending, submitted, accepted, rejected, unconfirmed, dropped }, accepted_pool_work, accepted_pool_shares }], outages: [{ account_id, start_ms, end_ms, reason }] }` |
 | `GET /upstream/accounts/{miner}/pool_shares?after=&limit=&from=&to=` | *(NIP-98 if private; served off engine lock)* `{ miner, shares: [{ seq, share_hash, account_id, pool, target, verdict, code, created_ms, updated_ms }], next }` (paged by `rowid`, max `limit = 1000`) |
-| `GET /upstream/accounts/{miner}/receipts?after=&limit=` | *(NIP-98 if private; served off engine lock)* `{ miner, receipts: [{ seq, hex }], next }` (`hex` = 209-byte canonical `AccountReceipt`, max `limit = 1000`) |
+| `GET /upstream/accounts/{miner}/receipts?after=&limit=` | *(NIP-98 if private; served off engine lock)* `{ miner, receipts: [{ seq, hex }], next }` (`hex` = 210-byte canonical `AccountReceipt`, max `limit = 1000`) |
 | `GET /upstream/statements?from=&to=` | `{ pool, user_identity, method, terms_seq, payout_address, settled_through, from_ms, to_ms, days: [{ day, pool_shares, pools, rejected_by_code, dropped_by_reason, accepted_work, outages, periods, settled, rate, obligation, pool_value_sats, payments, payments_sats, cumulative: { obligation_sats, pool_value_sats, payments_sats, carried_sats } }] }` |
 | `GET /upstream/outages?from=&to=` | `{ from_ms, to_ms, outages: [{ start_ms, end_ms, routed_ms, reason }] }` |
 | `GET /upstream/pools?from=&to=` | `{ from_ms, to_ms, active, pools: [{ name, protocol, pool, jds, authority_pubkey, user_identity, scheme, pool_fee_bps, label, verified, near_miss }], periods: [{ pool, start_ms, end_ms, end_reason }] }` (never a password) |
@@ -1183,7 +1218,7 @@ Codes and HTTP statuses: `bad_request` (400), `unauthorized` (401), `not_found` 
 | `GET /ehash/{miner}?after=&limit=` | *(NIP-98)* `{ npub, mode, binding, mintable_sats, positive_since_ms, truncated, next_after, issuances: [{ seq, issuance_id, keyset, keyset_day, sats, parts: { federation, upstream }, outputs: [{ amount, id, B_, C_, dleq }], ledger_entry_ids, auth_event, auth_body, unix_ms }] }` |
 | `GET /ehash/liabilities` | `{ keysets: [{ id, day, active, keys_hash, issued_sats, burned_sats, max_issued_seq, max_spent_seq }], ehash_account_balance_sats, total_issued_sats, total_burned_sats, outstanding_sats }` |
 | `GET /ehash/keysets/{id}/issued?after=&limit=`, `/spent?after=&limit=` | `{ keyset, day, items: [{ seq, amount, B_, C_, dleq, unix_ms }], next_after }` / `{ keyset, day, items: [{ seq, amount, Y, unix_ms }], next_after }`, `limit` 1..=500 |
-| `GET /health` | *(Unsigned)* `{ ok, bitcoind: { reachable, height, read_ms_ago }, sidecar: { configured, standalone_fallback, missed_refreshes }, node_fork: {...} \| null, node_rules: {...} \| null, last_snapshot_ms, last_hub_share_ms, uptime_ms, upstream: { link, protocol: "sv2"\|"sv1", outage } \| null, distribution: { failing_since_ms, reason } \| null, payments: { payments_frozen, ledger_frozen, verified, anchor, waiting }, alerts: [...] }` |
+| `GET /health` | *(Unsigned)* `{ ok, bitcoind: { reachable, height, read_ms_ago }, sidecar: { configured, standalone_fallback, missed_refreshes }, node_fork: {...} \| null, node_rules: {...} \| null, node_root_refused: { reason, since_ms, refusals, standalone } \| null, last_snapshot_ms, last_hub_share_ms, uptime_ms, upstream: { link, protocol: "sv2"\|"sv1", outage } \| null, distribution: { failing_since_ms, reason } \| null, payments: { payments_frozen, ledger_frozen, verified, anchor, waiting }, alerts: [...] }` |
 | `GET /metrics` | *(Plain text)* Prometheus exposition format |
 | `GET /ui/`, `GET /ui/{file}` | *(Static HTML/JS/CSS)* Embedded miner web UI (`index.html`, `app.js`, `hb.js`, `style.css`) with CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer` |
 

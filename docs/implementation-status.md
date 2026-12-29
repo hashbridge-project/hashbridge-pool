@@ -2165,12 +2165,13 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       `federation_id` commits both. Ruleset 2 is 16 payees and up to 3 uncles. A file with neither key is
       ruleset 1 (256 payees, 3 uncles) and keeps the `federation_id` it had; a file with one of them, or
       that spells out ruleset 1, is refused, so that no chain has two ids. The genesis hash commits
-      neither, so a ruleset-2 chain needs a new genesis, which is Phase 3 and 4's. The shipped files are
-      ruleset 2's; `networks/legacy/testnet4-v1.toml` is the chain running now, and what `hub-up.sh`
-      and `join.sh` take for `--chain testnet4`. `networks/testnet4.toml` has the live chain's genesis
-      until its own ceremony, so it names no seeds and `hub-up.sh` refuses it, as it does a `--params`
-      or `.env` that disagrees with the install's `config/network.toml`. `new-network.sh
-      --max-uncles` and `hub-up.sh` hand the ruleset to the node's build.
+      neither, so a ruleset-2 chain needs a new genesis. Live public Testnet4 now runs ruleset 2
+      (`networks/testnet4.toml`), which `hub-up.sh --chain testnet4` and `join.sh` take by default;
+      the retired ruleset-1 chain is preserved in `networks/legacy/testnet4-v1.toml` for historical
+      verification and audits, and `hub-up.sh` still refuses any ruleset-2 file carrying that retired
+      genesis hash, as it does a `--params` or `.env` that disagrees with the install's
+      `config/network.toml`. `new-network.sh --max-uncles` and `hub-up.sh` hand the ruleset to the
+      node's build.
     - **What the node was built with.** The node's `GET /health` may name its `ruleset_version`,
       `max_payees` and `max_uncles`. The hub holds each one present to its parameter file
       (`network::BuiltRules`), and leaves a node that differs as it leaves one on a lost fork:
@@ -2244,6 +2245,9 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       again before each. With the ledger frozen no job goes out by any way: a job set the pool takes after the
       freeze, a standby pool's first, and a miner account's, SV2 or SV1, are dropped, and the set declared again
       once it opens.
+      A coin merge no longer in the wallet or the mempool is waited for, and its coins kept, until its inputs
+      are seen spent for good: closed when what spent them is known not to be a payment, frozen when it is an
+      unknown spend of the anchor's, and left open with one alert when the node cannot say.
     - **`spend_journal`** has a hash-chained row for each transaction before it leaves (kind, first and
       current txid, the anchor in and out, the SHA-256 of what was signed) and `spend_allocations` whom it
       settles. `[wallet] witness_file` appends the same to a file elsewhere. `hb-hub reconcile` (`--dry-run`,
@@ -2335,6 +2339,66 @@ explorer as the adversaries; each finding was confirmed in the code and covered 
       can pass with a note. Inconclusive coverage is graded by severity.
     - Federated TLS installations expose five read-only node endpoints by default.
       Signed releases gate builds on verification of the exact tag and its tests.
+
+64. **The node link: blocks that outlive it, and refusals that do not end it (P-H1, N-H5, N-H6), schema 19.**
+    The node IPC stays version 3 and `fixtures/node-ipc-v3.txt` is unchanged: what is new is optional fields and
+    reserved starts of texts there were already, which an older peer passes over or treats as it always did.
+    - **A hub-share is kept until the node decides it.** It is written to `node_submits` with its `hub_shares` row
+      (`accepted` NULL) before the miner is answered, a block's durably. A lost link used to reject every
+      unanswered share, blocks too; they are now sent again on the next link and after a restart, blocks
+      first and at most 100 at a time with up to 16 blocks more, for 10 minutes, and given up as `node lost` after 15: rejected if none was
+      ever sent to a node, undecided if one may have it. The node binds each
+      job to the extranonce it was sent with, so it knows them on another link. A block wakes the link at
+      once. How often each was sent is kept in its row (`node_submits.sends`), counted once the link has
+      written its whole frame: one that was never sent goes out however late the link is back, also when a
+      link took it and was lost before it was written, and is given up only after a day. The node may
+      have one that a link took, counted or not, so `duplicate share` or no answer leaves that one undecided. No more than 256 are in flight, the last 16 for blocks, and a node that leaves one unanswered
+      for 90 s is linked again, whatever work it goes on sending. ADR-0010 §3 point 6 has what this does not cover.
+    - **What schema 18 left unanswered** is taken up at the upgrade: a hub-share it closed as `no answer from the node
+      before a restart`, or as `node lost: …` when the link dropped, is undecided, for the share chain to decide, and a `pool_shares` row still pending or
+      submitted whose block is not in `sv1_submits` is `unconfirmed` (`hub-restart`).
+    - **A block on an SV2 custom job** goes to `bitcoind`, then as `PushSolution` to the JDS and as a share to the pool,
+      also when the hub's database has failed, on the operator's link and on a miner's own account (amendment
+      53): from memory, credited to nobody and with no row for the pool's verdict. The session's queue keeps 64
+      places that ordinary shares cannot take. With those full too, a block's messages are held and go first
+      as soon as there is room, its share also when its `PushSolution` went before it, and no job set is
+      declared meanwhile. A job set there is no room for is built again a second later: the session does not end,
+      it is no outage, and shares on the job before are not stale for a tip the pool was never told of. What is
+      queued, the declaration and the new tip are handed over and in force in one hold of the engine's lock.
+    - **A block for an SV1 pool** is in `sv1_submits` beside its `pool_shares` row, and a full queue on the hub's
+      side no longer drops it. So is one on a miner's own pool account (amendment 53), by `account_id`, `epoch`
+      and session, also one credited to nobody; it goes to that account's session and never to the
+      operator's, from memory if the database fails. It is sent again until the pool answers, the session ends or
+      a job of that session cleans its own: each session counts those, whatever jobs the hub still holds,
+      whatever another lane's pool sends, and also when the hub issues no job for it (its database failed, or
+      the job is behind its tip). One waiting to be sent again by then is dropped as `job-cleaned`; one not
+      sent yet still goes once, and one the pool has waits for its verdict. A verdict on a share of a miner's
+      own account only updates the `account_pool_shares` row that came with its receipt: a share whose batch was
+      not committed has neither.
+    - **`SubmitResult` without a verdict.** A `reason` that starts with `pending:`, or `duplicate share` for a share
+      sent before, or `job not found` (a node that restarted, and may have the share from before), or
+      `job share limit reached` (an older node, which says so of shares it may have too), leaves
+      the hub-share undecided and not sent again. The block watcher decides it from the
+      share chain, by the Bitcoin header hash: accepted once the chain has the share, itself or as an uncle, and
+      rejected once the chain is a window's depth past it and every Bitcoin block up to then is read and decided. An undecided share counts for where the watcher starts to
+      read blocks, since one may pay it already. Retention (`hub_share_days`) leaves it, its proof and its
+      snapshot until it is decided, with an alert a day while one is past its time; those an older build left
+      without an answer are undecided too. It reads those with a verdict only (the partial index
+      `hub_shares_prune_idx`), 50 at a time, however many are kept. Without `[sidecar] api_url` it stays undecided.
+    - **`Welcome` names the network** as the node's Bitcoin library does: `main`, `bitcoin` and `mainnet` are one, and
+      `test` is `testnet` (testnet3, never testnet4).
+    - **`Welcome` names the node's rules** (`ruleset_version`, `max_payees`, both optional). Other than the parameter
+      file's, the link is refused before any root is sent: `node_rules` in `/health`, as when the node's own
+      `/health` says so (amendment 61), one alert however often the hub tries, standalone jobs meanwhile.
+    - **`Error` that starts with `root_refused:`** refuses one `SetRoot`; the link and the node's last root stay. The hub
+      names the same root again at each refresh and freezes another only every 10 minutes or on a new link, so
+      that refusals neither burn snapshot numbers nor push the root in use out of the 32 it knows. Each reason
+      is alerted once. A refusal counts once, for the request it answers. The snapshots of those 32 roots, and of
+      the one refused, are kept from retention, and a root named again goes with the list it was frozen with,
+      made again from the database: with no list, no root is sent, and no work is served on a snapshot that is
+      gone. The third refusal in a row is a declared fallback (`node_root_refused` in `/health`,
+      `hb_node_root_refused`), which the first work on a root named since ends. Federated blocks are still paid
+      meanwhile: the node's share chain is the federation's.
 
 ## Phase 0 code reading (TDRs 00–02, 2026-10-28)
 

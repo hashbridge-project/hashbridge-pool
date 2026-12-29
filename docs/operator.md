@@ -57,7 +57,7 @@ run changes nothing already written: edit `config/` and restart instead. Options
 | --- | --- |
 | `--peer <multiaddr>` | Joins the federation through this node. Repeat for more |
 | `--first-node` | Starts a new federation. See [Starting a new chain](#starting-a-new-chain) |
-| `--params <file>` | The network's parameter file. By default the install's own `config/network.toml` if it has one, else `networks/<chain>.toml`, and for Testnet4 the live chain's, `networks/legacy/testnet4-v1.toml` |
+| `--params <file>` | The network's parameter file. By default the install's own `config/network.toml` if it has one, else `networks/<chain>.toml` (for Testnet4, the live ruleset-2 chain in `networks/testnet4.toml`; the retired ruleset-1 chain is preserved in `networks/legacy/testnet4-v1.toml`) |
 | `--standalone` | No federation: the hub mines solo for its miners |
 | `--signet-challenge <hex>` | A private signet |
 | `--relay <url>` | Publishes to this relay. Repeat: the policy is at least two |
@@ -101,7 +101,7 @@ command line, and `hb-hub config-check` prints passwords and tokens blanked.
 ### The API
 
 `[api] rate_limit_rps` (20) is how many requests a second one client may make: an IPv4
-address, or an IPv6 /64. Behind a reverse proxy every client has the proxy's address and
+address, or an IPv6 /48 (`/health` is exempt so healthchecks never fail under load). Behind a reverse proxy every client has the proxy's address and
 would share one limit, so name the proxy in `[api] trusted_proxies`: an address, a CIDR
 block, or a host name such as compose's `caddy`, which `--tls` writes. The hub then counts
 the address the proxy says it heard from (`X-Forwarded-For`), and nobody else's header.
@@ -135,9 +135,10 @@ server, and `/health` reports the chain tip the hub last read rather than asking
 `networks/<chain>.toml` holds what every hub on a federation has to agree on, and the seeds to
 find it by (`seeds` multiaddrs and `dns_seeds` `host:port` endpoints, neither of which is part
 of `federation_id`). The hub refuses a node on any other share chain, and publishes the file's hash as
-`federation_id`. Public Testnet4 is live, under ruleset 1 (`networks/legacy/testnet4-v1.toml`, which
-names its seeds). The other shipped files, `networks/testnet4.toml` too, are for chains that have not
-started, and their `seeds` / `dns_seeds` stay empty until someone runs a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
+`federation_id`. Public Testnet4 is live under ruleset 2 (`networks/testnet4.toml`, which
+names its seeds); the retired ruleset-1 chain is preserved in `networks/legacy/testnet4-v1.toml`
+for historical verification and audits. The other shipped chain files are for chains that have not
+started yet, and their `seeds` / `dns_seeds` stay empty until someone runs a seed. A share chain's difficulty runs from its genesis time, so a chain started long after that
 time stays at its floor until its height catches up, one share for every 10 seconds of the gap.
 
 Whoever starts a network picks that time, by building the node for it:
@@ -172,11 +173,11 @@ scripts/join.sh \
   --seed-api http://seed.example:46884
 ```
 
-The Testnet4 chain running now is ruleset 1's, and `--chain testnet4` with no `--params` joins it, by
-`networks/legacy/testnet4-v1.toml` (`networks/README.md`). `networks/testnet4.toml` is for the chain that is
-started next. It has the live chain's genesis hash until then, so `hub-up.sh` refuses it: a node built by
-it would link up with the live chain and disagree with it on what a share may hold. `hub-up.sh` also
-refuses to run on when `--params` or `.env` disagrees with the parameter file the install already has.
+The live Testnet4 chain runs ruleset 2, and `--chain testnet4` with no `--params` joins it via
+`networks/testnet4.toml` (`networks/README.md`). The retired ruleset-1 chain is preserved in
+`networks/legacy/testnet4-v1.toml` for historical audits; `hub-up.sh` still refuses any ruleset-2
+file carrying that retired genesis hash, and refuses to run on when `--params` or `.env` disagrees
+with the parameter file the install already has.
 
 Both `seeds` and `dns_seeds` in `networks/<chain>.toml` are excluded from `federation_id`, so DNS
 seeds can be added or rotated without changing the federation. Once running, check `/health` and
@@ -391,7 +392,7 @@ A database from before this version that has paid already freezes once at its fi
 its payments are the wallet's, then `--adopt` them.
 
 To reconcile, stop the hub and ask what it does not know. With Compose, `docker compose --profile hub
-stop hub`, then `docker compose --profile hub run --rm hub --config /etc/hashbridge/hub.toml reconcile …`.
+stop hub`, then `docker compose --profile hub run --rm hub hb-hub --config /etc/hashbridge/hub.toml reconcile …`.
 
 ```bash
 hb-hub --config hub.toml reconcile --dry-run            # writes nothing, reads a copy of the wallet's state
@@ -595,7 +596,7 @@ the last day the same way, since it cannot know what changed while it was down.
 
 The hub keeps its state in one SQLite file (`[storage] db_path`), in WAL mode.
 The schema is the hub DDL from `03 - Reference Schemas.md` ("Database schema"),
-created on first start; `hub_meta.schema_version` is `16`. Version 2 lets a
+created on first start; `hub_meta.schema_version` is `19`. Version 2 lets a
 binding have no event (a miner that mines as its address, ADR-006 §6).
 Version 3 adds `snapshots.version`, the snapshot format (version 2 commits
 each miner's donation rate in its leaf; `implementation-status.md` amendment
@@ -841,16 +842,29 @@ The node's volume is `nodedata`, or what `HB_NODEDATA` in `.env` names; the othe
 
 1. **Look.** `curl -s http://127.0.0.1:8080/health` names the fork. If the federation itself has split, or
    other operators see the same, stop and agree with them which branch is the federation's first.
-2. **Start a second node** on the empty volume, with the same image and configuration. It takes no name
-   the hub looks for, so the hub does not see it:
+2. **Start a second node** on the empty spare volume, with the same image and configuration. Because the
+   live `node` service holds the static IP `10.233.248.3` on the `audit` network (`docker-compose.yml`),
+   a second `docker compose run ... node` would collide on that address; attach the resync container only
+   to the Compose default network (`<project>_default`) and read `HB_UID:HB_GID` from `.env` (a root-run
+   install uses `10001:10001`, not `$(id -u)`):
    ```bash
-   HB_NODEDATA=nodedata-b docker compose --profile hub --profile federation run --rm --no-deps \
-     --user 0:0 --entrypoint chown node -R "$(id -u):$(id -g)" /p2poolv2
-   HB_NODEDATA=nodedata-b docker compose --profile hub --profile federation run -d --no-deps \
-     --name node-resync -p 127.0.0.1:46885:46884 node
+   PROJECT="$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+   HB_UID="$(awk -F= '/^HB_UID=/{gsub(/[\x27"]/, "", $2); print $2}' .env 2>/dev/null || true)"; HB_UID="${HB_UID:-10001}"
+   HB_GID="$(awk -F= '/^HB_GID=/{gsub(/[\x27"]/, "", $2); print $2}' .env 2>/dev/null || true)"; HB_GID="${HB_GID:-10001}"
+   HB_NODE_IMAGE="$(awk -F= '/^HB_NODE_IMAGE=/{gsub(/[\x27"]/, "", $2); print $2}' .env 2>/dev/null || true)"; HB_NODE_IMAGE="${HB_NODE_IMAGE:-hashbridge-node:0.1}"
+   docker volume create "${PROJECT}_nodedata-b" >/dev/null
+   docker run --rm --user 0:0 --entrypoint chown \
+     -v "${PROJECT}_nodedata-b:/p2poolv2" \
+     "$HB_NODE_IMAGE" -R "${HB_UID}:${HB_GID}" /p2poolv2
+   docker run -d --name node-resync --network "${PROJECT}_default" \
+     --user "${HB_UID}:${HB_GID}" -e RUST_LOG=info \
+     -p 127.0.0.1:46885:46884 \
+     -v "$PWD/config/node.toml:/etc/p2poolv2/config.toml:ro" \
+     -v "${PROJECT}_nodedata-b:/p2poolv2" \
+     "$HB_NODE_IMAGE"
    ```
-   (The `chown` is to `HB_UID:HB_GID` in `.env`, if those are not you.) If the volume holds an earlier
-   resync's node, it goes on from there.
+   (If you override the Compose project name with `COMPOSE_PROJECT_NAME`, use that for `PROJECT`.) If the
+   spare volume holds an earlier resync's node, it goes on from there.
 3. **Wait for it** to reach the federation's tip: compare `chain_tip_height` with another hub's node, and
    `ok` must be true.
    ```bash
@@ -895,6 +909,17 @@ docker compose --profile hub --profile federation up -d --build --no-deps node
 The hub goes back to the node's work by itself. If the node had joined a share chain under the wrong
 rules, resync it as above. A node from before it reported its rules says nothing of them: the hub mines on
 it, and on a ruleset-2 chain logs that it cannot tell.
+
+### A node that refuses the hub's payout lists
+
+The hub's `/health` says **the node refuses the hub's payout list**, `node_root_refused` in it gives the
+node's reason, and `hb_node_root_refused` is 1. The link is up, and the node stays on the last list it
+took, which its work goes on paying. After three refusals in a row the hub mines standalone and declares
+it. It names the same list again at each refresh, freezes another every ten minutes, and goes back by
+itself once the node takes one.
+
+The usual reason is a list longer than the node takes: a node built with other rules that does not say
+so. Check it as above. Otherwise report the reason: a list the hub makes keeps to its parameter file.
 
 ### Notes: Upstream Stratum V1 and `--own-relay` bind
 

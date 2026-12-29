@@ -249,9 +249,19 @@ impl BuiltRules {
     }
 }
 
-/// What a node's Welcome calls this chain (rust-bitcoin's name for mainnet is `bitcoin`).
+/// Whether `network`, as a node's Welcome says it, is `chain`. A node names its network as
+/// Bitcoin Core's `-chain` does (rust-bitcoin's `Network::to_core_arg`), where mainnet is
+/// `main`; rust-bitcoin's own name for it is `bitcoin`. `test` is testnet3, a hub's `testnet`, and
+/// never testnet4, which is another chain and has the one name.
 pub fn node_network_is(chain: &str, network: &str) -> bool {
-    chain == network || (chain == "mainnet" && network == "bitcoin")
+    fn one_name(name: &str) -> &str {
+        match name {
+            "main" | "bitcoin" => "mainnet",
+            "test" => "testnet",
+            other => other,
+        }
+    }
+    one_name(chain) == one_name(network)
 }
 
 #[cfg(test)]
@@ -451,9 +461,22 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_is_bitcoin_to_the_node() {
-        assert!(node_network_is("mainnet", "bitcoin"));
-        assert!(node_network_is("signet", "signet"));
-        assert!(!node_network_is("signet", "bitcoin"));
+    fn mainnet_has_three_names_and_no_other_chain_has_one_of_them() {
+        const MAINNET: [&str; 3] = ["mainnet", "main", "bitcoin"];
+        for chain in MAINNET {
+            for network in MAINNET {
+                assert!(node_network_is(chain, network), "{chain} {network}");
+            }
+        }
+        assert!(node_network_is("testnet", "test"));
+        let others = ["signet", "testnet4", "regtest", "test", "Main", ""];
+        for (i, a) in others.iter().enumerate() {
+            for (j, b) in others.iter().enumerate() {
+                assert_eq!(node_network_is(a, b), i == j, "{a} {b}");
+            }
+            for m in MAINNET {
+                assert!(!node_network_is(a, m) && !node_network_is(m, a), "{a} {m}");
+            }
+        }
     }
 }

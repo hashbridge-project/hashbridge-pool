@@ -1,5 +1,5 @@
-# The live Testnet4 chain, on ruleset 1 (../README.md): scripts/hub-up.sh and scripts/join.sh
-# take this file for --chain testnet4. Hashed into federation_id, all but seeds and dns_seeds.
+# Retired ruleset-1 Testnet4 chain (../README.md), preserved for historical verification and audits.
+# Live public Testnet4 runs ruleset 2 in ../testnet4.toml. Hashed into federation_id, all but seeds and dns_seeds.
 schema = 1
 chain = "testnet4"
 share_interval_secs = 10

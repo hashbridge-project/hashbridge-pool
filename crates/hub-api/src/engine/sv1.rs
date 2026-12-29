@@ -60,6 +60,7 @@ impl Engine {
             behind_since: None,
             republish: false,
             watchdog_tripped: false,
+            clean_gen: 0,
         });
         self.sv1_register_all();
         self.sv2.session
@@ -289,7 +290,9 @@ impl Engine {
                 }
             }
             Sv1Event::ShareDropped { tag, reason } => {
-                self.pool_share_final(tag, PoolVerdict::Dropped, Some(reason), None)
+                if !self.sv1_requeue(tag, &reason) {
+                    self.pool_share_final(tag, PoolVerdict::Dropped, Some(reason), None)
+                }
             }
             Sv1Event::Disconnected { .. } => {}
         }
@@ -354,6 +357,7 @@ impl Engine {
     /// is not issued (its work would be stale): a pool stuck on an old tip
     /// takes no job, and the watchdog moves the hub on.
     fn upstream_sv1_job(&mut self, pj: PoolJob) -> Option<JobNotify> {
+        let clean = self.sv1_note_clean(&pj, false);
         if self.storage_error.is_some() {
             return None;
         }
@@ -388,7 +392,7 @@ impl Engine {
             header.snapshot_seq,
             session,
             pool,
-            false,
+            clean,
         );
         self.upstream_refresh_ms = self.now();
         self.metrics.upstream_jobs_active += 1;
@@ -402,6 +406,17 @@ impl Engine {
         Some(notify)
     }
 
+    /// Whether the pool's job `pj` cleans those of the session before it, and counts it if so.
+    /// Before anything can keep the job from being issued: the pool has cleaned them whatever
+    /// the hub does with it, and takes no block on them again.
+    fn sv1_note_clean(&mut self, pj: &PoolJob, force: bool) -> bool {
+        let clean = force || pj.clean_jobs || self.upstream_tip != Some(pj.prev_hash);
+        if let Some(l) = self.sv2.sv1.as_mut() {
+            l.clean_gen += u64::from(clean);
+        }
+        clean
+    }
+
     /// Build, insert and announce an SV1 pool job on snapshot `snapshot_seq`.
     #[allow(clippy::too_many_arguments)]
     fn sv1_issue(
@@ -412,7 +427,7 @@ impl Engine {
         snapshot_seq: u32,
         session: u64,
         pool: String,
-        force_clean: bool,
+        clean: bool,
     ) -> JobNotify {
         let (pool_target, pool_bits) = target_of(pj.difficulty);
         let diffs = self
@@ -436,7 +451,7 @@ impl Engine {
             txs: Vec::new(),
             witness_commitment: None,
         };
-        let clean = force_clean || pj.clean_jobs || self.upstream_tip != Some(pj.prev_hash);
+        let clean_gen = self.sv2.sv1.as_ref().map_or(0, |l| l.clean_gen);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
         let job = Job {
@@ -467,6 +482,7 @@ impl Engine {
                 pool_target,
                 pool_bits,
                 session_targets: Arc::new(session_targets),
+                clean_gen,
             }),
         };
         tracing::debug!(
@@ -493,17 +509,58 @@ impl Engine {
         let Some(s) = &job.sv1 else {
             return false;
         };
-        if s.session != self.sv2.session || self.sv2.sv1.is_none() {
-            return true;
-        }
-        use std::ops::Bound::{Excluded, Unbounded};
-        self.jobs
-            .range((Excluded(job.job_id), Unbounded))
-            .any(|(_, j)| j.clean && j.sv1.as_ref().is_some_and(|n| n.session == s.session))
+        let link = self.sv2.sv1.as_ref();
+        s.session != self.sv2.session || link.is_none_or(|l| s.clean_gen < l.clean_gen)
     }
 
-    /// Queue a share that met its SV1 job's pool target, and record it. One
-    /// for a session that ended is recorded as dropped.
+    /// Queue again a block-level share the hub's own side had no room to send (`code`): the
+    /// pool never saw it, and only the pool can submit it. As long as its session is up and
+    /// its job taken; whether it was.
+    pub(super) fn sv1_requeue(&mut self, tag: u64, code: &str) -> bool {
+        if !matches!(code, "queue-full" | "in-flight-full") {
+            return false;
+        }
+        let clean_gen = self.sv2.sv1.as_ref().map(|l| l.clean_gen);
+        let Some(b) = self
+            .sv1_blocks
+            .get_mut(&tag)
+            .filter(|b| b.is_live(self.sv2.session, clean_gen))
+        else {
+            return false;
+        };
+        b.retry = true;
+        tracing::warn!(share = %b.share_hash.short(), code, "sending the SV1 pool a block-level share again");
+        let share = b.share.clone();
+        // Ahead of the shares that filled the queue.
+        self.sv2.outbox.insert(0, Outgoing::Sv1Share { tag, share });
+        true
+    }
+
+    /// Give up the blocks queued again whose job the pool has cleaned since.
+    pub(super) fn sv1_drop_cleaned_retries(&mut self) {
+        if self.sv1_blocks.is_empty() {
+            return;
+        }
+        let clean_gen = self.sv2.sv1.as_ref().map(|l| l.clean_gen);
+        let (session, blocks) = (self.sv2.session, &self.sv1_blocks);
+        let mut dead = Vec::new();
+        self.sv2.outbox.retain(|o| {
+            let Outgoing::Sv1Share { tag, .. } = o else {
+                return true;
+            };
+            let gone = blocks
+                .get(tag)
+                .is_some_and(|b| b.is_dead_retry(session, clean_gen));
+            if gone {
+                dead.push(*tag);
+            }
+            !gone
+        });
+        self.upstream_drop_shares(&dead, JOB_CLEANED);
+    }
+
+    /// Queue a share that met its SV1 job's pool target, and record it, a block-level one on
+    /// disk (`sv1_submits`). One for a session that ended is recorded as dropped.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_sv1_share(
         &mut self,
@@ -533,7 +590,20 @@ impl Engine {
             updated_ms: now,
             pool: Some(s.pool.clone()),
         };
-        if s.session != self.sv2.session || self.sv2.sv1.is_none() {
+        let live = s.session == self.sv2.session && self.sv2.sv1.is_some();
+        // In memory first: a block goes to the pool whether or not the database takes it.
+        let kept = (block && live).then(|| share.clone());
+        if let Some(share) = &kept {
+            let b = Sv1Block {
+                share: share.clone(),
+                share_hash,
+                session: s.session,
+                clean_gen: s.clean_gen,
+                retry: false,
+            };
+            self.sv1_blocks.insert(tag, b);
+        }
+        if !live {
             row.verdict = PoolVerdict::Dropped;
             row.code = Some("link-down".into());
             self.metrics.upstream_pool_shares[5] += 1;
@@ -542,7 +612,10 @@ impl Engine {
             self.sv2.pending.insert(tag, row.clone());
             self.metrics.upstream_pool_shares[0] += 1;
         }
-        let r = self.store.put_pool_share(&row);
+        let r = match kept {
+            Some(share) => self.store.put_sv1_block(&row, s.session, &share),
+            None => self.store.put_pool_share(&row),
+        };
         self.check_store("pool share", r);
     }
 
@@ -662,6 +735,7 @@ impl Engine {
         let (to_name, old_out, out_tags) = self.upstream_cutover_transition(kind, now);
 
         let session = self.upstream_sv1_link_up(&info);
+        let clean = self.sv1_note_clean(&pj, true);
         let notify = self.sv1_issue(
             &pj,
             height,
@@ -669,7 +743,7 @@ impl Engine {
             header.snapshot_seq,
             session,
             to_name,
-            true,
+            clean,
         );
         if let Some(l) = self.sv2.sv1.as_mut() {
             l.job_height = height;
@@ -833,6 +907,123 @@ mod tests {
             .any(|o| matches!(o, Outgoing::Sv1Share { .. })));
     }
 
+    /// A plain SV1 session with the pool's job out, and that job.
+    fn sv1_up(clock: &Clock) -> (Engine, u64, Job) {
+        let mut e = super::super::split_auto::test_engine(clock.clone(), Default::default());
+        let info = SessionInfo {
+            mode: sv1_link::NegotiatedMode::StandardSv1,
+            extranonce1: vec![0xaa],
+            extranonce2_size: 8,
+            version_mask: 0x1fff_e000,
+            difficulty: 1.0 / 8192.0,
+        };
+        let session = e.upstream_sv1_link_up(&info);
+        let now_s = (clock.now_ms() / 1000) as u32;
+        let mut pj = pool_job(0x1fff_e000, now_s);
+        pj.nbits = 0x1f7f_ffff;
+        e.upstream_sv1_event(session, Sv1Event::JobActive(pj))
+            .expect("the pool's job issued");
+        let job = e.current_job_on(Path::Upstream).unwrap().clone();
+        (e, session, job)
+    }
+
+    fn sent(e: &mut Engine) -> Vec<(u64, sv1_link::Sv1Share)> {
+        e.take_upstream_out()
+            .into_iter()
+            .filter_map(|o| match o {
+                Outgoing::Sv1Share { tag, share } => Some((tag, share)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn verdict(e: &Engine, share: &Key32) -> (String, Option<String>, i64) {
+        e.store
+            .conn()
+            .query_row(
+                "SELECT verdict, code, (SELECT COUNT(*) FROM sv1_submits s
+                   WHERE s.share_hash = p.share_hash)
+                 FROM pool_shares p WHERE share_hash = ?1",
+                [&share.0[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    /// Only the pool can submit a block found on its job. One is on disk before the miner is
+    /// answered, and is sent again when the hub's own queue had no room for it, for as long as
+    /// the session and the job live; the pool's verdict, or the session's end, closes it.
+    #[test]
+    fn a_block_for_an_sv1_pool_outlives_a_full_queue() {
+        use super::super::tests::grind_job_share;
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let (mut e, session, job) = sv1_up(&clock);
+        let miner = SigningKey::from_seed("sv1-block").pubkey();
+        let dropped = |tag, reason: &str| Sv1Event::ShareDropped {
+            tag,
+            reason: reason.into(),
+        };
+
+        let before = crate::store::durable_commits();
+        let p = grind_job_share(&job, true);
+        let block = e.submit(miner, "w", &p).unwrap().share_hash;
+        assert!(crate::store::durable_commits() > before);
+        assert_eq!(verdict(&e, &block), ("pending".into(), None, 1));
+        let first = sent(&mut e);
+        assert_eq!(first.len(), 1);
+        let tag = first[0].0;
+
+        // The command queue, then the client's window.
+        e.upstream_drop_shares(&[tag], "queue-full");
+        assert_eq!(sent(&mut e), first);
+        e.upstream_sv1_event(session, dropped(tag, "in-flight-full"));
+        assert_eq!(sent(&mut e), first);
+        assert_eq!(verdict(&e, &block), ("pending".into(), None, 1));
+        e.upstream_sv1_event(session, Sv1Event::ShareAccepted { tag, seq: 1 });
+        assert_eq!(verdict(&e, &block), ("accepted".into(), None, 0));
+        assert!(e.sv1_blocks.is_empty());
+
+        // Any other share is dropped as before, and so is a block once its session went.
+        let mut p = p;
+        let mut found = Vec::new();
+        for n in 1..=2u8 {
+            let q = super::super::tests::grind_share(&job, n, p.target, true);
+            found.push(e.submit(miner, "w", &q).unwrap().share_hash);
+            p = q;
+        }
+        let out = sent(&mut e);
+        e.upstream_sv1_event(session, dropped(out[0].0, "version-mask-violation"));
+        let (v, code, kept) = verdict(&e, &found[0]);
+        assert_eq!((&v[..], kept), ("dropped", 0));
+        assert_eq!(code.as_deref(), Some("version-mask-violation"));
+        e.upstream_link_down("reset");
+        assert_eq!(verdict(&e, &found[1]).2, 0);
+        e.upstream_drop_shares(&[out[1].0], "queue-full");
+        assert!(sent(&mut e).is_empty());
+    }
+
+    /// The database fails as a block for the pool is written, and another is found after: both
+    /// go to the pool.
+    #[test]
+    fn a_block_the_database_could_not_take_is_sent_to_the_sv1_pool() {
+        use super::super::tests::grind_share;
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let (mut e, _, job) = sv1_up(&clock);
+        e.store
+            .conn()
+            .execute_batch("PRAGMA query_only = 1")
+            .unwrap();
+        let miner = SigningKey::from_seed("sv1-block").pubkey();
+        let target = from_compact(0x207f_ffff);
+        for fill in [1, 2, 2] {
+            let p = grind_share(&job, fill, target, true);
+            assert!(e.submit(miner, "w", &p).is_err());
+        }
+        assert!(e.storage_error.is_some());
+        let en2: Vec<[u8; 4]> = sent(&mut e).iter().map(|(_, s)| s.miner_en2).collect();
+        assert_eq!(en2, [[1; 4], [2; 4]]);
+    }
+
     #[test]
     fn a_share_takes_its_btcagent_sessions_target() {
         let (t, bits) = target_of(1.0);
@@ -850,6 +1041,7 @@ mod tests {
             pool_target: t,
             pool_bits: bits,
             session_targets: Arc::new(HashMap::from([(7u16, (ts, sbits))])),
+            clean_gen: 0,
         };
         assert_eq!(job.target_for(&[0, 0, 0, 7]), (ts, sbits, 7));
         assert_eq!(job.target_for(&[0, 0, 0, 8]), (t, bits, 8));

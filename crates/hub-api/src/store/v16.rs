@@ -237,9 +237,32 @@ pub fn lock_database(path: &str) -> Result<DbLock> {
     Ok(DbLock(None))
 }
 
-#[cfg(not(unix))]
-pub fn lock_database(_: &str) -> Result<DbLock> {
-    Ok(DbLock(None))
+/// Take the lock of the database at `path` (`<path>.lock`): opened to share with no other handle,
+/// the file is Windows' to keep from a second process until this one ends.
+#[cfg(windows)]
+pub fn lock_database(path: &str) -> Result<DbLock> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let name = format!("{path}.lock");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&name)
+    {
+        Ok(f) => Ok(DbLock(Some(f))),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            bail!("another hb-hub runs on {path}: stop it first")
+        }
+        Err(e) => Err(e).with_context(|| format!("opening {name}")),
+    }
+}
+
+/// Where no file can be locked, two hubs on one database cannot be told apart: none runs.
+#[cfg(not(any(unix, windows)))]
+pub fn lock_database(path: &str) -> Result<DbLock> {
+    bail!("{path} cannot be locked on this platform")
 }
 
 fn meta_in(c: &Connection, k: &str) -> rusqlite::Result<Option<String>> {
@@ -414,12 +437,14 @@ impl Store {
 
     /// What waited for the block's first submission was released, or dropped.
     pub fn pending_block_released(&mut self, hash: &Key32, now_ms: u64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pending_blocks SET released_ms = ?2, updated_ms = ?2
-             WHERE block_hash = ?1 AND released_ms IS NULL",
-            params![blob(hash), ms_i64(now_ms)],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "UPDATE pending_blocks SET released_ms = ?2, updated_ms = ?2
+                 WHERE block_hash = ?1 AND released_ms IS NULL",
+                params![blob(hash), ms_i64(now_ms)],
+            )?;
+            Ok(())
+        })
     }
 
     /// `bitcoind` answered for a block: its bytes go, the row stays.
@@ -430,12 +455,14 @@ impl Store {
         reason: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pending_blocks SET state = ?2, reason = ?3, raw_block = x'', updated_ms = ?4
-             WHERE block_hash = ?1 AND state = 'queued'",
-            params![blob(hash), state.as_str(), reason, ms_i64(now_ms)],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "UPDATE pending_blocks SET state = ?2, reason = ?3, raw_block = x'', updated_ms = ?4
+                 WHERE block_hash = ?1 AND state = 'queued'",
+                params![blob(hash), state.as_str(), reason, ms_i64(now_ms)],
+            )?;
+            Ok(())
+        })
     }
 
     // ---- the payment guard (B9) ----
@@ -448,7 +475,7 @@ impl Store {
     }
 
     pub fn put_anchor_script(&mut self, script: &[u8]) -> Result<()> {
-        self.put_meta(ANCHOR_SCRIPT, hex::encode(script))
+        self.durably(|tx| Ok(Self::put_meta_tx(tx, ANCHOR_SCRIPT, hex::encode(script))?))
     }
 
     /// The anchor output the next distribution must spend. `None`: no distribution may be made.
@@ -527,7 +554,7 @@ impl Store {
     }
 
     pub fn put_reconciled_height(&mut self, h: u32) -> Result<()> {
-        self.put_meta(RECONCILED_HEIGHT, h.to_string())
+        self.durably(|tx| Ok(Self::put_meta_tx(tx, RECONCILED_HEIGHT, h.to_string())?))
     }
 
     /// Whether the hub recorded `txid` as its own, or an operator accounted for it.
@@ -547,15 +574,51 @@ impl Store {
     /// The payment (its first transaction) the hub journaled `txid` for: a fee bump it built
     /// for an external signer is one even once its PSBT is gone.
     pub fn journal_origin(&self, txid: &Key32) -> Result<Option<Key32>> {
-        Ok(self
-            .conn
-            .prepare_cached(
-                "SELECT origin_txid FROM spend_journal
-                 WHERE candidate_txid = ?1 AND kind NOT IN ('operator_spend', 'ignored_spend')
-                 ORDER BY seq LIMIT 1",
-            )?
-            .query_row(params![blob(txid)], |r| key(r.get(0)?))
-            .optional()?)
+        Ok(Self::journal_origin_in(&self.conn, txid)?)
+    }
+
+    fn journal_origin_in(c: &Connection, txid: &Key32) -> rusqlite::Result<Option<Key32>> {
+        c.prepare_cached(
+            "SELECT origin_txid FROM spend_journal
+             WHERE candidate_txid = ?1 AND kind NOT IN ('operator_spend', 'ignored_spend')
+             ORDER BY seq LIMIT 1",
+        )?
+        .query_row(params![blob(txid)], |r| key(r.get(0)?))
+        .optional()
+    }
+
+    /// The first transaction of the payment (or transfer) `txid` is one of: itself, unless it is
+    /// a fee bump, sent or written out for an external signer.
+    pub(super) fn origin_of(c: &Connection, txid: &Key32) -> rusqlite::Result<Key32> {
+        for table in ["tx_candidates", "wallet_psbts"] {
+            let origin = c
+                .prepare_cached(&format!("SELECT origin FROM {table} WHERE txid = ?1"))?
+                .query_row(params![blob(txid)], |r| key(r.get(0)?))
+                .optional()?;
+            if let Some(o) = origin {
+                return Ok(o);
+            }
+        }
+        Ok(Self::journal_origin_in(c, txid)?.unwrap_or(*txid))
+    }
+
+    /// The txid the payment of `origin` is recorded under, `txid` one of its transactions: that
+    /// of the one that confirmed, once one has. `None` when it is no payment to miners.
+    pub(super) fn payment_row(
+        c: &Connection,
+        txid: &Key32,
+        origin: &Key32,
+    ) -> rusqlite::Result<Option<Key32>> {
+        c.prepare_cached(
+            "SELECT txid FROM distributions WHERE txid IN
+               (SELECT ?1 UNION SELECT ?2
+                UNION SELECT txid FROM tx_candidates WHERE origin = ?2
+                UNION SELECT candidate_txid FROM spend_journal WHERE origin_txid = ?2
+                  AND kind NOT IN ('operator_spend', 'ignored_spend'))
+             ORDER BY rowid LIMIT 1",
+        )?
+        .query_row(params![blob(txid), blob(origin)], |r| key(r.get(0)?))
+        .optional()
     }
 
     /// Every transaction that could still be the payment `payment`, one as it was signed or as
@@ -565,15 +628,16 @@ impl Store {
         let mut raws: Vec<Vec<u8>> = Vec::new();
         {
             let mut q = self.conn.prepare_cached(
-                "WITH payment (id) AS
-                   (SELECT ?1 UNION SELECT origin FROM tx_candidates WHERE txid = ?1)
+                "WITH payment (id) AS (SELECT ?1 UNION SELECT ?2)
                  SELECT raw FROM tx_candidates WHERE origin IN payment
                  UNION ALL SELECT raw FROM wallet_txs WHERE txid IN payment
                  UNION ALL SELECT raw FROM distributions WHERE txid IN payment AND raw IS NOT NULL
                  UNION ALL SELECT psbt FROM wallet_psbts
                    WHERE origin IN payment OR txid IN payment",
             )?;
-            for raw in q.query_map(params![blob(payment)], |r| r.get::<_, Vec<u8>>(0))? {
+            let origin = Self::origin_of(&self.conn, payment)?;
+            let ids = params![blob(payment), blob(&origin)];
+            for raw in q.query_map(ids, |r| r.get::<_, Vec<u8>>(0))? {
                 raws.push(raw?);
             }
         }
@@ -1010,7 +1074,7 @@ impl Store {
         meta: Meta,
     ) -> Result<()> {
         let witness = self.witness_file.clone();
-        let displaced = self.unconfirmed_sharing_input(raw)?;
+        let displaced = self.payments_sharing_input(raw)?;
         self.durably(|tx| {
             for origin in &displaced {
                 Self::displace(tx, origin, true)?;
@@ -1063,26 +1127,26 @@ impl Store {
         Ok(true)
     }
 
-    /// The recorded distributions in no block that never can be in one with `raw`: every
-    /// transaction of each spends a coin `raw` does. One whose fee bump alone does may still
-    /// confirm as it was first signed.
-    fn unconfirmed_sharing_input(&self, raw: &[u8]) -> Result<Vec<Key32>> {
+    /// The recorded payments, by their first transactions, that never can be in the chain
+    /// `raw` is final in: every transaction of each spends a coin `raw` does. One whose fee bump
+    /// alone does may still confirm as it was first signed. One recorded as confirmed was
+    /// reorganised away.
+    fn payments_sharing_input(&self, raw: &[u8]) -> Result<Vec<Key32>> {
         let spent = tx_inputs(raw).unwrap_or_default();
-        let mut q = self.conn.prepare(
-            "SELECT txid FROM distributions
-             WHERE confirmed_height IS NULL AND status <> 'replaced'",
-        )?;
-        let waiting = q
+        let mut q = self
+            .conn
+            .prepare("SELECT txid FROM distributions WHERE status <> 'replaced'")?;
+        let recorded = q
             .query_map([], |r| key(r.get(0)?))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut out = Vec::new();
-        for origin in waiting {
-            let variants = self.payment_variants(&origin)?;
+        for row in recorded {
+            let variants = self.payment_variants(&row)?;
             let displaced = variants.iter().all(|(_, r)| {
                 tx_inputs(r).is_some_and(|inputs| inputs.iter().any(|i| spent.contains(i)))
             });
             if displaced && !variants.is_empty() {
-                out.push(origin);
+                out.push(Self::origin_of(&self.conn, &row)?);
             }
         }
         Ok(out)

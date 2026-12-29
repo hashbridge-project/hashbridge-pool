@@ -240,6 +240,12 @@ fn miners_by_script(state: &HubState) -> BTreeMap<Vec<u8>, Vec<Key32>> {
     m
 }
 
+/// Whether `script` is one the hub moves its own coins to: its payout address, cold storage, or
+/// its anchor's.
+fn hubs_own(script: &[u8], own: &Own<'_>, anchor: &[u8]) -> bool {
+    script == anchor || script == own.payout_script || Some(script) == own.cold_script
+}
+
 /// A transaction the database has no record of. Whether it is accounted for now.
 #[allow(clippy::too_many_arguments)]
 fn one(
@@ -270,14 +276,22 @@ fn one(
             ""
         }
     ));
-    // Its outputs to others than the wallet.
+    // Its outputs to others than the wallet. The anchor it made is the hub's, whoever mines to that
+    // address; any other output to a miner's script may be what they were owed, at an address of
+    // the hub's own too: taken for a move of the wallet's coins, it would be paid again.
+    let made = anchor_outputs(&u.raw, anchor).first().copied();
     let mut outputs = Vec::new();
+    let mut unclear = None;
     for (vout, o) in tx.outputs.iter().enumerate() {
-        let ours = o.script == anchor
-            || o.script == own.payout_script
-            || Some(&o.script[..]) == own.cold_script
-            || (!miners.contains_key(&o.script) && wallet.is_mine(&o.script)?);
+        let miner = miners.contains_key(&o.script);
+        let hubs = hubs_own(&o.script, own, anchor);
+        let ours = made == Some(vout as u32) || (!miner && (hubs || wallet.is_mine(&o.script)?));
         if !ours {
+            // A sweep to cold storage, or change, of a transaction that no anchor shows to be a
+            // payment.
+            if miner && hubs && !bears_anchor {
+                unclear.get_or_insert(o.value);
+            }
             let who = match miners.get(&o.script).map(Vec::as_slice) {
                 Some([one]) => hubledger::keys::npub_encode(one),
                 Some(_) => "several miners on one script".into(),
@@ -356,6 +370,15 @@ fn one(
             }
         },
         None => {
+            if let Some(sats) = unclear {
+                rep.open.push(format!(
+                    "{shown} moves {sats} sats to an address of the hub's that a miner is paid at \
+                     too, and bears no payment anchor: set wallet.witness_file to the hub's \
+                     witness file if it paid that miner, or --ignore-operator-spend {shown} if it \
+                     moved the wallet's own coins"
+                ));
+                return Ok(false);
+            }
             let mut s = Vec::new();
             for (_, o) in &outputs {
                 let Some([npub]) = miners.get(&o.script).map(Vec::as_slice) else {
@@ -636,18 +659,21 @@ fn ignore(
     }
     let miners = miners_by_script(state);
     let tx = tx_of(&raw).with_context(|| format!("{shown} cannot be read"))?;
-    if let Some(o) = tx
-        .outputs
-        .iter()
-        .find(|o| miners.contains_key(&o.script) && o.script != own.payout_script)
-    {
+    // One that bears the anchor is a payment, at whatever address of the hub's a miner is paid;
+    // without, what goes to one is the operator's to say.
+    let made = anchor_outputs(&raw, anchor).first().copied();
+    if let Some((_, o)) = tx.outputs.iter().enumerate().find(|(vout, o)| {
+        made != Some(*vout as u32)
+            && miners.contains_key(&o.script)
+            && (made.is_some() || !hubs_own(&o.script, own, anchor))
+    }) {
         bail!(
             "{shown} pays a miner {} sats: it is a payment to --adopt, and ignoring it would \
              pay them again",
             o.value
         );
     }
-    if !anchor_outputs(&raw, anchor).is_empty() {
+    if made.is_some() {
         rep.lines.push(format!(
             "{shown} bears the hub's payment anchor and pays no miner this database knows"
         ));
@@ -680,11 +706,22 @@ fn void(
     if variants.is_empty() {
         bail!("{shown} is no payment this database holds the transaction of");
     }
+    // By whichever of its transactions the operator names it: the debits are the payment's.
+    let owed = match store.payment_debits(txid)? {
+        Some((status, _)) if status == "replaced" => {
+            rep.lines
+                .push(format!("{shown}: its miners were credited again before"));
+            return Ok(());
+        }
+        Some((_, sats)) if sats > 0 => sats,
+        _ => bail!("{shown} paid no miner: there is nobody to credit, and nothing was voided"),
+    };
+    let origin = store.journal_origin(txid)?.unwrap_or(*txid);
     let (tip, spent) = spenders(wallet, anchor)?;
     for (by, h) in spent.values().copied().collect::<BTreeSet<_>>() {
         if by == *txid
             || variants.iter().any(|(t, _)| *t == by)
-            || store.journal_origin(&by)? == Some(*txid)
+            || store.journal_origin(&by)? == Some(origin)
         {
             bail!(
                 "{shown} is in block {h}{}: it was paid",
@@ -734,7 +771,8 @@ fn void(
         return Ok(());
     }
     rep.lines.push(format!(
-        "{shown} was replaced by {} and never can confirm: its miners are credited again",
+        "{shown} was replaced by {} and never can confirm: its miners are credited again, \
+         {owed} sats",
         replaced_by
             .iter()
             .map(|t| display_hex(&t.0))
@@ -742,7 +780,11 @@ fn void(
             .join(" and ")
     ));
     if !ask.dry_run {
-        store.recredit_replaced_payment(txid, own.now_ms)?;
+        let (credited, _) = store.void_payment(txid, own.now_ms)?;
+        let sats: i64 = credited.iter().map(|e| e.sats).sum();
+        if sats != owed {
+            bail!("{shown}: {sats} sats were credited again, not the {owed} it debited");
+        }
     }
     Ok(())
 }
@@ -1137,6 +1179,7 @@ mod tests {
         state: HubState,
         meta: Meta,
         witness: Option<std::path::PathBuf>,
+        cold: Option<Vec<u8>>,
     }
 
     impl Db {
@@ -1152,6 +1195,7 @@ mod tests {
                 state,
                 meta,
                 witness: None,
+                cold: None,
             }
         }
 
@@ -1214,7 +1258,7 @@ mod tests {
         fn run(&mut self, wallet: &Wallet, ask: &Ask) -> Result<Report> {
             let own = Own {
                 payout_script: &script(0xcc),
-                cold_script: None,
+                cold_script: self.cold.as_deref(),
                 witness_file: self.witness.as_deref(),
                 now_ms: 1,
             };
@@ -1392,6 +1436,172 @@ mod tests {
         assert!(db.run(&w, &void).unwrap().open.is_empty());
         assert_eq!(db.balance(&ALICE), 5_000);
         assert_eq!(db.status(&origin), "replaced");
+    }
+
+    /// The operator names a payment by the transaction an explorer shows, its newest fee bump: its
+    /// miners are credited what the payment debited, under whichever of its ids. So they are when
+    /// a block had it, and was reorganised away with it.
+    #[test]
+    fn a_payment_is_voided_by_any_of_its_transactions() {
+        for confirmed in [None, Some(false), Some(true)] {
+            for by_bump in [false, true] {
+                let mut w = Wallet::default();
+                let (mut db, init) = Db::anchored(&mut w);
+                let first = payment(&[out(&init, 0), coin(2)], &[(script(1), 5_000)]);
+                let origin = db.pay(&first, 5_000);
+                let bump = payment(
+                    &[out(&init, 0), coin(2)],
+                    &[(script(1), 5_000), (script(0xcc), 1)],
+                );
+                db.store
+                    .put_bump(
+                        &origin,
+                        "distribution",
+                        &id(&bump),
+                        &bump,
+                        Default::default(),
+                        1,
+                    )
+                    .unwrap();
+                // Confirmed at 20 as it was first signed, or as its bump, whose id it has then.
+                let row = match confirmed {
+                    None => origin,
+                    Some(as_bump) => {
+                        let (to, raw) = if as_bump {
+                            (id(&bump), &bump)
+                        } else {
+                            (origin, &first)
+                        };
+                        db.store
+                            .set_payment(&origin, &origin, &to, raw, raw, Some(20))
+                            .unwrap();
+                        assert_eq!(db.status(&to), "confirmed");
+                        to
+                    }
+                };
+                // What the chain has now: another payment of the anchor, to Bob.
+                let rival = payment(&[out(&init, 0)], &[(script(2), 4_000)]);
+                w.mined(&rival, 21);
+                w.tip = 60;
+                let named = if by_bump { id(&bump) } else { origin };
+                let ask = Ask {
+                    adopt: true,
+                    void_conflicted: vec![named],
+                    ..Default::default()
+                };
+                let rep = db.run(&w, &ask).unwrap();
+                let case = format!("confirmed {confirmed:?}, by its bump {by_bump}: {rep:?}");
+                assert!(rep.open.is_empty(), "{case}");
+                assert_eq!(db.balance(&ALICE), 5_000, "{case}");
+                assert_eq!(db.balance(&BOB), -4_000, "{case}");
+                assert_eq!(db.status(&row), "replaced", "{case}");
+                assert!(db.store.watched_payments().unwrap().is_empty(), "{case}");
+                // Asked again, it credits nothing more.
+                db.run(&w, &ask).unwrap();
+                assert_eq!(db.balance(&ALICE), 5_000, "{case}");
+                // What settles next settles nothing the rival did.
+                let next = payment(&[out(&rival, 0)], &[(script(2), 1_000)]);
+                db.pay(&next, 5_000);
+                let ids: Vec<Key32> = db
+                    .store
+                    .miner_obligations(&ALICE)
+                    .unwrap()
+                    .iter()
+                    .map(|o| o.2)
+                    .collect();
+                assert!(ids.windows(2).all(|p| p[0] == p[1]), "{case}: {ids:?}");
+            }
+        }
+    }
+
+    /// A transaction that is no payment to miners has nobody to credit: the operator is told so,
+    /// and the hub stays frozen, rather than told that miners were.
+    #[test]
+    fn voiding_what_paid_no_miner_is_refused() {
+        let mut w = Wallet::default();
+        let (mut db, _) = Db::anchored(&mut w);
+        let sweep = tx(&[coin(3)], &[(script(0xcc), 9)]);
+        db.store
+            .put_wallet_tx(&id(&sweep), &sweep, "sweep", 1, None)
+            .unwrap();
+        let other = tx(&[coin(3)], &[(script(0xcc), 8)]);
+        db.store
+            .put_wallet_tx(&id(&other), &other, "sweep", 1, None)
+            .unwrap();
+        w.mined(&other, 30);
+        w.tip = 60;
+        db.store.freeze("the test", false).unwrap();
+        let ask = Ask {
+            void_conflicted: vec![id(&sweep)],
+            ..Default::default()
+        };
+        let err = db.run(&w, &ask).unwrap_err().to_string();
+        assert!(err.contains("paid no miner"), "{err}");
+        assert!(db.store.frozen().unwrap().0.is_some(), "still frozen");
+    }
+
+    /// A miner may be paid at an address of the hub's own: the payout address, the anchor's or
+    /// cold storage. What the hub paid there is a payment, and is debited, or it is made twice.
+    #[test]
+    fn a_miner_on_an_address_of_the_hubs_is_debited() {
+        let cold = script(0xdd);
+        for own in [script(0xcc), anchor_script(), cold.clone()] {
+            let mut w = Wallet::default();
+            let (mut db, init) = Db::anchored(&mut w);
+            db.cold = Some(cold.clone());
+            db.state.pay_scripts.insert(ALICE, ScriptHex(own.clone()));
+            let d = payment(&[out(&init, 0)], &[(own.clone(), 5_000)]);
+            w.mined(&d, 30);
+            w.tip = 60;
+            // It is not the operator's own either: ignored, it would be paid again.
+            let ignore = Ask {
+                ignore_operator_spend: vec![id(&d)],
+                ..Default::default()
+            };
+            assert!(db.run(&w, &ignore).is_err(), "{own:02x?}");
+            let rep = db.run(&w, &adopt()).unwrap();
+            assert!(rep.open.is_empty(), "{rep:?}");
+            assert_eq!(db.balance(&ALICE), -5_000, "{own:02x?}: {rep:?}");
+            assert_eq!(db.store.anchor_outpoint().unwrap(), Some(out(&d, 0)));
+        }
+    }
+
+    /// The anchor a payment makes is the hub's, whoever mines to its address; and a sweep to a
+    /// cold address someone mines to may be theirs or the hub's: that is the operator's to say.
+    #[test]
+    fn the_anchor_and_a_sweep_are_no_miners_payout() {
+        let mut w = Wallet::default();
+        let (mut db, init) = Db::anchored(&mut w);
+        db.state
+            .pay_scripts
+            .insert(ALICE, ScriptHex(anchor_script()));
+        let d = payment(&[out(&init, 0)], &[(script(2), 4_000)]);
+        w.mined(&d, 30);
+        w.tip = 60;
+        assert!(db.run(&w, &adopt()).unwrap().open.is_empty());
+        assert_eq!((db.balance(&ALICE), db.balance(&BOB)), (0, -4_000));
+
+        db.cold = Some(script(0xdd));
+        db.state.pay_scripts.insert(ALICE, ScriptHex(script(0xdd)));
+        let sweep = tx(&[coin(5)], &[(script(0xdd), 90_000)]);
+        w.mined(&sweep, 61);
+        w.tip = 70;
+        let rep = db.run(&w, &adopt()).unwrap();
+        assert!(
+            rep.open
+                .iter()
+                .any(|o| o.contains("--ignore-operator-spend")),
+            "{rep:?}"
+        );
+        assert_eq!(db.balance(&ALICE), 0, "no guess");
+        let ignore = Ask {
+            adopt: true,
+            ignore_operator_spend: vec![id(&sweep)],
+            ..Default::default()
+        };
+        let rep = db.run(&w, &ignore).unwrap();
+        assert!(rep.open.is_empty(), "{rep:?}");
+        assert_eq!(db.balance(&ALICE), 0);
     }
 
     /// The hub bumped a payment twice before its database was restored. One bump confirmed; the

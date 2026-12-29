@@ -517,6 +517,7 @@ type Keysets = HashMap<String, Result<Vec<(u64, PublicKey)>, String>>;
 type Mine = BTreeMap<String, Vec<([u8; 33], u64, String, String)>>;
 
 /// Rules 12(a) and (b) on the miner's issuances: what verifies is credited.
+#[allow(clippy::too_many_arguments)]
 fn issuances(
     cfg: &AuditConfig,
     src: &dyn Sources,
@@ -525,7 +526,8 @@ fn issuances(
     key: &hubledger::SigningKey,
     keysets: &mut Keysets,
     mine: &mut Mine,
-) -> Result<()> {
+    seen_parts: &mut BTreeMap<String, (u64, u64)>,
+) -> Result<bool> {
     let hub = g.keys.current();
     let mut all = Vec::new();
     let mut binding = Value::Null;
@@ -587,17 +589,24 @@ fn issuances(
         );
     }
     out.mode_b = binding_b;
-    let (mut seen_iss, mut seen_ev, mut seen_b) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let miner_hex = cfg.miner_npub.hex();
+    let prev_parts = g.kept.and_then(|k| k.miner_issuances.get(&miner_hex));
+    let (mut seen_iss, mut seen_ev, mut seen_b, mut seen_ledger_ids) = (
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+    );
+    let mut parts_regressed = false;
     for iss in &all {
         out.issuances_checked += 1;
         let id = iss["issuance_id"].as_str().unwrap_or("").to_string();
         let short = id[..id.len().min(16)].to_string();
         let ks_id = iss["keyset"].as_str().unwrap_or("").to_string();
         let sats = iss["sats"].as_u64().unwrap_or(0);
-        let (pf, pu) = (
-            iss["parts"]["federation"].as_u64().unwrap_or(0),
-            iss["parts"]["upstream"].as_u64().unwrap_or(0),
-        );
+        let pf_opt = iss["parts"]["federation"].as_u64();
+        let pu_opt = iss["parts"]["upstream"].as_u64();
+        let (pf, pu) = (pf_opt.unwrap_or(0), pu_opt.unwrap_or(0));
         let outputs = iss["outputs"].as_array().cloned().unwrap_or_default();
         // One issuance, one event, one output: each counts once.
         let ev_id = iss["auth_event"]["id"].as_str().unwrap_or("").to_string();
@@ -682,13 +691,46 @@ fn issuances(
                 return Err("its id is not its outputs'".into());
             }
             let sum = asked.iter().try_fold(0u64, |s, (a, _)| s.checked_add(*a));
-            if sum != Some(sats) || pf.checked_add(pu) != Some(sats) {
+            let (Some(pf_v), Some(pu_v)) = (pf_opt, pu_opt) else {
+                return Err("missing or non-unsigned parts.federation / parts.upstream".into());
+            };
+            if sum != Some(sats) || pf_v.checked_add(pu_v) != Some(sats) {
                 return Err(format!(
                     "the ledger debited {} sats for outputs worth {}",
-                    pf.saturating_add(pu),
+                    pf_v.saturating_add(pu_v),
                     sum.map_or("too much".into(), |s| s.to_string())
                 ));
             }
+            let ids_arr = iss["ledger_entry_ids"]
+                .as_array()
+                .ok_or_else(|| "missing ledger_entry_ids".to_string())?;
+            let active_paths = usize::from(pf_v > 0) + usize::from(pu_v > 0);
+            let expected_entries = 2 * active_paths;
+            if ids_arr.len() != expected_entries {
+                return Err(format!(
+                    "lists {} ledger_entry_ids for {active_paths} active path(s), expected {expected_entries}",
+                    ids_arr.len()
+                ));
+            }
+            let mut local_ids = HashSet::with_capacity(ids_arr.len());
+            for raw_id in ids_arr {
+                let eid = raw_id.as_i64().filter(|&v| v > 0).ok_or_else(|| {
+                    "has a non-positive or non-integer ledger_entry_id".to_string()
+                })?;
+                if !local_ids.insert(eid) || seen_ledger_ids.contains(&eid) {
+                    return Err(format!("reuses ledger_entry_id {eid}"));
+                }
+            }
+            if let Some(&(old_f, old_u)) = prev_parts.and_then(|m| m.get(&id)) {
+                if (old_f, old_u) != (pf_v, pu_v) {
+                    parts_regressed = true;
+                    return Err(format!(
+                        "changed its path parts from (federation={old_f}, upstream={old_u}) to \
+                         (federation={pf_v}, upstream={pu_v})"
+                    ));
+                }
+            }
+            seen_ledger_ids.extend(local_ids);
             Ok(())
         })();
         if let Err(why) = &a {
@@ -795,9 +837,22 @@ fn issuances(
             out.mode_b = true;
             out.verified.0 = out.verified.0.saturating_add(pf);
             out.verified.1 = out.verified.1.saturating_add(pu);
+            seen_parts.insert(id, (pf, pu));
         }
     }
-    Ok(())
+    if complete {
+        if let Some(prev) = prev_parts {
+            for id in prev.keys() {
+                if !seen_iss.contains(id) {
+                    parts_regressed = true;
+                    let short = &id[..id.len().min(16)];
+                    out.findings
+                        .push(format!("12(a): issuance {short}, listed before, is gone"));
+                }
+            }
+        }
+    }
+    Ok(parts_regressed)
 }
 
 pub(crate) fn check(cfg: &AuditConfig, src: &dyn Sources, g: &Given<'_>) -> Result<Outcome> {
@@ -858,11 +913,37 @@ pub(crate) fn check(cfg: &AuditConfig, src: &dyn Sources, g: &Given<'_>) -> Resu
     let mut seen = EhashSeen {
         hold_ms: pinned,
         keysets: BTreeMap::new(),
+        miner_issuances: g
+            .kept
+            .map(|k| k.miner_issuances.clone())
+            .unwrap_or_default(),
     };
     let mut keysets: Keysets = HashMap::new();
     let mut mine: Mine = BTreeMap::new();
+    let mut parts_regressed = false;
     match cfg.miner_key.as_ref() {
-        Some(key) => issuances(cfg, src, g, &mut out, key, &mut keysets, &mut mine)?,
+        Some(key) => {
+            let mut cur_parts = BTreeMap::new();
+            parts_regressed = issuances(
+                cfg,
+                src,
+                g,
+                &mut out,
+                key,
+                &mut keysets,
+                &mut mine,
+                &mut cur_parts,
+            )?;
+            if !parts_regressed {
+                let entry = seen
+                    .miner_issuances
+                    .entry(cfg.miner_npub.hex())
+                    .or_default();
+                for (id, parts) in cur_parts {
+                    entry.insert(id, parts);
+                }
+            }
+        }
         None => out.notes.push(
             "the hub mints eHash (mode B), and rule 12 reads the miner's issuances with its key: \
              set [miner] nsec_file. Rules 12(a) and (b) did not run, and rule 5 waits no hold \
@@ -874,7 +955,7 @@ pub(crate) fn check(cfg: &AuditConfig, src: &dyn Sources, g: &Given<'_>) -> Resu
     // (c) the public lists, the counters and the account.
     let liab = verified(src.hub_get("/ehash/liabilities", None)?, &hub)?;
     let mut totals = Some((0u64, 0u64));
-    let mut regressed = false;
+    let mut regressed = parts_regressed;
     let mut ids = HashSet::new();
     for k in liab["keysets"].as_array().cloned().unwrap_or_default() {
         let id = k["id"].as_str().unwrap_or("").to_string();

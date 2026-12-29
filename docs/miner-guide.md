@@ -142,10 +142,11 @@ publish = false                 # true once a run has passed
 ```
 
 `hb-miner init` prints this config for you, with `from_height` at the chain's height
-as you ran it and `grace_blocks` from the hub's distribution interval. For a federated
-hub it names `p2pool_api`, available from signed `/hub` when enabled: the auditor refuses to
-run until you set it, and without it no federated block is audited (the report says
-so). Publish evidence once a run has passed: an auditor set up wrong would publish
+as you ran it and `grace_blocks` from the hub's distribution interval. When signed
+`/hub` advertises `p2pool_api`, `hb-miner init` fills it in automatically; otherwise it
+leaves `p2pool_api` commented out so you can set the node read API your federated hub's
+operator publishes (without it no federated block is audited, and the report says so).
+Publish evidence once a run has passed: an auditor set up wrong would publish
 failures that are its own.
 
 `grace_blocks` is how long after a block matures rule 5 waits for the hub to pay it. A
@@ -172,19 +173,33 @@ What the auditor checks of an explorer's answers:
 
 - every header hashes to the block it names, carries bits within the chain's
   proof-of-work limit and meets them;
-- the headers a run reads link by their previous-block hash, and on mainnet and signet
-  their difficulty follows the retarget rules: unchanged within a 2016-block period,
-  at most four times easier across one, and from the anchor (and from the block the
-  last run read, with `state_file`) no easier than that allows;
+- on mainnet, without a configured anchor, the auditor anchors to a built-in
+  mainnet checkpoint (block 900,000); within 4,032 blocks of an anchor (the
+  checkpoint, `anchor_height`/`anchor_hash`, or rolled/saved anchors in `state_file`),
+  headers link continuously by their previous-block hash; across longer spans above
+  an anchor on mainnet and signet, the auditor steps across each 2,016-block retarget
+  boundary—requiring a full 10-header `prev_hash`-linked PoW batch, non-future
+  timestamps within 7,200 s of the auditor's clock, period-constant bits, and
+  Bitcoin's exact retarget `nBits` computed from the epoch's opening and closing
+  timestamps (clamped to `[1/4, 4]` times the 2-week target timespan and capped at the
+  chain's proof-of-work limit), without linking skipped intra-epoch blocks—and saves
+  the highest reached retarget anchor to `state_file` once it is at least 12 blocks
+  below the tip;
 - a block's transactions match its merkle root, with no transaction listed twice;
 - header times, difficulty and the median time past come from those headers, and a
   block's reward from its coinbase, whose merkle branch must reach the header.
 
 What an explorer can still do: hide a block (a payment in it is then missing from
 rule 5), or report a chain that is not the best one, as long as every block in it
-carries real work at a difficulty the rules allow. From an anchor on mainnet that
-costs as much as mining. Without an anchor, a first run takes the difficulty it
-starts from on the explorer's word. Off mainnet it costs nothing at all, as above.
+carries real work at a difficulty the rules allow. On mainnet, within 4,032 blocks of a
+configured or persisted anchor, that costs as much as mining the whole span; across
+longer spans stepped from an old anchor or the built-in checkpoint, forging a false
+branch requires mining 10 linked headers per 2,016-block boundary at each epoch's exact
+retargeted difficulty rather than every skipped block in between (because the explorer
+chooses boundary timestamps, a forged branch can drop difficulty fourfold per period and
+costs about 12 blocks of work at the anchor's difficulty in total), so pin
+`anchor_height`/`anchor_hash` near `from_height` when possible. Off mainnet it costs
+nothing at all, as above.
 An explorer whose tip is below the block the last run read 12 deep is behind, and the
 audit stops until it catches up: try again later. One that shows another block there
 stops the audit too; check with another explorer or your own node, and if the chain

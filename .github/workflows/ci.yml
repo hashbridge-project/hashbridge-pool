@@ -39,6 +39,7 @@ jobs:
         with:
           node-version: "20"
       - run: node web/hb.test.js
+      - run: node web/app.test.js
       - uses: dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Ensure installer test dependencies
@@ -89,6 +90,8 @@ jobs:
         run: |
           bash scripts/regtest-smoke.sh
           BDK=1 bash scripts/regtest-smoke.sh
+          RBF=1 bash scripts/regtest-smoke.sh
+          MINT=1 bash scripts/regtest-smoke.sh
           FRAGMENTED=1 bash scripts/regtest-smoke.sh
           CHEAT=underpay EXPECT_RULE=5 bash scripts/regtest-smoke.sh
       - name: Build digest-pinned bitcoind image for Core RBF check

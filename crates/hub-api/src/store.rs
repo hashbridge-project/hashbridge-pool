@@ -108,6 +108,21 @@
 //! which would pay without spending the anchor and lose the blocks still to be submitted,
 //! refuses the file.
 
+//! Version 17 adds the work clocks and the daily route and receipt totals, and version 18
+//! keeps the splits of a miner named by an address alone apart (amendment 63).
+
+//! Schema version 19 (amendment 64) adds `node_submits`: each hub-share sent to the node, with
+//! what sending it again takes, from the commit of its `hub_shares` row until the node's
+//! last word on it, and how often it was sent. A `queued` one is sent again on a new link and
+//! after a restart; an
+//! `undecided` one the node has, or may have, and the share chain is yet to show.
+//! `sv1_submits` holds the same of a block-level share for an SV1 pool, the operator's or a
+//! miner's own account there, for as long as the session it was found on.
+//! The rows of both that are blocks are on disk (`synchronous = FULL`) before the miner is
+//! answered. `hub_shares.accepted` is NULL until the share is decided. The version is raised
+//! so an older build, which would neither send the rows again nor close them, refuses the file.
+
+use crate::engine::NodeSubmit;
 use crate::state::*;
 use anyhow::{anyhow, bail, Context, Result};
 use hubledger::account::AccountReceipt;
@@ -131,7 +146,22 @@ pub use v16::{
     PendingBlockRow, PendingBlockState, Witnessed,
 };
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread's stores committed through [`Store::durably`].
+    static DURABLE_COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Commits of this thread that were synced to disk ([`Store::durably`]).
+#[cfg(test)]
+pub(crate) fn durable_commits() -> u64 {
+    DURABLE_COMMITS.with(|c| c.get())
+}
+
+/// What version 18 gave as the reason of a hub-share it had sent, until the node answered.
+const V18_UNANSWERED: &str = "no answer from the node before a restart";
 const OLD_SHARES: &str = "SELECT id,accepted_ms FROM shares WHERE id>?1 ORDER BY id LIMIT ?2";
 const DELETE_OLD_SHARES: &str = "DELETE FROM shares WHERE id>?1 AND id<=?2
     AND NOT EXISTS (SELECT 1 FROM hub_shares h WHERE h.share_hash=shares.share_hash)";
@@ -290,6 +320,43 @@ CREATE TABLE IF NOT EXISTS hub_shares (
   block_hash      BLOB
 );
 CREATE INDEX IF NOT EXISTS hub_shares_seq ON hub_shares (snapshot_seq);
+-- What retention may take, by age: it walks this and never reads one without a verdict.
+CREATE INDEX IF NOT EXISTS hub_shares_prune_idx ON hub_shares (sent_ms)
+  WHERE block_hash IS NULL AND accepted IS NOT NULL;
+-- Hub-shares the node has not had its last word on (version 19): 'queued' ones it is to be
+-- sent (again), 'undecided' ones it has, or may have, and the share chain is yet to show.
+CREATE TABLE IF NOT EXISTS node_submits (
+  share_hash      BLOB PRIMARY KEY,
+  node_job_id     TEXT NOT NULL,
+  extranonce2     BLOB NOT NULL,
+  ntime           INTEGER NOT NULL,
+  nonce           INTEGER NOT NULL,
+  version         INTEGER NOT NULL,
+  is_block        INTEGER NOT NULL,
+  created_ms      INTEGER NOT NULL,
+  state           TEXT NOT NULL CHECK (state IN ('queued', 'undecided')),
+  -- How often it was sent. One never sent is on no share chain.
+  sends           INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS node_submits_state ON node_submits (state, created_ms);
+-- Block-level shares an SV1 pool has yet to answer for (version 19), beside their
+-- `pool_shares` or `account_pool_shares` rows. They are of a running session, the operator's
+-- (`account_id` '') or that of a miner's own account (its id in hex, and its link's `epoch`):
+-- a pool takes no share of another, so what a stopped hub left is closed when the file is
+-- opened. `version_bits` is the header's version XOR the pool job's: the bits the miner
+-- flipped, in both SV1 modes (plain SV1 sends the version's own bits under the mask).
+CREATE TABLE IF NOT EXISTS sv1_submits (
+  share_hash      BLOB PRIMARY KEY,
+  session         INTEGER NOT NULL,
+  pool_job_id     TEXT NOT NULL,
+  extranonce2     BLOB NOT NULL,
+  ntime           INTEGER NOT NULL,
+  nonce           INTEGER NOT NULL,
+  version_bits    INTEGER NOT NULL,
+  created_ms      INTEGER NOT NULL,
+  account_id      TEXT NOT NULL DEFAULT '',
+  epoch           INTEGER NOT NULL DEFAULT 0
+);
 -- What the BDK wallet signed, written before it is sent: a transaction here that the
 -- chain has not confirmed is sent again. Added without a schema bump, since a build
 -- without that wallet never touched it.
@@ -833,6 +900,9 @@ pub struct UnconfirmedDistribution {
 /// rows are keyed by now, kind, confirmed height)`.
 pub type WatchedPayment = (Key32, Key32, String, Option<u32>);
 
+/// The credits that undo a payment, and the `(kind, txid)` of the PSBTs dropped with it.
+pub type Recredited = (Vec<LedgerEntry>, Vec<(String, Key32)>);
+
 /// A payout to a miner ([`Store::miner_payouts`]): `(txid, vout, sats, confirmed height)`.
 pub type MinerPayout = (Key32, u32, u64, Option<u32>);
 
@@ -950,6 +1020,33 @@ fn path_of(s: &str) -> rusqlite::Result<Path> {
         )
     })
 }
+
+/// Where a page of undecided hub-shares ends: `(created_ms, rowid)` of its last.
+pub type UndecidedAt = (i64, i64);
+
+/// Where a page of [`Store::prune_hub_shares`] ends: `(sent_ms, rowid)` of its last.
+pub type HubShareAt = (i64, i64);
+
+/// A page of [`Store::prune_hub_shares`] after `(?1, ?2)`: the rest of that millisecond, then
+/// those after it. Two ranges, since SQLite seeks `(sent_ms, rowid) > (?1, ?2)` by `sent_ms`
+/// alone.
+const PRUNE_HUB_SHARES_PAGE: [&str; 2] = [
+    "SELECT h.share_hash, h.sent_ms, h.rowid,
+       EXISTS (SELECT 1 FROM node_submits n WHERE n.share_hash = h.share_hash)
+     FROM hub_shares h
+     WHERE h.block_hash IS NULL AND h.accepted IS NOT NULL
+       AND h.sent_ms = ?1 AND h.rowid > ?2 AND h.sent_ms < ?3
+     ORDER BY h.sent_ms, h.rowid LIMIT ?4",
+    "SELECT h.share_hash, h.sent_ms, h.rowid,
+       EXISTS (SELECT 1 FROM node_submits n WHERE n.share_hash = h.share_hash)
+     FROM hub_shares h
+     WHERE h.block_hash IS NULL AND h.accepted IS NOT NULL
+       AND h.sent_ms > ?1 AND h.sent_ms < ?3
+     ORDER BY h.sent_ms, h.rowid LIMIT ?4",
+];
+
+const ANY_UNDECIDED_BEFORE: &str = "SELECT EXISTS (SELECT 1 FROM node_submits
+     WHERE state = 'undecided' AND created_ms < ?1 LIMIT 1)";
 
 const HUB_SHARE_COLUMNS: &str =
     "share_hash, snapshot_seq, height, sent_ms, accepted, reason, block_hash";
@@ -1101,12 +1198,13 @@ impl Store {
             // version 9 `distributions.raw`; version 10 `federation_fallbacks` and
             // `fallback_snapshots`, just created; version 11 `pool_shares.pool` and
             // `upstream_pool_periods`, just created (backup pools, TDR 06b). Raising
-            // the version stops an older build from misreading it. One transaction,
+            // the version stops an older build from misreading it. Version 19's tables
+            // (`node_submits`, `sv1_submits`) are just created too. One transaction,
             // so a crash cannot add a column and keep the version.
             Some(v)
                 if [
                     "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
-                    "15", "16", "17",
+                    "15", "16", "17", "18",
                 ]
                 .contains(&v.as_str()) =>
             {
@@ -1251,6 +1349,35 @@ impl Store {
                 if old < 16 {
                     v16::migrate(&tx)?;
                 }
+                // A hub-share an older build had no answer for: retention keeps it until it is
+                // decided, so the share chain is to decide it. Version 18 wrote one as refused
+                // before it was sent, for the answer to overwrite, and so again when the link was
+                // lost (`node lost: ...`): the node may have taken it.
+                if old < 19 {
+                    tx.execute(
+                        "UPDATE hub_shares SET accepted = NULL
+                         WHERE accepted = 0 AND (reason = ?1 OR reason LIKE 'node lost: %')",
+                        [V18_UNANSWERED],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO node_submits (share_hash, node_job_id, extranonce2,
+                           ntime, nonce, version, is_block, created_ms, state)
+                         SELECT share_hash, '', x'', 0, 0, 0, block_hash IS NOT NULL, sent_ms,
+                           'undecided'
+                         FROM hub_shares WHERE accepted IS NULL",
+                        [],
+                    )?;
+                    // An older build kept nothing to send a pool's share again by, and the
+                    // session it was for ended with that hub. It may have reached the pool.
+                    tx.execute(
+                        "UPDATE pool_shares
+                         SET verdict = 'unconfirmed', code = 'hub-restart',
+                             updated_ms = MAX(updated_ms, ?1)
+                         WHERE verdict IN ('pending', 'submitted')
+                           AND share_hash NOT IN (SELECT share_hash FROM sv1_submits)",
+                        [ms_i64(hubledger::util::now_ms())],
+                    )?;
+                }
                 tx.execute(
                     "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
                     [SCHEMA_VERSION.to_string()],
@@ -1258,6 +1385,22 @@ impl Store {
                 tx.commit()?;
             }
             Some(v) => bail!("database schema version {v}, this build reads {SCHEMA_VERSION}"),
+        }
+        // A version-19 file from a build before `sv1_submits` named accounts, or before
+        // `node_submits` counted what was sent.
+        for (table, column, kind) in [
+            ("sv1_submits", "account_id", "TEXT NOT NULL DEFAULT ''"),
+            ("sv1_submits", "epoch", "INTEGER NOT NULL DEFAULT 0"),
+            ("node_submits", "sends", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+            }
         }
         let hub_hex: Option<String> = conn
             .query_row(
@@ -1309,6 +1452,17 @@ impl Store {
              WHERE verdict IN ('pending', 'submitted')",
             params![restart_ms],
         )?;
+        // Nor can a block-level share of an SV1 session that ended with the process. It may
+        // have reached the pool.
+        conn.execute(
+            "UPDATE pool_shares
+             SET verdict = 'unconfirmed', code = 'hub-restart',
+                 updated_ms = MAX(updated_ms, ?1)
+             WHERE verdict IN ('pending', 'submitted')
+               AND share_hash IN (SELECT share_hash FROM sv1_submits)",
+            params![restart_ms],
+        )?;
+        conn.execute("DELETE FROM sv1_submits", [])?;
         Ok(Self {
             conn,
             synchronous_full: sync == "FULL",
@@ -1358,6 +1512,10 @@ impl Store {
         )
         .with_context(|| format!("opening {path}"))?;
         conn.execute_batch("PRAGMA query_only = 1; PRAGMA busy_timeout = 5000;")?;
+        // One state of the database for all it reads: each statement on its own would see what a
+        // running hub committed since the last, and hold a payment against another moment's rows.
+        // The snapshot is taken by the first read, and held while the store is.
+        conn.execute_batch("BEGIN DEFERRED")?;
         match Self::schema_version(&conn)? {
             Some(SCHEMA_VERSION) => {}
             Some(v) => bail!(
@@ -1396,10 +1554,20 @@ impl Store {
 
     /// A second connection to the hub's database at `path`, for reads only: the API
     /// reads what it lists through it, off the engine lock (WAL readers never wait on
-    /// the writer). `hub` is the key the database runs on now.
+    /// the writer). `hub` is the key the database runs on now. Each query sees what is committed
+    /// by then: it holds no transaction, which would keep the WAL from being checkpointed.
     pub fn open_reader(path: &str, hub: Key32) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("opening {path}"))?;
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening {path}"))?;
         conn.execute_batch("PRAGMA query_only = 1; PRAGMA busy_timeout = 5000;")?;
+        match Self::schema_version(&conn)? {
+            Some(SCHEMA_VERSION) => {}
+            Some(v) => bail!("{path} has schema version {v}, this build reads {SCHEMA_VERSION}"),
+            None => bail!("{path} is not a hub's database"),
+        }
         let keys = Self::read_key_chain(&conn, &hub)?;
         Ok(Self {
             conn,
@@ -1502,16 +1670,17 @@ impl Store {
         ];
         let rotation = keyrot::rotation_event(old, &new.pubkey(), effective, chain, now_s);
         let confirmation = keyrot::confirmation_event(new, &rotation, now_s);
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO key_rotations (rotation, confirmation) VALUES (?1, ?2)",
-            params![
-                serde_json::to_string(&rotation)?,
-                serde_json::to_string(&confirmation)?
-            ],
-        )?;
-        Self::put_meta_tx(&tx, "hub_npub", new.pubkey().hex())?;
-        tx.commit()?;
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO key_rotations (rotation, confirmation) VALUES (?1, ?2)",
+                params![
+                    serde_json::to_string(&rotation)?,
+                    serde_json::to_string(&confirmation)?
+                ],
+            )?;
+            Self::put_meta_tx(tx, "hub_npub", new.pubkey().hex())?;
+            Ok(())
+        })?;
         self.keys = Self::read_key_chain(&self.conn, &new.pubkey())?;
         Ok((rotation, confirmation))
     }
@@ -1577,7 +1746,8 @@ impl Store {
     }
 
     pub fn put_fedwatch_undecided(&mut self, blocks: &[(u32, Key32, u64)]) -> Result<()> {
-        self.put_meta("fedwatch_undecided", serde_json::to_string(blocks)?)
+        let v = serde_json::to_string(blocks)?;
+        self.durably(|tx| Ok(Self::put_meta_tx(tx, "fedwatch_undecided", v)?))
     }
 
     /// [`Self::fedwatch_scan_from`] and [`Self::fedwatch_scanned`], in one transaction.
@@ -1586,21 +1756,25 @@ impl Store {
         from: u32,
         scanned: Option<(u32, Key32)>,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        Self::put_meta_tx(&tx, "fedwatch_scan_from", from.to_string())?;
-        if let Some((h, hash)) = scanned {
-            Self::put_meta_tx(&tx, "fedwatch_scanned", format!("{h} {}", hash.hex()))?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.durably(|tx| {
+            Self::put_meta_tx(tx, "fedwatch_scan_from", from.to_string())?;
+            if let Some((h, hash)) = scanned {
+                Self::put_meta_tx(tx, "fedwatch_scanned", format!("{h} {}", hash.hex()))?;
+            }
+            Ok(())
+        })
     }
 
     /// Run `f` in a transaction that is on disk, power loss included, once this returns. A
     /// payment is written before it leaves, and must not be lost after it has: its balances
-    /// would be owed again, and paid a second time. With `synchronous = normal` a commit
+    /// would be owed again, and paid a second time. So is whatever is committed to where the hub
+    /// cannot take it back (a snapshot whose root goes into a coinbase, its terms, its key), and
+    /// each change of what is owed or of what the wallet did. With `synchronous = normal` a commit
     /// only reaches the WAL, synced at the next checkpoint; these few commits sync it, and
     /// not every share's.
     fn durably<T>(&mut self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        DURABLE_COMMITS.with(|c| c.set(c.get() + 1));
         if !self.synchronous_full {
             self.conn.execute_batch("PRAGMA synchronous = FULL")?;
         }
@@ -1661,20 +1835,20 @@ impl Store {
 
     /// Write the initial ledger rows, one per path, for a fresh database.
     pub fn init(&mut self, state: &HubState) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        for path in PATHS {
-            let pl = state.path(path);
-            Self::write_ledger_state(&tx, path, &pl.ledger, pl.next_snapshot_seq)?;
-        }
-        let l = &state.federation.ledger;
-        Self::put_meta_tx(&tx, "alpha_fp", l.alpha_fp.to_string())?;
-        Self::put_meta_tx(
-            &tx,
-            "rescale_log2_threshold",
-            l.rescale_log2_threshold.to_string(),
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.durably(|tx| {
+            for path in PATHS {
+                let pl = state.path(path);
+                Self::write_ledger_state(tx, path, &pl.ledger, pl.next_snapshot_seq)?;
+            }
+            let l = &state.federation.ledger;
+            Self::put_meta_tx(tx, "alpha_fp", l.alpha_fp.to_string())?;
+            Self::put_meta_tx(
+                tx,
+                "rescale_log2_threshold",
+                l.rescale_log2_threshold.to_string(),
+            )?;
+            Ok(())
+        })
     }
 
     fn write_ledger_state(
@@ -1933,31 +2107,7 @@ impl Store {
                 ])?;
             }
             if let Some(aps) = item.account_pool_share {
-                tx.prepare_cached(
-                    "INSERT INTO account_pool_shares (share_hash, account_id, npub, job_id, pool_job_id,
-                       channel_id, target, seq, verdict, code, ack_seq, block, created_ms, updated_ms, pool)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                     ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
-                       verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
-                       updated_ms = excluded.updated_ms",
-                )?
-                .execute(params![
-                    blob(&aps.share_hash),
-                    blob(&aps.account_id),
-                    blob(&aps.npub),
-                    aps.job_id as i64,
-                    aps.pool_job_id,
-                    aps.channel_id,
-                    aps.target,
-                    aps.seq,
-                    aps.verdict.as_str(),
-                    aps.code,
-                    aps.ack_seq,
-                    aps.block,
-                    ms_i64(aps.created_ms),
-                    ms_i64(aps.updated_ms),
-                    aps.pool,
-                ])?;
+                Self::write_account_pool_share(&tx, aps)?;
             }
             if let Some(ev) = item.rescale {
                 tx.execute(
@@ -2203,44 +2353,55 @@ impl Store {
         meta: Meta,
     ) -> Result<()> {
         let h = &s.header;
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (snapshot_seq, path, scale_gen, d_at_snapshot, total_stored,
-               leaf_count, tree_root, hub_ledger_root, donation_bps_committed, template_id,
-               taken_at_ms, leaves, referenced_by, version,work_clock)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,?15)",
-            params![
-                h.snapshot_seq,
-                h.path.as_str(),
-                h.scale_gen,
-                h.d_at_snapshot.to_string(),
-                h.total_stored.to_string(),
-                h.leaf_count,
-                blob(&h.tree_root),
-                &h.hub_ledger_root()[..],
-                h.donation_bps_committed,
-                s.template_id as i64,
-                h.taken_at_ms as i64,
-                leaves_to_bytes(&s.leaves),
-                s.referenced_by.as_ref().map(|k| k.0.to_vec()),
-                h.version,
-                h.clock.map(|c| serde_json::to_string(&c)).transpose()?,
-            ],
-        )?;
-        Self::write_ledger_state(&tx, h.path, ledger, next_snapshot_seq)?;
-        Self::write_meta(&tx, meta)?;
-        tx.commit()?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO snapshots (snapshot_seq, path, scale_gen, d_at_snapshot, total_stored,
+                   leaf_count, tree_root, hub_ledger_root, donation_bps_committed, template_id,
+                   taken_at_ms, leaves, referenced_by, version,work_clock)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,?15)",
+                params![
+                    h.snapshot_seq,
+                    h.path.as_str(),
+                    h.scale_gen,
+                    h.d_at_snapshot.to_string(),
+                    h.total_stored.to_string(),
+                    h.leaf_count,
+                    blob(&h.tree_root),
+                    &h.hub_ledger_root()[..],
+                    h.donation_bps_committed,
+                    s.template_id as i64,
+                    h.taken_at_ms as i64,
+                    leaves_to_bytes(&s.leaves),
+                    s.referenced_by.as_ref().map(|k| k.0.to_vec()),
+                    h.version,
+                    h.clock.map(|c| serde_json::to_string(&c)).transpose()?,
+                ],
+            )?;
+            Self::write_ledger_state(tx, h.path, ledger, next_snapshot_seq)?;
+            Self::write_meta(tx, meta)?;
+            Ok(())
+        })
     }
 
     /// Mark a snapshot as referenced by a hub-share or block, which keeps it
     /// from retention.
     pub fn set_snapshot_referenced(&mut self, path: Path, seq: u32, by: &Key32) -> Result<()> {
-        self.conn.execute(
-            "UPDATE snapshots SET referenced_by = ?3 WHERE snapshot_seq = ?1 AND path = ?2",
-            params![seq, path.as_str(), blob(by)],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "UPDATE snapshots SET referenced_by = ?3 WHERE snapshot_seq = ?1 AND path = ?2",
+                params![seq, path.as_str(), blob(by)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn has_snapshot(&self, path: Path, seq: u32) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM snapshots WHERE snapshot_seq = ?1 AND path = ?2)",
+            )?
+            .query_row(params![seq, path.as_str()], |r| r.get(0))?)
     }
 
     pub fn snapshot(&self, path: Path, seq: u32) -> Result<Option<StoredSnapshot>> {
@@ -2322,7 +2483,94 @@ impl Store {
 
     /// Insert or update a `pool_shares` row (TDR 06 §5.2).
     pub fn put_pool_share(&mut self, r: &PoolShareRow) -> Result<()> {
-        self.conn.execute(
+        Ok(Self::write_pool_share(&self.conn, r)?)
+    }
+
+    /// A block-level share queued for the SV1 pool of `session`: its `pool_shares` row and
+    /// what was sent, on disk before the miner is answered.
+    pub fn put_sv1_block(
+        &mut self,
+        r: &PoolShareRow,
+        session: u64,
+        s: &sv1_link::Sv1Share,
+    ) -> Result<()> {
+        self.durably(|tx| {
+            Self::write_pool_share(tx, r)?;
+            Self::write_sv1_submit(tx, &r.share_hash, None, session, s, r.created_ms)
+        })
+    }
+
+    /// A block-level share queued for a miner's own SV1 account, on disk before the miner is
+    /// answered. Its `account_pool_shares` row comes with its receipt, or not at all.
+    pub fn put_account_sv1_block(
+        &mut self,
+        share_hash: &Key32,
+        (account_id, epoch): (&Key32, u64),
+        session: u64,
+        s: &sv1_link::Sv1Share,
+        at_ms: u64,
+    ) -> Result<()> {
+        self.durably(|tx| {
+            let account = Some((account_id, epoch));
+            Self::write_sv1_submit(tx, share_hash, account, session, s, at_ms)
+        })
+    }
+
+    /// Nothing more is to be sent of these blocks of [`Self::put_account_sv1_block`].
+    pub fn finish_account_sv1_blocks(&mut self, blocks: &[Key32]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for b in blocks {
+            tx.execute(
+                "DELETE FROM sv1_submits WHERE share_hash = ?1",
+                params![blob(b)],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    fn write_sv1_submit(
+        tx: &Transaction<'_>,
+        share_hash: &Key32,
+        account: Option<(&Key32, u64)>,
+        session: u64,
+        s: &sv1_link::Sv1Share,
+        at_ms: u64,
+    ) -> Result<()> {
+        let mut extranonce2 = [s.miner_en1, s.miner_en2].concat();
+        extranonce2.resize(8 + s.en2_pad_len, 0);
+        tx.execute(
+            "INSERT OR REPLACE INTO sv1_submits (share_hash, session, pool_job_id,
+               extranonce2, ntime, nonce, version_bits, created_ms, account_id, epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                blob(share_hash),
+                session as i64,
+                s.pool_job_id,
+                extranonce2,
+                s.ntime,
+                s.nonce,
+                s.version ^ s.job_version,
+                ms_i64(at_ms),
+                account.map(|a| a.0.hex()).unwrap_or_default(),
+                account.map_or(0, |a| a.1) as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The last verdict on a share of [`Self::put_sv1_block`].
+    pub fn finish_sv1_block(&mut self, r: &PoolShareRow) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        Self::write_pool_share(&tx, r)?;
+        tx.execute(
+            "DELETE FROM sv1_submits WHERE share_hash = ?1",
+            params![blob(&r.share_hash)],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    fn write_pool_share(conn: &Connection, r: &PoolShareRow) -> rusqlite::Result<()> {
+        conn.execute(
             "INSERT INTO pool_shares (share_hash, job_id, pool_job_id, channel_id, target, seq,
                verdict, code, ack_seq, block, created_ms, updated_ms, pool)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -2699,43 +2947,65 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Insert or update an `account_pool_shares` row.
-    pub fn put_account_pool_share(&mut self, r: &AccountPoolShareRow) -> Result<()> {
-        self.put_account_pool_shares(std::slice::from_ref(r))
+    /// The row of a share sent to a miner's own pool account, with its receipt.
+    pub(crate) fn write_account_pool_share(
+        conn: &Connection,
+        r: &AccountPoolShareRow,
+    ) -> rusqlite::Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO account_pool_shares (share_hash, account_id, npub, job_id, pool_job_id,
+               channel_id, target, seq, verdict, code, ack_seq, block, created_ms, updated_ms, pool)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
+               verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
+               updated_ms = excluded.updated_ms",
+        )?
+        .execute(params![
+            blob(&r.share_hash),
+            blob(&r.account_id),
+            blob(&r.npub),
+            r.job_id as i64,
+            r.pool_job_id,
+            r.channel_id,
+            r.target,
+            r.seq,
+            r.verdict.as_str(),
+            r.code,
+            r.ack_seq,
+            r.block,
+            ms_i64(r.created_ms),
+            ms_i64(r.updated_ms),
+            r.pool,
+        ])?;
+        Ok(())
     }
 
-    /// Insert or update multiple `account_pool_shares` rows in one transaction.
-    pub fn put_account_pool_shares(&mut self, rows: &[AccountPoolShareRow]) -> Result<()> {
+    /// [`Self::set_account_pool_verdicts`] of one share.
+    pub fn set_account_pool_verdict(&mut self, r: &AccountPoolShareRow) -> Result<()> {
+        self.set_account_pool_verdicts(std::slice::from_ref(r))
+    }
+
+    /// What became of these shares at their pools, in one transaction. It adds no row: one comes
+    /// with its receipt ([`Self::record_shares_batch`]) or not at all, and a verdict on a share
+    /// whose receipt was not committed is for nobody (rule 11's reverse check).
+    pub fn set_account_pool_verdicts(&mut self, rows: &[AccountPoolShareRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
         {
             let mut st = tx.prepare_cached(
-                "INSERT INTO account_pool_shares (share_hash, account_id, npub, job_id, pool_job_id,
-                   channel_id, target, seq, verdict, code, ack_seq, block, created_ms, updated_ms, pool)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT (share_hash) DO UPDATE SET seq = excluded.seq,
-                   verdict = excluded.verdict, code = excluded.code, ack_seq = excluded.ack_seq,
-                   updated_ms = excluded.updated_ms",
+                "UPDATE account_pool_shares SET seq = ?2, verdict = ?3, code = ?4, ack_seq = ?5,
+                   updated_ms = ?6 WHERE share_hash = ?1",
             )?;
             for r in rows {
                 st.execute(params![
                     blob(&r.share_hash),
-                    blob(&r.account_id),
-                    blob(&r.npub),
-                    r.job_id as i64,
-                    r.pool_job_id,
-                    r.channel_id,
-                    r.target,
                     r.seq,
                     r.verdict.as_str(),
                     r.code,
                     r.ack_seq,
-                    r.block,
-                    ms_i64(r.created_ms),
                     ms_i64(r.updated_ms),
-                    r.pool,
                 ])?;
             }
         }
@@ -3048,35 +3318,41 @@ impl Store {
 
     /// Open a fallback: the hub mines standalone, its node or sidecar gone. Returns its id.
     pub fn open_fallback(&mut self, start_ms: u64, reason: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO federation_fallbacks (start_ms, reason) VALUES (?1, ?2)",
-            params![ms_i64(start_ms), reason],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO federation_fallbacks (start_ms, reason) VALUES (?1, ?2)",
+                params![ms_i64(start_ms), reason],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
     }
 
     /// A standalone job of fallback `id` pays snapshot `seq`.
     pub fn add_fallback_snapshot(&mut self, id: i64, seq: u32) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO fallback_snapshots (snapshot_seq, fallback_id) VALUES (?1, ?2)",
-            params![seq, id],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO fallback_snapshots (snapshot_seq, fallback_id) VALUES (?1, ?2)",
+                params![seq, id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Close one fallback, or (`id = None`) every open one, as of `end_ms`.
     pub fn close_fallback(&mut self, id: Option<i64>, end_ms: u64) -> Result<()> {
-        match id {
-            Some(id) => self.conn.execute(
-                "UPDATE federation_fallbacks SET end_ms = ?2 WHERE id = ?1 AND end_ms IS NULL",
-                params![id, ms_i64(end_ms)],
-            )?,
-            None => self.conn.execute(
-                "UPDATE federation_fallbacks SET end_ms = ?1 WHERE end_ms IS NULL",
-                params![ms_i64(end_ms)],
-            )?,
-        };
-        Ok(())
+        self.durably(|tx| {
+            match id {
+                Some(id) => tx.execute(
+                    "UPDATE federation_fallbacks SET end_ms = ?2 WHERE id = ?1 AND end_ms IS NULL",
+                    params![id, ms_i64(end_ms)],
+                )?,
+                None => tx.execute(
+                    "UPDATE federation_fallbacks SET end_ms = ?1 WHERE end_ms IS NULL",
+                    params![ms_i64(end_ms)],
+                )?,
+            };
+            Ok(())
+        })
     }
 
     /// Every fallback, oldest first, with the snapshots its standalone jobs paid.
@@ -3114,34 +3390,36 @@ impl Store {
     /// Store a day's `split=auto` value; a day is computed once.
     pub fn put_split_auto(&mut self, r: &AutoDayRow) -> Result<()> {
         let a = &r.auto;
-        self.conn.execute(
-            "INSERT INTO split_auto (day, from_day, terms_seq, share_interval_s,
-               target_blocks_per_month, floor_bps, lo_height, hi_height, shares, first_height,
-               first_time, last_height, last_time, mean_q64, expected_milli, f_bps, computed_ms,
-               left_out)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-            params![
-                day_i64(a.day),
-                day_i64(a.from_day),
-                r.terms_seq,
-                a.params.share_interval_s,
-                a.params.target_blocks_per_month,
-                a.params.floor_bps,
-                a.lo,
-                a.hi,
-                a.shares,
-                a.first.map(|f| f.height),
-                a.first.map(|f| f.time),
-                a.last.map(|f| f.height),
-                a.last.map(|f| f.time),
-                a.mean_q64,
-                a.expected_milli.map(|e| e.to_string()),
-                a.f_bps,
-                ms_i64(r.computed_ms),
-                a.left_out,
-            ],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO split_auto (day, from_day, terms_seq, share_interval_s,
+                   target_blocks_per_month, floor_bps, lo_height, hi_height, shares, first_height,
+                   first_time, last_height, last_time, mean_q64, expected_milli, f_bps, computed_ms,
+                   left_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    day_i64(a.day),
+                    day_i64(a.from_day),
+                    r.terms_seq,
+                    a.params.share_interval_s,
+                    a.params.target_blocks_per_month,
+                    a.params.floor_bps,
+                    a.lo,
+                    a.hi,
+                    a.shares,
+                    a.first.map(|f| f.height),
+                    a.first.map(|f| f.time),
+                    a.last.map(|f| f.height),
+                    a.last.map(|f| f.time),
+                    a.mean_q64,
+                    a.expected_milli.map(|e| e.to_string()),
+                    a.f_bps,
+                    ms_i64(r.computed_ms),
+                    a.left_out,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     const AUTO_COLUMNS: &'static str = "day, from_day, terms_seq, share_interval_s,
@@ -3211,18 +3489,20 @@ impl Store {
 
     /// Add a terms version (its kind-1383 event) to the chain.
     pub fn put_terms(&mut self, seq: u32, effective_from: u64, ev: &Event) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO upstream_terms (seq, event_id, created_at, effective_from, raw_event)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                seq,
-                ev.id,
-                ev.created_at as i64,
-                effective_from as i64,
-                serde_json::to_string(ev)?
-            ],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO upstream_terms (seq, event_id, created_at, effective_from, raw_event)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    seq,
+                    ev.id,
+                    ev.created_at as i64,
+                    effective_from as i64,
+                    serde_json::to_string(ev)?
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// The terms chain's events, oldest first.
@@ -3287,62 +3567,62 @@ impl Store {
         scripts: &[(Key32, Vec<u8>)],
         settled_ms: u64,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO upstream_rates (day, source, from_day, blocks, first_height, last_height,
-               subsidy_sats, fees_sats, reward_sats, bits, settled_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                rate.day as i64,
-                rate_source_str(rate.source),
-                rate.from_day as i64,
-                rate.blocks,
-                rate.first_height,
-                rate.last_height,
-                sats_i64(rate.subsidy_sats),
-                sats_i64(rate.fees_sats),
-                sats_i64(rate.reward_sats),
-                rate.bits,
-                ms_i64(settled_ms),
-            ],
-        )?;
-        for r in rows {
+        self.durably(|tx| {
             tx.execute(
-                "INSERT INTO upstream_days (day, npub, terms_seq, work, receipts, snapshot_seq,
-                   donation_bps, value_sats, gross_sats, donation_sats, fee_sats, net_sats,
-                   settled_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO upstream_rates (day, source, from_day, blocks, first_height, last_height,
+                   subsidy_sats, fees_sats, reward_sats, bits, settled_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    r.day as i64,
-                    blob(&r.npub),
-                    r.terms_seq,
-                    r.work.to_string(),
-                    r.receipts,
-                    r.snapshot_seq,
-                    r.donation_bps,
-                    sats_i64(r.value_sats),
-                    sats_i64(r.gross_sats),
-                    sats_i64(r.donation_sats),
-                    sats_i64(r.fee_sats),
-                    sats_i64(r.net_sats),
-                    ms_i64(r.settled_ms),
+                    rate.day as i64,
+                    rate_source_str(rate.source),
+                    rate.from_day as i64,
+                    rate.blocks,
+                    rate.first_height,
+                    rate.last_height,
+                    sats_i64(rate.subsidy_sats),
+                    sats_i64(rate.fees_sats),
+                    sats_i64(rate.reward_sats),
+                    rate.bits,
+                    ms_i64(settled_ms),
                 ],
             )?;
-        }
-        Self::write_entries(&tx, entries)?;
-        // What was open of the day is owed now, or was nothing.
-        tx.execute(
-            "DELETE FROM upstream_open_work WHERE day <= ?1",
-            [day_i64(rate.day)],
-        )?;
-        for (npub, script) in scripts {
+            for r in rows {
+                tx.execute(
+                    "INSERT INTO upstream_days (day, npub, terms_seq, work, receipts, snapshot_seq,
+                       donation_bps, value_sats, gross_sats, donation_sats, fee_sats, net_sats,
+                       settled_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        r.day as i64,
+                        blob(&r.npub),
+                        r.terms_seq,
+                        r.work.to_string(),
+                        r.receipts,
+                        r.snapshot_seq,
+                        r.donation_bps,
+                        sats_i64(r.value_sats),
+                        sats_i64(r.gross_sats),
+                        sats_i64(r.donation_sats),
+                        sats_i64(r.fee_sats),
+                        sats_i64(r.net_sats),
+                        ms_i64(r.settled_ms),
+                    ],
+                )?;
+            }
+            Self::write_entries(tx, entries)?;
+            // What was open of the day is owed now, or was nothing.
             tx.execute(
-                "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
-                 ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
-                params![blob(npub), script],
+                "DELETE FROM upstream_open_work WHERE day <= ?1",
+                [day_i64(rate.day)],
             )?;
-        }
-        tx.commit()?;
-        Ok(())
+            for (npub, script) in scripts {
+                tx.execute(
+                    "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
+                     ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
+                    params![blob(npub), script],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// The settled days' rates in `[from_day, to_day]`, oldest first, each
@@ -3444,62 +3724,67 @@ impl Store {
         next_height: u32,
         last_hash: Option<&Key32>,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        for b in rewards {
-            tx.execute(
-                "INSERT OR REPLACE INTO block_rewards (height, block_hash, block_time, subsidy,
-                   totalfee) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    b.height,
-                    blob(&b.hash),
-                    b.time,
-                    sats_i64(b.subsidy),
-                    sats_i64(b.totalfee)
-                ],
+        self.durably(|tx| {
+            for b in rewards {
+                tx.execute(
+                    "INSERT OR REPLACE INTO block_rewards (height, block_hash, block_time, subsidy,
+                       totalfee) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        b.height,
+                        blob(&b.hash),
+                        b.time,
+                        sats_i64(b.subsidy),
+                        sats_i64(b.totalfee)
+                    ],
+                )?;
+            }
+            for p in rows {
+                tx.execute(
+                    "INSERT OR REPLACE INTO upstream_payments (txid, vout, sats, height, block_hash,
+                       block_time, day, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        blob(&p.txid),
+                        p.vout,
+                        sats_i64(p.sats),
+                        p.height,
+                        blob(&p.block_hash),
+                        p.block_time,
+                        day_i64(p.day),
+                        ms_i64(p.seen_ms),
+                    ],
+                )?;
+            }
+            Self::put_meta_tx(tx, "upstream_scan_height", next_height.to_string())?;
+            Self::put_meta_tx(
+                tx,
+                "upstream_scan_hash",
+                last_hash.map(|h| h.hex()).unwrap_or_default(),
             )?;
-        }
-        for p in rows {
-            tx.execute(
-                "INSERT OR REPLACE INTO upstream_payments (txid, vout, sats, height, block_hash,
-                   block_time, day, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    blob(&p.txid),
-                    p.vout,
-                    sats_i64(p.sats),
-                    p.height,
-                    blob(&p.block_hash),
-                    p.block_time,
-                    day_i64(p.day),
-                    ms_i64(p.seen_ms),
-                ],
-            )?;
-        }
-        Self::put_meta_tx(&tx, "upstream_scan_height", next_height.to_string())?;
-        Self::put_meta_tx(
-            &tx,
-            "upstream_scan_hash",
-            last_hash.map(|h| h.hex()).unwrap_or_default(),
-        )?;
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// A reorg: forget the payments at `from_height` and above, and scan
-    /// again from there.
-    pub fn rewind_upstream_payments(&mut self, from_height: u32) -> Result<usize> {
-        let tx = self.conn.transaction()?;
-        let n = tx.execute(
-            "DELETE FROM upstream_payments WHERE height >= ?1",
-            [from_height],
-        )?;
-        tx.execute(
-            "DELETE FROM block_rewards WHERE height >= ?1",
-            [from_height],
-        )?;
-        Self::put_meta_tx(&tx, "upstream_scan_height", from_height.to_string())?;
-        Self::put_meta_tx(&tx, "upstream_scan_hash", String::new())?;
-        tx.commit()?;
-        Ok(n)
+    /// again from there. `below` is the block under it, if the chain is known to have it.
+    pub fn rewind_upstream_payments(
+        &mut self,
+        from_height: u32,
+        below: Option<&Key32>,
+    ) -> Result<usize> {
+        self.durably(|tx| {
+            let n = tx.execute(
+                "DELETE FROM upstream_payments WHERE height >= ?1",
+                [from_height],
+            )?;
+            tx.execute(
+                "DELETE FROM block_rewards WHERE height >= ?1",
+                [from_height],
+            )?;
+            Self::put_meta_tx(tx, "upstream_scan_height", from_height.to_string())?;
+            let below = below.map(|h| h.hex()).unwrap_or_default();
+            Self::put_meta_tx(tx, "upstream_scan_hash", below)?;
+            Ok(n)
+        })
     }
 
     /// The pool's payments in blocks of UTC days `[from_day, to_day]`.
@@ -3551,6 +3836,18 @@ impl Store {
                 totalfee: r.get::<_, i64>(4)? as u64,
             })
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `(height, hash)` of the newest blocks the payment scan recorded anything of, newest first:
+    /// two weeks of them at most.
+    pub fn scanned_blocks(&self) -> Result<Vec<(u32, Key32)>> {
+        let mut q = self.conn.prepare_cached(
+            "SELECT height, block_hash FROM block_rewards
+             UNION SELECT height, block_hash FROM upstream_payments
+             ORDER BY height DESC LIMIT 2016",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, key(r.get(1)?)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -3610,7 +3907,127 @@ impl Store {
     }
 
     pub fn put_hub_share(&mut self, r: &HubShareRow) -> Result<()> {
-        self.conn.execute(
+        Ok(Self::write_hub_share(&self.conn, r)?)
+    }
+
+    /// A hub-share about to be sent to the node, undecided, with what sending it again takes.
+    /// One that is a block is on disk, power loss included, once this returns.
+    pub fn put_node_submit(&mut self, r: &HubShareRow, s: &NodeSubmit) -> Result<()> {
+        let write = |tx: &Transaction<'_>| -> Result<()> {
+            Self::write_hub_share(tx, r)?;
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO node_submits (share_hash, node_job_id, extranonce2,
+                   ntime, nonce, version, is_block, created_ms, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued')",
+            )?
+            .execute(params![
+                blob(&s.share_hash),
+                s.job_id,
+                s.extranonce2,
+                s.ntime,
+                s.nonce,
+                s.version,
+                s.is_block,
+                ms_i64(s.created_ms),
+            ])?;
+            Ok(())
+        };
+        if s.is_block {
+            return self.durably(write);
+        }
+        let tx = self.conn.transaction()?;
+        write(&tx)?;
+        Ok(tx.commit()?)
+    }
+
+    /// These hub-shares were sent to the node, once more each. In one transaction.
+    pub fn node_submits_sent(&mut self, sent: &[Key32]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for hash in sent {
+            tx.prepare_cached("UPDATE node_submits SET sends = sends + 1 WHERE share_hash = ?1")?
+                .execute(params![blob(hash)])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// What the node, or the share chain, said of these hub-shares, in one transaction. None is
+    /// sent again; one with no verdict (`accepted` is `None`) is kept, undecided, until the
+    /// share chain decides it.
+    pub fn settle_node_submits(&mut self, rows: &[HubShareRow]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for r in rows {
+            Self::write_hub_share(&tx, r)?;
+            tx.prepare_cached(match r.accepted {
+                None => "UPDATE node_submits SET state = 'undecided' WHERE share_hash = ?1",
+                Some(_) => "DELETE FROM node_submits WHERE share_hash = ?1",
+            })?
+            .execute(params![blob(&r.share_hash)])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// The hub-shares the node has not answered for, oldest first, each with how often it was sent.
+    pub fn queued_node_submits(&self) -> Result<Vec<(HubShareRow, NodeSubmit, u32)>> {
+        let submits: Vec<(NodeSubmit, u32)> = {
+            let mut q = self.conn.prepare(
+                "SELECT share_hash, node_job_id, extranonce2, ntime, nonce, version, is_block,
+                        created_ms, sends
+                 FROM node_submits WHERE state = 'queued' ORDER BY created_ms, rowid",
+            )?;
+            let rows = q.query_map([], |r| {
+                let submit = NodeSubmit {
+                    share_hash: key(r.get(0)?)?,
+                    job_id: r.get(1)?,
+                    extranonce2: r.get(2)?,
+                    ntime: r.get(3)?,
+                    nonce: r.get(4)?,
+                    version: r.get(5)?,
+                    is_block: r.get(6)?,
+                    created_ms: r.get::<_, i64>(7)? as u64,
+                };
+                Ok((submit, r.get(8)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = Vec::with_capacity(submits.len());
+        for (s, sends) in submits {
+            if let Some(row) = self.hub_share(&s.share_hash)? {
+                out.push((row, s, sends));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` hub-shares the node has, or may have, and the share chain is yet to
+    /// decide, oldest first from after `after`; and where the next page starts, `None` once
+    /// this is the last.
+    pub fn undecided_hub_shares(
+        &self,
+        after: Option<UndecidedAt>,
+        limit: usize,
+    ) -> Result<(Vec<HubShareRow>, Option<UndecidedAt>)> {
+        let (ms, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
+        let page: Vec<(Key32, UndecidedAt)> = {
+            let mut q = self.conn.prepare_cached(
+                "SELECT share_hash, created_ms, rowid FROM node_submits
+                 WHERE state = 'undecided' AND (created_ms, rowid) > (?1, ?2)
+                 ORDER BY created_ms, rowid LIMIT ?3",
+            )?;
+            let rows = q.query_map(params![ms, rowid, limit as i64], |r| {
+                Ok((key(r.get(0)?)?, (r.get(1)?, r.get(2)?)))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let next = page.last().filter(|_| page.len() == limit).map(|p| p.1);
+        let mut out = Vec::with_capacity(page.len());
+        for (hash, _) in page {
+            out.extend(self.hub_share(&hash)?);
+        }
+        Ok((out, next))
+    }
+
+    fn write_hub_share(conn: &Connection, r: &HubShareRow) -> rusqlite::Result<()> {
+        conn.execute(
             "INSERT INTO hub_shares (share_hash, snapshot_seq, height, sent_ms, acked, accepted,
                reason, block_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (share_hash) DO UPDATE SET acked = excluded.acked,
@@ -3946,24 +4363,28 @@ impl Store {
 
     /// The payment `origin` is final: no longer watched.
     pub fn payment_final(&mut self, origin: &Key32) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM payment_watch WHERE origin = ?1",
-            params![blob(origin)],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "DELETE FROM payment_watch WHERE origin = ?1",
+                params![blob(origin)],
+            )?;
+            Ok(())
+        })
     }
 
     /// The payment `origin`, still confirmed, now at `height`.
     pub fn payment_height(&mut self, origin: &Key32, txid: &Key32, height: u32) -> Result<()> {
-        self.conn.execute(
-            "UPDATE payment_watch SET confirmed_height = ?2 WHERE origin = ?1",
-            params![blob(origin), height],
-        )?;
-        self.conn.execute(
-            "UPDATE distributions SET confirmed_height = ?2 WHERE txid = ?1",
-            params![blob(txid), height],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "UPDATE payment_watch SET confirmed_height = ?2 WHERE origin = ?1",
+                params![blob(origin), height],
+            )?;
+            tx.execute(
+                "UPDATE distributions SET confirmed_height = ?2 WHERE txid = ?1",
+                params![blob(txid), height],
+            )?;
+            Ok(())
+        })
     }
 
     /// Record a transaction (not a distribution) built for the external signer, before its PSBT
@@ -4149,22 +4570,55 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// A transaction the wallet signed is in a block, at `height` when known; a
-    /// distribution's row says so too.
+    /// What the unconfirmed payment or transfer `origin` is (`distribution`, `sweep`,
+    /// `consolidation`, `anchor_init`).
+    pub fn wallet_tx_kind(&self, origin: &Key32) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT kind FROM wallet_txs WHERE txid = ?1")?
+            .query_row(params![blob(origin)], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A transaction the wallet signed is in a block at `height`; a distribution's row says so
+    /// too. `None`: it never will be in one, and is followed no longer
+    /// ([`Self::close_wallet_tx`]).
     pub fn set_wallet_tx_confirmed(&mut self, txid: &Key32, height: Option<u32>) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        self.durably(|tx| {
+            let Some(height) = height else {
+                return Ok(Self::close_wallet_tx(tx, txid)?);
+            };
+            tx.execute(
+                "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
+                params![blob(txid)],
+            )?;
+            tx.execute(
+                "UPDATE distributions SET status = 'confirmed', confirmed_height = ?2
+                 WHERE txid = ?1",
+                params![blob(txid), height],
+            )?;
+            if let Some(raw) = Self::kept_raw(tx, txid)? {
+                Self::advance_anchor(tx, txid, &raw)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The wallet's transfer `txid` is waited for no longer, nor signed: another transaction
+    /// spent its coins. It says nothing of a payment to miners, which no block has by this. A
+    /// first anchor given up is no first anchor: the hub is to make another, not to wait for the
+    /// output of one that never can confirm.
+    fn close_wallet_tx(tx: &Transaction<'_>, txid: &Key32) -> rusqlite::Result<()> {
         tx.execute(
-            "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
+            "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
             params![blob(txid)],
         )?;
         tx.execute(
-            "UPDATE distributions SET status = 'confirmed', confirmed_height = ?2 WHERE txid = ?1",
-            params![blob(txid), height],
+            "UPDATE wallet_txs SET confirmed = 1,
+               kind = CASE kind WHEN 'anchor_init' THEN 'consolidation' ELSE kind END
+             WHERE txid = ?1",
+            params![blob(txid)],
         )?;
-        if let Some(raw) = Self::kept_raw(&tx, txid)? {
-            Self::advance_anchor(&tx, txid, &raw)?;
-        }
-        tx.commit()?;
         Ok(())
     }
 
@@ -4255,31 +4709,57 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// The height of the first hub-share the node accepted.
-    pub fn first_accepted_hub_share_height(&self) -> Result<Option<u32>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT height FROM hub_shares WHERE accepted = 1 ORDER BY rowid LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?)
+    /// The lowest height of a hub-share the node accepted, or may have: an undecided one can
+    /// be on the share chain, and a block pay it, before the hub knows.
+    pub fn first_hub_share_height(&self) -> Result<Option<u32>> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(height) FROM hub_shares WHERE accepted = 1 OR accepted IS NULL",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
-    /// Delete up to `batch` of the oldest hub-shares sent before `before_ms` and their
-    /// proofs. One that was a block stays: it commits a root the chain still shows.
-    pub fn prune_hub_shares(&mut self, before_ms: u64, batch: usize) -> Result<usize> {
+    /// Whether a hub-share sent before `before_ms` is still undecided. One index probe: it runs
+    /// under the engine's lock, however many there are.
+    pub fn any_undecided_before(&self, before_ms: u64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(ANY_UNDECIDED_BEFORE, [ms_i64(before_ms)], |r| r.get(0))?)
+    }
+
+    /// Look at the next `batch` hub-shares with a verdict sent before `before_ms`, oldest first
+    /// from after `after`, and delete them and their proofs. How many went, and where the next
+    /// page starts, `None` once this was the last. One that was a block stays: it commits a root
+    /// the chain still shows. So does one the node or the share chain is yet to decide, however
+    /// old: a block may have paid it that the watcher has not read, and it says where to read from
+    /// ([`Self::first_hub_share_height`]). Those cost a page nothing (`hub_shares_prune_idx`
+    /// leaves them out), and one that is still in `node_submits` is passed over until the next
+    /// pass, so no page reads more than `batch` rows.
+    pub fn prune_hub_shares(
+        &mut self,
+        before_ms: u64,
+        after: Option<HubShareAt>,
+        batch: usize,
+    ) -> Result<(usize, Option<HubShareAt>)> {
+        let (ms, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
         let tx = self.conn.transaction()?;
-        let gone: Vec<Vec<u8>> = {
-            let mut q = tx.prepare_cached(
-                "SELECT share_hash FROM hub_shares WHERE sent_ms < ?1 AND block_hash IS NULL
-                 ORDER BY rowid LIMIT ?2",
-            )?;
-            let rows = q.query_map(params![before_ms as i64, batch as i64], |r| r.get(0))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        for hash in &gone {
+        let mut page: Vec<(Vec<u8>, HubShareAt, bool)> = Vec::with_capacity(batch);
+        for sql in PRUNE_HUB_SHARES_PAGE {
+            let left = batch - page.len();
+            if left == 0 {
+                break;
+            }
+            let mut q = tx.prepare_cached(sql)?;
+            let rows = q.query_map(params![ms, rowid, ms_i64(before_ms), left as i64], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?), r.get(3)?))
+            })?;
+            for row in rows {
+                page.push(row?);
+            }
+        }
+        let next = page.last().filter(|_| page.len() == batch).map(|p| p.1);
+        let mut gone = 0;
+        for (hash, _, _) in page.iter().filter(|(_, _, unsettled)| !unsettled) {
             // Kept for this hub-share, and past the prune of `shares` by now.
             tx.execute("DELETE FROM shares WHERE share_hash = ?1", params![hash])?;
             tx.execute(
@@ -4290,9 +4770,10 @@ impl Store {
                 "DELETE FROM hub_share_proofs WHERE share_hash = ?1",
                 params![hash],
             )?;
+            gone += 1;
         }
         tx.commit()?;
-        Ok(gone.len())
+        Ok((gone, next))
     }
 
     /// Header, coinbase and merkle branch of a hub-share sent to a P2Poolv2 node.
@@ -4335,20 +4816,22 @@ impl Store {
     }
 
     pub fn put_standalone_block(&mut self, b: &StandaloneBlock) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO standalone_blocks (block_hash, height, value, snapshot_seq, paid, path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (block_hash) DO UPDATE SET paid = MAX(paid, excluded.paid)",
-            params![
-                blob(&b.block_hash),
-                b.height,
-                b.value as i64,
-                b.snapshot_seq,
-                b.paid,
-                b.path.as_str()
-            ],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO standalone_blocks (block_hash, height, value, snapshot_seq, paid, path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (block_hash) DO UPDATE SET paid = MAX(paid, excluded.paid)",
+                params![
+                    blob(&b.block_hash),
+                    b.height,
+                    b.value as i64,
+                    b.snapshot_seq,
+                    b.paid,
+                    b.path.as_str()
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// A window payout, its per-share split, the ledger entries it credits and the
@@ -4360,41 +4843,41 @@ impl Store {
         entries: &[LedgerEntry],
         scripts: &[(Key32, Vec<u8>)],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO window_payouts (block_hash, path, height, total_sats, donation_sats,
-               received_ms, matured_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![
-                blob(&w.block_hash),
-                Path::Federation.as_str(),
-                w.height,
-                w.total_sats as i64,
-                w.donation_sats as i64,
-                w.received_ms as i64
-            ],
-        )?;
-        for s in &w.shares {
+        self.durably(|tx| {
             tx.execute(
-                "INSERT OR IGNORE INTO payout_shares (block_hash, share_hash, snapshot_seq, sats)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO window_payouts (block_hash, path, height, total_sats, donation_sats,
+                   received_ms, matured_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 params![
                     blob(&w.block_hash),
-                    blob(&s.share_hash),
-                    s.snapshot_seq,
-                    s.sats as i64
+                    Path::Federation.as_str(),
+                    w.height,
+                    w.total_sats as i64,
+                    w.donation_sats as i64,
+                    w.received_ms as i64
                 ],
             )?;
-        }
-        Self::write_entries(&tx, entries)?;
-        for (npub, script) in scripts {
-            tx.execute(
-                "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
-                 ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
-                params![blob(npub), script],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            for s in &w.shares {
+                tx.execute(
+                    "INSERT OR IGNORE INTO payout_shares (block_hash, share_hash, snapshot_seq, sats)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        blob(&w.block_hash),
+                        blob(&s.share_hash),
+                        s.snapshot_seq,
+                        s.sats as i64
+                    ],
+                )?;
+            }
+            Self::write_entries(tx, entries)?;
+            for (npub, script) in scripts {
+                tx.execute(
+                    "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
+                     ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
+                    params![blob(npub), script],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// A paid block decided again after the share chain changed under it: its shares
@@ -4406,33 +4889,33 @@ impl Store {
         entries: &[LedgerEntry],
         scripts: &[(Key32, Vec<u8>)],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM payout_shares WHERE block_hash = ?1",
-            params![blob(block)],
-        )?;
-        for s in shares {
+        self.durably(|tx| {
             tx.execute(
-                "INSERT OR IGNORE INTO payout_shares (block_hash, share_hash, snapshot_seq, sats)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    blob(block),
-                    blob(&s.share_hash),
-                    s.snapshot_seq,
-                    s.sats as i64
-                ],
+                "DELETE FROM payout_shares WHERE block_hash = ?1",
+                params![blob(block)],
             )?;
-        }
-        Self::write_entries(&tx, entries)?;
-        for (npub, script) in scripts {
-            tx.execute(
-                "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
-                 ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
-                params![blob(npub), script],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            for s in shares {
+                tx.execute(
+                    "INSERT OR IGNORE INTO payout_shares (block_hash, share_hash, snapshot_seq, sats)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        blob(block),
+                        blob(&s.share_hash),
+                        s.snapshot_seq,
+                        s.sats as i64
+                    ],
+                )?;
+            }
+            Self::write_entries(tx, entries)?;
+            for (npub, script) in scripts {
+                tx.execute(
+                    "INSERT INTO pay_scripts (npub, script) VALUES (?1, ?2)
+                     ON CONFLICT (npub) DO UPDATE SET script = excluded.script",
+                    params![blob(npub), script],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn write_entries(tx: &Transaction<'_>, entries: &[LedgerEntry]) -> rusqlite::Result<()> {
@@ -4680,125 +5163,175 @@ impl Store {
         )?)
     }
 
+    /// What the distributions recorded and not sent yet pay, fees included: the wallet still
+    /// counts the coins they spend.
+    pub fn unsent_sats(&self) -> Result<u64> {
+        let sats: i64 = self.conn.query_row(
+            "SELECT (SELECT COALESCE(SUM(o.sats), 0) FROM distribution_outputs o
+                       JOIN distributions d ON d.txid = o.txid WHERE d.status = 'built')
+                  + (SELECT COALESCE(SUM(fee_sats), 0) FROM distributions WHERE status = 'built')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(sats.max(0) as u64)
+    }
+
     /// The distribution `txid`, recorded `built`, was sent at `at_ms`.
     pub fn set_distribution_sent(&mut self, txid: &Key32, at_ms: u64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE distributions SET status = 'broadcast', broadcast_ms = ?2
-             WHERE txid = ?1 AND status = 'built'",
-            params![blob(txid), ms_i64(at_ms)],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "UPDATE distributions SET status = 'broadcast', broadcast_ms = ?2
+                 WHERE txid = ?1 AND status = 'built'",
+                params![blob(txid), ms_i64(at_ms)],
+            )?;
+            Ok(())
+        })
     }
 
     /// A distribution confirmed at `height`, or replaced (`None`) by a transaction that
     /// spent its coins.
     pub fn set_distribution_mined(&mut self, txid: &Key32, height: Option<u32>) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        if height.is_none() {
-            // Nothing of a replaced payment is signed any more.
-            tx.execute(
-                "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
-                params![blob(txid)],
-            )?;
-        }
-        tx.execute(
-            "UPDATE distributions SET status = ?2, confirmed_height = ?3 WHERE txid = ?1",
-            params![
-                blob(txid),
-                if height.is_some() {
-                    "confirmed"
-                } else {
-                    "replaced"
-                },
-                height
-            ],
-        )?;
-        if height.is_some() {
-            Self::displace(&tx, txid, false)?;
-            if let Some(raw) = Self::kept_raw(&tx, txid)? {
-                Self::advance_anchor(&tx, txid, &raw)?;
+        self.durably(|tx| {
+            if height.is_none() {
+                // Nothing of a replaced payment is signed any more.
+                tx.execute(
+                    "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
+                    params![blob(txid)],
+                )?;
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.execute(
+                "UPDATE distributions SET status = ?2, confirmed_height = ?3 WHERE txid = ?1",
+                params![
+                    blob(txid),
+                    if height.is_some() {
+                        "confirmed"
+                    } else {
+                        "replaced"
+                    },
+                    height
+                ],
+            )?;
+            if height.is_some() {
+                Self::displace(tx, txid, false)?;
+                if let Some(raw) = Self::kept_raw(tx, txid)? {
+                    Self::advance_anchor(tx, txid, &raw)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// B10: Atomically mark a replaced/conflicted payment closed (both `distributions`
     /// and `wallet_txs`), delete any pending PSBTs for it, and re-credit every miner's
     /// debited `payout` ledger entry for `origin` (idempotent if already `replaced` or
     /// `confirmed`). Returns `(recredit_entries, dropped_psbts)`.
-    #[allow(clippy::type_complexity)]
-    pub fn recredit_replaced_payment(
-        &mut self,
-        origin: &Key32,
+    pub fn recredit_replaced_payment(&mut self, origin: &Key32, now: u64) -> Result<Recredited> {
+        self.durably(|tx| Self::recredit(tx, origin, now, false))
+    }
+
+    /// Credit back the payment `txid` is a transaction of (its first, or a fee bump), as
+    /// [`Self::recredit_replaced_payment`] does, and one recorded as confirmed too: an operator
+    /// has it voided once a final block spent its coins otherwise, so the block it was in is gone.
+    pub fn void_payment(&mut self, txid: &Key32, now: u64) -> Result<Recredited> {
+        self.durably(|tx| Self::recredit(tx, txid, now, true))
+    }
+
+    /// The payment `txid` is a transaction of: its status, and what it debited its miners that is
+    /// not credited back. `None` for a transfer that paid none.
+    pub fn payment_debits(&self, txid: &Key32) -> Result<Option<(String, i64)>> {
+        let origin = Self::origin_of(&self.conn, txid)?;
+        let Some(row) = Self::payment_row(&self.conn, txid, &origin)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.conn.query_row(
+            "SELECT status, (SELECT COALESCE(-SUM(sats), 0) FROM ledger_entries
+                             WHERE txid = ?1 AND kind = 'payout' AND sats < 0)
+             FROM distributions WHERE txid = ?1",
+            params![blob(&row)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?))
+    }
+
+    fn recredit(
+        tx: &Transaction<'_>,
+        txid: &Key32,
         now: u64,
-    ) -> Result<(Vec<LedgerEntry>, Vec<(String, Key32)>)> {
-        let tx = self.conn.transaction()?;
+        confirmed_too: bool,
+    ) -> Result<Recredited> {
+        // A payment's row, its entries and its debits go by the transaction that confirmed, when
+        // one did; what it settled goes by its first.
+        let origin = Self::origin_of(tx, txid)?;
+        let row = Self::payment_row(tx, txid, &origin)?;
+        let status: Option<String> = match &row {
+            Some(r) => Some(tx.query_row(
+                "SELECT status FROM distributions WHERE txid = ?1",
+                params![blob(r)],
+                |r| r.get(0),
+            )?),
+            None => None,
+        };
+        let keyed = row.unwrap_or(*txid);
+        let ids = params![blob(txid), blob(&origin), blob(&keyed)];
         let dropped: Vec<(String, Key32)> = {
-            let mut st =
-                tx.prepare("SELECT kind, txid FROM wallet_psbts WHERE origin = ?1 OR txid = ?1")?;
-            let rows = st.query_map(params![blob(origin)], |r| {
-                Ok((r.get::<_, String>(0)?, key(r.get(1)?)?))
-            })?;
+            let mut st = tx.prepare(
+                "SELECT kind, txid FROM wallet_psbts
+                 WHERE origin IN (?1, ?2, ?3) OR txid IN (?1, ?2, ?3)",
+            )?;
+            let rows = st.query_map(ids, |r| Ok((r.get::<_, String>(0)?, key(r.get(1)?)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        tx.execute(
-            "DELETE FROM wallet_psbts WHERE origin = ?1 OR txid = ?1",
-            params![blob(origin)],
-        )?;
-        tx.execute(
-            "UPDATE wallet_txs SET confirmed = 1 WHERE txid = ?1",
-            params![blob(origin)],
-        )?;
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM distributions WHERE txid = ?1",
-                params![blob(origin)],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut entries = Vec::new();
-        if let Some(st_str) = status {
-            if st_str != "replaced" && st_str != "confirmed" {
-                let mut st = tx.prepare(
-                    "SELECT npub, path, sats FROM ledger_entries
-                     WHERE txid = ?1 AND kind = 'payout' AND sats < 0
-                     ORDER BY id",
-                )?;
-                let rows = st.query_map(params![blob(origin)], |r| {
-                    let npub = key(r.get(0)?)?;
-                    let path_s: String = r.get(1)?;
-                    let sats: i64 = r.get(2)?;
-                    Ok((npub, path_s, sats))
-                })?;
-                for row in rows {
-                    let (npub, path_s, sats) = row?;
-                    let path = Path::parse(&path_s).unwrap_or(Path::Federation);
-                    entries.push(LedgerEntry {
-                        npub,
-                        path,
-                        kind: EntryKind::Credit,
-                        sats: sats.saturating_neg(),
-                        block_hash: None,
-                        snapshot_seq: None,
-                        txid: Some(*origin),
-                        created_ms: now,
-                        period_day: None,
-                    });
-                }
-                // One an adopted payment displaced was taken out of them then ([`Self::displace`]).
-                Self::displace(&tx, origin, false)?;
-                if !entries.is_empty() {
-                    Self::write_entries(&tx, &entries)?;
-                    Self::settle_accounts(&tx, &entries, true)?;
-                }
-                tx.execute(
-                    "UPDATE distributions SET status = 'replaced', confirmed_height = NULL WHERE txid = ?1",
-                    params![blob(origin)],
-                )?;
-            }
+        for id in [txid, &origin, &keyed] {
+            Self::close_wallet_tx(tx, id)?;
         }
-        tx.commit()?;
+        let mut entries = Vec::new();
+        let undo = match status.as_deref() {
+            None | Some("replaced") => false,
+            Some("confirmed") => confirmed_too,
+            Some(_) => true,
+        };
+        if undo {
+            let mut st = tx.prepare(
+                "SELECT npub, path, sats FROM ledger_entries
+                 WHERE txid = ?1 AND kind = 'payout' AND sats < 0
+                 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![blob(&keyed)], |r| {
+                let npub = key(r.get(0)?)?;
+                let path_s: String = r.get(1)?;
+                let sats: i64 = r.get(2)?;
+                Ok((npub, path_s, sats))
+            })?;
+            for row in rows {
+                let (npub, path_s, sats) = row?;
+                let path = Path::parse(&path_s).unwrap_or(Path::Federation);
+                entries.push(LedgerEntry {
+                    npub,
+                    path,
+                    kind: EntryKind::Credit,
+                    sats: sats.saturating_neg(),
+                    block_hash: None,
+                    snapshot_seq: None,
+                    txid: Some(keyed),
+                    created_ms: now,
+                    period_day: None,
+                });
+            }
+            // One an adopted payment displaced was taken out of them then ([`Self::displace`]).
+            Self::displace(tx, &origin, false)?;
+            if !entries.is_empty() {
+                Self::write_entries(tx, &entries)?;
+                Self::settle_accounts(tx, &entries, true)?;
+            }
+            tx.execute(
+                "UPDATE distributions SET status = 'replaced', confirmed_height = NULL
+                 WHERE txid = ?1",
+                params![blob(&keyed)],
+            )?;
+            tx.execute(
+                "DELETE FROM payment_watch WHERE origin = ?1",
+                params![blob(&origin)],
+            )?;
+        }
         Ok((entries, dropped))
     }
 
@@ -5144,7 +5677,8 @@ impl Store {
     }
 
     /// Delete `path`'s unreferenced snapshots whose job set is stale (template
-    /// older than `min_live_template`), never `keep_seq` (the path's newest).
+    /// older than `min_live_template`), never those in `keep` (the path's newest, and those of
+    /// the roots the node may still send work on).
     /// Referenced snapshots stay. On the upstream path, which no hub-share
     /// references, the last snapshot of each UTC day also stays: it is the one
     /// current at that day's close, which the hub publishes (TDR 06 §5.1).
@@ -5152,38 +5686,34 @@ impl Store {
         &mut self,
         path: Path,
         min_live_template: u64,
-        keep_seq: u32,
+        keep: &[u32],
         limit: usize,
     ) -> Result<usize> {
+        let keep: Vec<String> = keep.iter().map(u32::to_string).collect();
+        let keep = keep.join(",");
         let day_close = match path {
             Path::Federation => "",
             Path::Upstream => {
                 "AND EXISTS (SELECT 1 FROM snapshots later WHERE later.path = snapshots.path
                    AND later.snapshot_seq > snapshots.snapshot_seq
-                   AND later.taken_at_ms / ?5 = snapshots.taken_at_ms / ?5)"
+                   AND later.taken_at_ms / ?4 = snapshots.taken_at_ms / ?4)"
             }
         };
         let sql = format!(
             "DELETE FROM snapshots WHERE rowid IN (
                SELECT rowid FROM snapshots WHERE path = ?1 AND referenced_by IS NULL
-                 AND template_id < ?2 AND snapshot_seq <> ?3 {day_close} LIMIT ?4)"
+                 AND template_id < ?2 AND snapshot_seq NOT IN ({keep}) {day_close} LIMIT ?3)"
         );
         let n = match path {
             Path::Federation => self.conn.execute(
                 &sql,
-                params![
-                    path.as_str(),
-                    min_live_template as i64,
-                    keep_seq,
-                    limit as i64
-                ],
+                params![path.as_str(), min_live_template as i64, limit as i64],
             )?,
             Path::Upstream => self.conn.execute(
                 &sql,
                 params![
                     path.as_str(),
                     min_live_template as i64,
-                    keep_seq,
                     limit as i64,
                     DAY_MS
                 ],
@@ -5340,15 +5870,15 @@ impl Store {
     /// block-referenced `referenced_by IS NOT NULL` and `standalone_blocks` on upstream) are
     /// skipped and the persistent `hub_meta` cursor (`snapshots_ancient_cursor:<path>`) advances
     /// past them so future runs never rescan them. Temporarily protected snapshots (non-block
-    /// `hub_shares`, unmatured or recent `window_payouts` / `standalone_blocks` / `upstream_days`)
-    /// freeze the persistent cursor so they will be revisited once `before_ms` passes, while the
+    /// `hub_shares`, unmatured or recent `window_payouts` / `standalone_blocks` / `upstream_days`),
+    /// and those in `keep`, freeze the persistent cursor so they will be revisited once `before_ms` passes, while the
     /// in-sweep `next_scan_seq` continues scanning past them.
     #[allow(clippy::too_many_arguments)]
     pub fn prune_old_referenced_snapshots(
         &mut self,
         path: Path,
         min_live_template: u64,
-        keep_seq: u32,
+        keep: &[u32],
         before_ms: u64,
         scan_after_seq: u32,
         delete_limit: usize,
@@ -5405,7 +5935,7 @@ impl Store {
         let mut hit_delete_limit = false;
 
         for &(seq, template_id, taken_at_ms, is_referenced) in &rows {
-            if taken_at_ms >= before_ms || template_id >= min_live_template || seq == keep_seq {
+            if taken_at_ms >= before_ms || template_id >= min_live_template {
                 reached_cutoff = true;
                 break;
             }
@@ -5417,7 +5947,7 @@ impl Store {
                 )?
                 .query_row(params![path.as_str(), seq], |r| r.get(0))?;
             let disp = match path {
-                _ if block_waits => Disposition::TemporarilyProtected,
+                _ if block_waits || keep.contains(&seq) => Disposition::TemporarilyProtected,
                 Path::Federation => {
                     let hs: Option<i64> = tx.query_row(
                         "SELECT MAX(CASE WHEN block_hash IS NOT NULL THEN 2 ELSE 1 END)
@@ -6287,12 +6817,14 @@ impl Store {
 
     /// Day `day`'s keyset, `id`, from now on listed (its counters at zero).
     pub fn ehash_put_keyset(&mut self, day: u32, id: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO ehash_keysets (day, id, issued_sats, burned_sats) VALUES (?1, ?2, 0, 0)
-             ON CONFLICT (day) DO NOTHING",
-            params![day, id],
-        )?;
-        Ok(())
+        self.durably(|tx| {
+            tx.execute(
+                "INSERT INTO ehash_keysets (day, id, issued_sats, burned_sats) VALUES (?1, ?2, 0, 0)
+                 ON CONFLICT (day) DO NOTHING",
+                params![day, id],
+            )?;
+            Ok(())
+        })
     }
 
     /// What keyset `day` signed, after `after` (a `seq`), oldest first.
@@ -6645,17 +7177,144 @@ mod tests {
         assert_eq!(seqs(after(1, 2).unwrap()), [2, 3]);
         assert_eq!(seqs(after(4, 3).unwrap()), Vec::<u8>::new());
         assert!(after(9, 3).is_none(), "an unknown cursor");
-        assert_eq!(s.first_accepted_hub_share_height().unwrap(), Some(100));
+        assert_eq!(s.first_hub_share_height().unwrap(), Some(100));
 
         // Three are old enough, and one of those was a block; a small batch stops early.
-        assert_eq!(s.prune_hub_shares(3_000, 1).unwrap(), 1);
-        assert_eq!(s.prune_hub_shares(3_000, 10).unwrap(), 1);
-        assert_eq!(s.prune_hub_shares(3_000, 10).unwrap(), 0);
+        let (n, next) = s.prune_hub_shares(3_000, None, 1).unwrap();
+        assert_eq!((n, next.map(|at| at.0)), (1, Some(0)));
+        assert_eq!(s.prune_hub_shares(3_000, next, 10).unwrap(), (1, None));
+        assert_eq!(s.prune_hub_shares(3_000, None, 10).unwrap(), (0, None));
         assert!(s.hub_share(&Key32([1; 32])).unwrap().is_none());
         assert!(s.hub_share_proof(&Key32([1; 32])).unwrap().is_none());
         assert!(s.hub_share(&Key32([2; 32])).unwrap().is_some());
         assert!(s.hub_share_proof(&Key32([2; 32])).unwrap().is_some());
         assert!(s.hub_share_proof(&Key32([4; 32])).unwrap().is_some());
+    }
+
+    /// A backlog the share chain is yet to decide, longer than many pages, costs retention
+    /// nothing, and what is behind it goes. Hub-shares still in `node_submits` though they have
+    /// a verdict are passed over a page at a time. All go once they are settled.
+    #[test]
+    fn hub_share_pruning_is_bounded_behind_a_protected_backlog() {
+        const PAGE: usize = 50;
+        let mut s = store();
+        let row = |n: u32, sent_ms, accepted| {
+            let mut share_hash = Key32([0; 32]);
+            share_hash.0[..4].copy_from_slice(&n.to_le_bytes());
+            HubShareRow {
+                share_hash,
+                snapshot_seq: 1,
+                height: 100,
+                sent_ms,
+                accepted,
+                reason: None,
+                block: false,
+            }
+        };
+        let submit = |r: &HubShareRow| NodeSubmit {
+            share_hash: r.share_hash,
+            job_id: "1a".into(),
+            extranonce2: vec![],
+            ntime: 0,
+            nonce: 0,
+            version: 0,
+            is_block: false,
+            created_ms: r.sent_ms,
+        };
+        // The oldest 200 undecided, then 60 with a verdict and not settled, then 130 finalized:
+        // of each of the last two, all sent in one millisecond, so pages end inside it.
+        let undecided: Vec<_> = (0..200).map(|n| row(n, u64::from(n), None)).collect();
+        for r in &undecided {
+            s.put_node_submit(r, &submit(r)).unwrap();
+        }
+        s.settle_node_submits(&undecided).unwrap();
+        let unsettled: Vec<_> = (200..260).map(|n| row(n, 1_000, Some(true))).collect();
+        for r in &unsettled {
+            s.put_node_submit(r, &submit(r)).unwrap();
+        }
+        for n in 260..390 {
+            let r = row(n, 2_000, Some(n % 2 == 0));
+            s.put_hub_share(&r).unwrap();
+            s.put_hub_share_proof(&r.share_hash, &[0; 80], &[], &[])
+                .unwrap();
+        }
+        // Kept by any pass: a block, and one not old enough.
+        let block = HubShareRow {
+            block: true,
+            ..row(390, 1_500, Some(true))
+        };
+        s.put_hub_share(&block).unwrap();
+        s.put_hub_share(&row(391, 3_000, Some(true))).unwrap();
+
+        let pass = |s: &mut Store| {
+            let (mut after, mut gone) = (None, vec![]);
+            loop {
+                let (n, next) = s.prune_hub_shares(3_000, after, PAGE).unwrap();
+                gone.push(n);
+                if next.is_none() {
+                    return gone;
+                }
+                assert!(next > after, "{next:?} is not past {after:?}");
+                after = next;
+            }
+        };
+        // A page with nothing to delete does not end the pass, and no page starts over.
+        assert_eq!(pass(&mut s), [0, 40, 50, 40]);
+        assert_eq!(s.count("hub_shares").unwrap(), 262);
+        assert_eq!(s.count("hub_share_proofs").unwrap(), 0);
+        assert_eq!(s.count("node_submits").unwrap(), 260);
+        for r in undecided.iter().chain(&unsettled) {
+            assert!(s.hub_share(&r.share_hash).unwrap().is_some());
+        }
+        assert_eq!(pass(&mut s), [0, 0]);
+        assert!(s.any_undecided_before(3_000).unwrap());
+        assert!(!s.any_undecided_before(0).unwrap(), "none sent before 0");
+
+        // Decided, all of them: the next pass takes them.
+        let settled: Vec<_> = undecided
+            .iter()
+            .map(|r| HubShareRow {
+                accepted: Some(true),
+                ..r.clone()
+            })
+            .chain(unsettled.iter().cloned())
+            .collect();
+        s.settle_node_submits(&settled).unwrap();
+        assert!(!s.any_undecided_before(3_000).unwrap());
+        assert_eq!(pass(&mut s), [50, 50, 50, 50, 50, 10]);
+        assert_eq!(s.count("hub_shares").unwrap(), 2);
+        assert!(s.hub_share(&block.share_hash).unwrap().is_some());
+
+        // Every one of these reads by an index, from where the last page ended.
+        let plan = |sql: &str| {
+            let mut q = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let args = vec![0i64; q.parameter_count()];
+            let rows = q
+                .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ")
+        };
+        for (sql, by) in [
+            (
+                PRUNE_HUB_SHARES_PAGE[0],
+                "hub_shares_prune_idx (sent_ms=? AND rowid>?)",
+            ),
+            (
+                PRUNE_HUB_SHARES_PAGE[1],
+                "hub_shares_prune_idx (sent_ms>? AND sent_ms<?)",
+            ),
+            (
+                ANY_UNDECIDED_BEFORE,
+                "node_submits_state (state=? AND created_ms<?)",
+            ),
+        ] {
+            let plan = plan(sql);
+            assert!(plan.contains(by), "{sql}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
     }
 
     #[test]
@@ -6750,7 +7409,7 @@ mod tests {
         assert_eq!(s.prune_shares(1_100, 100).unwrap(), 9);
         assert_eq!(s.count("shares").unwrap(), 11);
         assert_eq!(s.prune_shares(1_100, 100).unwrap(), 0);
-        assert_eq!(s.prune_hub_shares(100, 10).unwrap(), 1);
+        assert_eq!(s.prune_hub_shares(100, None, 10).unwrap(), (1, None));
         assert_eq!(s.count("shares").unwrap(), 10);
     }
 
@@ -7411,6 +8070,263 @@ mod tests {
         }
     }
 
+    /// A database file of the test's own, removed when it is dropped.
+    struct TempDb(String);
+
+    impl TempDb {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "hb-store-{name}-{}-{}.sqlite",
+                std::process::id(),
+                hubledger::util::now_ms()
+            ));
+            Self(p.to_string_lossy().into_owned())
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for x in ["", "-wal", "-shm", ".lock"] {
+                let _ = std::fs::remove_file(format!("{}{x}", self.0));
+            }
+        }
+    }
+
+    /// With `synchronous = normal`, whatever a coinbase commits to, a miner is owed or was paid,
+    /// a block is owed for, and what an operator reconciled is synced as it commits: a power cut
+    /// takes none of it back.
+    #[test]
+    fn every_commitment_and_money_write_is_durable_with_synchronous_normal() {
+        let db = TempDb::new("durably");
+        let mut s = Store::open(Some(&db.0), "normal", Key32([7; 32])).unwrap();
+        let ledger = ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32);
+        let mut lazy: Vec<&str> = Vec::new();
+        let mut last = DURABLE_COMMITS.with(|c| c.get());
+        let mut check = |what: &'static str| {
+            let now = DURABLE_COMMITS.with(|c| c.get());
+            if now == last {
+                lazy.push(what);
+            }
+            last = now;
+        };
+        let k = |n: u8| Key32([n; 32]);
+
+        s.load(ledger.clone()).unwrap();
+        check("init");
+        s.put_snapshot(&snapshot(1, None), &ledger, 2, Meta::default())
+            .unwrap();
+        check("put_snapshot");
+        s.set_snapshot_referenced(Path::Federation, 1, &k(1))
+            .unwrap();
+        check("set_snapshot_referenced");
+        let b = StandaloneBlock {
+            block_hash: k(2),
+            height: 5,
+            value: 50,
+            snapshot_seq: 1,
+            paid: false,
+            path: Path::Federation,
+        };
+        s.put_standalone_block(&b).unwrap();
+        check("put_standalone_block");
+        let w = WindowPayoutRow {
+            block_hash: k(2),
+            height: 5,
+            total_sats: 50,
+            donation_sats: 0,
+            received_ms: 1,
+            shares: Vec::new(),
+        };
+        s.put_window_payout(&w, &[], &[]).unwrap();
+        check("put_window_payout");
+        s.redo_window_payout(&k(2), &[], &[], &[]).unwrap();
+        check("redo_window_payout");
+        let pending = PendingBlockRow {
+            block_hash: k(3),
+            prev_hash: k(4),
+            height: 6,
+            path: Path::Federation,
+            job_id: 1,
+            snapshot_seq: 1,
+            raw_block: vec![1],
+            dispatches: String::new(),
+            submit_only: false,
+            released: false,
+            created_ms: 1,
+        };
+        s.put_pending_blocks(&[pending]).unwrap();
+        check("put_pending_blocks");
+        s.pending_block_released(&k(3), 2).unwrap();
+        check("pending_block_released");
+        s.finish_pending_block(&k(3), PendingBlockState::Accepted, None, 3)
+            .unwrap();
+        check("finish_pending_block");
+
+        let d = Distribution {
+            txid: k(5),
+            created_ms: 1,
+            outputs: vec![],
+        };
+        s.put_distribution(
+            &d,
+            &[],
+            Some(DistributionTx::Bitcoind(&[1])),
+            Meta::default(),
+        )
+        .unwrap();
+        check("put_distribution");
+        s.set_distribution_sent(&k(5), 2).unwrap();
+        check("set_distribution_sent");
+        s.set_distribution_mined(&k(5), Some(7)).unwrap();
+        check("set_distribution_mined");
+        s.payment_height(&k(5), &k(5), 8).unwrap();
+        check("payment_height");
+        s.payment_final(&k(5)).unwrap();
+        check("payment_final");
+        s.recredit_replaced_payment(&k(5), 3).unwrap();
+        check("recredit_replaced_payment");
+        s.put_wallet_tx(&k(6), &[2], "sweep", 2, None).unwrap();
+        check("put_wallet_tx");
+        s.set_wallet_tx_confirmed(&k(6), Some(9)).unwrap();
+        check("set_wallet_tx_confirmed");
+        s.put_anchor_script(&[0x51]).unwrap();
+        check("put_anchor_script");
+        s.put_reconciled_height(9).unwrap();
+        check("put_reconciled_height");
+
+        let key = hubledger::SigningKey::from_seed("store-durably");
+        let ev = Event::new_signed(&key, 1383, vec![], "{}".into(), 100);
+        s.put_terms(1, 100, &ev).unwrap();
+        check("put_terms");
+        let rate = DayRate {
+            day: 1,
+            source: RateSource::Previous,
+            from_day: 0,
+            blocks: 0,
+            first_height: None,
+            last_height: Some(9),
+            subsidy_sats: 0,
+            fees_sats: 0,
+            reward_sats: 1,
+            bits: 0x1d00_ffff,
+        };
+        s.settle_upstream_day(&rate, &[], &[], &[], 2).unwrap();
+        check("settle_upstream_day");
+        s.put_upstream_payments(&[], &[], 6, None).unwrap();
+        check("put_upstream_payments");
+        s.rewind_upstream_payments(5, None).unwrap();
+        check("rewind_upstream_payments");
+        s.put_fedwatch_position(5, None).unwrap();
+        check("put_fedwatch_position");
+        s.put_fedwatch_undecided(&[]).unwrap();
+        check("put_fedwatch_undecided");
+        let f = s.open_fallback(1, "node gone").unwrap();
+        check("open_fallback");
+        s.add_fallback_snapshot(f, 1).unwrap();
+        check("add_fallback_snapshot");
+        s.close_fallback(Some(f), 2).unwrap();
+        check("close_fallback");
+
+        assert!(lazy.is_empty(), "not synced: {lazy:?}");
+        assert_eq!(s.synchronous().unwrap(), 1, "every share's stays cheap");
+    }
+
+    /// A transfer the wallet follows no longer, its coins spent by another, is in no block: it is
+    /// not taken for a confirmed one, nor is a payment to miners of the same id.
+    #[test]
+    fn a_wallet_transaction_given_up_is_not_recorded_as_confirmed() {
+        let mut s = store();
+        let d = Distribution {
+            txid: Key32([5; 32]),
+            created_ms: 1,
+            outputs: vec![],
+        };
+        s.put_distribution(&d, &[], Some(DistributionTx::Wallet(&[1])), Meta::default())
+            .unwrap();
+        s.set_wallet_tx_confirmed(&d.txid, None).unwrap();
+        let (status, height): (String, Option<u32>) = s
+            .conn
+            .query_row(
+                "SELECT status, confirmed_height FROM distributions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((&status[..], height), ("broadcast", None));
+
+        // The first anchor, given up: the hub is to make another, not to wait for this one.
+        let init = Key32([6; 32]);
+        s.put_wallet_tx(&init, &[2], "anchor_init", 2, None)
+            .unwrap();
+        s.set_wallet_tx_confirmed(&init, None).unwrap();
+        assert!(s.wallet_txs_of("anchor_init").unwrap().is_empty());
+        assert!(s.unconfirmed_wallet_txs().unwrap().is_empty());
+    }
+
+    /// The API's reader reads this build's schema or nothing: columns of another build's would be
+    /// misread, and it opens no database it would have to create.
+    #[test]
+    fn a_reader_refuses_a_database_of_another_schema() {
+        let db = TempDb::new("reader-schema");
+        let hub = Key32([7; 32]);
+        assert!(Store::open_reader(&db.0, hub).is_err(), "made one");
+        assert!(!std::path::Path::new(&db.0).exists());
+        for version in [SCHEMA_VERSION + 1, SCHEMA_VERSION - 1] {
+            let s = Store::open(Some(&db.0), "full", hub).unwrap();
+            assert!(Store::open_reader(&db.0, hub).is_ok());
+            s.conn
+                .execute(
+                    "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
+                    [version.to_string()],
+                )
+                .unwrap();
+            let err = Store::open_reader(&db.0, hub).err().expect("opened");
+            assert!(err.to_string().contains("schema version"), "{err}");
+            s.conn
+                .execute(
+                    "UPDATE hub_meta SET value = ?1 WHERE key = 'schema_version'",
+                    [SCHEMA_VERSION.to_string()],
+                )
+                .unwrap();
+        }
+        // Read-only by its file, not only by a setting that could be turned off again.
+        let r = Store::open_reader(&db.0, hub).unwrap();
+        r.conn.execute_batch("PRAGMA query_only = 0").unwrap();
+        assert!(r.conn.execute("DELETE FROM hub_meta", []).is_err());
+    }
+
+    /// `hb-hub reconcile --dry-run` beside a running hub reads one state of its database: what
+    /// the hub commits meanwhile is in none of it, rather than in some.
+    #[test]
+    fn an_inspection_reads_one_state_of_the_database() {
+        let db = TempDb::new("inspect");
+        let hub = Key32([7; 32]);
+        let mut s = Store::open(Some(&db.0), "full", hub).unwrap();
+        s.load(ScoreLedger::new(hubledger::scoring::DEFAULT_ALPHA_FP, 32))
+            .unwrap();
+        s.put_reconciled_height(5).unwrap();
+        let seen = Store::open_inspect(&db.0, hub).unwrap();
+        s.put_reconciled_height(6).unwrap();
+        s.put_wallet_tx(&Key32([1; 32]), &[2], "sweep", 2, None)
+            .unwrap();
+        assert_eq!(seen.reconciled_height().unwrap(), Some(5));
+        assert!(seen.unconfirmed_wallet_txs().unwrap().is_empty());
+        drop(seen);
+        let seen = Store::open_inspect(&db.0, hub).unwrap();
+        assert_eq!(seen.reconciled_height().unwrap(), Some(6));
+    }
+
+    /// Two processes, or a hub and a command that rewrites its database, never run on one.
+    #[test]
+    fn a_locked_database_is_not_locked_again() {
+        let db = TempDb::new("lock");
+        let held = lock_database(&db.0).unwrap();
+        let err = lock_database(&db.0).expect_err("locked twice");
+        assert!(err.to_string().contains("another hb-hub"), "{err}");
+        drop(held);
+        lock_database(&db.0).unwrap();
+    }
+
     fn snapshot(seq: u32, rates: Option<[u16; 2]>) -> StoredSnapshot {
         let mut leaves: Vec<hubledger::LedgerLeaf> = (0..2u8)
             .map(|i| hubledger::LedgerLeaf {
@@ -7545,8 +8461,8 @@ mod tests {
             .unwrap();
         // templates 8.. are live; snapshot 10 is newest
         // A step takes no more than it is given, and the next carries on.
-        assert_eq!(s.prune_snapshots(Path::Federation, 8, 10, 2).unwrap(), 2);
-        let n = s.prune_snapshots(Path::Federation, 8, 10, 100).unwrap();
+        assert_eq!(s.prune_snapshots(Path::Federation, 8, &[10], 2).unwrap(), 2);
+        let n = s.prune_snapshots(Path::Federation, 8, &[10], 100).unwrap();
         assert_eq!(n, 4); // of 1,3,4,5,6,7
         assert!(s
             .snapshot(Path::Federation, 2)
@@ -7556,7 +8472,9 @@ mod tests {
             .is_some());
         assert!(s.snapshot(Path::Federation, 3).unwrap().is_none());
         assert!(s.snapshot(Path::Federation, 8).unwrap().is_some());
-        let n = s.prune_snapshots(Path::Federation, 100, 10, 100).unwrap();
+        let n = s
+            .prune_snapshots(Path::Federation, 100, &[10], 100)
+            .unwrap();
         assert_eq!(n, 2); // 8, 9
         assert!(s.snapshot(Path::Federation, 10).unwrap().is_some());
         assert!(s.snapshot(Path::Federation, 2).unwrap().is_some());
@@ -7859,6 +8777,233 @@ mod tests {
         }
     }
 
+    /// Version 19 adds `node_submits` and `sv1_submits` to a file of any version before it, in
+    /// place: what it holds stays, and the hub-shares of a hub that stops go on from there. A
+    /// version 20 is refused.
+    #[test]
+    fn schema_19_adds_the_unanswered_submits_in_place() {
+        let db = TempDb::new("v19");
+        let hub = Key32([7; 32]);
+        let open = || Store::open(Some(&db.0), "full", hub);
+        let row = |n: u8, accepted| HubShareRow {
+            share_hash: Key32([n; 32]),
+            snapshot_seq: 1,
+            height: 100 + u32::from(n),
+            sent_ms: 1_000 + u64::from(n),
+            accepted,
+            reason: None,
+            block: false,
+        };
+        open().unwrap().put_hub_share(&row(1, Some(true))).unwrap();
+        // One an older build stopped before it had an answer for: the share chain is to decide it.
+        open().unwrap().put_hub_share(&row(6, None)).unwrap();
+        for version in 1..19 {
+            let s = open().unwrap();
+            s.conn
+                .execute_batch(&format!(
+                    "DROP TABLE node_submits; DROP TABLE sv1_submits;
+                     UPDATE hub_meta SET value = '{version}' WHERE key = 'schema_version';"
+                ))
+                .unwrap();
+            drop(s);
+            let s = open().unwrap_or_else(|e| panic!("from version {version}: {e:#}"));
+            assert_eq!(Store::schema_version(&s.conn).unwrap(), Some(19));
+            assert_eq!(s.count("node_submits").unwrap(), 1);
+            let (undecided, _) = s.undecided_hub_shares(None, 10).unwrap();
+            assert_eq!(undecided[0].share_hash, Key32([6; 32]));
+            assert_eq!(s.count("sv1_submits").unwrap(), 0);
+            let kept = s.hub_share(&Key32([1; 32])).unwrap().unwrap();
+            assert_eq!((kept.accepted, kept.height), (Some(true), 101));
+        }
+
+        // A version-19 file from before `sv1_submits` named accounts, and `node_submits` counted.
+        let s = open().unwrap();
+        s.conn
+            .execute_batch(
+                "ALTER TABLE sv1_submits DROP COLUMN account_id;
+                 ALTER TABLE sv1_submits DROP COLUMN epoch;
+                 ALTER TABLE node_submits DROP COLUMN sends;",
+            )
+            .unwrap();
+        drop(s);
+
+        // An unanswered hub-share, and a block an SV1 pool did not answer for, over a restart.
+        let submit = NodeSubmit {
+            share_hash: Key32([2; 32]),
+            job_id: "1a".into(),
+            extranonce2: vec![2; 8],
+            ntime: u32::MAX,
+            nonce: u32::MAX,
+            version: 0x3fff_e000,
+            is_block: false,
+            created_ms: 1_002,
+        };
+        let pool = PoolShareRow {
+            share_hash: Key32([3; 32]),
+            job_id: 1,
+            pool_job_id: 1,
+            channel_id: 0,
+            target: 0x207f_ffff,
+            seq: None,
+            verdict: PoolVerdict::Pending,
+            code: None,
+            ack_seq: None,
+            block: true,
+            created_ms: 5,
+            updated_ms: 5,
+            pool: Some("p".into()),
+        };
+        let share = sv1_link::Sv1Share {
+            pool_job_id: "9f".into(),
+            short_job_id: None,
+            job_ntime: 1,
+            // A bit under the mask set already: the miner cleared it, and set another.
+            job_version: 0x2000_4000,
+            miner_en1: [1; 4],
+            miner_en2: [2; 4],
+            en2_pad_len: 4,
+            ntime: 2,
+            nonce: 3,
+            version: 0x2000_2000,
+            job_version_mask: 0x1fff_e000,
+        };
+        {
+            let mut s = open().unwrap();
+            s.put_node_submit(&row(2, None), &submit).unwrap();
+            assert_eq!(s.queued_node_submits().unwrap()[0].2, 0);
+            for _ in 0..2 {
+                s.node_submits_sent(&[submit.share_hash]).unwrap();
+            }
+            s.put_sv1_block(&pool, 4, &share).unwrap();
+            let (en2, bits): (Vec<u8>, u32) = s
+                .conn
+                .query_row(
+                    "SELECT extranonce2, version_bits FROM sv1_submits",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(en2, [1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0]);
+            assert_eq!(bits, 0x6000);
+            let account = Key32([9; 32]);
+            s.put_account_sv1_block(&Key32([4; 32]), (&account, 7), 5, &share, 6)
+                .unwrap();
+            s.put_account_sv1_block(&Key32([5; 32]), (&account, 7), 5, &share, 6)
+                .unwrap();
+            s.finish_account_sv1_blocks(&[Key32([5; 32])]).unwrap();
+            let of = |session: i64| -> (String, i64) {
+                let sql = "SELECT account_id, epoch FROM sv1_submits WHERE session = ?1";
+                let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+                s.conn.query_row(sql, [session], row).unwrap()
+            };
+            assert_eq!(of(4), (String::new(), 0));
+            assert_eq!(of(5), (account.hex(), 7));
+            assert_eq!(s.count("sv1_submits").unwrap(), 2);
+        }
+        let mut s = open().unwrap();
+        let queued = s.queued_node_submits().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!((&queued[0].1, queued[0].2), (&submit, 2));
+        assert_eq!(queued[0].0.accepted, None);
+        assert_eq!(s.count("sv1_submits").unwrap(), 0);
+        let closed = &s.pool_shares(0, 10, 10).unwrap()[0];
+        assert_eq!(closed.verdict, PoolVerdict::Unconfirmed);
+        assert_eq!(closed.code.as_deref(), Some("hub-restart"));
+        // Retention takes the hub-share with a verdict, and the others once they have theirs.
+        assert_eq!(s.prune_hub_shares(2_000, None, 10).unwrap(), (1, None));
+        assert_eq!(s.count("node_submits").unwrap(), 2);
+        assert!(s.any_undecided_before(2_000).unwrap());
+        assert_eq!(s.first_hub_share_height().unwrap(), Some(102));
+        s.settle_node_submits(&[row(2, Some(false)), row(6, Some(true))])
+            .unwrap();
+        assert_eq!(s.prune_hub_shares(2_000, None, 10).unwrap(), (2, None));
+        assert_eq!(s.count("hub_shares").unwrap(), 0);
+
+        s.conn
+            .execute_batch("UPDATE hub_meta SET value = '20' WHERE key = 'schema_version';")
+            .unwrap();
+        drop(s);
+        let err = open().err().unwrap().to_string();
+        assert!(err.contains("schema version 20"), "{err}");
+    }
+
+    /// What version 18 (6141071) left of a hub that stopped: hub-shares written as refused until
+    /// the node answered, for the share chain to decide now, and shares its pool never answered
+    /// for, which none ever will. What had its answer keeps it.
+    #[test]
+    fn schema_19_takes_up_what_version_18_left_unanswered() {
+        let db = TempDb::new("v18-left");
+        let hub = Key32([7; 32]);
+        let open = || Store::open(Some(&db.0), "full", hub).unwrap();
+        let s = open();
+        s.conn
+            .execute_batch(
+                "DROP TABLE node_submits; DROP TABLE sv1_submits;
+                 UPDATE hub_meta SET value = '18' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        let unanswered = Some("no answer from the node before a restart");
+        let lost = Some("node lost: connection closed");
+        for (n, accepted, reason, block) in [
+            (1u8, Some(false), unanswered, false),
+            (2, Some(false), unanswered, true),
+            (3, Some(false), Some("low difficulty"), false),
+            (4, Some(true), None, false),
+            (5, Some(false), lost, false),
+            (6, Some(false), lost, true),
+            (7, Some(false), Some("the node lost: it"), false),
+        ] {
+            let hash = [n; 32];
+            s.conn
+                .execute(
+                    "INSERT INTO hub_shares
+                       (share_hash, snapshot_seq, height, sent_ms, acked, accepted, reason, block_hash)
+                     VALUES (?1, 1, ?2, ?3, 0, ?4, ?5, ?6)",
+                    params![hash, 100 + n, 1_000 + i64::from(n), accepted, reason, block.then_some(hash)],
+                )
+                .unwrap();
+        }
+        for (n, verdict) in [(1u8, "pending"), (2, "submitted"), (3, "accepted")] {
+            s.conn
+                .execute(
+                    "INSERT INTO pool_shares
+                       (share_hash, job_id, pool_job_id, channel_id, target, verdict, block,
+                        created_ms, updated_ms, pool)
+                     VALUES (?1, 1, 1, 0, 545259519, ?2, 1, ?3, ?3, 'p')",
+                    params![[n; 32], verdict, n],
+                )
+                .unwrap();
+        }
+        drop(s);
+
+        // Taken up once, and again by nothing.
+        for _ in 0..2 {
+            let s = open();
+            assert_eq!(Store::schema_version(&s.conn).unwrap(), Some(19));
+            let (undecided, _) = s.undecided_hub_shares(None, 10).unwrap();
+            let hashes: Vec<Key32> = undecided.iter().map(|r| r.share_hash).collect();
+            assert_eq!(hashes, [1, 2, 5, 6].map(|n| Key32([n; 32])));
+            assert!(undecided.iter().all(|r| r.accepted.is_none()));
+            assert_eq!(s.first_hub_share_height().unwrap(), Some(101));
+            assert!(s.queued_node_submits().unwrap().is_empty());
+            let accepted = |n: u8| s.hub_share(&Key32([n; 32])).unwrap().unwrap().accepted;
+            assert_eq!((accepted(3), accepted(4)), (Some(false), Some(true)));
+            assert_eq!(accepted(7), Some(false));
+
+            let rows = s.pool_shares(0, 10, 10).unwrap();
+            assert_eq!(rows.len(), 3);
+            for r in rows {
+                let answered = r.share_hash == Key32([3; 32]);
+                let want = if answered {
+                    (PoolVerdict::Accepted, None)
+                } else {
+                    (PoolVerdict::Unconfirmed, Some("hub-restart"))
+                };
+                assert_eq!((r.verdict, r.code.as_deref()), want, "{:?}", r.share_hash);
+            }
+        }
+    }
+
     #[test]
     fn schema_17_separates_public_splits_without_losing_work() {
         let path = std::env::temp_dir().join(format!(
@@ -8003,9 +9148,9 @@ mod tests {
         // 2 and 4 are not their day's last (3 and 5 are); 6 and 7 are not
         // day 12's, which so far is 8, the newest. One at a time keeps the same ones.
         for _ in 0..4 {
-            assert_eq!(s.prune_snapshots(Path::Upstream, 8, 8, 1).unwrap(), 1);
+            assert_eq!(s.prune_snapshots(Path::Upstream, 8, &[8], 1).unwrap(), 1);
         }
-        assert_eq!(s.prune_snapshots(Path::Upstream, 8, 8, 1).unwrap(), 0);
+        assert_eq!(s.prune_snapshots(Path::Upstream, 8, &[8], 1).unwrap(), 0);
         let kept = |s: &Store, path| -> Vec<u32> {
             (1..=8)
                 .filter(|q| s.snapshot(path, *q).unwrap().is_some())
@@ -8015,7 +9160,7 @@ mod tests {
         assert_eq!(kept(&s, Path::Federation), (1..=8).collect::<Vec<_>>());
         // The federation path keeps no day's close, only its live, referenced
         // and newest snapshots, and its prune leaves the upstream path's alone.
-        let n = s.prune_snapshots(Path::Federation, 8, 8, 100).unwrap();
+        let n = s.prune_snapshots(Path::Federation, 8, &[8], 100).unwrap();
         assert_eq!(n, 7);
         assert_eq!(kept(&s, Path::Federation), vec![8]);
         assert_eq!(kept(&s, Path::Upstream), vec![1, 3, 5, 8]);
@@ -8247,7 +9392,7 @@ mod tests {
             Some((8, Some(Key32([0xb7; 32]))))
         );
         assert_eq!(s.upstream_payments(day, day).unwrap().len(), 3);
-        assert_eq!(s.rewind_upstream_payments(6).unwrap(), 1);
+        assert_eq!(s.rewind_upstream_payments(6, None).unwrap(), 1);
         assert_eq!(s.upstream_scan().unwrap(), Some((6, None)));
         assert_eq!(
             s.upstream_payments(0, u64::MAX).unwrap(),
@@ -9204,7 +10349,7 @@ mod tests {
                 .prune_old_referenced_snapshots(
                     Path::Federation,
                     100,
-                    8,
+                    &[8],
                     cut_ms,
                     scan,
                     1,
@@ -9235,7 +10380,7 @@ mod tests {
 
         // Once seq 4's non-block hub-share is pruned and cut_ms passes seq 5's maturity,
         // a new sweep (scan_after_seq = 0) picks up at cursor 3, prunes 4 & 5, and advances to 5.
-        assert_eq!(s.prune_hub_shares(cut_ms, 10).unwrap(), 1);
+        assert_eq!(s.prune_hub_shares(cut_ms, None, 10).unwrap(), (1, None));
         let later_cut = cut_ms + 10_000;
         let mut scan = 0u32;
         let mut deleted_later = 0usize;
@@ -9244,7 +10389,7 @@ mod tests {
                 .prune_old_referenced_snapshots(
                     Path::Federation,
                     100,
-                    8,
+                    &[8],
                     later_cut,
                     scan,
                     5,
@@ -9300,7 +10445,7 @@ mod tests {
             .unwrap();
 
         let step = s
-            .prune_old_referenced_snapshots(Path::Upstream, 100, 5, cut_ms, 0, 10, 50, false)
+            .prune_old_referenced_snapshots(Path::Upstream, 100, &[5], cut_ms, 0, 10, 50, false)
             .unwrap();
         assert_eq!(step.deleted, 2);
         assert_eq!(step.next_scan_seq, None);
@@ -10200,8 +11345,13 @@ mod tests {
                 },
             ];
             s.record_shares_batch(&items, &[], &[]).unwrap();
-            s.put_account_pool_shares(&[ps_pending, ps_submitted])
-                .unwrap();
+            // A verdict alone adds no row.
+            let without_receipts = [ps_pending, ps_submitted];
+            s.set_account_pool_verdicts(&without_receipts).unwrap();
+            assert_eq!(s.count("account_pool_shares").unwrap(), 2);
+            for row in &without_receipts {
+                Store::write_account_pool_share(&s.conn, row).unwrap();
+            }
 
             // Paging across 4 pool shares with limit=2.
             let (p1, n1) = s

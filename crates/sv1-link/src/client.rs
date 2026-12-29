@@ -1369,12 +1369,20 @@ impl SessionState {
                         return Ok(());
                     }
                 }
-                // Never evict/overwrite an occupied 16-bit slot (would misattribute
-                // a late `0x10` SUBMIT_RESPONSE to the new share) and enforce the
-                // in-flight cap.
+                // Enforce the in-flight cap. Note on `btcagent` wire protocol:
+                // `ExFrame::SubmitShare` carries NO explicit `index` field —
+                // the server assigns `0x10 SUBMIT_RESPONSE.index` via its own
+                // implicit wrapping `u16` counter incremented once per received
+                // `SubmitShare` frame, so the client MUST NOT skip `idx`
+                // forward without sending a frame (which would permanently
+                // desync every subsequent response on the connection). If the
+                // 16-bit counter wraps all 65,536 shares back onto an ancient
+                // unanswered slot (only possible past >1,092 shares/s within
+                // `share_ack_timeout`), settle that stale slot as
+                // `SharesUnconfirmed` rather than stalling `next_submit_index`
+                // permanently (P-M7).
                 let idx = self.next_submit_index;
-                if self.pending_ex.len() >= MAX_PENDING_SHARES || self.pending_ex.contains_key(&idx)
-                {
+                if self.pending_ex.len() >= MAX_PENDING_SHARES {
                     let _ = Self::emit(
                         ev_tx,
                         Event::ShareDropped {
@@ -1384,6 +1392,15 @@ impl SessionState {
                     )
                     .await;
                     return Ok(());
+                }
+                if let Some(old) = self.pending_ex.remove(&idx) {
+                    let _ = Self::emit(
+                        ev_tx,
+                        Event::SharesUnconfirmed {
+                            tags: vec![old.tag],
+                        },
+                    )
+                    .await;
                 }
                 if !self.registered.contains(&sid) {
                     self.write_ex_timed(
@@ -1602,4 +1619,123 @@ async fn run_session(
             reason: disconnect_reason,
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// P-M7: When `BtcAgent` 16-bit `next_submit_index` wraps `u16::MAX -> 0`
+    /// onto an ancient unanswered slot in `pending_ex`, `handle_command` must
+    /// settle the stale slot as `SharesUnconfirmed` and advance instead of
+    /// stalling `next_submit_index` permanently.
+    #[tokio::test]
+    async fn p_m7_sv1_btcagent_wraparound_evicts_stale_occupied_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            sock
+        });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let _server = accept.await.unwrap();
+        let (_, write_half) = client.into_split();
+        let mut writer = WireWriter::new(write_half);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let info = SessionInfo {
+            mode: NegotiatedMode::BtcAgent {
+                subres: true,
+                verrol: true,
+            },
+            extranonce1: vec![0, 0, 0, 1],
+            extranonce2_size: 8,
+            version_mask: 0x1fff_e000,
+            difficulty: 1.0,
+        };
+        let mut state = SessionState {
+            cfg: ClientConfig::new("127.0.0.1:3333", "u"),
+            mode: info.mode,
+            extranonce1: info.extranonce1.clone(),
+            extranonce2_size: info.extranonce2_size,
+            configured_version_mask: 0x1fff_e000,
+            version_mask: 0x1fff_e000,
+            current_difficulty: Some(1.0),
+            session_diffs: HashMap::new(),
+            pending_notify: None,
+            registered: [1u16].into_iter().collect(),
+            next_submit_index: u16::MAX - 1,
+            pending_ex: HashMap::new(),
+            next_rpc_id: 1,
+            pending_rpc: HashMap::new(),
+            ignored_rpc_ids: VecDeque::new(),
+            info: Arc::new(Mutex::new(info)),
+        };
+
+        // Seed an ancient unanswered share at slot 0 (wrapped around 65,536 shares ago).
+        state.pending_ex.insert(
+            0,
+            PendingShare {
+                tag: 999,
+                submitted_at: Instant::now(),
+            },
+        );
+
+        let make_share = |nonce: u32| Sv1Share {
+            pool_job_id: "1".into(),
+            short_job_id: Some(1),
+            job_ntime: 1_700_000_000,
+            job_version: 0x2000_0000,
+            miner_en1: [0, 0, 0, 1],
+            miner_en2: [0, 0, 0, 2],
+            en2_pad_len: 0,
+            ntime: 1_700_000_000,
+            nonce,
+            version: 0x2000_0000,
+            job_version_mask: 0x1fff_e000,
+        };
+
+        // Submit 4 shares across u16::MAX - 1, u16::MAX, 0 (collision!), and 1.
+        for (i, tag) in [10u64, 11, 12, 13].into_iter().enumerate() {
+            state
+                .handle_command(
+                    Command::SubmitShare {
+                        tag,
+                        share: make_share(i as u32),
+                    },
+                    &mut writer,
+                    &ev_tx,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.next_submit_index, 2);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&Event::SharesUnconfirmed { tags: vec![999] }),
+            "stale occupied slot 0 must be settled as SharesUnconfirmed: {events:?}"
+        );
+        for (tag, seq) in [
+            (10, u16::MAX as u64 - 1),
+            (11, u16::MAX as u64),
+            (12, 0),
+            (13, 1),
+        ] {
+            assert!(
+                events.contains(&Event::ShareSubmitted { tag, seq }),
+                "expected ShareSubmitted(tag={tag}, seq={seq}) in {events:?}"
+            );
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ShareDropped { .. })),
+            "wraparound must not drop shares: {events:?}"
+        );
+    }
 }

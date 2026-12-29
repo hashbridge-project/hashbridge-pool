@@ -474,6 +474,11 @@ fn what_is_not_owed_goes_to_cold_storage_and_what_is_owed_does_not() {
     h.credit(1, 1_000_000);
     let mut w = h.wallet();
     wallet::cycle(&h.engine, &mut w).unwrap();
+    // The rest is the distribution's change: swept once a block has it, not before. A fee bump of
+    // the distribution would take it from under the sweep.
+    assert_eq!(h.node.sent().len(), 1, "the distribution");
+    h.node.mine(&ScriptBuf::new(), 0, h.node.sent());
+    wallet::cycle(&h.engine, &mut w).unwrap();
 
     let sent = h.node.sent();
     assert_eq!(sent.len(), 2, "the distribution and the sweep");
@@ -703,6 +708,95 @@ fn a_sweep_it_cannot_record_is_not_sent() {
     wallet::cycle(&h.engine, &mut w).unwrap();
     assert!(h.node.sent().is_empty(), "sent unrecorded");
     assert!(h.engine.lock().unwrap().storage_error.is_some());
+}
+
+/// A sweep pays no miner, and is given up as a payment is once another transaction of the hub's has
+/// its coins for good: it neither waits for ever nor holds up what the miners are owed.
+#[test]
+fn with_a_bdk_wallet_a_sweep_that_lost_its_coins_holds_up_no_payout() {
+    let cold = hubledger::btc::script_to_address(&script_of(9), "regtest").unwrap();
+    let h = hub("sweep-lost", 5_000_000, Some(&cold));
+    let mut w = h.wallet();
+    w.sync().unwrap();
+    let merge = w
+        .build(&[hubledger::btc::TxOut {
+            value: 4_990_000,
+            script: h.payout.to_bytes(),
+        }])
+        .unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sweep = h.node.sent()[0].clone();
+    assert_eq!(sweep.output[0].script_pubkey.as_bytes(), &script_of(9)[..]);
+    // A coin merge the hub recorded takes them, and a block has it.
+    let id = Key32(merge.compute_txid().to_byte_array());
+    let raw = bdk_wallet::bitcoin::consensus::serialize(&merge);
+    let kept = h
+        .engine
+        .lock()
+        .unwrap()
+        .record_wallet_tx(&id, &raw, "consolidation", None);
+    assert!(kept);
+    h.node.mine(&ScriptBuf::new(), 0, vec![merge]);
+    // No sweep of what is owed by now.
+    let a = h.credit(1, 4_900_000);
+    let resent = |n: usize| h.node.sent().len() - n;
+    let before = h.node.sent().len();
+    for depth in 1..6 {
+        wallet::cycle(&h.engine, &mut w).unwrap();
+        let waiting = h.engine.lock().unwrap().unconfirmed_wallet_txs();
+        assert_eq!(waiting.len(), 1, "{depth} deep: it may be reorganised away");
+        assert_eq!(resent(before), 0, "a transaction no node takes is not sent");
+        h.node.mine_empty(1);
+    }
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    h.node
+        .mine(&ScriptBuf::new(), 0, h.node.sent()[before..].to_vec());
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(received(&h.node, &script_of(1)), 4_900_000);
+    assert_eq!(h.balance(&a), 0);
+    // What is left is swept in its turn.
+    let lost = Key32(sweep.compute_txid().to_byte_array());
+    let e = h.engine.lock().unwrap();
+    assert!(e.unconfirmed_wallet_txs().iter().all(|(id, _)| *id != lost));
+    assert!(e.storage_error.is_none() && e.payments_frozen().is_none());
+}
+
+/// Coins are merged for a distribution from what the hub does not owe: with the fees taken from
+/// what it owes to others, someone would go unpaid. It waits for more, and says so.
+#[test]
+fn with_a_bdk_wallet_a_merge_does_not_spend_what_is_owed() {
+    let h = hub("merge-reserve", 100_000, None);
+    h.node.mine(
+        &ScriptBuf::new(),
+        0,
+        vec![paid_from_outside(&h.payout, &[2_000; 2_000], 5)],
+    );
+    let a = h.credit(1, 3_500_000);
+    // Owed too, to an account that has named no payout script.
+    let b = h.credit(2, 400_000);
+    h.engine.lock().unwrap().state.pay_scripts.remove(&b);
+    let mut w = h.wallet();
+    for _ in 0..2 {
+        wallet::cycle(&h.engine, &mut w).unwrap();
+        assert!(h.node.sent().is_empty(), "merged with what is owed");
+        h.node.mine_empty(1);
+    }
+    let why = held_up(&h.engine.lock().unwrap()).expect("the distribution waits");
+    assert!(why.contains("owes"), "{why}");
+    // A coin that pays it all.
+    h.node.mine(
+        &ScriptBuf::new(),
+        0,
+        vec![paid_from_outside(&h.payout, &[4_000_000], 6)],
+    );
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 1);
+    h.node.mine(&ScriptBuf::new(), 0, sent);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    assert_eq!(received(&h.node, &script_of(1)), 3_500_000);
+    assert_eq!((h.balance(&a), h.balance(&b)), (0, 400_000));
 }
 
 /// Its ticks must not pay as well, through `bitcoind`'s wallet.
@@ -2252,9 +2346,9 @@ fn with_a_bdk_wallet_no_round_is_built_while_a_bumped_one_is_in_flight() {
     assert_eq!((e.state.balance(&a), e.state.balance(&b)), (0, 0));
 }
 
-/// The BDK wallet sweeps nothing to cold storage while a transaction it bumped is in no block: a
-/// block may take either, and the change of the one it passes over is never spendable. Once a
-/// block has it, what is not owed is swept.
+/// The BDK wallet sweeps nothing to cold storage while a transaction it sent is in no block, bumped
+/// or not: a block may take either, and the change of the one it passes over is never spendable.
+/// Once a block has it, what is not owed is swept.
 #[test]
 fn with_a_bdk_wallet_nothing_is_swept_while_a_bumped_transaction_waits() {
     let cold = hubledger::btc::script_to_address(&script_of(9), "regtest").unwrap();
@@ -2268,13 +2362,18 @@ fn with_a_bdk_wallet_nothing_is_swept_while_a_bumped_transaction_waits() {
             .any(|o| o.script_pubkey.as_bytes() == &script_of(9)[..])
     };
     let mut w = h.wallet();
-    // The first round: a distribution and the sweep of the rest, both confirmed.
+    // The first round: a distribution, and once it is confirmed the sweep of the rest.
     h.credit(1, 1_000_000);
     wallet::cycle(&h.engine, &mut w).unwrap();
     let sent = h.node.sent();
-    assert_eq!(sent.len(), 2, "the distribution and the sweep");
-    assert!(to_cold(&sent[1]));
+    assert_eq!(sent.len(), 1, "the distribution");
+    assert!(!to_cold(&sent[0]));
     h.node.mine(&ScriptBuf::new(), 0, sent);
+    wallet::cycle(&h.engine, &mut w).unwrap();
+    let sent = h.node.sent();
+    assert_eq!(sent.len(), 2, "the sweep");
+    assert!(to_cold(&sent[1]));
+    h.node.mine(&ScriptBuf::new(), 0, vec![sent[1].clone()]);
     wallet::cycle(&h.engine, &mut w).unwrap();
     assert!(h.engine.lock().unwrap().unconfirmed_wallet_txs().is_empty());
 
@@ -3793,8 +3892,8 @@ fn b9_bdk_nothing_leaves_after_a_freeze() {
     assert_eq!(candidates.len(), 1, "a bump was signed");
     assert_eq!(h.balance(&npub), 0);
 
-    // The freeze comes as the distribution goes out: the sweep that follows it in the same round
-    // does not.
+    // The freeze comes as the distribution goes out: the sweep that follows it, once a block has
+    // it, does not.
     for freezes in [false, true] {
         let cold = hubledger::btc::script_to_address(&script_of(9), "regtest").unwrap();
         let h: &'static Hub = Box::leak(Box::new(hub(
@@ -3810,8 +3909,12 @@ fn b9_bdk_nothing_leaves_after_a_freeze() {
         }
         h.credit(1, 1_000_000);
         let mut w = h.wallet();
+        let mut mined = 0;
         for _ in 0..3 {
             wallet::cycle(&h.engine, &mut w).unwrap();
+            let sent = h.node.sent();
+            h.node.mine(&ScriptBuf::new(), 0, sent[mined..].to_vec());
+            mined = sent.len();
         }
         let swept = received_in(&h.node.sent(), &script_of(9));
         assert_eq!(swept > 0, !freezes, "{swept} swept");
@@ -3972,6 +4075,13 @@ fn q6_core_wallet_step_follows_and_bumps_stalled_consolidation() {
         Engine::new(cfg, key, chain.clone(), None, None).unwrap(),
     ));
     let npub = credit(&mut engine.lock().unwrap(), 1, 350_000);
+    // The simulated wallet reports no balance, and nothing is merged before one is read.
+    let holds = hub_api::chain::WalletBalances {
+        total: 400_000,
+        spendable: 400_000,
+        coinbases_to: None,
+    };
+    engine.lock().unwrap().note_wallet(holds);
 
     // Stall consolidation at 1 sat/vB (min 2 sat/vB) so it needs an RBF bump.
     chain.set_fee_rates(1.0, 2.0);

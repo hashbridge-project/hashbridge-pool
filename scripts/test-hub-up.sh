@@ -718,3 +718,86 @@ grep -qF 'aliases: [node-audit]' "$REPO/docker-compose.yml" || fail "audit netwo
 grep -qF 'reverse_proxy node-audit:46884' "$REPO/docker/Caddyfile" || fail "audit proxy network"
 grep -qF 'header_up X-Forwarded-For {http.request.remote.host}' "$REPO/docker/Caddyfile" || fail "audit client address"
 echo "ok V6 gateway profile matrix"
+
+# (q) Add-6, Add-7, Add-11, Add-18: .env persistence across re-runs (mainnet, custom ports,
+# CRLF/quoted values, non-sourcing safety, chmod 600 tightening, --build/--pull flags).
+HB_ALLOW_MAINNET=1 HB_ALLOW_MAINNET_EHASH=1 HB_API_PORT=9080 HB_STRATUM_PORT=4333 \
+  HB_GRAFANA_PORT=4000 HB_RELAY_PORT=8777 \
+  run q_persist "$T/pools" --no-start --chain mainnet --host h.example --standalone --mint
+written
+[ "$(mode "$D/.env")" = 600 ] || fail "initial .env mode is not 600"
+chmod 644 "$D/.env"
+# Add CRLF, double quotes, and a shell-injection trap to .env; re-run without env vars.
+printf 'HB_API_PORT="9081"\r\nHB_SAFE_TRAP="$(touch %s/pwned)"\r\n' "$D" >> "$D/.env"
+DOCKER_LOG="$T/docker-q.log" run q_persist "$T/pools" --chain mainnet --host h.example --standalone
+written
+[ ! -e "$D/pwned" ] || fail "hub-up.sh executed shell code from .env!"
+[ "$(mode "$D/.env")" = 600 ] || fail "Add-7: re-run did not tighten .env back to 600 (got $(mode "$D/.env"))"
+said "http://127.0.0.1:9081/ui/"
+said "stratum+tcp://h.example:4333"
+said "http://127.0.0.1:4000/"
+grep -q -- "up -d --build" "$T/docker-q.log" || fail "Add-11: default local start missing --build"
+# Explicit caller env overrides .env, and --no-build / --pull flags work.
+DOCKER_LOG="$T/docker-q-ov.log" HB_API_PORT=9099 run q_persist "$T/pools" --chain mainnet --host h.example --standalone --no-build
+written
+said "http://127.0.0.1:9099/ui/"
+grep -q -- "up -d --no-build" "$T/docker-q-ov.log" || fail "--no-build missing from compose up"
+DOCKER_LOG="$T/docker-q-pull.log" run q_persist "$T/pools" --chain mainnet --host h.example --standalone --pull
+written
+grep -q -- "compose --profile hub --profile mint pull --ignore-buildable" "$T/docker-q-pull.log" || fail "--pull did not pass --ignore-buildable"
+! grep -qE "pull (hub|node|bitcoind)$" "$T/docker-q-pull.log" || fail "--pull tried to pull local buildable service without HB_IMAGE/HB_NODE_IMAGE"
+DOCKER_LOG="$T/docker-q-pull-img.log" HB_IMAGE=ghcr.io/x/hub:1 run q_persist "$T/pools" --chain mainnet --host h.example --standalone --pull
+written
+grep -q -- "compose --profile hub --profile mint pull --ignore-buildable" "$T/docker-q-pull-img.log" || fail "--pull with HB_IMAGE missing --ignore-buildable"
+grep -q -- "compose --profile hub --profile mint pull hub" "$T/docker-q-pull-img.log" || fail "--pull with HB_IMAGE did not pull hub"
+# R10: --build auto builds any active service lacking a prebuilt image override.
+DOCKER_LOG="$T/docker-q-auto-nodeimg.log" HB_NODE_IMAGE=ghcr.io/x/node:1 run q_persist "$T/pools" --chain mainnet --host h.example --standalone
+written
+grep -q -- "up -d --build" "$T/docker-q-auto-nodeimg.log" || fail "R10: standalone auto with HB_NODE_IMAGE skipped --build for hub/bitcoind"
+DOCKER_LOG="$T/docker-q-auto-hubimg.log" HB_IMAGE=ghcr.io/x/hub:1 run q_persist "$T/pools" --chain mainnet --host h.example --standalone
+written
+grep -q -- "compose --profile hub --profile mint build bitcoind" "$T/docker-q-auto-hubimg.log" || fail "R10: standalone auto with HB_IMAGE did not build bitcoind"
+grep -q -- "up -d --no-build" "$T/docker-q-auto-hubimg.log" || fail "R10: standalone auto with HB_IMAGE rebuilt overridden hub"
+DOCKER_LOG="$T/docker-fed-hubimg.log" NODE_SRC="$T/node-nongit" HB_IMAGE=ghcr.io/x/hub:1 run j_fed "$T/pools" --chain signet --host h.example --first-node
+written
+grep -q -- "compose --profile hub --profile federation build bitcoind node" "$T/docker-fed-hubimg.log" || fail "R10: fed auto with HB_IMAGE did not build bitcoind and node"
+grep -q -- "up -d --no-build" "$T/docker-fed-hubimg.log" || fail "R10: fed auto with HB_IMAGE should pass --no-build after selective build"
+# CRLF + double-quoted RPCPASS in .env produces clean hub.toml without CR.
+mkdir -p "$T/q_crlf/config"
+cp -r "$REPO/scripts" "$REPO/networks" "$T/q_crlf/"
+printf 'RPCPASS="crlfsecret"\r\nHB_GENESIS_TIME=1776855600\r\nHB_RULESET_VERSION=2\r\nHB_MAX_PAYEES=16\r\nHB_MAX_UNCLES=3\r\n' > "$T/q_crlf/.env"
+chmod 644 "$T/q_crlf/.env"
+CASE=q_crlf; D="$T/q_crlf"; RC=0
+HB_POOLS_DIR="$T/pools" bash "$D/scripts/hub-up.sh" --no-start --chain signet --host h.example --standalone > "$D/out" 2>&1 || RC=$?
+written
+grep -qxF 'rpc_password = "crlfsecret"' "$D/config/hub.toml" || fail "Add-18: CRLF/quoted RPCPASS mangled in hub.toml"
+[ "$(mode "$D/.env")" = 600 ] || fail "Add-7: existing .env not tightened to 600"
+find "$D" -maxdepth 2 -name '*.tmp.*' | grep -q . && fail "Add-11: leftover temp files found" || true
+echo "ok q: .env persistence, safe parsing, chmod 600 tightening, and build/pull flags"
+
+# (r) Add-10: join.sh forwards --max-unsettled-sats, --mint, --no-node-api and reads
+# persisted HB_ALLOW_MAINNET from .env on re-runs.
+mkdir -p "$T/r_join/scripts"
+HB_ALLOW_MAINNET=1 HB_ALLOW_MAINNET_EHASH=1 \
+  run_join r_join "$T/pools" --no-start --chain mainnet --host h.example \
+  --peer /dns4/seed.example/tcp/6884 --pool vetA=acct1 --max-unsettled-sats 5000000 \
+  --mint --tls --no-node-api
+written
+has '[upstream]' 'allow_operator_fpps = true' 'max_unsettled_sats = 5000000' '[ehash]' 'enabled = true'
+grep -qxF "HB_NODE_API='false'" "$D/.env" || fail "Add-10: join.sh did not forward --no-node-api"
+# Re-run join.sh on mainnet without HB_ALLOW_MAINNET in caller env (reads from .env).
+RC=0
+HB_POOLS_DIR="$T/pools" bash "$D/scripts/join.sh" --no-start --chain mainnet --host h.example \
+  --peer /dns4/seed.example/tcp/6884 > "$D/out" 2>&1 || RC=$?
+written
+echo "ok r: join.sh forwards --max-unsettled-sats, --mint, --no-node-api and reads .env HB_ALLOW_MAINNET"
+
+# (s) Add-16: hub-up.sh exits non-zero when /health stays down, and compose has healthchecks & node-resync.
+CURL_FAIL=1 HB_HEALTH_WAIT_SECS=1 run s_health "$T/pools" --chain signet --host h.example --standalone
+[ "$RC" != 0 ] || fail "Add-16: hub-up.sh exited 0 when /health never came up"
+said "docker compose ps"
+grep -qF 'stop_grace_period: 30s' "$REPO/docker-compose.yml" || fail "Add-16: missing stop_grace_period"
+grep -qF 'http://127.0.0.1:8080/health' "$REPO/docker-compose.yml" || fail "Add-16: missing hub healthcheck"
+grep -qF 'http://127.0.0.1:46884/health' "$REPO/docker-compose.yml" || fail "Add-16: missing node healthcheck"
+grep -qF 'profiles: ["node-resync"]' "$REPO/docker-compose.yml" || fail "Add-8: missing node-resync profile"
+echo "ok s: non-zero exit on /health timeout and compose healthchecks/node-resync"

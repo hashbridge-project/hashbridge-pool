@@ -84,6 +84,8 @@ pub struct MockHub {
     /// How far back from the tip `payments_since` reads, as a node or explorer source
     /// reads a redemption's script; unbounded when `None`.
     pub scan_limit: Option<u32>,
+    /// Kind-1383 events returned by `Sources::relay_terms` in tests.
+    pub relay_terms: Mutex<Vec<Event>>,
 }
 
 impl MockHub {
@@ -162,6 +164,9 @@ impl Sources for MockHub {
     /// The body set for `POST <path>`, whatever is posted.
     fn mint_post(&self, path: &str, _body: &Value) -> Result<Value, SourceError> {
         self.mint_get(&format!("POST {path}"))
+    }
+    fn relay_terms(&self, _authors: &[Key32]) -> Vec<Event> {
+        self.relay_terms.lock().unwrap().clone()
     }
 }
 
@@ -258,6 +263,16 @@ pub fn hub_info(key: &SigningKey) -> Value {
     })
 }
 
+/// A synthetic 32-byte share hash with little-endian value meeting `T1`,
+/// tagged in byte 8 so federation/upstream fixtures do not collide with
+/// AccountReceipt test hashes (`1..1000`).
+fn share_hash_of(tag: u32) -> Key32 {
+    let mut b = [0u8; 32];
+    b[..4].copy_from_slice(&tag.to_le_bytes());
+    b[8] = 0xfe;
+    Key32(b)
+}
+
 /// Miner 1 mines 20 shares beside miner 2's 20; snapshot 1 is taken after them, a
 /// hub-share commits it and a block pays the hub `BLOCK_SATS` by it; the hub pays
 /// miner 1 its due in full.
@@ -275,7 +290,7 @@ pub fn world() -> World {
                 hub_npub,
                 path: Path::Federation,
                 miner_npub: m1,
-                share_hash: Key32([i as u8; 32]),
+                share_hash: share_hash_of(i + 1),
                 local_target: T1,
                 snapshot_seq: 0,
                 scale_gen: o.scale_gen,
@@ -357,6 +372,7 @@ pub fn world() -> World {
         chain: MemChain::default(),
         payments_from: 0,
         scan_limit: None,
+        relay_terms: Mutex::new(Vec::new()),
     };
     hub.set("/key/rotations", json!({ "rotations": [] }));
     hub.set("/hub", hub_info(&key));
@@ -696,6 +712,7 @@ fn a_hub_that_will_not_answer_is_named() {
         chain: MemChain::default(),
         payments_from: 0,
         scan_limit: None,
+        relay_terms: Mutex::new(Vec::new()),
     };
     let e = audit(&w.cfg, &imposter).unwrap_err();
     assert!(hub_fault(&e), "{e:#}");
@@ -823,7 +840,7 @@ fn upstream_world(leaf_bps: u16) -> (World, hubledger::fpps::TermsVersion) {
             hub_npub: key.pubkey(),
             path: Path::Upstream,
             miner_npub: m1,
-            share_hash: Key32([i as u8 + 100; 32]),
+            share_hash: share_hash_of(i as u32 + 100),
             local_target: T1,
             snapshot_seq: 0,
             scale_gen: o.scale_gen,
@@ -3628,11 +3645,14 @@ fn ehash_world_in(mut w: World, parts: (u64, u64)) -> EhashWorld {
         &format!("http://hub.example/ehash/blind?hub={}", hub.hex()),
         &body,
     );
+    let active_paths = usize::from(parts.0 > 0) + usize::from(parts.1 > 0);
+    let ledger_entry_ids: Vec<i64> = (1..=(2 * active_paths as i64)).collect();
     let issuance = json!({
         "issuance_id": cashu::issuance_id(&miner.pubkey(), &keyset.id, &pairs).hex(),
         "keyset": keyset.id,
         "sats": 192,
         "parts": { "federation": parts.0, "upstream": parts.1 },
+        "ledger_entry_ids": ledger_entry_ids,
         "outputs": outputs,
         "auth_event": ev,
         "auth_body": body,
@@ -4328,4 +4348,604 @@ fn bare_counter_uses_the_miners_own_retention_history() {
     w.hub.signed_at_ms += 86_400_000;
     w.cfg.clock = Clock::starting_at(w.hub.signed_at_ms);
     assert_eq!(audit(&w.cfg, &w.hub).unwrap().rules[&2], Status::NotJudged);
+}
+
+/// A-H1: A hub publishing hub_fee_bps or donation_bps > 10_000 in /upstream/terms
+/// cannot clamp obligations to zero and pass Rule 8.
+#[test]
+fn a_hub_with_unbounded_fee_or_donation_bps_in_terms_fails_rule_8() {
+    for (fee, don, needle) in [
+        (65_535u16, DONATION_BPS, "hub_fee_bps 65535 above 10000"),
+        (10_001u16, DONATION_BPS, "hub_fee_bps 10001 above 10000"),
+        (FEE_BPS, 10_001u16, "donation_bps 10001 above 10000"),
+    ] {
+        let (w, ver) = upstream_world(DONATION_BPS);
+        let mut bad_terms = ver.terms.clone();
+        bad_terms.hub_fee_bps = fee;
+        bad_terms.donation_bps = don;
+        let ev = bad_terms.to_event(&w.hub.key, ver.event.created_at, "regtest");
+        w.hub
+            .set("/upstream/terms", json!({ "terms": [{ "event": ev }] }));
+        let r = audit(&w.cfg, &w.hub).unwrap();
+        assert!(
+            failed(&r, 8, needle),
+            "expected {needle}, got {:?}",
+            r.failures
+        );
+    }
+}
+
+/// A-H2 / A-B1: Solo-upstream hubs without `[upstream]` return 404 on `/upstream/terms`
+/// and pass, while FPPS hubs (signalled by `/hub` upstream fields, `/upstream/pools`,
+/// `known_terms`, or relay kind-1383 events) fail Rules 8 and 9 if `/upstream/terms` is
+/// 404 or empty while verified upstream receipts exist.
+#[test]
+fn missing_upstream_terms_404_with_receipts_fails_rules_8_and_9() {
+    // 1. Solo-upstream hub (no [upstream], no FPPS indicators; `/hub` carries solo
+    // `upstream: { pool: null, jobs: "solo" }`) with 404 /upstream/terms passes.
+    let (w, ver) = upstream_world(DONATION_BPS);
+    w.hub.routes.lock().unwrap().remove("/upstream/terms");
+    let mut solo_info = w.hub.body("/hub");
+    solo_info["upstream"] = json!({ "pool": Value::Null, "jobs": "solo" });
+    solo_info["upstream_pool"] = Value::Null;
+    w.hub.set("/hub", solo_info);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        r.ok(),
+        "solo-upstream 404 /upstream/terms must pass: {:?}",
+        r.failures
+    );
+    assert_eq!(r.rules[&8], Status::NotApplicable);
+    assert_eq!(r.rules[&9], Status::NotApplicable);
+
+    // 2. Hub advertising an FPPS pool in /hub (`upstream_pool` non-null) fails Rules 8 and 9.
+    let mut info = w.hub.body("/hub");
+    info["upstream_pool"] = json!("pool:3333");
+    w.hub.set("/hub", info);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        !r.ok(),
+        "404 /upstream/terms with FPPS pool and receipts must fail"
+    );
+    assert!(
+        failed(&r, 8, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+    assert!(
+        failed(&r, 9, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+
+    // 3. Empty 200 /upstream/terms (`terms: []`) with FPPS pool fails Rules 8 and 9 too.
+    w.hub.set("/upstream/terms", json!({ "terms": [] }));
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(failed(&r, 8, "but no terms"), "{:?}", r.failures);
+    assert!(failed(&r, 9, "without published terms"), "{:?}", r.failures);
+
+    // 4. Hub hiding `/hub` upstream fields fails when `known_terms`, relay kind-1383, or
+    // `/upstream/pools` indicates FPPS.
+    w.hub.routes.lock().unwrap().remove("/upstream/terms");
+    w.hub.set("/hub", hub_info(&w.hub.key));
+    let mut cfg_known = w.cfg.clone();
+    cfg_known.known_terms = vec![ver.event.clone()];
+    let r = audit(&cfg_known, &w.hub).unwrap();
+    assert!(
+        failed(&r, 8, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+    assert!(
+        failed(&r, 9, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+
+    w.hub.relay_terms.lock().unwrap().push(ver.event.clone());
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 8, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+    assert!(
+        failed(&r, 9, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+    w.hub.relay_terms.lock().unwrap().clear();
+
+    w.hub
+        .set("/upstream/pools", json!({ "pools": [{ "name": "pool" }] }));
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 8, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+    assert!(
+        failed(&r, 9, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+
+    // 5. Federation audit with upstream receipts, FPPS indicator, and 404 /upstream/terms fails Rule 8.
+    let mut fed_w = world();
+    let m1 = fed_w.cfg.miner_npub;
+    fed_w
+        .hub
+        .set(&upstream_receipts(&m1), receipts_body(&w.receipts));
+    let mut info = fed_w.hub.body("/hub");
+    info["paths"] = json!(["federation", "upstream"]);
+    info["upstream_pool"] = json!("pool:3333");
+    fed_w.hub.set("/hub", info);
+    fed_w.hub.signed_at_ms = w.hub.signed_at_ms;
+    fed_w.cfg.clock = w.cfg.clock.clone();
+    let r = audit(&fed_w.cfg, &fed_w.hub).unwrap();
+    assert!(
+        failed(&r, 8, "without published /upstream/terms"),
+        "{:?}",
+        r.failures
+    );
+}
+
+/// A-H3: served_receipt must reject invalid/zero/negative/overflowing local_target
+/// and shares whose share_hash does not meet local_target.
+#[test]
+fn receipt_with_invalid_target_or_unmet_pow_fails_rule_2() {
+    // Unmet PoW: share_hash has high MSB that does not satisfy T1 = 0x1d00ffff.
+    let w = world();
+    let mut rs = w.receipts.clone();
+    rs[0].share_hash = Key32([0xff; 32]);
+    rs[0].sign(&w.hub.key);
+    w.hub.set(
+        &format!(
+            "/receipts/{}?path=federation&since=0&limit=1000",
+            w.cfg.miner_npub.hex()
+        ),
+        receipts_body(&rs),
+    );
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 2, "does not meet local_target"),
+        "{:?}",
+        r.failures
+    );
+
+    // Invalid compact targets: zero, negative sign bit, overflow past 256 bits.
+    for bad_bits in [0x0000_0000u32, 0x0480_0001, 0x2301_0000] {
+        let w = world();
+        let mut rs = w.receipts.clone();
+        rs[0].local_target = bad_bits;
+        rs[0].sign(&w.hub.key);
+        w.hub.set(
+            &format!(
+                "/receipts/{}?path=federation&since=0&limit=1000",
+                w.cfg.miner_npub.hex()
+            ),
+            receipts_body(&rs),
+        );
+        let r = audit(&w.cfg, &w.hub).unwrap();
+        assert!(
+            failed(&r, 2, "invalid local_target"),
+            "bits={bad_bits:08x}: {:?}",
+            r.failures
+        );
+    }
+}
+
+/// A-H5: A retired hub key may still verify pre-rotation historical AccountReceipts,
+/// but must be refused for AccountReceipts dated after the rotation or appended after
+/// a receipt signed by the newer key.
+#[test]
+fn retired_key_cannot_sign_account_receipt_after_rotation() {
+    let old = SigningKey::from_seed("acct-rot-old");
+    let new = SigningKey::from_seed("acct-rot-new");
+    let rot_s = 1_762_600_000u64;
+    let rot = keyrot::rotation_event(&old, &new.pubkey(), [5, 5], "regtest", rot_s);
+    let conf = keyrot::confirmation_event(&new, &rot, rot_s);
+    let mut w = world();
+    w.hub.key = new.clone();
+    w.hub.signed_at_ms = (rot_s + 3_600) * 1000;
+    w.cfg.clock = Clock::starting_at(w.hub.signed_at_ms);
+    w.cfg.hub_npub = old.pubkey();
+    w.hub.set(
+        "/key/rotations",
+        json!({ "rotations": [{ "rotation": rot, "confirmation": conf }] }),
+    );
+    let mut info = hub_info(&new);
+    info["paths"] = json!(["federation", "upstream"]);
+    w.hub.set("/hub", info);
+
+    let m = w.cfg.miner_npub;
+    let aid = hubledger::account::pool_account_id("pool.example", "alice");
+    let mk_ar = |signer: &SigningKey, tag: u32, unix_ms: u64| {
+        let mut ar = hubledger::account::AccountReceipt::new(
+            signer.pubkey(),
+            m,
+            share_hash_of(tag),
+            T1,
+            aid,
+            T1,
+            true,
+            unix_ms,
+        );
+        ar.sign(signer);
+        ar
+    };
+
+    let acct_route = format!(
+        "/upstream/accounts/{}/receipts?after=0&limit=1000&hub={}",
+        m.hex(),
+        new.pubkey().hex()
+    );
+
+    // 1. Pre-rotation old-key receipt + post-rotation new-key receipt: both accepted by Rule 2.
+    let pre = mk_ar(&old, 500, (rot_s - 60) * 1000);
+    let post = mk_ar(&new, 501, (rot_s + 60) * 1000);
+    w.hub.set(
+        &acct_route,
+        json!({
+            "receipts": [
+                { "seq": 1, "hex": hex::encode(pre.to_bytes()) },
+                { "seq": 2, "hex": hex::encode(post.to_bytes()) },
+            ],
+            "next": null,
+        }),
+    );
+    // Keep only AccountReceipt check isolated from fed receipts (whose key was old).
+    w.hub.set(
+        &format!("/receipts/{}?path=federation&since=0&limit=1000", m.hex()),
+        receipts_body(&[]),
+    );
+    w.hub.shares.clear();
+    w.hub.blocks.clear();
+    w.cfg.expected_script = None;
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(!r.failed_rules().contains(&2), "{:?}", r.failures);
+
+    // 2. Old key signs a receipt dated AFTER rotation: refused by Rule 2.
+    let forged_after = mk_ar(&old, 502, (rot_s + 60) * 1000);
+    w.hub.set(
+        &acct_route,
+        json!({
+            "receipts": [
+                { "seq": 1, "hex": hex::encode(forged_after.to_bytes()) },
+            ],
+            "next": null,
+        }),
+    );
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 2, "retired hub key"),
+        "expected retired-key refusal after rotation, got {:?}",
+        r.failures
+    );
+
+    // 3. Old key signs a backdated receipt appended AFTER a new-key receipt: refused by Rule 2.
+    let backdated = mk_ar(&old, 503, (rot_s - 10) * 1000);
+    w.hub.set(
+        &acct_route,
+        json!({
+            "receipts": [
+                { "seq": 1, "hex": hex::encode(post.to_bytes()) },
+                { "seq": 2, "hex": hex::encode(backdated.to_bytes()) },
+            ],
+            "next": null,
+        }),
+    );
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 2, "newer hub key was already active"),
+        "expected out-of-order retired-key refusal, got {:?}",
+        r.failures
+    );
+}
+
+/// A-H6: Mode B eHash Rule 12(a) verifies ledger_entry_ids, rejects attribution to
+/// unserved paths, and pins issuance parts across runs so a hub cannot shift sats
+/// between federation and upstream audits.
+#[test]
+fn ehash_rejects_bad_ledger_entry_ids_invalid_path_parts_and_part_flipping() {
+    // 1. Missing ledger_entry_ids fails Rule 12(a).
+    let mut e = ehash_world();
+    e.issuance
+        .as_object_mut()
+        .unwrap()
+        .remove("ledger_entry_ids");
+    e.serve();
+    assert!(rule_12(&e.audit(), "12(a)"));
+
+    // 2. Wrong count of ledger_entry_ids fails Rule 12(a).
+    let mut e = ehash_world();
+    e.issuance["ledger_entry_ids"] = json!([1]);
+    e.serve();
+    assert!(rule_12(&e.audit(), "12(a)"));
+
+    // 3. Duplicate ledger_entry_id fails Rule 12(a).
+    let mut e = ehash_world();
+    e.issuance["ledger_entry_ids"] = json!([7, 7]);
+    e.serve();
+    assert!(rule_12(&e.audit(), "12(a)"));
+
+    // 4. Attributing sats to upstream on a federation-only hub fails Rule 12(a).
+    let mut e = ehash_world();
+    e.issuance["parts"] = json!({ "federation": 0, "upstream": 192 });
+    e.serve();
+    assert!(rule_12(&e.audit(), "12(a)"));
+
+    // 5. Flipping parts between runs fails Rule 12(a) even with valid ledger_entry_ids.
+    let mut e = ehash_world();
+    e.serve();
+    let first = e.audit();
+    assert!(first.ok(), "{:?}", first.failures);
+    // Second run: hub flips the same issuance from federation=192 to (100, 92).
+    e.issuance["parts"] = json!({ "federation": 100, "upstream": 92 });
+    e.issuance["ledger_entry_ids"] = json!([1, 2, 3, 4]);
+    e.serve();
+    let second = audit_with(&e.w.cfg, &e.w.hub, &first.memory).unwrap();
+    assert!(
+        failed(&second, 12, "changed its path parts"),
+        "expected part-flip failure, got {:?}",
+        second.failures
+    );
+}
+
+/// A-H7 / A-B2: Receipts with snapshot_seq = u32::MAX or ahead of the path's newest
+/// snapshot fail, while pruned intermediate federation snapshots (410 on `/ledger/{seq}`)
+/// pass as long as `r.snapshot_seq <= newest.snapshot_seq`, and transport failures stop
+/// the audit (`Err`) instead of accusing Rule 1.
+#[test]
+fn receipt_with_max_or_unbacked_snapshot_seq_fails_rules() {
+    // 1. Upstream receipt with snapshot_seq = u32::MAX fails Rule 2.
+    let (w, _) = upstream_world(DONATION_BPS);
+    let mut rs = w.receipts.clone();
+    rs[0].snapshot_seq = u32::MAX;
+    rs[0].sign(&w.hub.key);
+    w.hub
+        .set(&upstream_receipts(&w.cfg.miner_npub), receipts_body(&rs));
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(failed(&r, 2, "u32::MAX"), "{:?}", r.failures);
+
+    // 2. Upstream receipt with snapshot_seq ahead of all listed snapshots fails Rule 1.
+    let (w, _) = upstream_world(DONATION_BPS);
+    let mut rs = w.receipts.clone();
+    for r in &mut rs {
+        r.snapshot_seq = 50;
+        r.sign(&w.hub.key);
+    }
+    w.hub
+        .set(&upstream_receipts(&w.cfg.miner_npub), receipts_body(&rs));
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 1, "ahead of latest upstream snapshot"),
+        "{:?}",
+        r.failures
+    );
+
+    // 3. Federation receipt with snapshot_seq ahead of newest snapshot fails Rule 1.
+    let w = world();
+    let mut rs = w.receipts.clone();
+    for r in &mut rs {
+        r.snapshot_seq = 999;
+        r.sign(&w.hub.key);
+    }
+    w.hub.set(
+        &format!(
+            "/receipts/{}?path=federation&since=0&limit=1000",
+            w.cfg.miner_npub.hex()
+        ),
+        receipts_body(&rs),
+    );
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&r, 1, "ahead of latest federation snapshot"),
+        "{:?}",
+        r.failures
+    );
+
+    // 4. A-B2: Pruned intermediate federation snapshots (410 on `/ledger/{seq}`) pass
+    // when `/snapshots?path=federation` has newest `seq >= r.snapshot_seq`, and fail when
+    // `r.snapshot_seq > newest.snapshot_seq`.
+    struct PrunedFedSources {
+        inner: MockHub,
+        fail_snapshots: bool,
+    }
+    impl Sources for PrunedFedSources {
+        fn hub_get(&self, path: &str, auth: Option<&SigningKey>) -> Result<Envelope, SourceError> {
+            if path.starts_with("/snapshots?path=federation") && self.fail_snapshots {
+                return Err(SourceError::Other("transient 503".into()));
+            }
+            if path.starts_with("/ledger/")
+                && path.contains("path=federation")
+                && !path.starts_with("/ledger/1?")
+                && !path.starts_with("/ledger/10?")
+            {
+                return Err(SourceError::NotFound("410 Gone (pruned)".into()));
+            }
+            self.inner.hub_get(path, auth)
+        }
+        fn fed_hub_shares(&self, hub: &Key32) -> Result<Vec<ShareBlock>, SourceError> {
+            self.inner.fed_hub_shares(hub)
+        }
+        fn fed_blocks(&self) -> Result<Vec<BlockRecord>, SourceError> {
+            self.inner.fed_blocks()
+        }
+        fn chain_tip(&self) -> Result<u32, SourceError> {
+            self.inner.chain_tip()
+        }
+        fn chain_payments(&self, script: &[u8]) -> Result<Vec<Payment>, SourceError> {
+            self.inner.chain_payments(script)
+        }
+        fn publish_evidence(&self, ev: &Event) -> Result<(), SourceError> {
+            self.inner.publish_evidence(ev)
+        }
+    }
+
+    let w = world();
+    let mut rs = w.receipts.clone();
+    for r in &mut rs {
+        r.snapshot_seq = 5;
+        r.sign(&w.hub.key);
+    }
+    w.hub.set(
+        &format!(
+            "/receipts/{}?path=federation&since=0&limit=1000",
+            w.cfg.miner_npub.hex()
+        ),
+        receipts_body(&rs),
+    );
+    let mut newest_hdr = w.header.clone();
+    newest_hdr.snapshot_seq = 10;
+    newest_hdr.taken_at_ms = 1_010;
+    let newest_ev =
+        hub_api::engine::Engine::snapshot_event_by(&w.hub.key, &w.cfg.chain, &newest_hdr, None);
+    w.hub.set(
+        "/snapshots?path=federation&after=1&limit=1000",
+        json!({
+            "path": "federation",
+            "snapshots": [{
+                "snapshot_seq": 10,
+                "taken_at_ms": newest_hdr.taken_at_ms,
+                "hub_ledger_root": hex::encode(newest_hdr.hub_ledger_root()),
+                "referenced_by": Value::Null,
+                "event": newest_ev,
+            }],
+            "next": Value::Null,
+        }),
+    );
+
+    let ok_src = PrunedFedSources {
+        inner: w.hub,
+        fail_snapshots: false,
+    };
+    let r = audit(&w.cfg, &ok_src).unwrap();
+    assert!(
+        r.ok(),
+        "pruned intermediate seq=5 with newest=10 must pass: {:?}",
+        r.failures
+    );
+
+    // Receipt past newest=10 fails Rule 1.
+    rs[0].snapshot_seq = 11;
+    rs[0].sign(&ok_src.inner.key);
+    ok_src.inner.set(
+        &format!(
+            "/receipts/{}?path=federation&since=0&limit=1000",
+            w.cfg.miner_npub.hex()
+        ),
+        receipts_body(&rs),
+    );
+    let r = audit(&w.cfg, &ok_src).unwrap();
+    assert!(
+        failed(&r, 1, "ahead of latest federation snapshot (10)"),
+        "{:?}",
+        r.failures
+    );
+
+    // Transport failure reading newest snapshot stops audit with Err, never Rule 1 fraud.
+    let err_src = PrunedFedSources {
+        inner: ok_src.inner,
+        fail_snapshots: true,
+    };
+    let err = audit(&w.cfg, &err_src).unwrap_err();
+    assert!(err.to_string().contains("transient 503"), "{err:#}");
+}
+
+/// R8: 404 /upstream/terms when kept dues, known terms, prior terms, or earlier
+/// terms reads exist (even if receipts were pruned) must fail BOTH Rule 8 and Rule 9
+/// so Rule 9 never reports NotApplicable.
+#[test]
+fn missing_upstream_terms_404_with_pruned_receipts_and_history_fails_rules_8_and_9() {
+    let (w, ver) = upstream_world(DONATION_BPS);
+    let m1 = w.cfg.miner_npub;
+
+    // Seed memory from an honest run (records both terms_read and upstream_dues).
+    let first = audit(&w.cfg, &w.hub).unwrap();
+    assert!(first.ok(), "{:?}", first.failures);
+    assert!(first.memory.terms_read.is_some());
+
+    // Now the hub drops /upstream/terms (404) and prunes all upstream receipts (empty).
+    w.hub.routes.lock().unwrap().remove("/upstream/terms");
+    w.hub.set(&upstream_receipts(&m1), receipts_body(&[]));
+
+    // 1. Prior terms_read in memory -> Rule 8 and Rule 9 both Fail (neither is N/A).
+    let r = audit_with(&w.cfg, &w.hub, &first.memory).unwrap();
+    assert_eq!(r.rules[&8], Status::Fail, "{:?}", r.failures);
+    assert_eq!(r.rules[&9], Status::Fail, "{:?}", r.failures);
+    assert!(failed(&r, 8, "publishes none"), "{:?}", r.failures);
+    assert!(failed(&r, 9, "settled_through"), "{:?}", r.failures);
+
+    // 2. Kept dues in memory (without terms_read) -> Rule 8 and Rule 9 both Fail.
+    let kept_only = crate::state::Memory {
+        hub: Some(w.cfg.hub_npub),
+        upstream_dues: Some(crate::state::KeptDues {
+            miner: m1,
+            days: vec![crate::state::KeptDue {
+                day: 20_000,
+                terms_seq: 1,
+                net_sats: 1_000,
+                receipts: 1,
+            }],
+        }),
+        ..crate::state::Memory::default()
+    };
+    let r = audit_with(&w.cfg, &w.hub, &kept_only).unwrap();
+    assert_eq!(r.rules[&8], Status::Fail, "{:?}", r.failures);
+    assert_eq!(r.rules[&9], Status::Fail, "{:?}", r.failures);
+    assert!(failed(&r, 8, "kept upstream dues"), "{:?}", r.failures);
+    assert!(failed(&r, 9, "settled_through"), "{:?}", r.failures);
+
+    // 3. known_terms in config (fresh memory) -> Rule 8 and Rule 9 both Fail.
+    let mut cfg_known = w.cfg.clone();
+    cfg_known.known_terms = vec![ver.event.clone()];
+    let r = audit(&cfg_known, &w.hub).unwrap();
+    assert_eq!(r.rules[&8], Status::Fail, "{:?}", r.failures);
+    assert_eq!(r.rules[&9], Status::Fail, "{:?}", r.failures);
+    assert!(failed(&r, 8, "known upstream terms"), "{:?}", r.failures);
+    assert!(failed(&r, 9, "settled_through"), "{:?}", r.failures);
+
+    // 4. Relay kind-1383 terms (fresh memory, no known_terms) -> Rule 8 and Rule 9 both Fail.
+    w.hub.relay_terms.lock().unwrap().push(ver.event);
+    let r = audit(&w.cfg, &w.hub).unwrap();
+    assert_eq!(r.rules[&8], Status::Fail, "{:?}", r.failures);
+    assert_eq!(r.rules[&9], Status::Fail, "{:?}", r.failures);
+    assert!(
+        failed(&r, 8, "relays hold upstream terms"),
+        "{:?}",
+        r.failures
+    );
+    assert!(failed(&r, 9, "settled_through"), "{:?}", r.failures);
+}
+
+/// R8: A federation audit must also check snapshot bounds on `up_receipts`,
+/// catching an unbacked upstream `snapshot_seq` under Rule 1.
+#[test]
+fn federation_audit_catches_unbacked_upstream_receipt_snapshot_seq() {
+    let (mut w, _) = upstream_world(DONATION_BPS);
+    federation_audit_of(&mut w);
+
+    // Honest upstream receipts backed by /snapshots?path=upstream seq=1 pass Rule 1.
+    let mut rs = w.receipts.clone();
+    for r in &mut rs {
+        r.snapshot_seq = 1;
+        r.sign(&w.hub.key);
+    }
+    w.hub
+        .set(&upstream_receipts(&w.cfg.miner_npub), receipts_body(&rs));
+    let ok = audit(&w.cfg, &w.hub).unwrap();
+    assert_ne!(ok.rules[&1], Status::Fail, "{:?}", ok.failures);
+
+    // An upstream receipt claiming snapshot_seq = 50 (ahead of newest upstream seq 1) fails Rule 1.
+    rs[0].snapshot_seq = 50;
+    rs[0].sign(&w.hub.key);
+    w.hub
+        .set(&upstream_receipts(&w.cfg.miner_npub), receipts_body(&rs));
+    let bad = audit(&w.cfg, &w.hub).unwrap();
+    assert!(
+        failed(&bad, 1, "ahead of latest upstream snapshot (1)"),
+        "{:?}",
+        bad.failures
+    );
 }

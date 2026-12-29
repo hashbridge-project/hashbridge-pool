@@ -143,8 +143,11 @@ jobs:
         run: |
           python3 -I tools/pyledger/pyledger.py fixtures/v1
           node web/hb.test.js
+          node web/app.test.js
           bash scripts/regtest-smoke.sh
           BDK=1 bash scripts/regtest-smoke.sh
+          RBF=1 bash scripts/regtest-smoke.sh
+          MINT=1 bash scripts/regtest-smoke.sh
           FRAGMENTED=1 bash scripts/regtest-smoke.sh
           CHEAT=underpay EXPECT_RULE=5 bash scripts/regtest-smoke.sh
       - name: Build digest-pinned bitcoind image for Core RBF check
@@ -187,12 +190,13 @@ jobs:
           PKG="hashbridge-pool-${TAG}-${TARGET}"
           STAGE="${RUNNER_TEMP}/${PKG}"
           rm -rf "$STAGE"
-          mkdir -p "${STAGE}/networks" "${STAGE}/pools"
+          mkdir -p "${STAGE}/networks/legacy" "${STAGE}/pools"
           install -m 0755 "target/${TARGET}/release/hb-hub" "${STAGE}/hb-hub"
           install -m 0755 "target/${TARGET}/release/auditor" "${STAGE}/auditor"
           install -m 0755 "target/${TARGET}/release/hb-miner" "${STAGE}/hb-miner"
           install -m 0644 LICENSE README.md "${STAGE}/"
           install -m 0644 networks/*.toml "${STAGE}/networks/"
+          install -m 0644 networks/legacy/*.toml "${STAGE}/networks/legacy/"
           install -m 0644 pools/*.toml "${STAGE}/pools/"
           mkdir -p dist
           tar --sort=name --owner=0 --group=0 --numeric-owner \

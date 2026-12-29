@@ -654,8 +654,11 @@ impl HubWallet {
     pub fn sync(&mut self) -> Result<u32> {
         let tip = self.node.tip()?;
         let mut agreed = self.wallet.latest_checkpoint();
+        // A node that does not answer says nothing of its chain: the wallet keeps its place, and
+        // reads on from there once it does. Taken for a reorganisation, it would go back to the
+        // first checkpoint and read every block again, or, behind a pruned node, stop for good.
         while agreed.height() > 0
-            && self.node.block_hash(agreed.height()).ok() != Some(agreed.hash())
+            && (agreed.height() > tip || self.node.block_hash(agreed.height())? != agreed.hash())
         {
             agreed = agreed.prev().context("the wallet has no checkpoint at 0")?;
         }
@@ -989,29 +992,31 @@ impl HubWallet {
         }
         let psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
         if let Some(a) = anchor {
-            self.keeps_anchor(&psbt.unsigned_tx, a, outputs.len())?;
+            self.keeps_anchor(&psbt.unsigned_tx, a, outputs)?;
         }
         self.finish(psbt)
     }
 
-    /// A distribution spends the anchor `a` first and makes the next, once, at output 0, with
-    /// at most one output after its `payouts`, its change, which is not the anchor's.
-    fn keeps_anchor(&self, tx: &Transaction, a: OutPoint, payouts: usize) -> Result<()> {
-        let script = self.anchor_script();
-        let made = tx
-            .output
-            .iter()
-            .filter(|o| o.script_pubkey == script)
-            .count();
-        let first = tx
-            .output
-            .first()
-            .is_some_and(|o| o.script_pubkey == script && o.value.to_sat() == ANCHOR_SATS);
-        if tx.input.first().map(|i| i.previous_output) != Some(a)
-            || made != 1
-            || !first
-            || tx.output.len() > payouts + 2
-        {
+    /// A distribution spends the anchor `a` first and makes the next at output 0. After it come
+    /// its `payouts`, any of which may be to the anchor's own script (a miner names what script it
+    /// likes, and anyone reads that one off the chain), and at most one output more, its change,
+    /// which is not the anchor's.
+    fn keeps_anchor(&self, tx: &Transaction, a: OutPoint, payouts: &[TxOut]) -> Result<()> {
+        let next = self.anchor_out();
+        let outputs: Vec<TxOut> = tx.output.iter().map(txout_out).collect();
+        let kept = match outputs.split_first() {
+            Some((first, rest)) => {
+                *first == next
+                    && rest.starts_with(payouts)
+                    && match &rest[payouts.len()..] {
+                        [] => true,
+                        [change] => change.script != next.script,
+                        _ => false,
+                    }
+            }
+            None => false,
+        };
+        if tx.input.first().map(|i| i.previous_output) != Some(a) || !kept {
             bail!("the wallet built a distribution that does not keep the payment anchor");
         }
         Ok(())
@@ -1109,17 +1114,9 @@ impl HubWallet {
                 .is_some_and(|o| o.script_pubkey == anchor)
         });
         let anchors = self.anchor_coins(spent);
-        let mut builder = self
-            .wallet
-            .build_fee_bump(newest.compute_txid())
-            .map_err(|e| anyhow!("{e}"))?;
-        builder
-            .ordering(TxOrdering::Untouched)
-            .fee_rate(rate)
-            .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
-            .unspendable(anchors);
-        // What it pays is said again, output for output: the builder takes the last output to
-        // the change keychain for the change, and with none left that is the anchor's.
+        // What it pays is said again, output for output, and where its change goes: the builder
+        // takes the last output to the change keychain for the change, which may be a miner's
+        // payout, or the anchor.
         let distribution = kind == "distribution";
         let mut want: Vec<TxOut> = Vec::new();
         if kind == ANCHOR_INIT || (distribution && spent.is_some()) {
@@ -1130,17 +1127,40 @@ impl HubWallet {
         } else if kind != ANCHOR_INIT {
             want.extend_from_slice(&kept);
         }
-        if distribution || kind == ANCHOR_INIT {
-            builder.set_recipients(
-                want.iter()
-                    .map(|o| {
-                        (
-                            ScriptBuf::from_bytes(o.script.clone()),
-                            Amount::from_sat(o.value),
-                        )
-                    })
-                    .collect(),
-            );
+        let exact = distribution || kind == ANCHOR_INIT;
+        let change = if exact {
+            Some(match change_of(newest, &want)? {
+                Some(script) if self.is_change(&script) => script,
+                Some(script) if !self.wallet.is_mine(script.clone()) => {
+                    bail!("the transaction to replace pays more than is recorded of it")
+                }
+                _ => self.fresh_change(&want),
+            })
+        } else {
+            None
+        };
+        let mut builder = self
+            .wallet
+            .build_fee_bump(newest.compute_txid())
+            .map_err(|e| anyhow!("{e}"))?;
+        builder
+            .ordering(TxOrdering::Untouched)
+            .fee_rate(rate)
+            .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
+            .unspendable(anchors);
+        if let Some(to) = change {
+            builder
+                .set_recipients(
+                    want.iter()
+                        .map(|o| {
+                            (
+                                ScriptBuf::from_bytes(o.script.clone()),
+                                Amount::from_sat(o.value),
+                            )
+                        })
+                        .collect(),
+                )
+                .drain_to(to);
         }
         if kind == "consolidation" {
             let to = newest
@@ -1154,14 +1174,52 @@ impl HubWallet {
         let psbt = builder.finish().map_err(|e| anyhow!("{e}"))?;
         // It pays what the transaction it replaces paid, to the satoshi, and its change, if
         // any, to the wallet's change keychain.
-        let paid = self.paid_to_others(&psbt.unsigned_tx);
-        if !same_outputs(&paid, &want) {
+        let kept_all = if exact {
+            self.pays_exactly(&psbt.unsigned_tx, &want)
+        } else {
+            same_outputs(&self.paid_to_others(&psbt.unsigned_tx), &want)
+        };
+        if !kept_all {
             bail!("the fee bump does not pay what the transaction it replaces paid");
         }
         if let Some(a) = spent.filter(|_| distribution) {
-            self.keeps_anchor(&psbt.unsigned_tx, a, payouts.len())?;
+            self.keeps_anchor(&psbt.unsigned_tx, a, payouts)?;
         }
         self.finish(psbt)
+    }
+
+    /// Whether `tx` pays `want`, in order and to the satoshi, whosever the addresses are, and after
+    /// that nothing but change.
+    fn pays_exactly(&self, tx: &Transaction, want: &[TxOut]) -> bool {
+        let outputs: Vec<TxOut> = tx.output.iter().map(txout_out).collect();
+        outputs.get(..want.len()) == Some(want)
+            && match &tx.output[want.len()..] {
+                [] => true,
+                [change] => self.is_change(&change.script_pubkey),
+                _ => false,
+            }
+    }
+
+    /// Whether `script` is the wallet's own change: the change keychain's addresses after its
+    /// first, the anchor's.
+    fn is_change(&self, script: &ScriptBuf) -> bool {
+        matches!(
+            self.wallet.derivation_of_spk(script.clone()),
+            Some((KeychainKind::Internal, 1..))
+        )
+    }
+
+    /// A new change address that none of `paid` is paid at.
+    fn fresh_change(&mut self, paid: &[TxOut]) -> ScriptBuf {
+        loop {
+            let to = self
+                .wallet
+                .reveal_next_address(KeychainKind::Internal)
+                .script_pubkey();
+            if !paid.iter().any(|o| o.script == to.as_bytes()) {
+                return to;
+            }
+        }
     }
 
     /// What `tx` pays outside the wallet's change, in order: the change keychain's addresses
@@ -1169,16 +1227,8 @@ impl HubWallet {
     fn paid_to_others(&self, tx: &Transaction) -> Vec<TxOut> {
         tx.output
             .iter()
-            .filter(|o| {
-                !matches!(
-                    self.wallet.derivation_of_spk(o.script_pubkey.clone()),
-                    Some((KeychainKind::Internal, 1..))
-                )
-            })
-            .map(|o| TxOut {
-                value: o.value.to_sat(),
-                script: o.script_pubkey.to_bytes(),
-            })
+            .filter(|o| !self.is_change(&o.script_pubkey))
+            .map(txout_out)
             .collect()
     }
 
@@ -1248,6 +1298,10 @@ impl HubWallet {
     /// - `Some(Pending)`: conflicted, but < `PAYMENT_FINALITY` blocks deep (wait).
     /// - `Some(Anchored { .. })`: it spends or makes the wallet's anchor (B9): another payment
     ///   of the hub's, which the engine's records judge.
+    ///
+    /// A transaction that spends the output of one in no block falls with it: what conflicts with
+    /// any of those before it conflicts with it. `expected` is empty for the wallet's own
+    /// transfers, which nothing can have paid in their stead.
     fn conflict_status(
         &self,
         tx: &Transaction,
@@ -1258,9 +1312,10 @@ impl HubWallet {
         let my_txid = tx.compute_txid();
         let inputs: std::collections::HashSet<bdk_wallet::bitcoin::OutPoint> =
             tx.input.iter().map(|i| i.previous_output).collect();
-        if inputs.is_empty() || expected.is_empty() {
+        if inputs.is_empty() {
             return None;
         }
+        let inherited = self.unconfirmed_ancestors_inputs(tx);
         let mut deepest_unpaid: Option<u32> = None;
         let anchor_script = self.anchor_script();
         let anchor_in = tx.input.first().map(|i| i.previous_output).filter(|_| {
@@ -1275,13 +1330,12 @@ impl HubWallet {
             let ChainPosition::Confirmed { anchor, .. } = wtx.chain_position else {
                 continue;
             };
-            let conflicts = wtx
-                .tx_node
-                .tx
-                .input
-                .iter()
-                .any(|i| inputs.contains(&i.previous_output));
-            if !conflicts {
+            let spends = |of: &std::collections::HashSet<bdk_wallet::bitcoin::OutPoint>| {
+                let spent = &wtx.tx_node.tx.input;
+                spent.iter().any(|i| of.contains(&i.previous_output))
+            };
+            let direct = spends(&inputs);
+            if !direct && !spends(&inherited) {
                 continue;
             }
             let other = &wtx.tx_node.tx;
@@ -1297,17 +1351,9 @@ impl HubWallet {
                     height: anchor.block_id.height,
                 });
             }
-            let actual: Vec<TxOut> = wtx
-                .tx_node
-                .tx
-                .output
-                .iter()
-                .map(|o| TxOut {
-                    value: o.value.to_sat(),
-                    script: o.script_pubkey.as_bytes().to_vec(),
-                })
-                .collect();
-            if !expected.is_empty() && outputs_cover_distribution(&actual, expected) {
+            let actual: Vec<TxOut> = wtx.tx_node.tx.output.iter().map(txout_out).collect();
+            // One that took the place of a transaction before it paid that one's miners, not its.
+            if direct && !expected.is_empty() && outputs_cover_distribution(&actual, expected) {
                 return Some(ReplacementCheck::PaidByReplacement {
                     txid: wtx.tx_node.txid.to_byte_array(),
                     raw: serialize(&*wtx.tx_node.tx),
@@ -1324,6 +1370,30 @@ impl HubWallet {
                 ReplacementCheck::Pending
             }
         })
+    }
+
+    /// The coins spent by the transactions in no block that `tx` spends an output of, and by those
+    /// before them.
+    fn unconfirmed_ancestors_inputs(
+        &self,
+        tx: &Transaction,
+    ) -> std::collections::HashSet<OutPoint> {
+        let mut coins = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next: Vec<Txid> = tx.input.iter().map(|i| i.previous_output.txid).collect();
+        while let Some(txid) = next.pop() {
+            if !seen.insert(txid) || self.is_confirmed(txid) {
+                continue;
+            }
+            // From all the wallet was ever told of: one a block's transaction conflicts with is in
+            // its view no longer.
+            let Some(parent) = self.wallet.tx_graph().get_tx(txid) else {
+                continue;
+            };
+            coins.extend(parent.input.iter().map(|i| i.previous_output));
+            next.extend(parent.input.iter().map(|i| i.previous_output.txid));
+        }
+        coins
     }
 
     /// `tx`'s virtual size once signed: as it is, or, for the external signer, with what its
@@ -1570,6 +1640,32 @@ impl HubWallet {
     }
 }
 
+fn txout_out(o: &bdk_wallet::bitcoin::TxOut) -> TxOut {
+    TxOut {
+        value: o.value.to_sat(),
+        script: o.script_pubkey.to_bytes(),
+    }
+}
+
+/// Where `tx` paid its change: the one output left of it once each of `paid`, what it pays, is
+/// taken out. An address of the wallet's own may be a miner's too, so what an output is does not
+/// show by its script. An error if it pays anything else.
+fn change_of(tx: &Transaction, paid: &[TxOut]) -> Result<Option<ScriptBuf>> {
+    let mut left: Vec<TxOut> = tx.output.iter().map(txout_out).collect();
+    for p in paid {
+        let i = left
+            .iter()
+            .position(|o| o == p)
+            .context("the transaction to replace does not pay what is recorded of it")?;
+        left.remove(i);
+    }
+    match &left[..] {
+        [] => Ok(None),
+        [change] => Ok(Some(ScriptBuf::from_bytes(change.script.clone()))),
+        _ => bail!("the transaction to replace pays more than is recorded of it"),
+    }
+}
+
 /// Whether `paid` holds exactly `want`: the same scripts and amounts, as many times each.
 fn same_outputs(paid: &[TxOut], want: &[TxOut]) -> bool {
     let key = |o: &TxOut| (o.script.clone(), o.value);
@@ -1699,22 +1795,18 @@ pub fn cycle(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
     }
 
     // Without its node the hub can't credit federated blocks, so its ledger is behind.
-    let (owed, ledger_current, signing, bumped) = {
+    let (owed, ledger_current, signing, waiting) = {
         let e = engine.lock().unwrap();
-        // A transaction with a fee bump: a block may take either, and the change of the one it
-        // does not take is never spendable. A sweep spending it would never confirm.
-        let bumped = e
-            .unconfirmed_wallet_txs()
-            .iter()
-            .any(|(origin, _)| e.payment_candidates(origin).len() > 1);
         (
             e.sweep_reserve_sats(),
             e.cfg.sidecar.node_url.is_none() || e.node_live,
             wallet.external() && !e.pending_psbts().is_empty(),
-            bumped,
+            // The change of a transaction in no block yet is no coin to sweep: a fee bump, or
+            // another that takes its coins, and the sweep never confirms.
+            !e.unconfirmed_wallet_txs().is_empty(),
         )
     };
-    if !ledger_current || signing || bumped || !open(engine) {
+    if !ledger_current || signing || waiting || !open(engine) {
         return Ok(());
     }
     match wallet.build_sweep(owed) {
@@ -1939,12 +2031,24 @@ fn follow(engine: &Mutex<Engine>, wallet: &mut HubWallet) -> Result<()> {
         //   fee bump), record it as the payment (no double-payment!).
         // - Only if every candidate is confirmed-conflicted at >= PAYMENT_FINALITY (6)
         //   blocks deep without paying the expected outputs, close & re-credit miners.
-        let payouts = engine.lock().unwrap().distribution_txouts(&origin);
+        let (payouts, judged) = {
+            let e = engine.lock().unwrap();
+            let payouts = e.distribution_txouts(&origin);
+            // A transfer of the wallet's own pays no miner. A distribution whose outputs are not
+            // known cannot be told from one that was paid another way: it is not judged.
+            let transfer = || {
+                let kind = e.store.wallet_tx_kind(&origin);
+                matches!(kind, Ok(Some(k)) if k != "distribution")
+            };
+            let judged = !payouts.is_empty() || transfer();
+            (payouts, judged)
+        };
         let statuses: Vec<Option<crate::chain::ReplacementCheck>> = ids
             .iter()
             .map(|(_, raw)| {
                 deserialize::<Transaction>(raw)
                     .ok()
+                    .filter(|_| judged)
                     .and_then(|t| wallet.conflict_status(&t, &payouts, tip))
             })
             .collect();
@@ -2254,6 +2358,24 @@ fn pay(engine: &Mutex<Engine>, wallet: &mut HubWallet, plan: DistributionPlan) -
     }
 }
 
+/// Why coins are not to be merged for `fees` sats, if they are not: a merge pays no miner, so its
+/// fee comes out of what is the hub's own, never out of what it owes. While the balance has not
+/// been read, nobody knows whose it is, and nothing is merged.
+pub(crate) fn merge_takes_what_is_owed(e: &Engine, fees: u64) -> Option<anyhow::Error> {
+    let Some(spendable) = e.wallet_spendable() else {
+        return Some(anyhow!(
+            "merging the coins costs {fees} sats, and what the wallet can spend has not been read"
+        ));
+    };
+    let owed = e.sweep_reserve_sats();
+    (spendable < owed.saturating_add(fees)).then(|| {
+        anyhow!(
+            "merging the coins costs {fees} sats, and the hub owes {owed} of the {spendable} the \
+             wallet can spend"
+        )
+    })
+}
+
 /// The coins a distribution of `sats` needs, merged first ([`HubWallet::build_consolidations`]).
 fn consolidate(
     engine: &Mutex<Engine>,
@@ -2273,6 +2395,17 @@ fn consolidate(
         }
     };
     let coins = merges.iter().map(|(_, n)| n).sum();
+    let fees: u64 = merges
+        .iter()
+        .filter_map(|(b, _)| wallet.meta(b.tx()).fee_sats)
+        .fold(0, u64::saturating_add);
+    {
+        let mut e = engine.lock().unwrap();
+        if let Some(short) = merge_takes_what_is_owed(&e, fees) {
+            e.cannot_consolidate(&why, Some(&short));
+            return Ok(());
+        }
+    }
     let txids: Vec<Key32> = merges.iter().map(|(b, _)| b.txid()).collect();
     if wallet.external() {
         for (built, _) in &merges {
@@ -2404,6 +2537,8 @@ mod tests {
     struct MockNode {
         blocks: Mutex<Vec<Block>>,
         reads: AtomicU64,
+        /// How many more times `block_hash` fails.
+        fail_hashes: AtomicU64,
         syncing: std::sync::atomic::AtomicBool,
         sent: Mutex<Vec<Transaction>>,
         fee: Mutex<Option<f64>>,
@@ -2503,6 +2638,14 @@ mod tests {
             Ok(self.syncing.load(Ordering::Relaxed))
         }
         fn block_hash(&self, height: u32) -> Result<BlockHash> {
+            let fails = &self.fail_hashes;
+            let less = |n: u64| n.checked_sub(1);
+            if fails
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less)
+                .is_ok()
+            {
+                bail!("connection refused");
+            }
             self.blocks
                 .lock()
                 .unwrap()
@@ -2710,6 +2853,179 @@ mod tests {
         f.node.mine_many(102, &other, 1);
         w.sync().unwrap();
         assert_eq!(w.total(), 5_000_000_000);
+    }
+
+    /// A node that does not answer has not left a block: the wallet reads nothing again for it,
+    /// and goes on from where it was once the node answers. One whose chain is shorter now has.
+    #[test]
+    fn a_node_that_does_not_answer_is_no_reorganisation() {
+        let f = Fixture::new("no-answer");
+        let mut w = f.wallet();
+        f.node.mine(&f.payout, 5_000_000_000, vec![]);
+        f.node.mine_many(30, &ScriptBuf::new(), 0);
+        w.sync().unwrap();
+        for failures in [1, 10, 31] {
+            f.node.mine_many(1, &ScriptBuf::new(), 0);
+            let before = f.node.reads.load(Ordering::Relaxed);
+            f.node.fail_hashes.store(failures, Ordering::Relaxed);
+            let err = w.sync().unwrap_err();
+            assert!(format!("{err:#}").contains("refused"), "{err:#}");
+            assert_eq!(f.node.reads.load(Ordering::Relaxed), before);
+            f.node.fail_hashes.store(0, Ordering::Relaxed);
+            assert_eq!(w.sync().unwrap(), 1, "{failures} failures");
+        }
+        f.node.rewind(5);
+        f.node
+            .mine_many(2, &ScriptBuf::from_bytes(out(8, 0).script), 1);
+        assert_eq!(w.sync().unwrap(), 2);
+        assert_eq!(w.total(), 5_000_000_000);
+    }
+
+    /// A miner may name any script, one of the wallet's change addresses among them: anyone reads
+    /// those off the chain. A fee bump pays it as it pays the others, to the satoshi, and what is
+    /// left over goes to the change, not to it.
+    #[test]
+    fn a_fee_bump_pays_a_miner_at_a_change_address() {
+        for index in [1, 5] {
+            for with_change in [true, false] {
+                let f = Fixture::new(&format!("bump-change-{index}-{with_change}"));
+                let mut w = f.wallet();
+                f.node.mine(&f.payout, 1_000_000, vec![]);
+                f.node.mine(&f.payout, 5_000_000, vec![]);
+                f.node.mine_many(100, &ScriptBuf::new(), 0);
+                w.sync().unwrap();
+                *f.node.fee.lock().unwrap() = Some(2.0);
+                let theirs = w.wallet.peek_address(KeychainKind::Internal, index);
+                let outs = [
+                    TxOut {
+                        value: 300_000,
+                        script: theirs.script_pubkey().into_bytes(),
+                    },
+                    // Without change, the coin is spent to the last few satoshis.
+                    out(2, if with_change { 400_000 } else { 699_600 }),
+                ];
+                let what = format!("change address {index}, change: {with_change}");
+                let mut last = w.build(&outs).unwrap();
+                assert_eq!(last.output.len(), 2 + with_change as usize, "{what}");
+                w.sent(&last).unwrap();
+                for rate in [20.0, 60.0] {
+                    let bump = w
+                        .build_bump(&last, "distribution", rate, &outs)
+                        .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+                    let tx = bump.tx().clone();
+                    for (o, want) in tx.output.iter().zip(&outs) {
+                        assert_eq!(o.value.to_sat(), want.value, "{what}");
+                        assert_eq!(o.script_pubkey.as_bytes(), &want.script[..], "{what}");
+                    }
+                    assert_eq!(tx.output.len(), 3, "{what}: the change is one output");
+                    assert!(w.wallet.is_mine(tx.output[2].script_pubkey.clone()));
+                    let fee = w.wallet.calculate_fee(&tx).unwrap().to_sat();
+                    let vsize = tx.vsize() as u64;
+                    assert!(fee <= vsize * (rate as u64 + 1), "{what}: {fee} sats");
+                    w.sent(&tx).unwrap();
+                    last = tx;
+                }
+            }
+        }
+    }
+
+    /// The anchor's address is on the chain for anyone to name as theirs. A distribution that pays
+    /// there still makes the hub's anchor at output 0, pays the miner beside it, to the satoshi,
+    /// and is bumped as any other; one that does not keep the anchor is refused.
+    #[test]
+    fn a_distribution_pays_a_miner_at_the_anchors_own_address() {
+        for value in [ANCHOR_SATS, 300_000] {
+            let f = Fixture::new(&format!("anchor-miner-{value}"));
+            let mut w = f.wallet();
+            f.node.mine(&f.payout, 1_000_000, vec![]);
+            f.node.mine(&f.payout, 5_000_000, vec![]);
+            f.node.mine_many(100, &ScriptBuf::new(), 0);
+            w.sync().unwrap();
+            *f.node.fee.lock().unwrap() = Some(2.0);
+            let init = w.build_anchor().unwrap().tx().clone();
+            f.node.mine(&ScriptBuf::new(), 0, vec![init.clone()]);
+            w.sync().unwrap();
+            let anchor = OutPoint::new(init.compute_txid(), 0);
+
+            let theirs = TxOut {
+                value,
+                script: w.anchor_script().into_bytes(),
+            };
+            let outs = [out(1, 200_000), theirs.clone(), out(2, 100_000)];
+            let mut last = w.build_distribution(&outs, anchor).unwrap().tx().clone();
+            let pays = |tx: &Transaction| {
+                let got: Vec<TxOut> = tx.output.iter().map(txout_out).collect();
+                assert_eq!(got[0].value, ANCHOR_SATS);
+                assert_eq!(got[0].script, theirs.script);
+                assert_eq!(got[1..4], outs);
+                assert_eq!(got.len(), 5, "and the change");
+                assert_ne!(got[4].script, theirs.script);
+                assert_eq!(tx.input[0].previous_output, anchor);
+            };
+            pays(&last);
+            w.sent(&last).unwrap();
+            for rate in [20.0, 60.0] {
+                last = (w.build_bump(&last, "distribution", rate, &outs).unwrap())
+                    .tx()
+                    .clone();
+                pays(&last);
+                w.sent(&last).unwrap();
+            }
+
+            w.keeps_anchor(&last, anchor, &outs).unwrap();
+            let other = OutPoint::new(init.compute_txid(), 1);
+            assert!(w.keeps_anchor(&last, other, &outs).is_err(), "not spent");
+            assert!(w.keeps_anchor(&last, anchor, &outs[..2]).is_err());
+            let broken = |change: &dyn Fn(&mut Transaction)| {
+                let mut tx = last.clone();
+                change(&mut tx);
+                w.keeps_anchor(&tx, anchor, &outs).is_err()
+            };
+            assert!(broken(
+                &|tx| tx.output[0].value = Amount::from_sat(ANCHOR_SATS + 1)
+            ));
+            assert!(broken(&|tx| tx.output.swap(0, 1)), "not made first");
+            assert!(broken(&|tx| {
+                tx.output.remove(0);
+            }));
+            assert!(broken(&|tx| tx.output[4].script_pubkey = w.anchor_script()));
+            assert!(broken(&|tx| tx.output.push(tx.output[4].clone())));
+            assert!(broken(&|tx| tx.output.clear()));
+        }
+    }
+
+    /// A sweep, a coin merge and a first anchor pay no miner, and lose their coins as a payment
+    /// does: to a transaction in a block, or with the one whose change they spend.
+    #[test]
+    fn a_transaction_that_pays_no_miner_is_judged_too() {
+        use crate::chain::ReplacementCheck;
+        let f = Fixture::new("no-miner");
+        let mut w = f.wallet();
+        f.node.mine(&f.payout, 5_000_000, vec![]);
+        f.node.mine_many(100, &ScriptBuf::new(), 0);
+        w.sync().unwrap();
+        let rival = w.build(&[out(8, 2_000_000)]).unwrap();
+        let sweep = w.build(&[out(9, 1_000_000)]).unwrap();
+        w.sent(&sweep).unwrap();
+        let child = w.build(&[out(9, 500_000)]).unwrap();
+        assert_eq!(child.input[0].previous_output.txid, sweep.compute_txid());
+        w.sent(&child).unwrap();
+        let status =
+            |w: &HubWallet, tx: &Transaction| w.conflict_status(tx, &[], f.node.tip().unwrap());
+        assert_eq!(status(&w, &sweep), None);
+        assert_eq!(status(&w, &child), None);
+        f.node.mine(&ScriptBuf::new(), 0, vec![rival]);
+        for depth in 1..=6 {
+            w.sync().unwrap();
+            let want = if depth < 6 {
+                ReplacementCheck::Pending
+            } else {
+                ReplacementCheck::NotPaid
+            };
+            assert_eq!(status(&w, &sweep), Some(want.clone()), "{depth} deep");
+            assert_eq!(status(&w, &child), Some(want), "its child, {depth} deep");
+            f.node.mine(&ScriptBuf::new(), 0, vec![]);
+        }
     }
 
     /// A new wallet does not read a long chain it cannot have been paid on, and waits for

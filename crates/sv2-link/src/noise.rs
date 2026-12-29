@@ -45,11 +45,15 @@ pub struct NoiseReader {
     got: usize,
 }
 
+/// Default socket write timeout on an established Noise stream (P-H14).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The encrypting half of an established connection.
 pub struct NoiseWriter {
     w: OwnedWriteHalf,
     enc: NoiseEncoder,
     st: TransportEncryptState,
+    write_timeout: Duration,
 }
 
 fn handshake_err(e: codec_sv2::Error) -> Error {
@@ -92,7 +96,7 @@ pub async fn connect_stream(
     let (first, hs) = Handshake::initiator(initiator)
         .step_0()
         .map_err(handshake_err)?;
-    send_handshake(&mut w, &mut enc, first).await?;
+    send_handshake(&mut w, &mut enc, first, timeout).await?;
     let second = receive_handshake::<InitiatorSent>(&mut r, &mut dec, timeout).await?;
     let payload: [u8; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE] = second
         .payload()
@@ -128,7 +132,7 @@ pub async fn accept(
         Some(now) => hs.step_1_with_now_rng(payload, now, &mut rand::thread_rng()),
     }
     .map_err(handshake_err)?;
-    send_handshake(&mut w, &mut enc, second).await?;
+    send_handshake(&mut w, &mut enc, second, timeout).await?;
     Ok(halves(r, w, dec, enc, transport))
 }
 
@@ -148,7 +152,12 @@ fn halves(
             buf: Vec::new(),
             got: 0,
         },
-        NoiseWriter { w, enc, st: est },
+        NoiseWriter {
+            w,
+            enc,
+            st: est,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        },
     )
 }
 
@@ -156,9 +165,12 @@ async fn send_handshake(
     w: &mut OwnedWriteHalf,
     enc: &mut NoiseEncoder,
     m: HandshakeMessage,
+    timeout: Duration,
 ) -> Result<()> {
     let bytes = enc.encode_handshake(m);
-    w.write_all(bytes.as_ref()).await?;
+    tokio::time::timeout(timeout, w.write_all(bytes.as_ref()))
+        .await
+        .map_err(|_| Error::Timeout("the Noise handshake write".into()))??;
     Ok(())
 }
 
@@ -281,14 +293,25 @@ impl NoiseReader {
 }
 
 impl NoiseWriter {
+    /// Override the per-frame socket write timeout (defaults to [`DEFAULT_WRITE_TIMEOUT`]).
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
+    }
+
     pub async fn send(&mut self, m: AnyMessageOwned) -> Result<()> {
+        self.send_timed(m, self.write_timeout).await
+    }
+
+    pub async fn send_timed(&mut self, m: AnyMessageOwned, timeout: Duration) -> Result<()> {
         let frame = MessageFrame::<AnyMessageOwned>::try_from(m)
             .map_err(|e| Error::Encode(e.to_string()))?;
         let bytes = self
             .enc
             .encode_transport(frame, &mut self.st)
             .map_err(codec_err)?;
-        self.w.write_all(bytes.as_ref()).await?;
+        tokio::time::timeout(timeout, self.w.write_all(bytes.as_ref()))
+            .await
+            .map_err(|_| Error::Timeout("socket write".into()))??;
         Ok(())
     }
 
@@ -490,5 +513,42 @@ mod tests {
         let ext_raw = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
         let ext_frame = SerializedFrame::from_bytes(ext_raw).unwrap();
         assert!(msg::parse_downstream_mining_frame(ext_frame).is_err());
+    }
+
+    /// P-H14: A wedged TCP peer that stops reading must cause `NoiseWriter::send`
+    /// to return `Error::Timeout` within `write_timeout` once kernel socket
+    /// buffers fill, instead of blocking the SV2 session forever.
+    #[tokio::test]
+    async fn p_h14_noise_writer_times_out_against_stalled_peer() {
+        use job_declaration_sv2::ProvideMissingTransactionsSuccessOwned;
+        use parsers_sv2::JobDeclarationOwned;
+
+        let ((_cr, mut cw), (_sr, _sw)) = pair().await;
+        // Keep `_sr` alive without ever reading from it so TCP window reaches 0.
+        cw.set_write_timeout(Duration::from_millis(50));
+        let payload = msg::b016m(vec![0xab; 60_000]).unwrap();
+        let tx_list = binary_sv2::Seq064KOwned::new(vec![payload]).unwrap();
+
+        let mut timed_out = false;
+        for req_id in 0..2_000u32 {
+            let m = msg::jd(JobDeclarationOwned::ProvideMissingTransactionsSuccess(
+                ProvideMissingTransactionsSuccessOwned {
+                    request_id: req_id,
+                    transaction_list: tx_list.clone(),
+                },
+            ));
+            match cw.send(m).await {
+                Ok(()) => {}
+                Err(Error::Timeout(_)) => {
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error before write timeout: {e}"),
+            }
+        }
+        assert!(
+            timed_out,
+            "NoiseWriter::send must time out against a non-reading peer"
+        );
     }
 }

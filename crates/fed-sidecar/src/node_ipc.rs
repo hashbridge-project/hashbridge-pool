@@ -22,6 +22,22 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// `reason` of its `GET /health`, and at the start of an [`Msg::Error`] (B6, ADR-0007 §4).
 pub const UNRESOLVABLE_FORK: &str = "unresolvable_heavier_fork";
 
+/// The start of an [`Msg::Error`] that refuses one `SetRoot` and nothing else: the link stays
+/// up, and the node stays on the last root it took. Any other error ends the link, and so
+/// does this one at a hub from before it was reserved.
+pub const ROOT_REFUSED: &str = "root_refused:";
+
+/// The start of a `SubmitResult.reason` that is no verdict: the node has the share, and cannot
+/// say yet whether the share chain takes it.
+pub const PENDING: &str = "pending:";
+
+/// The `SubmitResult.reason` of a share the node was sent before.
+pub const DUPLICATE_SHARE: &str = "duplicate share";
+
+/// The `SubmitResult.reason` of a share on a job the node does not know. A node that restarted
+/// forgot its jobs, and may have the share all the same, from before.
+pub const JOB_NOT_FOUND: &str = "job not found";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Msg {
@@ -52,6 +68,12 @@ pub enum Msg {
         version_mask: u32,
         network: String,
         genesis: String,
+        /// The rules the node was built with. A node from before it said so leaves them out,
+        /// and a hub from before it asked passes over them: the version stays 3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ruleset_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_payees: Option<usize>,
     },
     Work {
         job_id: String,
@@ -162,6 +184,8 @@ mod tests {
                 version_mask: 0x1fffe000,
                 network: "signet".into(),
                 genesis: "f4b9c349ee321f9c06dfaa641d31ea1e4210c98fc1cc071b1c386eff4c31709c".into(),
+                ruleset_version: None,
+                max_payees: None,
             },
             Msg::SetRoot {
                 snapshot_seq: 42,
@@ -236,6 +260,64 @@ mod tests {
             let env = decode_body(&frame[4..]).unwrap();
             assert_eq!((env.id, env.msg), (id as u64, msg));
         }
+    }
+
+    /// `Welcome` as builds before the rules were added have it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type")]
+    enum OldMsg {
+        Welcome {
+            extranonce1: String,
+            extranonce2_size: u8,
+            version_mask: u32,
+            network: String,
+            genesis: String,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct OldEnvelope {
+        v: u16,
+        id: u64,
+        msg: OldMsg,
+    }
+
+    /// The rules in a `Welcome` are read by a hub that knows them, passed over by one that
+    /// does not, and a node that names none sends the bytes it always sent.
+    #[test]
+    fn old_and_new_peers_read_each_others_welcome() {
+        let new = |ruleset_version, max_payees| Msg::Welcome {
+            extranonce1: "0a0b0c0d".into(),
+            extranonce2_size: 8,
+            version_mask: 0x1fffe000,
+            network: "signet".into(),
+            genesis: "00".repeat(32),
+            ruleset_version,
+            max_payees,
+        };
+        let old = OldEnvelope {
+            v: NODE_IPC_VERSION,
+            id: 1,
+            msg: OldMsg::Welcome {
+                extranonce1: "0a0b0c0d".into(),
+                extranonce2_size: 8,
+                version_mask: 0x1fffe000,
+                network: "signet".into(),
+                genesis: "00".repeat(32),
+            },
+        };
+        let named = encode(1, new(Some(2), Some(16)));
+        assert_eq!(
+            decode_body(&named[4..]).unwrap().msg,
+            new(Some(2), Some(16))
+        );
+        let read: OldEnvelope = ciborium::de::from_reader(&named[4..]).unwrap();
+        assert_eq!(read, old, "an old hub");
+
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&old, &mut bytes).unwrap();
+        assert_eq!(bytes, encode(1, new(None, None))[4..], "an old node");
+        assert_eq!(decode_body(&bytes).unwrap().msg, new(None, None));
     }
 
     #[test]

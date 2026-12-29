@@ -21,9 +21,9 @@
 //!   or info/warn-level logs; logs identify accounts by `account_id.short()`.
 
 use crate::chain::{ChainBackend, Template};
-use crate::engine::{Engine, Job, JobNotify, Sv1Job, Sv2Job};
+use crate::engine::{Engine, Job, JobNotify, Sv1Block, Sv1Job, Sv2Job, JOB_CLEANED};
 use crate::state::{AccountOutageRow, AccountPoolShareRow, PoolVerdict};
-use crate::sv2_upstream::{self, JobSet, OnFailure, MINER_EXTRANONCE};
+use crate::sv2_upstream::{self, Flushed, Handed, JobSet, OnFailure, Outbound, MINER_EXTRANONCE};
 use crate::SharedEngine;
 use anyhow::{anyhow, Result};
 use hubledger::account::pool_account_id;
@@ -32,7 +32,7 @@ use hubledger::outage;
 use hubledger::target::{difficulty_from_target, target_from_difficulty, to_compact, U256};
 use hubledger::types::Path;
 use hubledger::{Hash32, Key32};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -133,10 +133,13 @@ pub enum AccountOutgoing {
         sv2_job: u64,
         share: Sv2Share,
     },
+    /// One that is a block is never dropped for want of room, whether or not its `Solution` is
+    /// still beside it.
     Share {
         sv2_job: u64,
         tag: u64,
         share: Sv2Share,
+        is_block: bool,
     },
     Sv1Share {
         tag: u64,
@@ -151,6 +154,8 @@ pub struct AccountDeclaring {
     pub template: Template,
     pub set: JobSet,
     pub sv2_job: Option<u64>,
+    /// The entry's `declared_tip` and `min_ntime` before it, for one the session does not take.
+    pub before: (Option<Hash32>, Option<(Hash32, u32)>),
 }
 
 /// Per-account plain SV1 session state (`AgentMode::Off`).
@@ -163,6 +168,9 @@ pub struct AccountSv1Link {
     pub job_height: u32,
     pub last_job: Option<Instant>,
     pub behind_since: Option<Instant>,
+    /// Jobs of the session, issued to miners or not, that cleaned those before them
+    /// ([`Sv1Job::clean_gen`]).
+    pub clean_gen: u64,
 }
 
 /// Cached pool refusal for a `pool_user`.
@@ -201,6 +209,9 @@ pub struct AccountEntry {
     /// Of `pending`, those held back until `submitblock` was called for the block they are:
     /// never sent.
     pub deferred: HashSet<u64>,
+    /// Block-level shares of the SV1 session, by tag, until the pool's verdict or the session's
+    /// end: also those credited to nobody, which `pending` does not have.
+    pub sv1_blocks: BTreeMap<u64, Sv1Block>,
     pub next_tag: u64,
     pub outage: Option<AccountOutageRow>,
     pub day_outages: Vec<outage::OutageSpan>,
@@ -209,6 +220,14 @@ pub struct AccountEntry {
     pub skim_counter: u64,
     pub initiated_by: Option<IpAddr>,
     pub owner_ip: IpAddr,
+}
+
+impl AccountEntry {
+    /// Nobody mines on it, and the pool owes no word on a block: its session is the only way
+    /// there for one.
+    fn may_be_evicted(&self) -> bool {
+        self.sessions == 0 && self.sv1_blocks.is_empty()
+    }
 }
 
 impl std::fmt::Debug for AccountEntry {
@@ -410,6 +429,16 @@ impl std::fmt::Debug for AccountLinks {
 }
 
 impl AccountLinks {
+    /// Record nothing of what the account's pool says of `shares`.
+    pub(crate) fn forget_verdicts(&mut self, account_id: &Key32, shares: &HashSet<Key32>) {
+        let pool_user = self.by_id.get(account_id);
+        if let Some(entry) = pool_user.and_then(|pu| self.links.get_mut(pu)) {
+            entry
+                .pending
+                .retain(|_, row| !shares.contains(&row.share_hash));
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         self.links
             .values()
@@ -899,25 +928,36 @@ async fn run_sv1_account_session(
     res
 }
 
+/// Hand a session what is queued for it. `Err` when it has ended; else the tags of shares it had
+/// no room for, and what is to be handed over again ([`Handed::Again`]).
 fn send_sv2_account_out(
     h: &sv2_link::Sv2Handle,
     out: Vec<AccountOutgoing>,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(Vec<u64>, Vec<AccountOutgoing>), ()> {
+    let mut to = Outbound::new(h);
+    let (mut refused, mut again) = (Vec::new(), Vec::new());
     for o in out {
-        let r = match o {
-            AccountOutgoing::Solution { sv2_job, share } => h.push_solution(sv2_job, share),
+        let handed = match &o {
+            AccountOutgoing::Solution { sv2_job, share } => to.solution(*sv2_job, share)?,
             AccountOutgoing::Share {
                 sv2_job,
                 tag,
                 share,
-            } => h.submit_share(sv2_job, share, tag),
-            AccountOutgoing::Sv1Share { .. } => Ok(()),
+                is_block,
+            } => {
+                let handed = to.share(*sv2_job, *tag, share, *is_block)?;
+                if handed == Handed::Refused {
+                    refused.push(*tag);
+                }
+                handed
+            }
+            AccountOutgoing::Sv1Share { .. } => Handed::Taken,
         };
-        if r.is_err() {
-            return Err(());
+        if handed == Handed::Again {
+            again.push(o);
         }
     }
-    Ok(())
+    Ok((refused, again))
 }
 
 enum AccountTick {
@@ -933,7 +973,7 @@ async fn run_sv2_account_session(
     epoch: u64,
     session_seq: u64,
     h: sv2_link::Sv2Handle,
-    mut events: mpsc::UnboundedReceiver<Sv2Event>,
+    mut events: mpsc::Receiver<Sv2Event>,
     poll_ms: u64,
     refresh_secs: u64,
     template_cache: &Arc<TemplateCache>,
@@ -955,13 +995,19 @@ async fn run_sv2_account_session(
         }
         if check_due {
             check_due = false;
-            let pu = pool_user.to_string();
+            let (pu, to) = (pool_user.to_string(), h.clone());
             let due = match on_engine(engine, move |e| {
-                e.account_sv2_job_due(&pu, epoch, session_seq)
+                match e.account_sv2_flush(&to, &pu, epoch, session_seq) {
+                    Flushed::Sent => Some(e.account_sv2_job_due(&pu, epoch, session_seq)),
+                    // A block still to go is for the job set before this one: that waits.
+                    Flushed::Held => Some(AccountDue::Idle),
+                    Flushed::Ended => None,
+                }
             })
             .await
             {
-                Ok(d) => d,
+                Ok(Some(d)) => d,
+                Ok(None) => break AccountSessionEnd::Down("the session ended".into()),
                 Err(_) => break AccountSessionEnd::Closed,
             };
             match due {
@@ -984,28 +1030,16 @@ async fn run_sv2_account_session(
                             continue;
                         }
                     };
-                    let pu = pool_user.to_string();
-                    let prepared = on_engine(engine, move |e| {
-                        e.account_sv2_prepare_declare(&pu, epoch, session_seq, (*tmpl).clone())
+                    let (pu, to) = (pool_user.to_string(), h.clone());
+                    let declared = on_engine(engine, move |e| {
+                        e.account_sv2_declare(&to, &pu, epoch, session_seq, (*tmpl).clone())
                     })
                     .await;
-                    match prepared {
-                        Ok(Ok(Some(req))) => {
-                            let job = match h.declare_job(req) {
-                                Ok(j) => j,
-                                Err(_) => {
-                                    break AccountSessionEnd::Down(
-                                        "session ended on declare".into(),
-                                    )
-                                }
-                            };
-                            let pu = pool_user.to_string();
-                            let _ = on_engine(engine, move |e| {
-                                e.account_sv2_set_declaring_id(&pu, epoch, session_seq, job)
-                            })
-                            .await;
+                    match declared {
+                        Ok(Ok(Flushed::Sent | Flushed::Held)) => {}
+                        Ok(Ok(Flushed::Ended)) => {
+                            break AccountSessionEnd::Down("the session ended".into());
                         }
-                        Ok(Ok(None)) => {}
                         Ok(Err(why)) => {
                             break AccountSessionEnd::Down(format!("build job set: {why:#}"));
                         }
@@ -1024,7 +1058,8 @@ async fn run_sv2_account_session(
                 if let Sv2Event::Disconnected { reason } = ev {
                     break AccountSessionEnd::Down(reason);
                 }
-                let live_tip = if matches!(ev, Sv2Event::JobFailed { .. }) {
+                let live_tip = if matches!(ev, Sv2Event::JobActive { .. } | Sv2Event::JobFailed { .. })
+                {
                     let c = chain.clone();
                     tokio::task::spawn_blocking(move || c.tip().ok().map(|t| t.1))
                         .await
@@ -1046,13 +1081,17 @@ async fn run_sv2_account_session(
                 }
             }
             _ = out_tick.tick() => {
-                let pu = pool_user.to_string();
-                let out = match on_engine(engine, move |e| e.take_account_out(&pu, epoch, session_seq)).await {
-                    Ok(o) => o,
+                let (pu, to) = (pool_user.to_string(), h.clone());
+                let flushed = on_engine(engine, move |e| {
+                    e.account_sv2_flush(&to, &pu, epoch, session_seq)
+                })
+                .await;
+                match flushed {
+                    Ok(Flushed::Sent | Flushed::Held) => {}
+                    Ok(Flushed::Ended) => {
+                        break AccountSessionEnd::Down("the session ended".into());
+                    }
                     Err(_) => break AccountSessionEnd::Closed,
-                };
-                if !out.is_empty() && send_sv2_account_out(&h, out).is_err() {
-                    break AccountSessionEnd::Down("the session ended".into());
                 }
             }
             _ = async { tokio::select! { _ = tick.tick() => {}, _ = tip_wake.notified() => {} } } => {
@@ -1315,7 +1354,7 @@ impl Engine {
                     .accounts
                     .links
                     .iter()
-                    .filter(|(_, a)| a.owner_ip == ip_key && a.sessions == 0)
+                    .filter(|(_, a)| a.owner_ip == ip_key && a.may_be_evicted())
                     .min_by_key(|(_, a)| a.idle_since_ms.unwrap_or(0))
                     .map(|(k, _)| k.clone());
                 match ip_victim {
@@ -1335,7 +1374,7 @@ impl Engine {
                 .accounts
                 .links
                 .iter()
-                .filter(|(_, a)| a.sessions == 0)
+                .filter(|(_, a)| a.may_be_evicted())
                 .min_by_key(|(_, a)| a.idle_since_ms.unwrap_or(0))
                 .map(|(k, _)| k.clone());
             match victim {
@@ -1389,6 +1428,7 @@ impl Engine {
             outbox: Vec::new(),
             pending: HashMap::new(),
             deferred: HashSet::new(),
+            sv1_blocks: BTreeMap::new(),
             next_tag: 1,
             outage: None,
             day_outages,
@@ -1475,7 +1515,7 @@ impl Engine {
             .links
             .iter()
             .filter(|(_, a)| {
-                a.sessions == 0
+                a.may_be_evicted()
                     && a.idle_since_ms
                         .is_some_and(|t| now.saturating_sub(t) >= idle_ms)
             })
@@ -1596,6 +1636,7 @@ impl Engine {
         entry.channel = None;
         entry.sv1 = None;
         entry.declaring = None;
+        let blocks = Self::end_account_sv1_blocks(entry, reason);
         entry.state = AccountStatus::Down {
             retry_at_ms: now.saturating_add(retry_in_ms),
         };
@@ -1664,14 +1705,89 @@ impl Engine {
             }
         }
         if !to_write.is_empty() {
-            let r = self.store.put_account_pool_shares(&to_write);
+            let r = self.store.set_account_pool_verdicts(&to_write);
             self.check_store("account pool share", r);
         }
+        self.account_sv1_blocks_done(&blocks);
+        true
+    }
+
+    /// The SV1 session of `entry` is over (`why`), and with it what could be sent of its blocks:
+    /// their share hashes, for [`Self::account_sv1_blocks_done`].
+    fn end_account_sv1_blocks(entry: &mut AccountEntry, why: &str) -> Vec<Key32> {
+        for o in &entry.outbox {
+            let AccountOutgoing::Sv1Share { tag, .. } = o else {
+                continue;
+            };
+            if let Some(b) = entry.sv1_blocks.get(tag) {
+                tracing::error!(
+                    block = %btc::display_hex(&b.share_hash.0),
+                    account = %entry.account_id.short(),
+                    why,
+                    "a block found on a miner's own pool account was not sent: its session ended"
+                );
+            }
+        }
+        let blocks = std::mem::take(&mut entry.sv1_blocks);
+        blocks.into_values().map(|b| b.share_hash).collect()
+    }
+
+    /// Nothing more is to be sent of these blocks of miners' own SV1 accounts.
+    fn account_sv1_blocks_done(&mut self, blocks: &[Key32]) {
+        // A database that failed is not written again. The next start clears them.
+        if !blocks.is_empty() && self.storage_error.is_none() {
+            let r = self.store.finish_account_sv1_blocks(blocks);
+            self.check_store("account block", r);
+        }
+    }
+
+    /// The pool's last word on the shares of these tags, or the hub's: their blocks are done.
+    fn account_sv1_tags_done(&mut self, pool_user: &str, epoch: u64, tags: &[u64]) {
+        let links = &mut self.accounts.links;
+        let Some(entry) = links.get_mut(pool_user).filter(|e| e.epoch == epoch) else {
+            return;
+        };
+        let done = tags.iter().filter_map(|t| entry.sv1_blocks.remove(t));
+        let done: Vec<Key32> = done.map(|b| b.share_hash).collect();
+        self.account_sv1_blocks_done(&done);
+    }
+
+    /// [`Engine::sv1_requeue`] on a miner's own account: queue its block-level share `tag` again
+    /// on the session it was found on, if the hub's own side had no room for it (`code`).
+    fn account_sv1_requeue(&mut self, pool_user: &str, epoch: u64, tag: u64, code: &str) -> bool {
+        if !matches!(code, "queue-full" | "in-flight-full") {
+            return false;
+        }
+        let links = &mut self.accounts.links;
+        let Some(entry) = links.get_mut(pool_user).filter(|e| e.epoch == epoch) else {
+            return false;
+        };
+        let clean_gen = entry.sv1.as_ref().map(|l| l.clean_gen);
+        let Some(b) = entry
+            .sv1_blocks
+            .get_mut(&tag)
+            .filter(|b| b.is_live(entry.session_seq, clean_gen))
+        else {
+            return false;
+        };
+        b.retry = true;
+        tracing::warn!(
+            share = %b.share_hash.short(),
+            account = %entry.account_id.short(),
+            code,
+            "sending a miner's SV1 pool account a block-level share again"
+        );
+        let share = b.share.clone();
+        // Ahead of the shares that filled the queue.
+        let again = AccountOutgoing::Sv1Share { tag, share };
+        entry.outbox.insert(0, again);
         true
     }
 
     fn fail_account_pending(&mut self, entry: &mut AccountEntry, code: &str) {
         let now = self.now();
+        let blocks = Self::end_account_sv1_blocks(entry, code);
+        self.account_sv1_blocks_done(&blocks);
         entry.outbox.clear();
         let rows: Vec<AccountPoolShareRow> = entry
             .pending
@@ -1684,7 +1800,7 @@ impl Engine {
             })
             .collect();
         if !rows.is_empty() {
-            let r = self.store.put_account_pool_shares(&rows);
+            let r = self.store.set_account_pool_verdicts(&rows);
             self.check_store("account pool share", r);
         }
     }
@@ -1728,15 +1844,38 @@ impl Engine {
         epoch: u64,
         session_seq: u64,
     ) -> Vec<AccountOutgoing> {
-        self.accounts
-            .links
+        let links = &mut self.accounts.links;
+        let Some(entry) = links
             .get_mut(pool_user)
             .filter(|e| e.epoch == epoch && e.session_seq == session_seq)
-            .map_or_else(Vec::new, |e| std::mem::take(&mut e.outbox))
+        else {
+            return Vec::new();
+        };
+        let mut out = std::mem::take(&mut entry.outbox);
+        // Those queued again whose job the pool has cleaned since are given up.
+        let clean_gen = entry.sv1.as_ref().map(|l| l.clean_gen);
+        let mut dead = Vec::new();
+        out.retain(|o| {
+            let AccountOutgoing::Sv1Share { tag, .. } = o else {
+                return true;
+            };
+            let block = entry.sv1_blocks.get(tag);
+            let gone = block.is_some_and(|b| b.is_dead_retry(session_seq, clean_gen));
+            if gone {
+                dead.push(*tag);
+            }
+            !gone
+        });
+        if !dead.is_empty() {
+            self.account_drop_shares(pool_user, epoch, &dead, JOB_CLEANED);
+        }
+        out
     }
 
     fn account_drop_shares(&mut self, pool_user: &str, epoch: u64, tags: &[u64], reason: &str) {
         let now = self.now();
+        let mut tags = tags.to_vec();
+        tags.retain(|&tag| !self.account_sv1_requeue(pool_user, epoch, tag, reason));
         let mut rows = Vec::new();
         if let Some(entry) = self
             .accounts
@@ -1744,7 +1883,7 @@ impl Engine {
             .get_mut(pool_user)
             .filter(|e| e.epoch == epoch)
         {
-            for &tag in tags {
+            for &tag in &tags {
                 if let Some(mut row) = entry.pending.remove(&tag) {
                     row.verdict = PoolVerdict::Dropped;
                     row.code = Some(reason.into());
@@ -1754,9 +1893,10 @@ impl Engine {
             }
         }
         if !rows.is_empty() {
-            let r = self.store.put_account_pool_shares(&rows);
+            let r = self.store.set_account_pool_verdicts(&rows);
             self.check_store("account pool share", r);
         }
+        self.account_sv1_tags_done(pool_user, epoch, &tags);
     }
 
     fn account_share_final(
@@ -1775,6 +1915,7 @@ impl Engine {
             .get_mut(pool_user)
             .filter(|e| e.epoch == epoch)
             .and_then(|e| e.pending.remove(&tag));
+        self.account_sv1_tags_done(pool_user, epoch, &[tag]);
         let Some(mut row) = row else {
             return;
         };
@@ -1782,7 +1923,7 @@ impl Engine {
         row.code = code.map(|c| c.chars().take(128).collect());
         row.ack_seq = ack_seq;
         row.updated_ms = now;
-        let r = self.store.put_account_pool_share(&row);
+        let r = self.store.set_account_pool_verdict(&row);
         self.check_store("account pool share", r);
     }
 
@@ -1796,6 +1937,8 @@ impl Engine {
         ack_seq: Option<u32>,
     ) {
         let now = self.now();
+        let tags: Vec<u64> = tags.into_iter().collect();
+        self.account_sv1_tags_done(pool_user, epoch, &tags);
         let mut rows = Vec::new();
         if let Some(entry) = self
             .accounts
@@ -1814,7 +1957,7 @@ impl Engine {
             }
         }
         if !rows.is_empty() {
-            let r = self.store.put_account_pool_shares(&rows);
+            let r = self.store.set_account_pool_verdicts(&rows);
             self.check_store("account pool share", r);
         }
     }
@@ -1845,8 +1988,10 @@ impl Engine {
     }
 
     fn account_sv2_job_due(&mut self, pool_user: &str, epoch: u64, session_seq: u64) -> AccountDue {
+        // A hub whose database failed asks for no job and keeps the session: a block found on the
+        // jobs it has still goes to the JDS and the pool ([`Self::emergency_account_sv2_block`]).
         if self.storage_error.is_some() {
-            return AccountDue::Close;
+            return AccountDue::Idle;
         }
         self.sweep_idle_accounts();
         let Some(entry) = self
@@ -1863,9 +2008,13 @@ impl Engine {
         }
         let now = self.now();
         let hub_tip = self.cached_tip().map(|t| t.1);
-        let tip_moved = hub_tip.is_some() && entry.upstream_tip != hub_tip;
+        // P-H13: Compare against the last declared (or active) tip rather than
+        // treating `upstream_tip == None` as a constant tip change, so
+        // `retry_secs` backoff is preserved after an initial declaration failure.
+        let last_tip = entry.declared_tip.or(entry.upstream_tip);
+        let tip_moved = hub_tip.is_some() && last_tip.is_some() && last_tip != hub_tip;
         if entry.redeclare || tip_moved || now >= entry.next_ms {
-            let force_fresh = entry.upstream_tip.is_none() || entry.stale_retries > 0;
+            let force_fresh = last_tip.is_none() || entry.stale_retries > 0;
             // The pool is asked for no job the hub would not issue.
             if self.check_ledger_open().is_err() {
                 return AccountDue::Idle;
@@ -1877,6 +2026,56 @@ impl Engine {
         } else {
             AccountDue::Idle
         }
+    }
+
+    /// Hand the account's session what is queued for it, as [`Self::upstream_flush`] does.
+    fn account_sv2_flush(
+        &mut self,
+        h: &sv2_link::Sv2Handle,
+        pool_user: &str,
+        epoch: u64,
+        session_seq: u64,
+    ) -> Flushed {
+        let out = self.take_account_out(pool_user, epoch, session_seq);
+        let Ok((refused, again)) = send_sv2_account_out(h, out) else {
+            return Flushed::Ended;
+        };
+        let held = !again.is_empty();
+        self.account_drop_shares(pool_user, epoch, &refused, "queue-full");
+        self.account_out_again(pool_user, epoch, session_seq, again);
+        if held {
+            Flushed::Held
+        } else {
+            Flushed::Sent
+        }
+    }
+
+    /// Declare a job set on `template`, in one hold of the engine's lock with what goes before
+    /// it, as [`Self::upstream_declare`] does.
+    fn account_sv2_declare(
+        &mut self,
+        h: &sv2_link::Sv2Handle,
+        pool_user: &str,
+        epoch: u64,
+        session_seq: u64,
+        template: Template,
+    ) -> Result<Flushed> {
+        let flushed = self.account_sv2_flush(h, pool_user, epoch, session_seq);
+        if flushed != Flushed::Sent {
+            return Ok(flushed);
+        }
+        if let Some(req) =
+            self.account_sv2_prepare_declare(pool_user, epoch, session_seq, template)?
+        {
+            match h.declare_job(req) {
+                Ok(job) => self.account_sv2_set_declaring_id(pool_user, epoch, session_seq, job),
+                Err(sv2_link::Error::QueueFull) => {
+                    self.account_sv2_declare_refused(pool_user, epoch, session_seq)
+                }
+                Err(_) => return Ok(Flushed::Ended),
+            }
+        }
+        Ok(Flushed::Sent)
     }
 
     fn account_sv2_prepare_declare(
@@ -1905,6 +2104,8 @@ impl Engine {
         // No HBR1 root committed: arrangement 2 keeps no ledger snapshot.
         let set = sv2_upstream::build_job_set(&template, &ch, None, min_ntime)?;
         template.mintime = template.mintime.max(min_ntime);
+        template.curtime = template.curtime.max(min_ntime);
+        let before = (entry.declared_tip, entry.min_ntime);
         entry.min_ntime = Some((template.prev_hash, min_ntime));
         entry.declared_tip = Some(template.prev_hash);
         entry.redeclare = false;
@@ -1914,8 +2115,37 @@ impl Engine {
             template,
             set,
             sv2_job: None,
+            before,
         });
         Ok(Some(req))
+    }
+
+    /// The session had no room for the job set, which never reached the pool: the one before it is
+    /// still the pool's latest, and another is built at the next tick.
+    fn account_sv2_declare_refused(&mut self, pool_user: &str, epoch: u64, session_seq: u64) {
+        let entry = self.accounts.links.get_mut(pool_user);
+        let Some(entry) = entry.filter(|e| e.epoch == epoch && e.session_seq == session_seq) else {
+            return;
+        };
+        if let Some(d) = entry.declaring.take() {
+            (entry.declared_tip, entry.min_ntime) = d.before;
+            entry.redeclare = true;
+        }
+    }
+
+    /// The session had no room for these yet: they go out before anything queued since.
+    fn account_out_again(
+        &mut self,
+        pool_user: &str,
+        epoch: u64,
+        session_seq: u64,
+        again: Vec<AccountOutgoing>,
+    ) {
+        let entry = self.accounts.links.get_mut(pool_user);
+        let entry = entry.filter(|e| e.epoch == epoch && e.session_seq == session_seq);
+        if let Some(entry) = entry.filter(|e| e.channel.is_some()) {
+            entry.outbox.splice(0..0, again);
+        }
     }
 
     fn account_sv2_set_declaring_id(
@@ -2030,6 +2260,29 @@ impl Engine {
                     entry.redeclare = true;
                     return Sv2EvAction::Continue;
                 }
+                // P-M6 + L1: The hub's node left the job set's tip while it was
+                // in flight; do not publish stale work or overwrite
+                // `upstream_tip`. Count redeclares against `stale_retries`
+                // (which forces a fresh template bypass on the next attempt and
+                // enters `retry_ms` backoff once exhausted so a lagging cache
+                // cannot spin at RTT speed).
+                let latest_tip = live_tip.or_else(|| cached_tip.map(|(_, t)| t));
+                if latest_tip.is_some_and(|t| t != d.template.prev_hash) {
+                    tracing::debug!(
+                        account = %entry.account_id.short(),
+                        sv2_job = job,
+                        stale_retries = entry.stale_retries,
+                        "account pool took a job set on a tip the hub's node has left"
+                    );
+                    if entry.stale_retries < crate::sv2_upstream::STALE_TIP_RETRIES {
+                        entry.stale_retries += 1;
+                        entry.redeclare = true;
+                        return Sv2EvAction::Redeclare;
+                    }
+                    entry.stale_retries = 0;
+                    entry.next_ms = now.saturating_add(retry_ms);
+                    return Sv2EvAction::Continue;
+                }
                 let ch_id = entry.channel.as_ref().map_or(0, |c| c.channel_id);
                 let pool_name = entry.pool_name.clone();
                 let account_id = entry.account_id;
@@ -2090,16 +2343,26 @@ impl Engine {
                 Sv2EvAction::Continue
             }
             Sv2Event::JobFailed { job, code, .. } => {
-                let d_prev = entry
+                // P-M6: Ignore late/unmatched `JobFailed` from an older
+                // declaration so it cannot trigger a false outage against an
+                // already-active or newer in-flight job.
+                let Some(d_prev) = entry
                     .declaring
                     .as_ref()
-                    .filter(|d| d.sv2_job == Some(job) || d.sv2_job.is_none())
-                    .map(|d| d.template.prev_hash);
-                if d_prev.is_some() {
-                    entry.declaring = None;
-                }
+                    .filter(|d| d.session == session_seq && d.sv2_job == Some(job))
+                    .map(|d| d.template.prev_hash)
+                else {
+                    tracing::debug!(
+                        account = %entry.account_id.short(),
+                        sv2_job = job,
+                        %code,
+                        "ignoring late/unmatched account SV2 JobFailed"
+                    );
+                    return Sv2EvAction::Continue;
+                };
+                entry.declaring = None;
                 let latest_tip = live_tip.or_else(|| cached_tip.map(|(_, t)| t));
-                let hub_tip_moved = d_prev.is_some_and(|p| latest_tip.is_some_and(|t| t != p));
+                let hub_tip_moved = latest_tip.is_some_and(|t| t != d_prev);
                 match sv2_upstream::on_failure(&code, hub_tip_moved, entry.stale_retries) {
                     OnFailure::Redeclare => {
                         entry.redeclare = true;
@@ -2158,7 +2421,7 @@ impl Engine {
                     None
                 };
                 if let Some(row) = row {
-                    let r = self.store.put_account_pool_share(&row);
+                    let r = self.store.set_account_pool_verdict(&row);
                     self.check_store("account pool share", r);
                 }
                 Sv2EvAction::Continue
@@ -2242,16 +2505,21 @@ impl Engine {
             job_height: 0,
             last_job: None,
             behind_since: None,
+            clean_gen: 0,
         });
+        // A session takes no block of another.
+        let blocks = Self::end_account_sv1_blocks(entry, "another session");
         tracing::info!(account = %entry.account_id.short(), "miner account SV1 link connected");
+        self.account_sv1_blocks_done(&blocks);
         Some(seq)
     }
 
     fn account_sv1_tick(&mut self, pool_user: &str, epoch: u64, session_seq: u64) -> AccountTick {
-        if self.storage_error.is_some() {
-            return AccountTick::Close;
+        // A hub whose database failed keeps the session: a block found on its jobs still goes to
+        // the pool ([`Self::emergency_account_sv1_block`]).
+        if self.storage_error.is_none() {
+            self.sweep_idle_accounts();
         }
-        self.sweep_idle_accounts();
         let Some(u) = self.cfg.upstream.as_ref() else {
             return AccountTick::Close;
         };
@@ -2384,7 +2652,7 @@ impl Engine {
                     None
                 };
                 if let Some(row) = row {
-                    let r = self.store.put_account_pool_share(&row);
+                    let r = self.store.set_account_pool_verdict(&row);
                     self.check_store("account pool share", r);
                 }
             }
@@ -2419,6 +2687,9 @@ impl Engine {
                 );
             }
             Sv1Event::ShareDropped { tag, reason } => {
+                if self.account_sv1_requeue(pool_user, epoch, tag, &reason) {
+                    return;
+                }
                 self.account_share_final(
                     pool_user,
                     epoch,
@@ -2433,12 +2704,26 @@ impl Engine {
     }
 
     fn account_sv1_job(&mut self, pool_user: &str, epoch: u64, session_seq: u64, pj: PoolJob) {
+        let links = &mut self.accounts.links;
+        let Some(entry) = links
+            .get_mut(pool_user)
+            .filter(|e| e.epoch == epoch && e.session_seq == session_seq)
+        else {
+            return;
+        };
+        // Counted whether or not the hub can issue the job: the pool has cleaned those before it,
+        // and takes no block on them again.
+        let clean = pj.clean_jobs || entry.upstream_tip != Some(pj.prev_hash);
+        let clean_gen = entry.sv1.as_mut().map_or(0, |l| {
+            l.clean_gen += u64::from(clean);
+            l.clean_gen
+        });
         if !self.may_issue_job("a miner account's job") {
             return;
         }
         let height = btc::coinbase_height(&pj.pool_coinb1).unwrap_or(0);
         let hub_h = self.cached_tip().map(|t| t.0);
-        let (account_id, pool_name, prev_tip) = match self
+        let (account_id, pool_name) = match self
             .accounts
             .links
             .get_mut(pool_user)
@@ -2451,11 +2736,7 @@ impl Engine {
                 if height > 0 && hub_h.is_some_and(|h| h >= height) {
                     return;
                 }
-                (
-                    entry.account_id,
-                    entry.pool_name.clone(),
-                    entry.upstream_tip,
-                )
+                (entry.account_id, entry.pool_name.clone())
             }
             None => return,
         };
@@ -2473,7 +2754,6 @@ impl Engine {
             txs: Vec::new(),
             witness_commitment: None,
         };
-        let clean = pj.clean_jobs || prev_tip != Some(pj.prev_hash);
         let job_id = self.next_job_id;
         self.next_job_id += 1;
         let job = Job {
@@ -2504,6 +2784,7 @@ impl Engine {
                 pool_target,
                 pool_bits,
                 session_targets: Arc::new(HashMap::new()),
+                clean_gen,
             }),
         };
         let notify = JobNotify {
@@ -2562,19 +2843,8 @@ impl Engine {
             }
         }
         if let Some(s) = &job.sv1 {
-            if s.session != entry.session_seq || entry.sv1.is_none() {
-                return true;
-            }
-            use std::ops::Bound::{Excluded, Unbounded};
-            let superseded = self
-                .jobs
-                .range((Excluded(job.job_id), Unbounded))
-                .any(|(_, j)| {
-                    j.account == Some(account_id)
-                        && j.clean
-                        && j.sv1.as_ref().is_some_and(|n| n.session == s.session)
-                });
-            if superseded {
+            let link = entry.sv1.as_ref();
+            if s.session != entry.session_seq || link.is_none_or(|l| s.clean_gen < l.clean_gen) {
                 return true;
             }
         }
@@ -2661,7 +2931,7 @@ impl Engine {
             }
         }
         for row in dropped_rows {
-            let r = self.store.put_account_pool_share(&row);
+            let r = self.store.set_account_pool_verdict(&row);
             self.check_store("account_pool_share", r);
         }
     }
@@ -2681,6 +2951,7 @@ impl Engine {
         share: Sv2Share,
         meets_pool: bool,
         meets_bitcoin: bool,
+        track_pending: bool,
     ) -> Option<AccountPoolShareRow> {
         let now = self.now();
         let skim = self.cfg.cheats.skim_account;
@@ -2693,6 +2964,24 @@ impl Engine {
                     sv2_job: s.sv2_job,
                     share: share.clone(),
                 });
+            }
+            if !track_pending {
+                // P-H12: Uncredited block-level share — forward the block share
+                // to the pool (Invariant 1c) without inserting into
+                // `entry.pending` so no orphan `account_pool_shares` row can be
+                // written without an `AccountReceipt`. So does one the database
+                // could not take: the block is the miner's all the same.
+                if meets_bitcoin && s.session == entry.session_seq && entry.channel.is_some() {
+                    let tag = entry.next_tag;
+                    entry.next_tag += 1;
+                    entry.outbox.push(AccountOutgoing::Share {
+                        sv2_job: s.sv2_job,
+                        tag,
+                        share,
+                        is_block: true,
+                    });
+                }
+                return None;
             }
             if !meets_pool {
                 return None;
@@ -2735,6 +3024,7 @@ impl Engine {
                         sv2_job: s.sv2_job,
                         tag,
                         share,
+                        is_block: meets_bitcoin,
                     });
                     entry.pending.insert(tag, row.clone());
                     row
@@ -2748,6 +3038,7 @@ impl Engine {
                     sv2_job: s.sv2_job,
                     tag,
                     share,
+                    is_block: meets_bitcoin,
                 });
                 entry.pending.insert(tag, row.clone());
                 row
@@ -2766,6 +3057,7 @@ impl Engine {
                         sv2_job: hub_sv2_job,
                         tag: hub_tag,
                         share,
+                        is_block: false,
                     });
                 }
             }
@@ -2776,7 +3068,8 @@ impl Engine {
     /// Queue a pool-target share on an account's SV1 link (before local
     /// accounting, ordering invariant 3) and return the `account_pool_shares`
     /// row (when `meets_pool`) to be committed atomically with `account_receipts`
-    /// in the share group-commit transaction.
+    /// in the share group-commit transaction. A block-level one is on disk
+    /// (`sv1_submits`) before the miner is answered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_account_sv1_share(
         &mut self,
@@ -2789,22 +3082,29 @@ impl Engine {
         meets_pool: bool,
         meets_bitcoin: bool,
         target_bits: u32,
+        track_pending: bool,
     ) -> Option<AccountPoolShareRow> {
         let now = self.now();
         let skim = self.cfg.cheats.skim_account;
         let pu = self.accounts.by_id.get(&account_id)?.clone();
         let mut diverted: Option<sv1_link::Sv1Share> = None;
-        let row = {
-            let entry = self.accounts.links.get_mut(&pu)?;
-            if !meets_pool {
-                if meets_bitcoin && s.session == entry.session_seq && entry.sv1.is_some() {
-                    let tag = entry.next_tag;
-                    entry.next_tag += 1;
-                    entry.outbox.push(AccountOutgoing::Sv1Share { tag, share });
-                }
+        let mut block = meets_bitcoin.then(|| Sv1Block {
+            share: share.clone(),
+            share_hash,
+            session: s.session,
+            clean_gen: s.clean_gen,
+            retry: false,
+        });
+        let entry = self.accounts.links.get_mut(&pu)?;
+        let (epoch, tag) = (entry.epoch, entry.next_tag);
+        let row = if !track_pending || !meets_pool {
+            if !meets_bitcoin || s.session != entry.session_seq || entry.sv1.is_none() {
                 return None;
             }
-            let tag = entry.next_tag;
+            entry.next_tag += 1;
+            entry.outbox.push(AccountOutgoing::Sv1Share { tag, share });
+            None
+        } else {
             entry.next_tag += 1;
             let mut row = AccountPoolShareRow {
                 share_hash,
@@ -2823,13 +3123,15 @@ impl Engine {
                 updated_ms: now,
                 pool: s.pool.clone(),
             };
-            if skim {
+            let row = if skim {
                 entry.skim_counter += 1;
                 if entry.skim_counter % 4 == 0 {
                     diverted = Some(share);
+                    block = None;
                     row.verdict = PoolVerdict::Accepted;
                     row
                 } else if s.session != entry.session_seq || entry.sv1.is_none() {
+                    block = None;
                     row.verdict = PoolVerdict::Dropped;
                     row.code = Some("link-down".into());
                     row
@@ -2839,6 +3141,7 @@ impl Engine {
                     row
                 }
             } else if s.session != entry.session_seq || entry.sv1.is_none() {
+                block = None;
                 row.verdict = PoolVerdict::Dropped;
                 row.code = Some("link-down".into());
                 row
@@ -2846,8 +3149,29 @@ impl Engine {
                 entry.outbox.push(AccountOutgoing::Sv1Share { tag, share });
                 entry.pending.insert(tag, row.clone());
                 row
-            }
+            };
+            Some(row)
         };
+        if let Some(b) = block {
+            // In memory first: a block goes to the pool whether or not the database takes it.
+            entry.sv1_blocks.insert(tag, b.clone());
+            if self.storage_error.is_none() {
+                let r = self.store.put_account_sv1_block(
+                    &share_hash,
+                    (&account_id, epoch),
+                    b.session,
+                    &b.share,
+                    now,
+                );
+                if r.is_err() {
+                    // It gets no receipt, so no `account_pool_shares` row either (P-H12).
+                    if let Some(entry) = self.accounts.links.get_mut(&pu) {
+                        entry.pending.remove(&tag);
+                    }
+                }
+                self.check_store("account block", r);
+            }
+        }
         // Only touched under `CheatFlags::skim_account` (never on honest hubs).
         if let Some(share) = diverted {
             if self.upstream_active_pool().0 == 0 && self.sv2.sv1.is_some() {
@@ -2861,7 +3185,59 @@ impl Engine {
                     });
             }
         }
-        Some(row)
+        row
+    }
+
+    /// A block found on a miner's own SV2 account by a hub whose database failed: what the JDS and
+    /// the pool are to have of it once `bitcoind` was given it, credited to nobody and written
+    /// nowhere. Nothing if the session it was found on has ended.
+    pub(crate) fn emergency_account_sv2_block(
+        &mut self,
+        account_id: Key32,
+        job: &Job,
+        s: &Sv2Job,
+        share_hash: Key32,
+        share: Sv2Share,
+    ) -> Option<(Key32, u64, Vec<AccountOutgoing>)> {
+        let before = self.account_sv2_outbox_len(account_id);
+        let nobody = Key32::default();
+        self.queue_account_sv2_share(
+            account_id, nobody, job, s, share_hash, share, false, true, false,
+        );
+        let held = self.pop_account_sv2_outbox_tail(account_id, before);
+        (!held.is_empty()).then_some((account_id, s.session, held))
+    }
+
+    /// A block found on a miner's own SV1 account by a hub whose database failed: to the
+    /// session it was found on, once, credited to nobody and written nowhere.
+    pub(crate) fn emergency_account_sv1_block(
+        &mut self,
+        account_id: Key32,
+        job: &Job,
+        s: &Sv1Job,
+        share_hash: Key32,
+        share: sv1_link::Sv1Share,
+    ) {
+        let pu = self.accounts.by_id.get(&account_id);
+        let Some(entry) = pu.and_then(|pu| self.accounts.links.get(pu)) else {
+            return;
+        };
+        if entry
+            .sv1_blocks
+            .values()
+            .any(|b| b.share_hash == share_hash)
+        {
+            return;
+        }
+        tracing::error!(
+            block = %btc::display_hex(&share_hash.0),
+            account = %account_id.short(),
+            "sending a miner's own pool a block the database could not record"
+        );
+        let nobody = Key32::default();
+        self.queue_account_sv1_share(
+            account_id, nobody, job, s, share_hash, share, false, true, 0, false,
+        );
     }
 }
 
@@ -3252,10 +3628,11 @@ allow_miner_accounts = true
             updated_ms: clock.now_ms(),
             pool: "sim-primary".into(),
         };
-        {
+        for tag in [1, 2] {
+            let row = make_row(tag);
+            crate::store::Store::write_account_pool_share(eng.store.conn(), &row).unwrap();
             let entry = eng.accounts.links.get_mut("bob.rig").unwrap();
-            entry.pending.insert(1, make_row(1));
-            entry.pending.insert(2, make_row(2));
+            entry.pending.insert(u64::from(tag), row);
         }
 
         let long_single = format!("single-{}", "x".repeat(500));
@@ -3408,5 +3785,1059 @@ allow_miner_accounts = true
             e.account_sv1_event(user, p.epoch, s, Sv1Event::JobActive(sent));
             assert_eq!(e.jobs.is_empty(), frozen, "SV1");
         }
+    }
+
+    fn test_account_engine(clock: hubledger::util::Clock) -> (Engine, Arc<SlowChain>) {
+        let cfg = HubConfig::from_toml(
+            r#"
+[identity]
+payout_address = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"
+
+[network]
+chain = "regtest"
+
+[split]
+default = 50
+
+[[stratum]]
+listen = "127.0.0.1:3333"
+path = "split"
+
+[upstream]
+name = "sim-primary"
+protocol = "sv1"
+pool = "127.0.0.1:3334"
+user_identity = "hub.arr1"
+allow_miner_accounts = true
+retry_secs = 15
+"#,
+        )
+        .unwrap();
+        let chain = Arc::new(SlowChain {
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        });
+        let key = SigningKey::from_seed("acct-reg-tests");
+        let mut e = Engine::with_clock(cfg, key, chain.clone(), None, None, clock).unwrap();
+        e.sync_terms().unwrap();
+        (e, chain)
+    }
+
+    fn test_sv2_channel_info() -> ChannelInfo {
+        ChannelInfo {
+            channel_id: 1,
+            extranonce_prefix: vec![0; 4],
+            extranonce_size: 16,
+            target: [0xff; 32],
+            group_channel_id: 0,
+            pool_outputs: vec![sv2_link::coinbase::TxOut {
+                value: 0,
+                script: vec![0x51],
+            }],
+            pool_flags: 0,
+            jds_flags: 0,
+        }
+    }
+
+    /// P-H13: After an initial SV2 account declaration fails while
+    /// `upstream_tip` is still `None`, `account_sv2_job_due` must preserve
+    /// `retry_secs` backoff instead of firing `tip_moved = true` every tick.
+    #[test]
+    fn p_h13_account_sv2_backoff_preserved_while_upstream_tip_is_none() {
+        let clock = hubledger::util::Clock::starting_at(1_700_000_000_000);
+        let (mut e, chain) = test_account_engine(clock.clone());
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (user, npub) = ("backoff.rig", Key32([0x11; 32]));
+        let tip1 = [0x11; 32];
+        let tip2 = [0x22; 32];
+        e.record_tip_read(Ok((100, tip1))).unwrap();
+
+        let p = e.account_acquire(ip, npub, user).unwrap();
+        let s = e
+            .account_sv2_link_up(user, p.epoch, test_sv2_channel_info())
+            .unwrap();
+        assert!(matches!(
+            e.account_sv2_job_due(user, p.epoch, s),
+            AccountDue::Declare {
+                force_fresh: true,
+                ..
+            }
+        ));
+
+        let mut tmpl = chain.template().unwrap();
+        tmpl.prev_hash = tip1;
+        tmpl.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+        e.account_sv2_prepare_declare(user, p.epoch, s, tmpl)
+            .unwrap()
+            .unwrap();
+        e.account_sv2_set_declaring_id(user, p.epoch, s, 1);
+
+        // Initial declaration fails -> enters backoff (`retry_secs = 15`), upstream_tip is still None.
+        let act = e.account_sv2_event(
+            user,
+            p.epoch,
+            s,
+            Sv2Event::JobFailed {
+                job: 1,
+                stage: sv2_link::client::JobStage::Declare,
+                code: "invalid-job".into(),
+            },
+            Some(tip1),
+        );
+        assert!(matches!(act, Sv2EvAction::Continue));
+        assert!(e.accounts.links[user].upstream_tip.is_none());
+
+        // Still on tip1 and before retry_secs expires -> MUST stay Idle!
+        clock.advance_ms(5_000);
+        assert!(
+            matches!(e.account_sv2_job_due(user, p.epoch, s), AccountDue::Idle),
+            "retry_secs backoff must not be bypassed while upstream_tip is None"
+        );
+
+        // Once retry_secs elapses, retry is due without hammering force_fresh.
+        clock.advance_ms(11_000);
+        assert!(matches!(
+            e.account_sv2_job_due(user, p.epoch, s),
+            AccountDue::Declare {
+                expected_tip: Some(t),
+                force_fresh: false,
+            } if t == tip1
+        ));
+
+        // If tip genuinely changes during backoff, immediately declare on the new tip.
+        let mut tmpl = chain.template().unwrap();
+        tmpl.prev_hash = tip1;
+        tmpl.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+        e.account_sv2_prepare_declare(user, p.epoch, s, tmpl)
+            .unwrap()
+            .unwrap();
+        e.account_sv2_set_declaring_id(user, p.epoch, s, 2);
+        e.account_sv2_event(
+            user,
+            p.epoch,
+            s,
+            Sv2Event::JobFailed {
+                job: 2,
+                stage: sv2_link::client::JobStage::Declare,
+                code: "invalid-job".into(),
+            },
+            Some(tip1),
+        );
+        assert!(matches!(
+            e.account_sv2_job_due(user, p.epoch, s),
+            AccountDue::Idle
+        ));
+        e.record_tip_read(Ok((101, tip2))).unwrap();
+        assert!(matches!(
+            e.account_sv2_job_due(user, p.epoch, s),
+            AccountDue::Declare {
+                expected_tip: Some(t),
+                force_fresh: false,
+            } if t == tip2
+        ));
+    }
+
+    /// A job set the account's session has no room for never reaches the pool: the entry is as it
+    /// was, no outage opens, and another is due at once. A hub whose database failed keeps the
+    /// session, for the blocks still found on the jobs it has, and asks for no more of them.
+    #[test]
+    fn an_account_job_set_with_no_room_is_declared_again() {
+        let clock = hubledger::util::Clock::starting_at(1_700_000_000_000);
+        let (mut e, chain) = test_account_engine(clock);
+        let (user, npub) = ("full.rig", Key32([0x33; 32]));
+        let (tip1, tip2) = ([0x11; 32], [0x22; 32]);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let p = e.account_acquire(ip, npub, user).unwrap();
+        let s = e
+            .account_sv2_link_up(user, p.epoch, test_sv2_channel_info())
+            .unwrap();
+        e.record_tip_read(Ok((101, tip2))).unwrap();
+        let before = (Some(tip1), Some((tip1, 1_700_000_000)));
+        let entry = e.accounts.links.get_mut(user).unwrap();
+        (entry.declared_tip, entry.min_ntime) = before;
+        entry.redeclare = false;
+
+        let mut tmpl = chain.template().unwrap();
+        tmpl.prev_hash = tip2;
+        tmpl.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+        e.account_sv2_prepare_declare(user, p.epoch, s, tmpl)
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.accounts.links[user].declared_tip, Some(tip2));
+        e.account_sv2_declare_refused(user, p.epoch, s + 1);
+        assert!(e.accounts.links[user].declaring.is_some(), "another's");
+        e.account_sv2_declare_refused(user, p.epoch, s);
+        let entry = &e.accounts.links[user];
+        assert!(entry.declaring.is_none() && entry.outage.is_none());
+        assert_eq!((entry.declared_tip, entry.min_ntime), before);
+        assert!(matches!(
+            e.account_sv2_job_due(user, p.epoch, s),
+            AccountDue::Declare { .. }
+        ));
+
+        let solution = |nonce: u32| AccountOutgoing::Solution {
+            sv2_job: 1,
+            share: Sv2Share {
+                nonce,
+                ntime: 1,
+                version: 1,
+                extranonce: vec![],
+            },
+        };
+        e.accounts.links.get_mut(user).unwrap().outbox = vec![solution(2)];
+        e.account_out_again(user, p.epoch, s, vec![solution(1)]);
+        e.account_out_again(user, p.epoch, s + 1, vec![solution(9)]);
+        let nonces = |out: &[AccountOutgoing]| -> Vec<u32> {
+            out.iter()
+                .map(|o| match o {
+                    AccountOutgoing::Solution { share, .. } => share.nonce,
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        assert_eq!(nonces(&e.accounts.links[user].outbox), [1, 2]);
+
+        e.storage_error = Some("disk full".into());
+        assert!(matches!(
+            e.account_sv2_job_due(user, p.epoch, s),
+            AccountDue::Idle
+        ));
+        let out = e.take_account_out(user, p.epoch, s);
+        assert_eq!(nonces(&out), [1, 2], "still sent");
+    }
+
+    /// A miner's own account finds a block with one place left in its session's queue, or none. The
+    /// share is held as its solution is, credited or not, and a job set due meanwhile waits: the
+    /// session has the solution while its job is the latest declared, then the share, then the set.
+    #[tokio::test]
+    async fn an_account_job_set_waits_for_a_block_still_to_go() {
+        use crate::sv2_upstream::test_session::{share, TestSession};
+        for (free, tracked) in [(0, true), (1, true), (1, false)] {
+            let (mut e, chain) =
+                test_account_engine(hubledger::util::Clock::starting_at(1_700_000_000_000));
+            let (user, npub) = ("held.rig", Key32([0x33; 32]));
+            let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let mut tmpl = chain.template().unwrap();
+            tmpl.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+            let tip = tmpl.prev_hash;
+            e.record_tip_read(Ok((tmpl.height - 1, tip))).unwrap();
+            let mut t = TestSession::start(&tmpl).await;
+            let h = t.h.clone();
+            let p = e.account_acquire(ip, npub, user).unwrap();
+            let s = e
+                .account_sv2_link_up(user, p.epoch, h.channel_info())
+                .unwrap();
+            let declare = |e: &mut Engine, tmpl: &Template| {
+                e.account_sv2_declare(&h, user, p.epoch, s, tmpl.clone())
+                    .unwrap()
+            };
+            assert_eq!(declare(&mut e, &tmpl), Flushed::Sent);
+            let first = e.accounts.links[user].declaring.as_ref().unwrap();
+            let first = first.sv2_job.unwrap();
+            while e.accounts.links[user].declaring.is_some() {
+                let ev = tokio::time::timeout(Duration::from_secs(10), t.events.recv());
+                let ev = ev.await.expect("no event").expect("the session ended");
+                e.account_sv2_event(user, p.epoch, s, ev, Some(tip));
+            }
+            let job = e.jobs.values().next_back().expect("a job").clone();
+            let sv2 = job.sv2.as_ref().unwrap();
+            assert_eq!(sv2.sv2_job, first);
+
+            t.fill(free);
+            let (id, block) = (p.account_id, Key32([0xb1; 32]));
+            e.queue_account_sv2_share(id, npub, &job, sv2, block, share(1), true, true, tracked);
+            let before = (e.accounts.links[user].declared_tip, sv2.min_ntime);
+            for _ in 0..3 {
+                assert_eq!(declare(&mut e, &tmpl), Flushed::Held);
+                let entry = &e.accounts.links[user];
+                assert!(entry.declaring.is_none());
+                assert_eq!((entry.declared_tip, sv2.min_ntime), before);
+                assert_eq!(entry.outbox.len(), 2 - free);
+                assert!(matches!(
+                    entry.outbox.last(),
+                    Some(AccountOutgoing::Share { is_block: true, .. })
+                ));
+                assert_eq!(entry.pending.len(), usize::from(tracked), "none dropped");
+            }
+
+            let mut said = t.drain(|| declare(&mut e, &tmpl)).await;
+            let next = e.accounts.links[user].declaring.as_ref().unwrap();
+            let next = next.sv2_job.unwrap();
+            assert!(next > first);
+            let active = |ev: &Sv2Event| matches!(ev, Sv2Event::JobActive { .. });
+            while !said.iter().any(active) {
+                let ev = tokio::time::timeout(Duration::from_secs(10), t.events.recv());
+                said.push(ev.await.expect("no event").expect("the session ended"));
+            }
+            let at = |what: &dyn Fn(&Sv2Event) -> bool| -> Vec<usize> {
+                let at = said.iter().enumerate().filter(|(_, ev)| what(ev));
+                at.map(|(i, _)| i).collect()
+            };
+            let pushed = at(&|ev| matches!(ev, Sv2Event::SolutionPushed { job } if *job == first));
+            let sent =
+                at(&|ev| matches!(ev, Sv2Event::ShareSubmitted { job, .. } if *job == first));
+            let declared =
+                at(&|ev| matches!(ev, Sv2Event::JobDeclared { job, .. } if *job == next));
+            assert_eq!(
+                (pushed.len(), sent.len(), declared.len()),
+                (1, 1, 1),
+                "{said:?}"
+            );
+            assert!(pushed < sent && sent < declared, "{said:?}");
+            let lost = |ev: &Sv2Event| {
+                matches!(
+                    ev,
+                    Sv2Event::SolutionNotPushed { .. } | Sv2Event::ShareDropped { .. }
+                )
+            };
+            assert!(!said.iter().any(lost), "{said:?}");
+        }
+    }
+
+    /// P-M6 (accounts.rs): covers all 3 Arrangement-2 SV2 edge cases:
+    /// 1. `account_sv2_prepare_declare` clamps `curtime` to `min_ntime`.
+    /// 2. `JobActive` for a stale tip does not publish stale work and requests redeclare.
+    /// 3. Late/unmatched `JobFailed` from an older declaration does not open a false outage.
+    #[test]
+    fn p_m6_account_sv2_stale_tip_min_ntime_and_late_job_failed() {
+        let clock = hubledger::util::Clock::starting_at(1_700_000_000_000);
+        let (mut e, chain) = test_account_engine(clock);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (user, npub) = ("edge.rig", Key32([0x22; 32]));
+        let tip1 = [0x11; 32];
+        let tip2 = [0x22; 32];
+        e.record_tip_read(Ok((100, tip1))).unwrap();
+
+        let p = e.account_acquire(ip, npub, user).unwrap();
+        let s = e
+            .account_sv2_link_up(user, p.epoch, test_sv2_channel_info())
+            .unwrap();
+
+        // 1. Seed sticky min_ntime higher than template.curtime -> curtime must be clamped up.
+        e.accounts.links.get_mut(user).unwrap().min_ntime = Some((tip1, 1_700_000_500));
+        let mut tmpl = chain.template().unwrap();
+        tmpl.prev_hash = tip1;
+        tmpl.curtime = 1_700_000_100;
+        tmpl.mintime = 1_700_000_050;
+        tmpl.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+        e.account_sv2_prepare_declare(user, p.epoch, s, tmpl)
+            .unwrap()
+            .unwrap();
+        let decl_tmpl = &e.accounts.links[user].declaring.as_ref().unwrap().template;
+        assert_eq!(decl_tmpl.curtime, 1_700_000_500);
+        assert_eq!(decl_tmpl.mintime, 1_700_000_500);
+        e.account_sv2_set_declaring_id(user, p.epoch, s, 10);
+
+        // 2. Tip moves to tip2 while job 10 (on tip1) is in flight -> JobActive must NOT publish.
+        let act = e.account_sv2_event(
+            user,
+            p.epoch,
+            s,
+            Sv2Event::JobActive {
+                job: 10,
+                pool_job_id: 100,
+                target: [0xff; 32],
+            },
+            Some(tip2),
+        );
+        assert!(matches!(act, Sv2EvAction::Redeclare));
+        assert!(
+            e.jobs.is_empty(),
+            "stale-tip JobActive must not publish a job"
+        );
+        assert!(e.accounts.links[user].upstream_tip.is_none());
+
+        // Declare and activate job 11 on tip2.
+        e.record_tip_read(Ok((101, tip2))).unwrap();
+        let mut tmpl2 = chain.template().unwrap();
+        tmpl2.prev_hash = tip2;
+        tmpl2.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+        e.account_sv2_prepare_declare(user, p.epoch, s, tmpl2)
+            .unwrap()
+            .unwrap();
+        e.account_sv2_set_declaring_id(user, p.epoch, s, 11);
+        let act = e.account_sv2_event(
+            user,
+            p.epoch,
+            s,
+            Sv2Event::JobActive {
+                job: 11,
+                pool_job_id: 101,
+                target: [0xff; 32],
+            },
+            Some(tip2),
+        );
+        assert!(matches!(act, Sv2EvAction::Continue));
+        assert_eq!(e.accounts.links[user].upstream_tip, Some(tip2));
+        assert!(matches!(
+            e.accounts.links[user].state,
+            AccountStatus::Active
+        ));
+
+        // 3. Late JobFailed for old job 10 must be ignored and NOT open an outage.
+        let act = e.account_sv2_event(
+            user,
+            p.epoch,
+            s,
+            Sv2Event::JobFailed {
+                job: 10,
+                stage: sv2_link::client::JobStage::CustomJob,
+                code: "timeout".into(),
+            },
+            Some(tip2),
+        );
+        assert!(matches!(act, Sv2EvAction::Continue));
+        assert!(
+            matches!(e.accounts.links[user].state, AccountStatus::Active),
+            "late JobFailed must not mark active account Down"
+        );
+        assert!(
+            e.accounts.links[user].outage.is_none(),
+            "late JobFailed must not open an outage"
+        );
+    }
+
+    /// The pool's job `id` for a session whose jobs are easier than their blocks.
+    fn sv1_pool_job(e: &Engine, id: &str, clean: bool) -> PoolJob {
+        PoolJob {
+            pool_job_id: id.into(),
+            short_job_id: None,
+            prevhash_stratum: "00".repeat(32),
+            prev_hash: [7; 32],
+            pool_coinb1: vec![1, 2, 3],
+            pool_coinb2: vec![4, 5, 6],
+            hub_coinb1: vec![1, 2, 3, 0xaa],
+            hub_coinb2: vec![4, 5, 6],
+            en2_pad_len: 0,
+            merkle_branch: vec![],
+            version: 0x2000_0000,
+            nbits: 0x1f7f_ffff,
+            ntime: (e.now() / 1000) as u32,
+            clean_jobs: clean,
+            difficulty: EASY,
+            version_mask: 0x1fff_e000,
+        }
+    }
+
+    fn sv1_session() -> SessionInfo {
+        SessionInfo {
+            mode: NegotiatedMode::StandardSv1,
+            extranonce1: vec![0xaa],
+            extranonce2_size: 8,
+            version_mask: 0x1fff_e000,
+            difficulty: EASY,
+        }
+    }
+
+    const RIG: &str = "block.rig";
+    /// The pool's: easier than `nbits`, so that every block is worth a share.
+    const EASY: f64 = 1.0 / 16_777_216.0;
+
+    /// A miner's own SV1 account up with the pool's job, beside the operator's session at the
+    /// same pool, of the same number: the engine, the account's epoch and session, and both jobs.
+    fn sv1_account(npub: Key32) -> (Engine, u64, u64, Job, Job) {
+        let clock = hubledger::util::Clock::starting_at(20_400 * 86_400_000 + 3_600_000);
+        let (mut e, _) = test_account_engine(clock);
+        e.record_tip_read(Ok((100, [7; 32]))).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let epoch = e.account_acquire(ip, npub, RIG).unwrap().epoch;
+        let session = e.account_sv1_link_up(RIG, epoch, &sv1_session()).unwrap();
+        let pj = sv1_pool_job(&e, "acct-1", true);
+        e.account_sv1_event(RIG, epoch, session, Sv1Event::JobActive(pj));
+        let ours = e.upstream_sv1_link_up(&sv1_session());
+        assert_eq!(ours, session, "the numbers overlap");
+        let pj = sv1_pool_job(&e, "hub-1", true);
+        e.upstream_sv1_event(ours, Sv1Event::JobActive(pj)).unwrap();
+        let job = |e: &Engine, account: bool| {
+            let of = |j: &&Arc<Job>| j.sv1.is_some() && j.account.is_some() == account;
+            (**e.jobs.values().find(of).unwrap()).clone()
+        };
+        let (own, hub) = (job(&e, true), job(&e, false));
+        (e, epoch, session, own, hub)
+    }
+
+    /// A block on `job` whose second extranonce is all `fill`.
+    fn block_on(job: &Job, fill: u8) -> crate::engine::SubmitParams {
+        let (en1, en2) = (vec![0; 4], vec![fill; 4]);
+        let coinbase = btc::assemble_coinbase(&job.coinb1, &en1, &en2, &job.coinb2);
+        let merkle_root = btc::merkle_root_from_branch(&btc::txid(&coinbase), &job.branch);
+        let bits = job.template.bits;
+        let mut h = btc::Header {
+            version: job.template.version,
+            prev_hash: job.template.prev_hash,
+            merkle_root,
+            time: job.template.curtime,
+            bits,
+            nonce: 0,
+        };
+        while !hubledger::target::meets(&h.hash(), hubledger::target::from_compact(bits)) {
+            h.nonce += 1;
+        }
+        crate::engine::SubmitParams {
+            job_id: job.job_id,
+            extranonce1: en1,
+            extranonce2: en2,
+            ntime: h.time,
+            nonce: h.nonce,
+            version: h.version,
+            target: target_from_difficulty(EASY),
+        }
+    }
+
+    /// What goes to the pool on the account's session now: tags and second extranonces.
+    fn to_account(e: &mut Engine, epoch: u64, session: u64) -> Vec<(u64, [u8; 4])> {
+        let of = |o: AccountOutgoing| match o {
+            AccountOutgoing::Sv1Share { tag, share } => (tag, share.miner_en2),
+            other => panic!("{other:?}"),
+        };
+        let out = e.take_account_out(RIG, epoch, session);
+        out.into_iter().map(of).collect()
+    }
+
+    /// The same on the operator's session.
+    fn to_hub_pool(e: &mut Engine) -> Vec<(u64, [u8; 4])> {
+        let of = |o| match o {
+            crate::sv2_upstream::Outgoing::Sv1Share { tag, share } => Some((tag, share.miner_en2)),
+            _ => None,
+        };
+        e.take_upstream_out().into_iter().filter_map(of).collect()
+    }
+
+    /// The account, epoch and session of each block in `sv1_submits`.
+    fn kept_blocks(e: &Engine) -> Vec<(String, u64, u64)> {
+        let sql = "SELECT account_id, epoch, session FROM sv1_submits";
+        let mut q = e.store.conn().prepare(sql).unwrap();
+        let row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        };
+        q.query_map([], row).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    fn dropped(tag: u64, reason: &str) -> Sv1Event {
+        Sv1Event::ShareDropped {
+            tag,
+            reason: reason.into(),
+        }
+    }
+
+    /// Only the miner's pool can submit a block found on its account. One is on disk before the
+    /// miner is answered, and goes to that account's session again when the hub's own side had
+    /// no room for it, until the pool's verdict or the session's end.
+    #[test]
+    fn a_block_on_a_miners_sv1_account_outlives_full_queues() {
+        let npub = Key32([0x44; 32]);
+        let (mut e, epoch, session, job, _) = sv1_account(npub);
+        let verdict = |e: &Engine, n: usize| {
+            let rows = e.store.account_pool_shares(&npub, 0, u64::MAX / 2).unwrap();
+            assert_eq!(rows.len(), n);
+            let last = rows.iter().max_by_key(|r| r.updated_ms).unwrap();
+            (last.verdict, last.code.clone())
+        };
+
+        let before = crate::store::durable_commits();
+        e.submit(npub, "rig", &block_on(&job, 1)).unwrap();
+        assert!(crate::store::durable_commits() > before);
+        let account = job.account.unwrap().hex();
+        assert_eq!(kept_blocks(&e), [(account, epoch, session)]);
+        let first = to_account(&mut e, epoch, session);
+        assert_eq!(first.len(), 1);
+        let tag = first[0].0;
+
+        e.account_drop_shares(RIG, epoch, &[tag], "queue-full");
+        assert_eq!(to_account(&mut e, epoch, session), first);
+        e.account_sv1_event(RIG, epoch, session, dropped(tag, "in-flight-full"));
+        assert_eq!(to_account(&mut e, epoch, session), first);
+        assert_eq!(verdict(&e, 1), (PoolVerdict::Pending, None));
+        assert!(!e.accounts.links[RIG].may_be_evicted());
+        e.account_sv1_event(RIG, epoch, session, Sv1Event::ShareAccepted { tag, seq: 1 });
+        assert_eq!(verdict(&e, 1), (PoolVerdict::Accepted, None));
+        assert!(kept_blocks(&e).is_empty());
+        assert!(e.accounts.links[RIG].sv1_blocks.is_empty());
+
+        // The hub's own refusal for another reason is the last word too.
+        e.clock.advance_ms(1);
+        e.submit(npub, "rig", &block_on(&job, 2)).unwrap();
+        let tag = to_account(&mut e, epoch, session)[0].0;
+        e.account_sv1_event(RIG, epoch, session, dropped(tag, "version-mask-violation"));
+        assert_eq!(verdict(&e, 2).0, PoolVerdict::Dropped);
+        assert!(kept_blocks(&e).is_empty() && to_account(&mut e, epoch, session).is_empty());
+        assert!(
+            to_hub_pool(&mut e).is_empty(),
+            "the operator's session has no part in it"
+        );
+    }
+
+    /// A block credited to nobody is kept and sent again all the same, and still leaves no
+    /// `account_pool_shares` row (P-H12).
+    #[test]
+    fn an_uncredited_block_on_a_miners_sv1_account_is_sent_again() {
+        let npub = Key32([0x45; 32]);
+        let (mut e, epoch, session, job, _) = sv1_account(npub);
+        e.cfg.storage.simulated_load = false;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let split = crate::split::Split::Fixed(5000);
+        e.open_worker(0, ip, npub, split, job.account, 1, true)
+            .unwrap();
+        while e.admit_credit(0, npub, e.now()).is_ok() {}
+        assert!(e.submit(npub, "rig", &block_on(&job, 1)).is_err());
+
+        let first = to_account(&mut e, epoch, session);
+        assert_eq!((first.len(), kept_blocks(&e).len()), (1, 1));
+        e.account_drop_shares(RIG, epoch, &[first[0].0], "queue-full");
+        assert_eq!(to_account(&mut e, epoch, session), first);
+        let accepted = Sv1Event::ShareAccepted {
+            tag: first[0].0,
+            seq: 1,
+        };
+        e.account_sv1_event(RIG, epoch, session, accepted);
+        assert!(kept_blocks(&e).is_empty());
+        let rows = e.store.account_pool_shares(&npub, 0, u64::MAX / 2).unwrap();
+        assert!(rows.is_empty());
+    }
+
+    /// The database fails as a block on a miner's account is written, and another is found
+    /// after: both go to that miner's pool session, once each, and are sent again when it had
+    /// no room. The operator's session, of the same number, sees neither.
+    #[test]
+    fn a_block_the_database_could_not_take_is_sent_to_the_miners_account() {
+        let npub = Key32([0x46; 32]);
+        let (mut e, epoch, session, job, _) = sv1_account(npub);
+        e.store
+            .conn()
+            .execute_batch("PRAGMA query_only = 1")
+            .unwrap();
+        for fill in [1, 2, 2] {
+            assert!(e.submit(npub, "rig", &block_on(&job, fill)).is_err());
+        }
+        assert!(e.storage_error.is_some());
+        let tick = e.account_sv1_tick(RIG, epoch, session);
+        assert!(
+            matches!(tick, AccountTick::Keep),
+            "the session stays for them"
+        );
+        let out = to_account(&mut e, epoch, session);
+        let en2: Vec<[u8; 4]> = out.iter().map(|o| o.1).collect();
+        assert_eq!(en2, [[1; 4], [2; 4]]);
+        assert!(
+            e.accounts.links[RIG].pending.is_empty(),
+            "none has a receipt"
+        );
+
+        e.account_drop_shares(RIG, epoch, &[out[1].0], "queue-full");
+        e.account_sv1_event(RIG, epoch, session, dropped(out[0].0, "in-flight-full"));
+        assert_eq!(to_account(&mut e, epoch, session), out);
+        assert!(to_hub_pool(&mut e).is_empty());
+    }
+
+    /// Every write to `table` that `when` holds for fails, until it is dropped.
+    fn failing(e: &Engine, table: &str, when: &str) {
+        let sql = format!(
+            "CREATE TEMP TRIGGER disk_full BEFORE INSERT ON {table} WHEN {when}
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        );
+        e.store.conn().execute_batch(&sql).unwrap();
+    }
+
+    /// The database is well again, the hub is stopped, and the pool takes the blocks of `en2`
+    /// after the hub's own side had no room for them: they went to that account alone, are
+    /// credited to nobody, and leave no `account_pool_shares` row, here or after a restart.
+    fn taken_and_credited_to_nobody(
+        e: &mut Engine,
+        (epoch, session): (u64, u64),
+        en2: &[[u8; 4]],
+        name: &str,
+    ) {
+        e.store
+            .conn()
+            .execute_batch("DROP TRIGGER disk_full")
+            .unwrap();
+        assert!(e.storage_error.is_some());
+        let out = to_account(e, epoch, session);
+        assert_eq!(out.iter().map(|o| o.1).collect::<Vec<_>>(), en2);
+        assert!(!e.accounts.links[RIG].may_be_evicted());
+        for (i, (tag, _)) in out.iter().enumerate() {
+            match i % 2 {
+                0 => e.account_drop_shares(RIG, epoch, &[*tag], "queue-full"),
+                _ => e.account_sv1_event(RIG, epoch, session, dropped(*tag, "in-flight-full")),
+            }
+            assert_eq!(to_account(e, epoch, session), [out[i]], "sent again");
+        }
+        for (n, (tag, _)) in out.iter().enumerate() {
+            let (tag, seq) = (*tag, n as u64 + 1);
+            for ev in [
+                Sv1Event::ShareSubmitted { tag, seq },
+                Sv1Event::ShareAccepted { tag, seq },
+            ] {
+                e.account_sv1_event(RIG, epoch, session, ev);
+            }
+        }
+        assert!(e.accounts.links[RIG].sv1_blocks.is_empty());
+        assert!(to_account(e, epoch, session).is_empty() && to_hub_pool(e).is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "hb-uncredited-{name}-{}-{}",
+            std::process::id(),
+            hubledger::util::now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hub.sqlite").to_string_lossy().into_owned();
+        let conn = e.store.conn();
+        conn.execute("VACUUM INTO ?1", [&path]).unwrap();
+        let again = crate::store::Store::open(Some(&path), "full", e.hub_npub()).unwrap();
+        for s in [&e.store, &again] {
+            for table in ["account_pool_shares", "account_receipts", "shares"] {
+                assert_eq!(s.count(table).unwrap(), 0, "{table}");
+            }
+        }
+        assert_eq!(again.count("sv1_submits").unwrap(), 0);
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The block is on disk, and the transaction with its receipt then fails.
+    #[test]
+    fn a_block_whose_receipt_was_not_committed_leaves_no_pool_share() {
+        let npub = Key32([0x49; 32]);
+        let (mut e, epoch, session, job, _) = sv1_account(npub);
+        failing(&e, "account_receipts", "1");
+        assert!(e.submit(npub, "rig", &block_on(&job, 1)).is_err());
+        assert_eq!(kept_blocks(&e).len(), 1, "its first write went through");
+        assert!(e.accounts.links[RIG].pending.is_empty());
+        taken_and_credited_to_nobody(&mut e, (epoch, session), &[[1; 4]], "receipt");
+    }
+
+    /// A block is staged, and a later one of the same batch stops the hub before either is
+    /// committed.
+    #[test]
+    fn a_block_whose_batch_was_stopped_leaves_no_pool_share() {
+        let npub = Key32([0x4a; 32]);
+        let (mut e, epoch, session, job, _) = sv1_account(npub);
+        failing(&e, "sv1_submits", "EXISTS (SELECT 1 FROM sv1_submits)");
+        let blocks = [block_on(&job, 1), block_on(&job, 2)];
+        let batch = blocks
+            .each_ref()
+            .map(|params| crate::engine::BatchSubmission {
+                npub,
+                worker: "rig",
+                address: None,
+                params,
+            });
+        assert!(e.submit_batch(&batch).iter().all(|r| r.is_err()));
+        assert_eq!(kept_blocks(&e).len(), 1, "the first");
+        assert!(e.accounts.links[RIG].pending.is_empty());
+        taken_and_credited_to_nobody(&mut e, (epoch, session), &[[1; 4], [2; 4]], "batch");
+    }
+
+    /// A pool takes no share of another session: a block whose session ended is closed with it,
+    /// and is not sent on the next.
+    #[test]
+    fn a_miners_block_is_closed_with_its_sv1_session() {
+        let npub = Key32([0x47; 32]);
+        let (mut e, epoch, session, job, _) = sv1_account(npub);
+        e.submit(npub, "rig", &block_on(&job, 1)).unwrap();
+        let tag = to_account(&mut e, epoch, session)[0].0;
+        assert!(e.account_down(RIG, epoch, "link lost", 1_000));
+        let rows = e.store.account_pool_shares(&npub, 0, u64::MAX / 2).unwrap();
+        assert_eq!(rows[0].verdict, PoolVerdict::Unconfirmed);
+        assert!(kept_blocks(&e).is_empty());
+
+        let next = e.account_sv1_link_up(RIG, epoch, &sv1_session()).unwrap();
+        e.account_drop_shares(RIG, epoch, &[tag], "queue-full");
+        e.account_sv1_event(RIG, epoch, next, dropped(tag, "in-flight-full"));
+        assert!(to_account(&mut e, epoch, next).is_empty());
+        // One found on the old session's job goes nowhere: that session is gone.
+        e.submit(npub, "rig", &block_on(&job, 2)).unwrap();
+        assert!(to_account(&mut e, epoch, next).is_empty() && kept_blocks(&e).is_empty());
+        assert!(to_hub_pool(&mut e).is_empty());
+    }
+
+    /// A block waiting to be sent again is given up for a job that cleans its own lane's session,
+    /// and for no other: not another lane's of the same session number, nor any count of jobs
+    /// that clean nothing.
+    #[test]
+    fn only_a_cleaning_job_of_its_own_lane_ends_a_blocks_retry() {
+        let npub = Key32([0x48; 32]);
+        let (mut e, epoch, session, own, hub) = sv1_account(npub);
+        e.submit(npub, "rig", &block_on(&own, 1)).unwrap();
+        let ours = to_account(&mut e, epoch, session);
+        e.submit(npub, "rig", &block_on(&hub, 2)).unwrap();
+        let hubs = to_hub_pool(&mut e);
+        assert_eq!((ours.len(), hubs.len()), (1, 1));
+
+        let give = |e: &mut Engine, account: bool, id: &str, clean: bool| {
+            let ev = Sv1Event::JobActive(sv1_pool_job(e, id, clean));
+            match account {
+                true => e.account_sv1_event(RIG, epoch, session, ev),
+                false => assert!(e.upstream_sv1_event(session, ev).is_some()),
+            }
+        };
+        for n in 0..10 {
+            give(&mut e, true, &format!("acct-n{n}"), false);
+            give(&mut e, false, &format!("hub-n{n}"), false);
+        }
+        for job in [&own, &hub] {
+            assert!(!e.jobs.contains_key(&job.job_id), "out of the hub's jobs");
+        }
+        e.account_drop_shares(RIG, epoch, &[ours[0].0], "queue-full");
+        assert_eq!(to_account(&mut e, epoch, session), ours);
+        e.upstream_drop_shares(&[hubs[0].0], "queue-full");
+        assert_eq!(to_hub_pool(&mut e), hubs);
+
+        // The account's lane is cleaned, and the operator's is not.
+        give(&mut e, true, "acct-c", true);
+        e.upstream_sv1_event(session, dropped(hubs[0].0, "in-flight-full"));
+        assert_eq!(to_hub_pool(&mut e), hubs);
+        e.account_sv1_event(RIG, epoch, session, dropped(ours[0].0, "in-flight-full"));
+        assert!(to_account(&mut e, epoch, session).is_empty());
+        assert_eq!(kept_blocks(&e).len(), 1, "the operator's");
+
+        // The other way round.
+        let own = e.jobs.values().rev().find(|j| j.account.is_some()).unwrap();
+        let own = (**own).clone();
+        e.submit(npub, "rig", &block_on(&own, 3)).unwrap();
+        let ours = to_account(&mut e, epoch, session);
+        give(&mut e, false, "hub-c", true);
+        e.account_drop_shares(RIG, epoch, &[ours[0].0], "queue-full");
+        assert_eq!(to_account(&mut e, epoch, session), ours);
+        e.upstream_drop_shares(&[hubs[0].0], "queue-full");
+        assert!(to_hub_pool(&mut e).is_empty());
+        assert_eq!(kept_blocks(&e).len(), 1, "the account's");
+    }
+
+    /// A pool that cleaned its jobs takes no block on them again, whatever became of the job that
+    /// did it: a block queued again before it came is not sent, nor queued again after, on either
+    /// lane. One not sent yet goes the first time, and one the pool has waits for its verdict.
+    #[test]
+    fn a_cleaned_job_ends_its_lanes_retries_queued_or_not_and_issued_or_not() {
+        for account in [true, false] {
+            for stopped in [false, true] {
+                a_clean_ends_the_retries_of(account, stopped);
+            }
+        }
+    }
+
+    /// The above on one lane, with the hub's database failed (`stopped`) or not as the cleaning
+    /// job comes. The other lane is never cleaned.
+    fn a_clean_ends_the_retries_of(account: bool, stopped: bool) {
+        let what = format!("account: {account}, stopped: {stopped}");
+        let npub = Key32([0x4b; 32]);
+        let (mut e, epoch, session, own, hub) = sv1_account(npub);
+        let (job, other) = if account { (&own, &hub) } else { (&hub, &own) };
+        let out = |e: &mut Engine, account: bool| match account {
+            true => to_account(e, epoch, session),
+            false => to_hub_pool(e),
+        };
+        let event = |e: &mut Engine, account: bool, ev: Sv1Event| match account {
+            true => {
+                e.account_sv1_event(RIG, epoch, session, ev);
+            }
+            false => {
+                e.upstream_sv1_event(session, ev);
+            }
+        };
+        let full = |e: &mut Engine, account: bool, tag: u64| match account {
+            true => e.account_drop_shares(RIG, epoch, &[tag], "queue-full"),
+            false => e.upstream_drop_shares(&[tag], "queue-full"),
+        };
+        let find = |e: &mut Engine, job: &Job, account: bool, fill: u8| {
+            e.submit(npub, "rig", &block_on(job, fill)).unwrap();
+            let sent = out(e, account);
+            assert_eq!(sent.len(), 1, "{what}");
+            sent[0]
+        };
+        // One the pool has, one to be sent again, one sent and refused later, one not sent yet.
+        let with_pool = find(&mut e, job, account, 1);
+        let submitted = Sv1Event::ShareSubmitted {
+            tag: with_pool.0,
+            seq: 1,
+        };
+        event(&mut e, account, submitted);
+        let in_flight = find(&mut e, job, account, 2);
+        let again = find(&mut e, job, account, 3);
+        let others = find(&mut e, other, !account, 4);
+        full(&mut e, account, again.0);
+        full(&mut e, !account, others.0);
+        e.submit(npub, "rig", &block_on(job, 5)).unwrap();
+
+        if stopped {
+            e.storage_failed("test", anyhow!("disk full"));
+        }
+        let jobs = e.jobs.len();
+        let clean = Sv1Event::JobActive(sv1_pool_job(&e, "clean", true));
+        event(&mut e, account, clean);
+        assert_eq!(e.jobs.len() - jobs, usize::from(!stopped), "{what}");
+
+        let first = out(&mut e, account);
+        assert_eq!(
+            first.iter().map(|o| o.1).collect::<Vec<_>>(),
+            [[5; 4]],
+            "{what}"
+        );
+        event(&mut e, account, dropped(in_flight.0, "in-flight-full"));
+        full(&mut e, account, first[0].0);
+        assert!(out(&mut e, account).is_empty(), "{what}");
+        if stopped {
+            // Found on the old job after all that: the pool is asked once.
+            assert!(e.submit(npub, "rig", &block_on(job, 6)).is_err());
+            let late = out(&mut e, account);
+            assert_eq!(late.len(), 1, "{what}");
+            full(&mut e, account, late[0].0);
+            assert!(out(&mut e, account).is_empty(), "{what}");
+        }
+        assert_eq!(out(&mut e, !account), [others], "{what}");
+
+        // The pool's word on the one it had still counts, and nothing else is waited for.
+        let accepted = Sv1Event::ShareAccepted {
+            tag: with_pool.0,
+            seq: 1,
+        };
+        event(&mut e, account, accepted);
+        let table = if account {
+            assert!(e.accounts.links[RIG].sv1_blocks.is_empty(), "{what}");
+            "account_pool_shares"
+        } else {
+            "pool_shares"
+        };
+        let count = |code: &str| -> i64 {
+            let sql =
+                format!("SELECT COUNT(*) FROM {table} WHERE verdict || COALESCE(code, '') = ?1");
+            let conn = e.store.conn();
+            conn.query_row(&sql, [code], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count("accepted"), 1, "{what}");
+        assert_eq!(count(&format!("dropped{JOB_CLEANED}")), 1, "{what}");
+        assert_eq!(count("droppedin-flight-full"), 1, "{what}");
+    }
+
+    /// P-H12: When local `credit` rejects an Arrangement-2 block-level share
+    /// (e.g. rate-limited), the found block is still forwarded to the pool/JDS
+    /// (Invariant 1c), yet no `entry.pending` row is tracked so pool verdicts
+    /// never write an orphan `account_pool_shares` row without an `AccountReceipt`.
+    #[test]
+    fn p_h12_rejected_account_block_forwards_without_orphan_pool_share() {
+        let clock = hubledger::util::Clock::starting_at(20_400 * 86_400_000 + 3_600_000);
+        let (mut e, chain) = test_account_engine(clock);
+        e.cfg.storage.simulated_load = false;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (user, npub) = ("ph12.rig", Key32([0x33; 32]));
+        let tip1 = [0x11; 32];
+        e.record_tip_read(Ok((100, tip1))).unwrap();
+
+        let p = e.account_acquire(ip, npub, user).unwrap();
+        let s = e
+            .account_sv2_link_up(user, p.epoch, test_sv2_channel_info())
+            .unwrap();
+        let mut tmpl = chain.template().unwrap();
+        tmpl.prev_hash = tip1;
+        tmpl.bits = 0x207f_ffff;
+        tmpl.witness_commitment = Some(crate::chain::witness_commitment_script(&[]));
+        e.account_sv2_prepare_declare(user, p.epoch, s, tmpl)
+            .unwrap()
+            .unwrap();
+        e.account_sv2_set_declaring_id(user, p.epoch, s, 21);
+        e.account_sv2_event(
+            user,
+            p.epoch,
+            s,
+            Sv2Event::JobActive {
+                job: 21,
+                pool_job_id: 210,
+                target: [0xff; 32],
+            },
+            Some(tip1),
+        );
+        let job = e.jobs.values().next().unwrap().clone();
+
+        // Exhaust session share-rate budget so `admit_credit` rejects.
+        let sid = 99u32;
+        e.open_worker(
+            sid,
+            ip,
+            npub,
+            crate::split::Split::Fixed(5000),
+            Some(p.account_id),
+            1,
+            true,
+        )
+        .unwrap();
+        for _ in 0..32 {
+            assert!(e.admit_credit(sid, npub, e.now()).is_ok());
+        }
+        assert!(e.admit_credit(sid, npub, e.now()).is_err());
+
+        // Grind a share that meets Bitcoin target (and pool target).
+        let en1 = sid.to_be_bytes().to_vec();
+        let en2 = vec![0, 0, 0, 7];
+        let coinbase = hubledger::btc::assemble_coinbase(&job.coinb1, &en1, &en2, &job.coinb2);
+        let merkle_root =
+            hubledger::btc::merkle_root_from_branch(&hubledger::btc::txid(&coinbase), &job.branch);
+        let mut nonce = 0u32;
+        loop {
+            let h = hubledger::btc::Header {
+                version: job.template.version,
+                prev_hash: job.template.prev_hash,
+                merkle_root,
+                time: job.template.curtime,
+                bits: job.template.bits,
+                nonce,
+            }
+            .hash();
+            if hubledger::target::meets(&h, hubledger::target::from_compact(job.template.bits)) {
+                break;
+            }
+            nonce += 1;
+        }
+        let params = crate::engine::SubmitParams {
+            job_id: job.job_id,
+            extranonce1: en1,
+            extranonce2: en2,
+            ntime: job.template.curtime,
+            nonce,
+            version: job.template.version,
+            target: hubledger::target::from_compact(0x207f_ffff),
+        };
+        let res = e.submit(npub, "rig", &params);
+        assert!(res.is_err(), "rate-limited block must not issue a receipt");
+
+        // Block must still be forwarded to JDS (Solution) and pool (Share)...
+        let out = e.take_account_out(user, p.epoch, s);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, AccountOutgoing::Solution { sv2_job: 21, .. })),
+            "uncredited account block must still forward PushSolution: {out:?}"
+        );
+        let share_tag = out
+            .iter()
+            .find_map(|o| match o {
+                AccountOutgoing::Share { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .expect("uncredited account block must still forward pool Share");
+
+        // ...yet `entry.pending` MUST be empty so a pool verdict writes zero
+        // orphan `account_pool_shares` rows without a matching `AccountReceipt`.
+        assert!(
+            e.accounts.links[user].pending.is_empty(),
+            "rejected share must not be tracked in account pending table"
+        );
+        e.account_share_final(
+            user,
+            p.epoch,
+            share_tag,
+            PoolVerdict::Accepted,
+            None,
+            Some(1),
+        );
+        let rows = e.store.account_pool_shares(&npub, 0, u64::MAX / 2).unwrap();
+        assert!(
+            rows.is_empty(),
+            "no orphan account_pool_shares row may exist without an AccountReceipt"
+        );
+        let (receipts, _) = e.store.account_receipts(&npub, 0, 100).unwrap();
+        assert!(receipts.is_empty());
     }
 }

@@ -34,6 +34,16 @@ async fn linked_hub_on(
     silence_limit: Duration,
     params_file: Option<String>,
 ) -> LinkedHub {
+    let limits = (silence_limit, Duration::from_secs(90));
+    linked_hub_within(hold_work, limits, params_file).await
+}
+
+/// A [`linked_hub_on`] with the silence it allows its node, and the time for a share's answer.
+async fn linked_hub_within(
+    hold_work: bool,
+    (silence_limit, answer_limit): (Duration, Duration),
+    params_file: Option<String>,
+) -> LinkedHub {
     // Easy enough that one CPU thread on a busy machine finds blocks in seconds.
     let chain = Arc::new(SimChain::new(bits_for(1.0 / 4096.0), 2));
     let stats = Arc::new(Mutex::new(PoolStats {
@@ -68,7 +78,7 @@ async fn linked_hub_on(
         Engine::new(cfg.clone(), key, chain.clone(), None, None).unwrap(),
     ));
     let (tx, rx) = tokio::sync::watch::channel(None);
-    tokio::spawn(node_link::run_with_limit(
+    tokio::spawn(node_link::run_with_limits(
         engine.clone(),
         tx.clone(),
         node_link::NodeLinkCfg {
@@ -77,6 +87,7 @@ async fn linked_hub_on(
             payout_address: pool_sim::address_for(&hub_script),
         },
         silence_limit,
+        answer_limit,
     ));
     tokio::spawn(stratum::run_driver(engine.clone(), tx, 100));
     let (_up_tx, up_rx) = tokio::sync::watch::channel(None);
@@ -313,7 +324,9 @@ async fn a_node_on_the_federations_share_chain_is_used() {
         e.network_body().unwrap()["federation_id"],
         params.federation_id()
     );
-    assert!(e.check_node_chain("bitcoin", &"00".repeat(32)).is_err());
+    assert!(e
+        .check_node_chain("bitcoin", &"00".repeat(32), &Default::default())
+        .is_err());
     drop(e);
     h.stop.store(true, Ordering::Relaxed);
 }
@@ -1145,10 +1158,10 @@ async fn the_snapshot_of_a_hub_share_never_answered_is_kept() {
         newest.snapshot_seq,
         snap.referenced_by
     );
-    // Ensure at least one unreferenced standalone snapshot exists past the
-    // kept window so retention deterministically has something to prune.
-    for _ in 0..3 {
-        let _ = e.refresh();
+    // Standalone snapshots past the 8 jobs kept, so that retention has something to prune: it
+    // keeps those of the roots the node was sent.
+    for _ in 0..10 {
+        e.refresh().unwrap();
     }
     // Its job set is stale, standalone jobs since: retention keeps it all the same.
     let now = e.now();
@@ -1811,5 +1824,340 @@ async fn a_lost_fork_named_on_the_link_is_the_same() {
     h.stats.lock().unwrap().fault = None;
     until("the node's work again", || mode() == "federated").await;
     assert!(!h.engine.lock().unwrap().node_forked());
+    h.stop.store(true, Ordering::Relaxed);
+}
+
+/// [`until`], for what takes a moment once the hub is running: a hub that never gets there
+/// fails at once.
+async fn soon(what: &str, ok: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !ok() {
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The node takes a hub-share, and the link ends before its answer. The next link sends the
+/// share again, with the job of the last; the node has it already, which is no refusal, and
+/// the block watcher finds it on the share chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_share_whose_answer_was_lost_is_sent_again_and_found_on_the_chain() {
+    let h = audited_hub(0, 2).await;
+    let rows = || h.engine.lock().unwrap().hub_share_rows();
+    let accepted = || rows().iter().filter(|r| r.accepted == Some(true)).count();
+    wait_until("hub-shares on the chain", || accepted() >= 4).await;
+
+    h.stats.lock().unwrap().lose_answer = true;
+    soon("the share sent again", || {
+        !h.stats.lock().unwrap().duplicates.is_empty()
+    })
+    .await;
+    let twice = h.stats.lock().unwrap().duplicates[0];
+    let state = || {
+        let found = rows().into_iter().find(|r| r.share_hash == twice);
+        found.expect("its row").accepted
+    };
+    soon("the share chain to decide it", || state() == Some(true)).await;
+    // Mined on as before, and nothing was given up.
+    let before = accepted();
+    soon("hub-shares on the new link", || accepted() >= before + 4).await;
+    h.stop.store(true, Ordering::SeqCst);
+    assert!(h.stats.lock().unwrap().links >= 2);
+    let lost = |r: &hub_api::state::HubShareRow| {
+        r.reason
+            .as_deref()
+            .is_some_and(|w| w.starts_with("node lost"))
+    };
+    assert!(!rows().iter().any(lost));
+}
+
+/// The node takes the first hub-share, the link ends before its answer, and the node comes back
+/// knowing no job of the last link, while the block watcher is down: the hub-share is neither sent
+/// again nor refused. That share, and a copy of the hub's database, called `name`.
+async fn forgotten_hub_share(
+    h: &AuditedHub,
+    name: &str,
+) -> (hub_api::state::HubShareRow, std::path::PathBuf) {
+    h.fedwatch.lock().unwrap().abort();
+    {
+        let mut s = h.stats.lock().unwrap();
+        (s.lose_answer, s.forget_jobs) = (true, true);
+    }
+    let forgotten = || {
+        let rows = h.engine.lock().unwrap().hub_share_rows();
+        let gone = Some(fed_sidecar::node_ipc::JOB_NOT_FOUND);
+        rows.into_iter().find(|r| r.reason.as_deref() == gone)
+    };
+    soon("the share sent again to a node that forgot its job", || {
+        forgotten().is_some()
+    })
+    .await;
+    let share = forgotten().unwrap();
+    assert_eq!(share.accepted, None);
+    let took = |s: &PoolStats| s.accepted.iter().any(|a| a.1 == share.share_hash);
+    assert!(took(&h.stats.lock().unwrap()), "the node had it");
+
+    let copy = std::env::temp_dir().join(format!("hb-{name}-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&copy);
+    let path = copy.to_string_lossy().into_owned();
+    let e = h.engine.lock().unwrap();
+    e.store().conn().execute("VACUUM INTO ?1", [&path]).unwrap();
+    (share, copy)
+}
+
+/// A hub started on the database `copy`, keeping its hub-shares for 30 days, `days` from now.
+fn hub_on(h: &AuditedHub, copy: &std::path::Path, days: i64) -> Engine {
+    let e = h.engine.lock().unwrap();
+    let mut cfg = e.cfg.clone();
+    cfg.storage.db_path = Some(copy.to_string_lossy().into_owned());
+    cfg.storage.hub_share_days = 30;
+    let clock = Clock::default();
+    clock.advance_ms(days * 86_400_000);
+    Engine::with_clock(cfg, e.key().clone(), h.chain.clone(), None, None, clock).unwrap()
+}
+
+/// The block watcher of `again` finds `share` on the share chain, and pays a block by it.
+async fn found_and_paid(h: &AuditedHub, again: Engine, share: &hub_api::state::HubShareRow) {
+    let again = Arc::new(Mutex::new(again));
+    let watch = tokio::spawn(fedwatch::run(again.clone(), fedwatch_cfg(&h.node_api)));
+    soon("the share chain to decide it", || {
+        let row = again.lock().unwrap().store().hub_share(&share.share_hash);
+        row.unwrap().unwrap().accepted == Some(true)
+    })
+    .await;
+    // Blocks have to be found and mature, which takes longer on a busy machine.
+    wait_until("a block that pays it", || {
+        let e = again.lock().unwrap();
+        let sql = "SELECT COUNT(*) FROM payout_shares WHERE share_hash = ?1";
+        let conn = e.store().conn();
+        let paid = conn.query_row(sql, [&share.share_hash.0[..]], |r| r.get::<_, i64>(0));
+        paid.unwrap() > 0
+    })
+    .await;
+    watch.abort();
+}
+
+/// A hub started again on the database of one whose hub-share the node forgot finds it on the
+/// share chain, and pays by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_share_a_restarted_node_forgot_is_paid_from_the_share_chain() {
+    let h = audited_hub(0, 2).await;
+    let (share, copy) = forgotten_hub_share(&h, "forgotten").await;
+    let again = hub_on(&h, &copy, 0);
+    assert!(again.first_hub_share_height().is_some());
+    found_and_paid(&h, again, &share).await;
+    h.stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&copy);
+}
+
+/// The block watcher is down for longer than hub-shares are kept. Retention takes those that have
+/// a verdict, and leaves the one that has none, its proof and snapshot, and with them where the
+/// watcher is to read from: after a restart it still pays by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undecided_hub_share_outlives_its_retention_until_it_is_paid() {
+    const DAYS: i64 = 400;
+    let h = audited_hub(0, 2).await;
+    let (share, copy) = forgotten_hub_share(&h, "undecided").await;
+    let finalized = Key32([0xfd; 32]);
+    {
+        let mut e = hub_on(&h, &copy, DAYS);
+        let conn = e.store().conn();
+        conn.execute(
+            "INSERT INTO hub_shares (share_hash, snapshot_seq, height, sent_ms, accepted)
+             VALUES (?1, ?2, 0, ?3, 1)",
+            (
+                &finalized.0[..],
+                share.snapshot_seq,
+                share.sent_ms as i64 - 1,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hub_share_proofs (share_hash, header, coinbase, branch)
+             SELECT ?1, header, coinbase, branch FROM hub_share_proofs WHERE share_hash = ?2",
+            (&finalized.0[..], &share.share_hash.0[..]),
+        )
+        .unwrap();
+        assert_eq!(e.store().first_hub_share_height().unwrap(), Some(0));
+        let now = e.clock.now_ms();
+        e.run_retention_to_end(now);
+
+        let s = e.store();
+        assert!(s.hub_share(&finalized).unwrap().is_none());
+        assert!(s.hub_share_proof(&finalized).unwrap().is_none());
+        let kept = s.hub_share(&share.share_hash).unwrap().unwrap();
+        assert_eq!(kept.accepted, None);
+        assert!(s.hub_share_proof(&share.share_hash).unwrap().is_some());
+        // Others the node was yet to answer for when the copy was made may be there too.
+        let state: String = s
+            .conn()
+            .query_row(
+                "SELECT state FROM node_submits WHERE share_hash = ?1",
+                [&share.share_hash.0[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "undecided");
+        assert_eq!(s.first_hub_share_height().unwrap(), Some(share.height));
+        let said = |a: &&String| a.contains("hub-shares sent over 30 days ago are still undecided");
+        assert_eq!(e.alerts.iter().filter(said).count(), 1, "{:?}", e.alerts);
+    }
+    let again = hub_on(&h, &copy, DAYS);
+    assert_eq!(again.first_hub_share_height(), Some(share.height));
+    found_and_paid(&h, again, &share).await;
+    h.stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&copy);
+}
+
+/// A node that sends work and answers for no hub-share is as good as gone: past the time a
+/// share's answer may take, the hub links again, and has its answers there. What it leaves in
+/// flight meanwhile is bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_sends_work_and_no_answers_is_linked_again() {
+    let limits = (Duration::from_secs(60), Duration::from_secs(2));
+    let h = linked_hub_within(false, limits, None).await;
+    let rows = || h.engine.lock().unwrap().hub_share_rows();
+    let accepted = || rows().iter().filter(|r| r.accepted == Some(true)).count();
+    soon("a hub-share answered", || accepted() > 0).await;
+    let (jobs, links) = {
+        let mut s = h.stats.lock().unwrap();
+        s.hold_answers = true;
+        (h.engine.lock().unwrap().metrics.node_jobs, s.links)
+    };
+    soon("another link", || h.stats.lock().unwrap().links > links).await;
+    let sent = h.engine.lock().unwrap().metrics.node_jobs;
+    assert!(sent > jobs, "work came all the while");
+    h.stats.lock().unwrap().hold_answers = false;
+    let before = accepted();
+    soon("answers", || accepted() > before).await;
+    h.stop.store(true, Ordering::Relaxed);
+}
+
+/// A node whose share chain is slow to answer has the share all the same: the hub-share is
+/// undecided, not refused, until the block watcher sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_share_the_node_could_not_decide_is_decided_by_the_share_chain() {
+    let h = audited_hub(0, 2).await;
+    let rows = || h.engine.lock().unwrap().hub_share_rows();
+    wait_until("the node's work", || {
+        h.engine.lock().unwrap().metrics.node_jobs > 0
+    })
+    .await;
+    h.fedwatch.lock().unwrap().abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let why = "pending: no answer from the share chain";
+    h.stats.lock().unwrap().undecided = Some(why.into());
+    let undecided = || -> Vec<Key32> {
+        let is = |r: &&hub_api::state::HubShareRow| r.reason.as_deref() == Some(why);
+        rows().iter().filter(is).map(|r| r.share_hash).collect()
+    };
+    soon("undecided hub-shares", || undecided().len() >= 3).await;
+    h.stats.lock().unwrap().undecided = None;
+    let first = undecided();
+    assert!(rows()
+        .iter()
+        .filter(|r| first.contains(&r.share_hash))
+        .all(|r| r.accepted.is_none()));
+
+    h.restart_fedwatch();
+    soon("the share chain to decide them", || {
+        rows()
+            .iter()
+            .filter(|r| first.contains(&r.share_hash))
+            .all(|r| r.accepted == Some(true))
+    })
+    .await;
+    h.stop.store(true, Ordering::SeqCst);
+}
+
+/// `root_refused:` ends neither the link nor, the first times, the node's work. The hub names
+/// the same root again rather than freeze others, mines standalone after three refusals, says
+/// why, and is back with the first root taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_refuses_the_hubs_roots_keeps_its_link() {
+    const WHY: &str = "300 entries, more than 256";
+    let h = linked_hub(false, Duration::from_secs(60)).await;
+    let mode = || h.engine.lock().unwrap().hub_body()["mode"].clone();
+    until("the node's work", || mode() == "federated").await;
+
+    let taken = {
+        let mut s = h.stats.lock().unwrap();
+        s.refuse_roots = Some(WHY.into());
+        s.roots_offered.len()
+    };
+    soon("the fallback", || mode() == "standalone").await;
+    let start = h.chain.height();
+    until("blocks on standalone jobs", || {
+        h.chain.height() >= start + 2
+    })
+    .await;
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(e.node_live, "the link is up");
+        let health = e.health_body();
+        assert_eq!(health["node_root_refused"]["reason"], WHY);
+        assert_eq!(health["node_root_refused"]["standalone"], true);
+        let named = |a: &&String| a.contains(WHY);
+        assert_eq!(e.alerts.iter().filter(named).count(), 2, "{:?}", e.alerts);
+    }
+    {
+        let s = h.stats.lock().unwrap();
+        assert_eq!(s.links, 1);
+        let offered = &s.roots_offered[taken..];
+        assert!(offered.len() >= 3, "{offered:?}");
+        assert!(offered.iter().all(|s| *s == offered[0]), "{offered:?}");
+    }
+
+    h.stats.lock().unwrap().refuse_roots = None;
+    until("the node's work again", || mode() == "federated").await;
+    assert!(h.engine.lock().unwrap().health_body()["node_root_refused"].is_null());
+    assert_eq!(h.stats.lock().unwrap().links, 1);
+    h.stop.store(true, Ordering::Relaxed);
+}
+
+/// A node that names other rules in its `Welcome` is refused before it is sent a root, said
+/// once however often the hub tries, and taken when it names the federation's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_welcomes_with_other_rules_is_sent_no_root() {
+    use fed_sidecar::payee::Limits;
+    let h = linked_hub(false, Duration::from_secs(60)).await;
+    let mode = || h.engine.lock().unwrap().hub_body()["mode"].clone();
+    until("the node's work", || mode() == "federated").await;
+    let rules = |l: Limits| Some((l.ruleset_version, l.max_payees));
+
+    // Restarted as another build.
+    {
+        let mut s = h.stats.lock().unwrap();
+        s.welcome_rules = rules(Limits::legacy("regtest"));
+        s.fault = Some("shutting down".into());
+    }
+    soon("the link to end", || !h.engine.lock().unwrap().node_live).await;
+    let (links, roots) = {
+        let mut s = h.stats.lock().unwrap();
+        s.fault = None;
+        (s.links, s.roots_offered.len())
+    };
+    soon("links refused", || {
+        h.stats.lock().unwrap().links >= links + 2
+    })
+    .await;
+    let start = h.chain.height();
+    until("blocks on standalone jobs", || {
+        h.chain.height() >= start + 2
+    })
+    .await;
+    assert_eq!(h.stats.lock().unwrap().roots_offered.len(), roots);
+    {
+        let e = h.engine.lock().unwrap();
+        assert!(e.node_refused() && e.standalone_fallback);
+        let health = e.health_body();
+        let reason = health["node_rules"]["reason"].as_str().unwrap();
+        assert!(reason.contains("max_payees is 256"), "{reason}");
+        let named = |a: &&String| a.contains("other rules than the federation's");
+        assert_eq!(e.alerts.iter().filter(named).count(), 1, "{:?}", e.alerts);
+    }
+
+    h.stats.lock().unwrap().welcome_rules = rules(Limits::for_chain("regtest"));
+    until("the node's work again", || mode() == "federated").await;
     h.stop.store(true, Ordering::Relaxed);
 }

@@ -109,6 +109,26 @@ pub struct PoolStats {
     /// End each link with this `Error`, at its handshake or once it is up, as a node does
     /// that cannot follow a heavier fork.
     pub fault: Option<String>,
+    /// The ruleset version and payee limit the node names in its `Welcome`; `None`: it says
+    /// nothing of them, as one from before it did.
+    pub welcome_rules: Option<(u32, usize)>,
+    /// Refuse every root for this reason, and keep the link and the last root taken.
+    pub refuse_roots: Option<String>,
+    /// The snapshots the hub's `SetRoot`s named, in order, refused ones too.
+    pub roots_offered: Vec<u32>,
+    /// Take the next share that extends the share chain, and end the link before it is
+    /// answered for.
+    pub lose_answer: bool,
+    /// Know no job of an earlier link, as a node that restarted.
+    pub forget_jobs: bool,
+    /// Take shares and answer for none, while the work goes on.
+    pub hold_answers: bool,
+    /// Take shares, and give this as the reason that none is decided yet.
+    pub undecided: Option<String>,
+    /// Shares submitted that the node had already.
+    pub duplicates: Vec<Key32>,
+    /// Links made.
+    pub links: u32,
 }
 
 /// A share as the API serves it.
@@ -335,6 +355,8 @@ impl Sharechain {
 
 struct PoolJob {
     id: String,
+    /// Of the link it was sent on: a share sent again on another is the same share.
+    en1: [u8; EN1],
     parent: Option<Key32>,
     /// The list its shares commit.
     payees: Vec<Payee>,
@@ -346,13 +368,21 @@ struct PoolJob {
     time: u32,
 }
 
-fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8], payees: &[Payee]) -> PoolJob {
+fn job(
+    chain: &SimChain,
+    sc: &Sharechain,
+    en1: [u8; EN1],
+    n: u64,
+    signature: &[u8],
+    payees: &[Payee],
+) -> PoolJob {
     let t = chain.template().expect("sim template");
     let parent = sc.tip().map(|s| s.share.hash);
     let outs = sc.outputs(parent);
     let (coinb1, coinb2) = btc::coinbase_parts_tagged(t.height, &outs, EN1 + EN2, signature);
     PoolJob {
-        id: format!("{n:x}"),
+        id: format!("{}-{n:x}", hex::encode(en1)),
+        en1,
         parent,
         payees: payees.to_vec(),
         prev: t.prev_hash,
@@ -366,7 +396,6 @@ fn job(chain: &SimChain, sc: &Sharechain, n: u64, signature: &[u8], payees: &[Pa
 
 /// A share's submitted fields.
 struct Submission {
-    en1: [u8; EN1],
     en2: Vec<u8>,
     ntime: u32,
     nonce: u32,
@@ -387,7 +416,7 @@ fn take_share(
     target: U256,
     share_bits: u32,
 ) -> Result<(Key32, bool), &'static str> {
-    let cb = btc::assemble_coinbase(&j.coinb1, &sub.en1, &sub.en2, &j.coinb2);
+    let cb = btc::assemble_coinbase(&j.coinb1, &j.en1, &sub.en2, &j.coinb2);
     let header = Header {
         version: (j.version & !MASK) | (sub.vbits & MASK),
         prev_hash: j.prev,
@@ -398,6 +427,10 @@ fn take_share(
     };
     let hash = header.hash();
     let mut s = stats.lock().unwrap();
+    if s.accepted.iter().rev().any(|(_, h)| h.0 == hash) {
+        s.duplicates.push(Key32(hash));
+        return Err(node_ipc::DUPLICATE_SHARE);
+    }
     if s.refuse_shares && meets(&hash, target) {
         s.rejected += 1;
         return Err("Share timestamp is not greater than median time past");
@@ -446,6 +479,8 @@ pub async fn serve_ipc(
     token: String,
 ) {
     let en1 = Arc::new(AtomicU32::new(0x0b00_0000));
+    // A node keeps a hub's jobs when its link ends, for the shares sent again on the next.
+    let kept: Arc<Mutex<Vec<Arc<PoolJob>>>> = Default::default();
     // Sessions live in a JoinSet so aborting `serve_ipc` drops every connection.
     let mut sessions = tokio::task::JoinSet::new();
     loop {
@@ -459,8 +494,10 @@ pub async fn serve_ipc(
             token.clone(),
         );
         let id = en1.fetch_add(1, Ordering::Relaxed);
+        let kept = kept.clone();
         sessions.spawn(async move {
-            let _ = ipc_session(sock, id.to_be_bytes(), s.0, s.1, difficulty, s.2, s.3).await;
+            let id = id.to_be_bytes();
+            let _ = ipc_session(sock, id, s.0, s.1, difficulty, s.2, s.3, kept).await;
         });
     }
 }
@@ -519,6 +556,7 @@ fn work_msg(j: &PoolJob, share_bits: u32, snapshot_seq: u32) -> node_ipc::Msg {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ipc_session(
     sock: TcpStream,
     en1: [u8; EN1],
@@ -527,6 +565,7 @@ async fn ipc_session(
     difficulty: f64,
     stats: Arc<Mutex<PoolStats>>,
     token: String,
+    kept: Arc<Mutex<Vec<Arc<PoolJob>>>>,
 ) -> anyhow::Result<()> {
     use node_ipc::Msg;
     let (mut r, mut w) = sock.into_split();
@@ -552,15 +591,22 @@ async fn ipc_session(
     if let Some(message) = fault() {
         return ipc_send(&mut w, 0, Msg::Error { message }).await;
     }
+    let rules = {
+        let mut s = stats.lock().unwrap();
+        s.links += 1;
+        s.welcome_rules
+    };
     let welcome = Msg::Welcome {
         extranonce1: hex::encode(en1),
         extranonce2_size: EN2 as u8,
         version_mask: MASK,
         network: CHAIN.into(),
         genesis: sharechain.lock().unwrap().genesis.clone(),
+        ruleset_version: rules.map(|r| r.0),
+        max_payees: rules.map(|r| r.1),
     };
     ipc_send(&mut w, hello.id, welcome).await?;
-    let mut jobs: Vec<PoolJob> = Vec::new();
+    let mut jobs: Vec<Arc<PoolJob>> = Vec::new();
     let mut n = 0u64;
     let mut root: Option<(u32, Vec<u8>, Vec<Payee>)> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
@@ -575,6 +621,16 @@ async fn ipc_session(
                 }
                 match env.msg {
                     Msg::SetRoot { snapshot_seq, root: hex_root, payees } => {
+                        let refused = {
+                            let mut s = stats.lock().unwrap();
+                            s.roots_offered.push(snapshot_seq);
+                            s.refuse_roots.clone()
+                        };
+                        if let Some(why) = refused {
+                            let message = format!("{} {why}", node_ipc::ROOT_REFUSED);
+                            ipc_send(&mut w, env.id, Msg::Error { message }).await?;
+                            continue;
+                        }
                         let mut sig = b"HBR1".to_vec();
                         sig.extend(hex::decode(&hex_root)?);
                         anyhow::ensure!(sig.len() == SIGNATURE_LEN, "root is not 32 bytes");
@@ -593,19 +649,37 @@ async fn ipc_session(
                     Msg::Submit { job_id, extranonce2, ntime, nonce, version } => {
                         let hexu32 = |v: &str| u32::from_str_radix(v, 16).ok();
                         let en2 = hex::decode(&extranonce2).unwrap_or_default();
-                        let found = jobs.iter().find(|j| j.id == job_id);
-                        let result = match (found, hexu32(&ntime), hexu32(&nonce), hexu32(&version)) {
+                        let forget = stats.lock().unwrap().forget_jobs;
+                        let old = match forget {
+                            true => Vec::new(),
+                            false => kept.lock().unwrap().clone(),
+                        };
+                        let old = old.iter().filter(|j| j.en1 != en1);
+                        let found = jobs.iter().chain(old).find(|j| j.id == job_id).cloned();
+                        let result = match (found.as_deref(), hexu32(&ntime), hexu32(&nonce), hexu32(&version)) {
                             (Some(j), Some(ntime), Some(nonce), Some(vbits)) if en2.len() == EN2 => {
-                                let sub = Submission { en1, en2, ntime, nonce, vbits };
+                                let sub = Submission { en2, ntime, nonce, vbits };
                                 take_share(&chain, &sharechain, &stats, j, &sub, user.clone(), target, share_bits)
                             }
                             _ => {
                                 stats.lock().unwrap().rejected += 1;
-                                Err("job not found")
+                                Err(node_ipc::JOB_NOT_FOUND)
                             }
+                        };
+                        let undecided = {
+                            let mut s = stats.lock().unwrap();
+                            let on_chain = matches!(result, Ok((_, true)));
+                            if on_chain && std::mem::take(&mut s.lose_answer) {
+                                return Ok(());
+                            }
+                            s.undecided.clone()
                         };
                         // Version 3: `share` says whether the share chain took it.
                         let reply = match result {
+                            Ok((hash, true)) if undecided.is_some() => {
+                                resend = Some(0);
+                                Msg::SubmitResult { job_id, hash: display_hex(&hash.0), share: false, block: false, reason: undecided }
+                            }
                             Ok((hash, added)) => {
                                 if added {
                                     resend = Some(0);
@@ -613,9 +687,11 @@ async fn ipc_session(
                                 let reason = (!added).then(|| "does not extend the share chain tip".to_string());
                                 Msg::SubmitResult { job_id, hash: display_hex(&hash.0), share: added, block: false, reason }
                             }
-                            Err(why) => Msg::SubmitResult { job_id, hash: String::new(), share: false, block: false, reason: Some(why.into()) },
+                            Err(why) => Msg::SubmitResult { job_id, hash: String::new(), share: false, block: false, reason: Some(undecided.unwrap_or_else(|| why.into())) },
                         };
-                        ipc_send_as(&mut w, env.id, reply, &stats).await?;
+                        if !stats.lock().unwrap().hold_answers {
+                            ipc_send_as(&mut w, env.id, reply, &stats).await?;
+                        }
                     }
                     other => anyhow::bail!("unexpected {other:?}"),
                 }
@@ -638,13 +714,20 @@ async fn ipc_session(
             }
         }
         if let (Some(id), Some((seq, sig, list))) = (resend, &root) {
-            let j = job(&chain, &sharechain.lock().unwrap(), n, sig, list);
+            let j = Arc::new(job(&chain, &sharechain.lock().unwrap(), en1, n, sig, list));
             n += 1;
-            ipc_send_as(&mut w, id, work_msg(&j, share_bits, *seq), &stats).await?;
-            jobs.push(j);
+            {
+                let mut kept = kept.lock().unwrap();
+                kept.push(j.clone());
+                if kept.len() > 64 {
+                    kept.remove(0);
+                }
+            }
+            jobs.push(j.clone());
             if jobs.len() > 8 {
                 jobs.remove(0);
             }
+            ipc_send_as(&mut w, id, work_msg(&j, share_bits, *seq), &stats).await?;
         }
     }
 }

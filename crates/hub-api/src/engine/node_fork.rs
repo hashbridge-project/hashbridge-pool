@@ -17,6 +17,10 @@
 //! chain. That lasts until the node says it is well, however long the operator takes to
 //! resync or rebuild it (`docs/operator.md`), and `/health` says so all the while.
 //!
+//! A node can also refuse one root and keep the link, for its payee list
+//! ([`Engine::node_root_refused`]): its share chain is still the one to pay by, and its miners
+//! stay on the last root it took, until it has refused [`ROOT_REFUSALS`] in a row.
+//!
 //! The watcher that pays federated blocks reads the node outside the engine's lock, so it
 //! can hold a decision made before the hub learned any of this. Each decision carries the
 //! view of the share chain it was made in ([`Engine::node_view`]), a view ends when the hub
@@ -25,10 +29,41 @@
 use super::Engine;
 use fed_sidecar::network::BuiltRules;
 use fed_sidecar::node_ipc::UNRESOLVABLE_FORK;
+use hubledger::util::Key32;
 use serde_json::{json, Value};
 
 /// As much of what the node says as is kept.
 const DETAIL_CHARS: usize = 200;
+
+/// Refusals in a row after which the hub mines standalone.
+const ROOT_REFUSALS: u32 = 3;
+/// While the node refuses the hub's root, another is frozen no more often than this: the list is
+/// the ledger's, and its miners change slower than templates do.
+const ROOT_RETRY_MS: u64 = 10 * 60_000;
+/// Reasons for a refusal alerted on, each once.
+const ROOT_REASONS: usize = 16;
+
+/// The node refuses the roots the hub names it.
+#[derive(Debug, Clone)]
+pub(super) struct RootRefusal {
+    since_ms: u64,
+    /// The root named last, which is named again until another is due.
+    seq: u32,
+    root: Key32,
+    frozen_ms: u64,
+    /// The link has come up again: the next root is another.
+    relinked: bool,
+    /// Refusals in a row.
+    count: u32,
+    reason: String,
+    alert: String,
+}
+
+impl RootRefusal {
+    fn standalone(&self) -> bool {
+        self.count >= ROOT_REFUSALS
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct NodeFork {
@@ -47,6 +82,8 @@ pub(super) struct OtherRules {
     since_ms: u64,
     reason: String,
     alert: String,
+    /// The node said so in its `Welcome`, and its `/health` has not named its rules.
+    by_link: bool,
 }
 
 /// The hub has left the node's share chain since this was decided from it, so it is not
@@ -116,6 +153,27 @@ impl Engine {
 
     /// The rules the node says it was built with, at each answer of its `/health`.
     pub fn node_rules_said(&mut self, built: &BuiltRules) {
+        // An API that names no rules takes back nothing the node said on the link.
+        let by_link = self.node_rules.as_ref().is_some_and(|r| r.by_link);
+        if by_link && *built == BuiltRules::default() {
+            return;
+        }
+        self.node_rules_are(built, false);
+    }
+
+    /// The rules the node names in its `Welcome`: an error if they are not the federation's.
+    pub(super) fn node_rules_offered(&mut self, built: &BuiltRules) -> anyhow::Result<()> {
+        // What `/health` says is more than `Welcome` does, and stands until `/health` says
+        // otherwise.
+        if self.node_rules.as_ref().is_none_or(|r| r.by_link) {
+            self.node_rules_are(built, true);
+        }
+        built.check(&self.limits()).map_err(|reason| {
+            anyhow::anyhow!("the node was built with other rules than the federation's ({reason})")
+        })
+    }
+
+    fn node_rules_are(&mut self, built: &BuiltRules, by_link: bool) {
         let Err(reason) = built.check(&self.limits()) else {
             if self.node_rules.take().is_some() {
                 self.node_root_ms = 0;
@@ -123,7 +181,8 @@ impl Engine {
             }
             return;
         };
-        if self.node_rules.as_ref().is_some_and(|r| r.reason == reason) {
+        if let Some(r) = self.node_rules.as_mut().filter(|r| r.reason == reason) {
+            r.by_link = by_link;
             return;
         }
         let alert = format!(
@@ -139,12 +198,106 @@ impl Engine {
             since_ms,
             reason,
             alert,
+            by_link,
         });
         self.leave_node();
     }
 
+    /// The node refused the root of snapshot `seq`, and keeps the link and the last root it took. The same root is named again at the next refreshes:
+    /// a fresh one would burn a snapshot for the same answer, and push the root the node's work
+    /// commits out of those the hub knows.
+    pub fn node_root_refused(&mut self, seq: u32, reason: &str) {
+        let Some(&(root, ..)) = self.node_roots.iter().rev().find(|r| r.2 == seq) else {
+            tracing::warn!("the node refused a root the hub does not know: {reason}");
+            return;
+        };
+        let now = self.now();
+        let reason: String = reason.trim().chars().take(DETAIL_CHARS).collect();
+        let last = self.node_root_refusal.take();
+        let count = last.as_ref().map_or(0, |r| r.count).saturating_add(1);
+        let alert = match count >= ROOT_REFUSALS {
+            false => format!("the node refuses the hub's payout list ({reason})"),
+            true => format!(
+                "the node refuses the hub's payout list ({reason}): mining standalone until it \
+                 takes one (docs/operator.md)"
+            ),
+        };
+        let new =
+            self.node_root_said.len() < ROOT_REASONS && !self.node_root_said.contains(&reason);
+        if new {
+            self.node_root_said.insert(reason.clone());
+        }
+        if new || count == ROOT_REFUSALS {
+            self.alert(alert.clone());
+        }
+        self.node_root_refusal = Some(RootRefusal {
+            since_ms: last.as_ref().map_or(now, |r| r.since_ms),
+            seq,
+            root,
+            frozen_ms: last.filter(|r| r.seq == seq).map_or(now, |r| r.frozen_ms),
+            relinked: false,
+            count,
+            reason,
+            alert,
+        });
+        if count == ROOT_REFUSALS {
+            self.mine_standalone();
+        }
+    }
+
+    /// The root to name again, while the node refuses the hub's and no other is due.
+    pub(super) fn node_root_again(&self, now: u64) -> Option<(u32, Key32)> {
+        self.node_root_refusal
+            .as_ref()
+            .filter(|r| !r.relinked && now.saturating_sub(r.frozen_ms) < ROOT_RETRY_MS)
+            .map(|r| (r.seq, r.root))
+    }
+
+    /// The snapshot of the root the node refused, which may be named again.
+    pub(super) fn node_root_refused_seq(&self) -> Option<u32> {
+        self.node_root_refusal.as_ref().map(|r| r.seq)
+    }
+
+    /// Another root was frozen for a node that refused the last.
+    pub(super) fn node_root_renewed(&mut self, now: u64, seq: u32, root: Key32) {
+        if let Some(r) = &mut self.node_root_refusal {
+            (r.seq, r.root, r.frozen_ms, r.relinked) = (seq, root, now, false);
+        }
+    }
+
+    /// A new link, to what may be another build of the node.
+    pub(super) fn node_root_relinked(&mut self) {
+        if let Some(r) = &mut self.node_root_refusal {
+            r.relinked = true;
+        }
+    }
+
+    /// The node's work commits snapshot `seq`: it took that root.
+    pub(super) fn node_root_taken(&mut self, seq: u32) {
+        let taken = |r: &mut RootRefusal| seq >= r.seq;
+        if let Some(r) = self.node_root_refusal.take_if(taken) {
+            tracing::info!(seq, "the node takes the hub's payout lists again");
+            if r.standalone() {
+                self.alert("the node takes the hub's payout lists again: back to its work".into());
+            }
+        }
+    }
+
+    pub(super) fn node_root_json(&self) -> Value {
+        json!(self.node_root_refusal.as_ref().map(|r| json!({
+            "reason": r.reason,
+            "since_ms": r.since_ms,
+            "refusals": r.count,
+            "standalone": r.standalone(),
+        })))
+    }
+
     fn leave_node(&mut self) {
         self.node_view += 1;
+        self.mine_standalone();
+    }
+
+    fn mine_standalone(&mut self) {
         self.node_has_work = false;
         self.standalone_fallback = true;
         // The driver's next pass builds a standalone job, whose snapshot opens a fallback
@@ -176,13 +329,17 @@ impl Engine {
 
     /// Whether work the node sent, which commits the root of template `template_id`, may be
     /// served. It says the node is well again only where there is no `/health` to ask, and
-    /// only once it answers a root sent on a link made since the node last named the fork.
-    pub(super) fn node_work_taken(&self, template_id: u64) -> bool {
+    /// only once it answers a root sent on a link made since the node last named the fork. Of a
+    /// node that refused the hub's roots it is work on a later one, of snapshot `seq`.
+    pub(super) fn node_work_taken(&self, template_id: u64, seq: u32) -> bool {
         let answers_new_link = |f: &NodeFork| {
             self.cfg.sidecar.api_url.is_none()
                 && f.relinked.is_some_and(|first| template_id >= first)
         };
-        self.node_rules.is_none() && self.node_fork.as_ref().is_none_or(answers_new_link)
+        let root_taken = |r: &RootRefusal| !r.standalone() || seq >= r.seq;
+        self.node_rules.is_none()
+            && self.node_root_refusal.as_ref().is_none_or(root_taken)
+            && self.node_fork.as_ref().is_none_or(answers_new_link)
     }
 
     /// The node follows the share chain again, if it did not.
@@ -206,6 +363,9 @@ impl Engine {
             _ if self.node_rules.is_some() => {
                 "the node was built with other rules than the federation's"
             }
+            (true, true) if self.root_refused_standalone() => {
+                "the node refuses the hub's payout lists"
+            }
             (true, true) => "the node has sent no work",
             (true, false) => "no link to the node",
             (false, _) => "the sidecar is down",
@@ -216,7 +376,14 @@ impl Engine {
     pub(super) fn node_alerts(&self) -> Vec<&str> {
         let fork = self.node_fork.as_ref().map(|f| f.alert.as_str());
         let rules = self.node_rules.as_ref().map(|r| r.alert.as_str());
-        fork.into_iter().chain(rules).collect()
+        let root = self.node_root_refusal.as_ref().map(|r| r.alert.as_str());
+        fork.into_iter().chain(rules).chain(root).collect()
+    }
+
+    fn root_refused_standalone(&self) -> bool {
+        self.node_root_refusal
+            .as_ref()
+            .is_some_and(RootRefusal::standalone)
     }
 
     pub(super) fn node_fork_json(&self) -> Value {
@@ -436,6 +603,118 @@ mod tests {
         assert!(e.jobs.values().all(|j| j.node.is_none()));
         assert!(e.standalone_fallback && !e.node_has_work);
         assert!(e.refresh().is_err());
+    }
+
+    /// The rules in `Welcome` are held to the parameter file's before a root is sent: the link
+    /// is refused, once said, and an API that names no rules does not take that back.
+    #[test]
+    fn a_node_that_says_other_rules_on_the_link_is_refused_there() {
+        let named = |l: Limits| BuiltRules {
+            ruleset_version: Some(l.ruleset_version.into()),
+            max_payees: Some(l.max_payees as u64),
+            max_uncles: None,
+        };
+        let mut e = linked();
+        let chain = e.cfg.network.chain.clone();
+        let (ours, other) = (Limits::for_chain(&chain), Limits::legacy(&chain));
+        let zeros = "00".repeat(32);
+        for fits in [BuiltRules::default(), named(ours)] {
+            e.check_node_chain(&chain, &zeros, &fits).unwrap();
+            assert!(!e.node_refused());
+        }
+        let alerts = e.alerts.len();
+        for _ in 0..3 {
+            let err = e.check_node_chain(&chain, &zeros, &named(other));
+            assert!(err.unwrap_err().to_string().contains("other rules"));
+            e.node_down("other rules");
+            e.node_rules_said(&BuiltRules::default());
+            assert!(e.node_refused() && e.standalone_fallback);
+        }
+        assert_eq!(e.alerts.len(), alerts + 1, "{:?}", e.alerts);
+        let health = e.health_body();
+        let reason = health["node_rules"]["reason"].as_str().unwrap();
+        assert!(reason.contains("max_payees is 256"), "{reason}");
+
+        // `/health` names another rule beside these: that is news, and its word from then on.
+        let all = BuiltRules {
+            max_uncles: Some(9),
+            ..named(other)
+        };
+        e.node_rules_said(&all);
+        assert!(e.check_node_chain(&chain, &zeros, &named(other)).is_err());
+        e.node_rules_said(&all);
+        assert_eq!(e.alerts.len(), alerts + 2, "{:?}", e.alerts);
+        e.node_rules_said(&BuiltRules::default());
+        assert!(!e.node_refused());
+
+        // Built again, the next link says so.
+        assert!(e.check_node_chain(&chain, &zeros, &named(other)).is_err());
+        e.check_node_chain(&chain, &zeros, &named(ours)).unwrap();
+        assert!(!e.node_refused() && e.health_body()["node_rules"].is_null());
+    }
+
+    /// A root refused is named again at each refresh, and no other frozen for it; its miners stay
+    /// on the last root the node took. The third refusal in a row is a fallback, which ends
+    /// with the first work on a root named since.
+    #[test]
+    fn a_refused_root_burns_no_snapshots_and_the_third_is_a_fallback() {
+        const WHY: &str = "300 entries, more than 256";
+        let mut e = linked();
+        let refresh = e.cfg.bitcoind.template_refresh_secs as i64 * 1000;
+        e.node_link_up();
+        let taken = root(&mut e);
+        e.node_job(&taken, &[0; 4]).unwrap().unwrap();
+        e.clock.advance_ms(refresh);
+        let refused = root(&mut e).snapshot_seq;
+        let (next, alerts) = (e.state.federation.next_snapshot_seq, e.alerts.len());
+
+        e.node_root_refused(refused, WHY);
+        e.node_root_refused(9_999, "not a root of the hub's");
+        assert_eq!(e.alerts.len(), alerts + 1);
+        assert!(e.node_root_due().unwrap().is_none(), "not before a refresh");
+        assert!(e.node_job(&taken, &[0; 4]).unwrap().is_some());
+        assert!(!e.standalone_fallback && e.node_has_work);
+        let health = e.health_body();
+        assert_eq!(health["node_root_refused"]["reason"], WHY);
+        assert_eq!(health["node_root_refused"]["standalone"], false);
+
+        for n in 2..=3 {
+            assert!(!e.standalone_fallback, "refusal {n} is to come");
+            e.clock.advance_ms(refresh);
+            assert_eq!(root(&mut e).snapshot_seq, refused);
+            e.node_root_refused(refused, WHY);
+        }
+        assert_eq!(e.state.federation.next_snapshot_seq, next, "none frozen");
+        assert_eq!(e.alerts.len(), alerts + 2, "{:?}", e.alerts);
+        assert!(e.standalone_fallback && e.node_live && !e.node_has_work);
+        assert_eq!(
+            e.fallback_reason(),
+            "the node refuses the hub's payout lists"
+        );
+        let health = e.health_body();
+        assert_eq!(health["node_root_refused"]["refusals"], 3);
+        assert!(health["alerts"][0].as_str().unwrap().contains(WHY));
+        assert!(e.metrics_text().contains("hb_node_root_refused 1"));
+        assert!(e.node_view().is_some(), "its share chain is still paid by");
+        // Its work goes on, on the root before: the hub's miners are on standalone jobs.
+        assert!(e.node_job(&taken, &[0; 4]).unwrap().is_none());
+
+        // Ten minutes on, another is tried, and taken.
+        e.clock.advance_ms(ROOT_RETRY_MS as i64);
+        let new = root(&mut e);
+        assert_eq!(new.snapshot_seq, next);
+        assert!(e.node_job(&taken, &[0; 4]).unwrap().is_none());
+        assert!(e.node_job(&new, &[0; 4]).unwrap().is_some());
+        assert!(!e.standalone_fallback);
+        assert!(e.health_body()["node_root_refused"].is_null());
+
+        // A new link may be to another build: it is asked with a root of its own.
+        e.clock.advance_ms(refresh);
+        let last = root(&mut e).snapshot_seq;
+        e.node_root_refused(last, WHY);
+        e.node_down("restarted");
+        e.node_link_up();
+        assert_eq!(root(&mut e).snapshot_seq, last + 1);
     }
 
     #[test]

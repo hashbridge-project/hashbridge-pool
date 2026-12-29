@@ -23,13 +23,14 @@ services:
       - "3361:3361"
 
   bitcoind:
-    profiles: ["hub"]
+    profiles: ["hub", "node-resync"]
     build: { context: docker, dockerfile: bitcoind.Dockerfile }
     image: hashbridge-bitcoind:31.2
     command: ["-conf=/etc/bitcoin/bitcoin.conf", "-rpcauth=${RPCAUTH:?run scripts/hub-up.sh first}"]
     volumes:
       - ./config/bitcoin.conf:/etc/bitcoin/bitcoin.conf:ro
       - bitcoin:/home/bitcoin/.bitcoin
+    stop_grace_period: 30s
     restart: unless-stopped
 
   hub:
@@ -59,6 +60,13 @@ services:
     volumes:
       - ./config:/etc/hashbridge:ro
       - hubdata:/data/hub
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
 
   node:
@@ -88,6 +96,37 @@ services:
     volumes:
       - ./config/node.toml:/etc/p2poolv2/config.toml:ro
       - ${HB_NODEDATA:-nodedata}:/p2poolv2   # nodedata-b: docs/operator.md, resyncing the node
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:46884/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # Parallel node resync targetting nodedata-b without joining the `audit` network
+  # (avoids static IP 10.233.248.3 and P2P port 6884 conflicts with the live `node`).
+  node-resync:
+    profiles: ["node-resync"]
+    image: ${HB_NODE_IMAGE:-hashbridge-node:0.1}
+    depends_on: [bitcoind]
+    user: "${HB_UID:-10001}:${HB_GID:-10001}"
+    environment:
+      RUST_LOG: info
+    ports:
+      - "${HB_NODE_RESYNC_P2P_PORT:-16884}:6884"
+      - "127.0.0.1:46885:46884"
+    volumes:
+      - ./config/node.toml:/etc/p2poolv2/config.toml:ro
+      - nodedata-b:/p2poolv2
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:46884/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
 
   # Its configuration lives in its database: the first start imports config/mintd.toml

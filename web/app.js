@@ -2,8 +2,10 @@
 // Reads the hub API, verifies every signed envelope with hb.js before use, and
 // signs NIP-98 requests for /miner/{npub} with a NIP-07 extension or an
 // in-memory nsec.
-(function () {
+(function (root) {
   'use strict';
+
+  const HB = root.HB || (typeof require === 'function' ? require('./hb.js') : null);
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
@@ -546,6 +548,21 @@
     }
   }
 
+  function receiptProblem(r, hubPubkey, minerPk) {
+    const rc = HB.decodeReceipt(HB.unhex(r.hex));
+    if (rc.hub_npub !== hubPubkey) return 'issued by another hub';
+    if (rc.miner_npub !== minerPk) return 'credits another miner';
+    if (rc.share_hash !== r.share_hash || rc.stored_score_after !== r.stored_score_after || rc.snapshot_seq !== r.snapshot_seq) {
+      return 'JSON fields disagree with the signed bytes';
+    }
+    if (!HB.schnorrVerify(HB.unhex(hubPubkey), rc.digest, rc.sig)) return 'bad signature';
+    const pow = HB.receiptMeetsLocalTarget(rc);
+    if (pow !== true) {
+      return pow === null ? 'malformed local_target' : 'share_hash does not meet local_target';
+    }
+    return null;
+  }
+
   async function checkReceipts(m) {
     const all = [];
     let since = 0;
@@ -559,17 +576,7 @@
     const problems = [];
     for (const r of all) {
       try {
-        const rc = HB.decodeReceipt(HB.unhex(r.hex));
-        const why =
-          rc.hub_npub !== hub.pubkey
-            ? 'issued by another hub'
-            : rc.miner_npub !== session.pk
-              ? 'credits another miner'
-              : rc.share_hash !== r.share_hash || rc.stored_score_after !== r.stored_score_after || rc.snapshot_seq !== r.snapshot_seq
-                ? 'JSON fields disagree with the signed bytes'
-                : !HB.schnorrVerify(HB.unhex(hub.pubkey), rc.digest, rc.sig)
-                  ? 'bad signature'
-                  : null;
+        const why = receiptProblem(r, hub.pubkey, session.pk);
         if (why) problems.push(`receipt ${r.seq}: ${why}`);
         else good++;
       } catch (e) {
@@ -578,6 +585,29 @@
     }
     const accepted = m.workers.reduce((n, w) => n + Number(w.accepted || 0), 0);
     return { total: all.length, good, problems, accepted };
+  }
+
+  function isPlainObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+  }
+
+  function deepEqual(a, b) {
+    if (Object.is(a, b)) return true;
+    if (a == null || b == null) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
+      return true;
+    }
+    if (isPlainObject(a) && isPlainObject(b)) {
+      const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+      for (const k of keys) {
+        if (!Object.prototype.hasOwnProperty.call(a, k) || !Object.prototype.hasOwnProperty.call(b, k)) return false;
+        if (!deepEqual(a[k], b[k])) return false;
+      }
+      return true;
+    }
+    return false;
   }
 
   /** Rules 3 and 4 for snapshot `seq`; `rate` is the miner's donation rate. */
@@ -594,7 +624,7 @@
     const header = HB.decodeHeader(hb);
     out.header = header;
     out.referencedBy = led.referenced_by;
-    const fieldsMatch = Object.keys(header).every((k) => String(header[k]) === String(led.header[k]));
+    const fieldsMatch = deepEqual(header, led.header);
     const rootOk = HB.hex(HB.hubLedgerRoot(hb)) === led.hub_ledger_root;
     const ours = header.hub_npub === hub.pubkey && header.snapshot_seq === seq;
     out.rule3 = rootOk && fieldsMatch && ours ? 'pass' : 'fail';
@@ -630,7 +660,60 @@
     return out;
   }
 
-  const minerRate = (m) => (m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : hub.donation_bps);
+  const minerRate = (m, h = hub) => (m.binding && m.binding.donation_bps != null ? m.binding.donation_bps : h ? h.donation_bps : 0);
+
+  function bitcoindDefaultsForChain(chain) {
+    const c = String(chain || '').toLowerCase();
+    if (c === 'mainnet' || c === 'bitcoin') {
+      return { rpcUrl: 'http://127.0.0.1:8332', rpcCookie: '~/.bitcoin/.cookie' };
+    }
+    if (c === 'testnet4') {
+      return { rpcUrl: 'http://127.0.0.1:48332', rpcCookie: '~/.bitcoin/testnet4/.cookie' };
+    }
+    if (c === 'signet') {
+      return { rpcUrl: 'http://127.0.0.1:38332', rpcCookie: '~/.bitcoin/signet/.cookie' };
+    }
+    return { rpcUrl: 'http://127.0.0.1:18443', rpcCookie: '~/.bitcoin/regtest/.cookie' };
+  }
+
+  function buildAuditorToml({ hub: h, session: s, miner: m, origin }) {
+    const payTo = m.binding && m.binding.addr ? m.binding.addr : '…';
+    // The hub's values are quoted as TOML strings: a relay or chain name it sends
+    // cannot add a line to the config a miner copies.
+    const q = HB.tomlString;
+    const identity = s.address
+      ? `payout_address = ${q(s.npub)}`
+      : `npub = ${q(s.npub)}
+nsec_file = "~/.hashbridge/miner.nsec"
+payout_address = ${q(payTo)}
+donation_bps = ${Math.trunc(Number(minerRate(m, h))) || 0}`;
+    const relays = (h.relays || []).map(q).join(', ');
+    const { rpcUrl, rpcCookie } = bitcoindDefaultsForChain(h.chain);
+    const isStandalone = h.mode === 'standalone';
+    const p2poolApi = typeof h.p2pool_api === 'string' ? h.p2pool_api.trim() : '';
+    const p2poolLine =
+      !isStandalone && p2poolApi
+        ? `\np2pool_api = ${q(p2poolApi)}    # a HashBridge node, for federated blocks`
+        : !isStandalone
+          ? '\n# p2pool_api = "https://.../node"    # ask the operator for their HashBridge node read API'
+          : '';
+    return `[miner]
+${identity}
+chain = ${q(h.chain)}
+
+[hub]
+api_base = ${q(origin)}
+hub_npub = ${q(h.npub)}
+
+[sources]
+relays = [${relays}]
+
+# Your own node; or, with none, [sources.esplora] url = "https://…/api"
+[sources.bitcoind]
+rpc_url = ${q(rpcUrl)}
+rpc_cookie = ${q(rpcCookie)}
+from_height = 0    # the block you started mining at${p2poolLine}`;
+  }
 
   async function pageAudit(m) {
     const n = Math.max(1, Math.min(50, Number(store.get('audit.n', '5'))));
@@ -652,34 +735,7 @@
     );
     const hubRules = Object.entries(m.audit.rules || {});
     const parityGap = rc.accepted - rc.total;
-    const payTo = m.binding && m.binding.addr ? m.binding.addr : '…';
-    // The hub's values are quoted as TOML strings: a relay or chain name it sends
-    // cannot add a line to the config a miner copies.
-    const q = HB.tomlString;
-    const identity = session.address
-      ? `payout_address = ${q(session.npub)}`
-      : `npub = ${q(session.npub)}
-nsec_file = "~/.hashbridge/miner.nsec"
-payout_address = ${q(payTo)}
-donation_bps = ${Math.trunc(Number(minerRate(m))) || 0}`;
-    const relays = (hub.relays || []).map(q).join(', ');
-    const auditorToml = `[miner]
-${identity}
-chain = ${q(hub.chain)}
-
-[hub]
-api_base = ${q(location.origin)}
-hub_npub = ${q(hub.npub)}
-
-[sources]
-relays = [${relays}]
-
-# Your own node; or, with none, [sources.esplora] url = "https://…/api"
-[sources.bitcoind]
-rpc_url = "http://127.0.0.1:38332"
-rpc_cookie = "~/.bitcoin/signet/.cookie"
-from_height = 0    # the block you started mining at
-p2pool_api = "http://127.0.0.1:46884"    # a HashBridge node, for federated blocks`;
+    const auditorToml = buildAuditorToml({ hub, session, miner: m, origin: location.origin });
     return `
       <div class="stats">
         ${stat('Envelopes verified', `${verified.ok}`, verified.bad ? `<span class="bad">${verified.bad} failed</span>` : 'none failed this session')}
@@ -962,8 +1018,6 @@ auditor -c auditor.toml evidence</pre>
     render(page, wire, Boolean(publicView));
   }
 
-  window.addEventListener('hashchange', route);
-
   // ---- boot ----
 
   async function boot() {
@@ -991,5 +1045,16 @@ auditor -c auditor.toml evidence</pre>
     showLogin();
   }
 
-  boot();
-})();
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    window.addEventListener('hashchange', route);
+    boot();
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      bitcoindDefaultsForChain,
+      buildAuditorToml,
+      deepEqual,
+      receiptProblem,
+    };
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this);

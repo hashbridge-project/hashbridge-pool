@@ -8,7 +8,7 @@ use sv2_link::client::{
 use sv2_link::coinbase::{self, Hash32, Sv2Coinbase, TxOut};
 use sv2_link::sim::bitcoin;
 use sv2_link::sim::{Sim, SimConfig, SimTip};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 /// One hash in 16 meets it.
 pub const EASY: Hash32 = {
@@ -50,7 +50,7 @@ pub fn client_cfg(sim: &Sim) -> ClientConfig {
 
 pub struct Client {
     pub h: Sv2Handle,
-    pub ev: UnboundedReceiver<Event>,
+    pub ev: Receiver<Event>,
 }
 
 impl Client {

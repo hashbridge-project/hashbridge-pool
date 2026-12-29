@@ -411,6 +411,8 @@ paths:
       description: >-
         bitcoind's state is as the hub last read it (`read_ms_ago`), not asked anew. `node_fork` is
         null, or `{reason, since_ms}` while the node cannot follow the federation's share chain.
+        `node_root_refused` is null, or `{reason, since_ms, refusals, standalone}` while the node refuses the
+        payout lists the hub names it; `standalone` once the hub mines without it.
         `payments` is `{payments_frozen, ledger_frozen, verified, anchor, waiting}`: why the wallet pays
         nobody, if it does not.
       responses:

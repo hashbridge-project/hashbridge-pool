@@ -229,6 +229,9 @@ for _ in $(seq 1 60); do
 done
 echo "miner received (unconfirmed ok): $R BTC"
 if [ -n "${BDK:-}" ] && [ -z "${RBF:-}" ]; then
+  # Confirm the distribution so its change is spendable by the sweep (`wallet::cycle`
+  # holds sweeps while `unconfirmed_wallet_txs` is non-empty).
+  $CLI generatetoaddress 1 "$($CLI -rpcwallet=miner getnewaddress)" >/dev/null
   # The wallet looks every 30 seconds. Its sweep follows its distribution.
   for _ in $(seq 1 90); do
     C=$($CLI -rpcwallet=miner getreceivedbyaddress "$COLD_ADDR" 0)

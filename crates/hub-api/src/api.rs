@@ -87,18 +87,58 @@ struct NodeApiCfg {
 type CachedHubStats = Arc<Mutex<Option<(std::time::Instant, Value)>>>;
 type CachedFedStats = Arc<Mutex<Option<(std::time::Instant, Option<Value>)>>>;
 
+/// Maximum distinct client IP buckets tracked in a single 1-second window.
+const MAX_RATE_LIMIT_ENTRIES: usize = 10_000;
+
+/// Fixed 1-second window per-IP rate limiter with O(1) rollover and a hard
+/// cardinality cap so unauthenticated IP floods cannot trigger O(N) scans or
+/// unbounded map growth.
+#[derive(Default)]
+struct RateLimiter {
+    window_sec: u64,
+    counts: HashMap<IpAddr, u32>,
+}
+
+impl RateLimiter {
+    fn allow(&mut self, who: IpAddr, sec: u64, rps: u32) -> bool {
+        if self.window_sec != sec {
+            self.counts.clear();
+            self.window_sec = sec;
+        }
+        if let Some(count) = self.counts.get_mut(&who) {
+            *count = count.saturating_add(1);
+            return *count <= rps;
+        }
+        if self.counts.len() >= MAX_RATE_LIMIT_ENTRIES {
+            return false;
+        }
+        self.counts.insert(who, 1);
+        true
+    }
+}
+
+/// Clears a single-flight refresh flag on drop (including async cancellation).
+struct FlagGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub engine: SharedEngine,
     /// The API's own connection to the hub's database. `None` for one in memory,
     /// which has no second connection: those reads take the engine lock.
     reader: Option<Arc<Mutex<Store>>>,
-    limiter: Arc<Mutex<HashMap<IpAddr, (u64, u32)>>>,
+    limiter: Arc<Mutex<RateLimiter>>,
     /// `[api] rate_limit_rps`, read once: the limit never waits on the engine.
     rps: u32,
     proxies: Arc<Proxies>,
     node_api: Option<NodeApiCfg>,
     hub_stats: CachedHubStats,
+    hub_refreshing: Arc<std::sync::atomic::AtomicBool>,
     fed_stats: CachedFedStats,
     fed_refreshing: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -206,19 +246,51 @@ impl Proxies {
     }
 }
 
-/// Look the proxies' host names up now and every 30 s. A name that does not resolve
-/// keeps the addresses it last had: its container may be restarting.
-async fn resolve_proxies(p: Arc<Proxies>) {
-    loop {
-        for h in &p.hosts {
-            if let Ok(addrs) = tokio::net::lookup_host((h.as_str(), 0)).await {
-                let ips: Vec<IpAddr> = addrs.map(|a| a.ip().to_canonical()).collect();
-                if !ips.is_empty() {
-                    p.resolved.write().unwrap().insert(h.clone(), ips);
-                }
+const PROXY_REFRESH_OK: Duration = Duration::from_secs(30);
+const PROXY_REFRESH_RETRY: Duration = Duration::from_secs(1);
+
+/// Refresh all configured proxy hostnames using `lookup`. A name that does not
+/// resolve keeps the addresses it last had (its container may be restarting),
+/// and causes the next check to retry after [`PROXY_REFRESH_RETRY`] (1 s)
+/// instead of waiting [`PROXY_REFRESH_OK`] (30 s).
+async fn resolve_proxies_once<F, Fut>(p: &Proxies, mut lookup: F) -> Duration
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<IpAddr>>>,
+{
+    let mut any_unresolved = false;
+    for h in &p.hosts {
+        match lookup(h).await {
+            Ok(ips) if !ips.is_empty() => {
+                let canonical: Vec<IpAddr> = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+                p.resolved.write().unwrap().insert(h.clone(), canonical);
+            }
+            _ => {
+                any_unresolved = true;
             }
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    if any_unresolved {
+        PROXY_REFRESH_RETRY
+    } else {
+        PROXY_REFRESH_OK
+    }
+}
+
+/// Look the proxies' host names up now and periodically (every 1 s while any
+/// hostname is unresolved, every 30 s once all resolve). A name that does not
+/// resolve keeps the addresses it last had: its container may be restarting.
+async fn resolve_proxies(p: Arc<Proxies>) {
+    loop {
+        let wait = resolve_proxies_once(&p, |h| {
+            let host = h.to_string();
+            async move {
+                let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+                Ok(addrs.map(|a| a.ip()).collect())
+            }
+        })
+        .await;
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -256,11 +328,11 @@ fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &Proxies) -> IpAddr {
     ip
 }
 
-/// What the rate limit counts by: an IPv4 address, or the /64 of an IPv6 one, which
-/// is what a single subscriber is given.
+/// What the rate limit counts by: an IPv4 address, or the /48 of an IPv6 one,
+/// so a single /48 allocation cannot exhaust the rate-limiter table slots.
 fn bucket(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u128::MAX >> 64))),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u128::MAX >> 48))),
         v4 => v4,
     }
 }
@@ -777,27 +849,44 @@ const HUB_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 const FED_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn stats(State(s): State<ApiState>) -> Response {
-    let cached_hub = {
+    use std::sync::atomic::Ordering;
+
+    // Single-flight cached hub stats so concurrent requests cannot stampede the
+    // engine lock and SQLite reader when the TTL expires.
+    let (cached_hub, stale_hub) = {
         let g = s.hub_stats.lock().unwrap_or_else(|p| p.into_inner());
-        g.as_ref()
-            .and_then(|(at, v)| (at.elapsed() < HUB_STATS_TTL).then(|| v.clone()))
+        match g.as_ref() {
+            Some((at, v)) if at.elapsed() < HUB_STATS_TTL => (Some(v.clone()), None),
+            Some((_, v)) => (None, Some(v.clone())),
+            None => (None, None),
+        }
     };
     let hub = match cached_hub {
         Some(v) => v,
         None => {
-            let mut h = s.engine.lock().unwrap().hub_stats();
-            if let Ok(Ok((blocks_paid, last_block_height, total_paid_sats))) =
-                read_store(&s, |st| st.block_stats()).await
+            if s.hub_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
-                if let Some(obj) = h.as_object_mut() {
-                    obj.insert("blocks_paid".into(), json!(blocks_paid));
-                    obj.insert("last_block_height".into(), json!(last_block_height));
-                    obj.insert("total_paid_sats".into(), json!(total_paid_sats));
+                let _guard = FlagGuard(s.hub_refreshing.clone());
+                let mut h = s.engine.lock().unwrap().hub_stats();
+                if let Ok(Ok((blocks_paid, last_block_height, total_paid_sats))) =
+                    read_store(&s, |st| st.block_stats()).await
+                {
+                    if let Some(obj) = h.as_object_mut() {
+                        obj.insert("blocks_paid".into(), json!(blocks_paid));
+                        obj.insert("last_block_height".into(), json!(last_block_height));
+                        obj.insert("total_paid_sats".into(), json!(total_paid_sats));
+                    }
                 }
+                *s.hub_stats.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((std::time::Instant::now(), h.clone()));
+                h
+            } else if let Some(stale) = stale_hub {
+                stale
+            } else {
+                s.engine.lock().unwrap().hub_stats()
             }
-            *s.hub_stats.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((std::time::Instant::now(), h.clone()));
-            h
         }
     };
 
@@ -814,11 +903,11 @@ async fn stats(State(s): State<ApiState>) -> Response {
     let federation = match (cached_fed, s.node_api.clone()) {
         (Some(v), _) => v,
         (None, Some(cfg)) => {
-            use std::sync::atomic::Ordering;
             if s.fed_refreshing
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                let _guard = FlagGuard(s.fed_refreshing.clone());
                 let fresh = tokio::task::spawn_blocking(move || {
                     let api = crate::p2pool_api::NodeApi::new(
                         &cfg.url,
@@ -833,7 +922,6 @@ async fn stats(State(s): State<ApiState>) -> Response {
                 .and_then(|r| r.ok());
                 *s.fed_stats.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some((std::time::Instant::now(), fresh.clone()));
-                s.fed_refreshing.store(false, Ordering::Release);
                 fresh
             } else {
                 stale_fed
@@ -860,17 +948,13 @@ async fn rate_limit(
     if s.rps > 0 {
         let who = bucket(client_ip(addr.ip(), req.headers(), &s.proxies));
         let sec = now_ms() / 1000;
-        let mut l = s.limiter.lock().unwrap();
-        let e = l.entry(who).or_insert((sec, 0));
-        if e.0 != sec {
-            *e = (sec, 0);
-        }
-        e.1 += 1;
-        if e.1 > s.rps {
+        let allowed = s
+            .limiter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .allow(who, sec, s.rps);
+        if !allowed {
             return ApiError::RateLimited.into_response();
-        }
-        if l.len() > 10_000 {
-            l.retain(|_, v| v.0 == sec);
         }
     }
     next.run(req).await
@@ -988,11 +1072,12 @@ pub fn router(engine: SharedEngine) -> Router {
     let state = ApiState {
         engine,
         reader,
-        limiter: Arc::new(Mutex::new(HashMap::new())),
+        limiter: Arc::new(Mutex::new(RateLimiter::default())),
         rps,
         proxies,
         node_api,
         hub_stats: Arc::new(Mutex::new(None)),
+        hub_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fed_stats: Arc::new(Mutex::new(None)),
         fed_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -1031,14 +1116,14 @@ pub fn router(engine: SharedEngine) -> Router {
             post(binding).layer(DefaultBodyLimit::max(4 * MAX_BINDING_BYTES)),
         )
         .merge(ehash::routes())
-        .route("/health", get(health))
         .route("/stats", get(stats))
         .route("/metrics", get(metrics))
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
         .route("/ui/", get(ui_file))
         .route("/ui/*file", get(ui_file))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
+        .route("/health", get(health))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
 
@@ -1130,13 +1215,13 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_clients_count_by_their_64() {
-        assert_eq!(bucket(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1:2::"));
+    fn ipv6_clients_count_by_their_48() {
+        assert_eq!(bucket(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1::"));
         assert_eq!(
-            bucket(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
-            ip("2001:db8:1:2::")
+            bucket(ip("2001:db8:1:ffff:ffff:ffff:ffff:ffff")),
+            ip("2001:db8:1::")
         );
-        assert_ne!(bucket(ip("2001:db8:1:3::1")), ip("2001:db8:1:2::"));
+        assert_ne!(bucket(ip("2001:db8:2::1")), ip("2001:db8:1::"));
         assert_eq!(bucket(ip("203.0.113.9")), ip("203.0.113.9"));
     }
 
@@ -1315,5 +1400,106 @@ mod tests {
             before_http - 50,
             after_http - 50
         );
+    }
+
+    #[test]
+    fn rate_limiter_bounds_map_cardinality_and_clears_on_window_rollover() {
+        let mut rl = RateLimiter::default();
+        let sec = 1_700_000_000u64;
+        // Fill to the hard cap in one second with distinct IPv4 addresses.
+        for i in 0..MAX_RATE_LIMIT_ENTRIES {
+            let a = std::net::Ipv4Addr::from(0x0a00_0000u32 + i as u32);
+            assert!(rl.allow(IpAddr::V4(a), sec, 2));
+        }
+        assert_eq!(rl.counts.len(), MAX_RATE_LIMIT_ENTRIES);
+        // Existing client within rps is still allowed; new distinct client past cap is refused.
+        let existing = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000u32));
+        assert!(rl.allow(existing, sec, 2));
+        assert!(!rl.allow(existing, sec, 2)); // 3rd hit exceeds rps=2
+        let overflow_ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0001u32));
+        assert!(!rl.allow(overflow_ip, sec, 2));
+        assert_eq!(rl.counts.len(), MAX_RATE_LIMIT_ENTRIES);
+
+        // Next second rolls over in O(1) and admits new clients cleanly.
+        assert!(rl.allow(overflow_ip, sec + 1, 2));
+        assert_eq!(rl.counts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn health_is_exempt_from_rate_limit_and_ipv6_48_does_not_fill_table() {
+        // Different /64s inside one /48 share a single bucket and cannot fill MAX_RATE_LIMIT_ENTRIES.
+        let mut rl = RateLimiter::default();
+        let sec = 1_700_000_000u64;
+        for subnet in 0..5u16 {
+            let v6 = IpAddr::V6(format!("2001:db8:1:{subnet:x}::1").parse().unwrap());
+            let b = bucket(v6);
+            if subnet < 2 {
+                assert!(rl.allow(b, sec, 2));
+            } else {
+                assert!(!rl.allow(b, sec, 2));
+            }
+        }
+        assert_eq!(rl.counts.len(), 1);
+
+        // /health stays 200 OK even when the caller is rate-limited (429 on /hub).
+        let mut engine = crate::engine::split_auto::test_engine(
+            hubledger::util::Clock::starting_at(1_700_000_000_000),
+            Default::default(),
+        );
+        engine.cfg.api.rate_limit_rps = 1;
+        let shared = Arc::new(Mutex::new(engine));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = serve(shared, listener).await;
+        });
+
+        let base = format!("http://{addr}");
+        let (hub1, hub2, health1, health2) = tokio::task::spawn_blocking(move || {
+            let status = |path: &str| match ureq::get(&format!("{base}{path}")).call() {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(e) => panic!("{path}: {e}"),
+            };
+            (
+                status("/hub"),
+                status("/hub"),
+                status("/health"),
+                status("/health"),
+            )
+        })
+        .await
+        .unwrap();
+
+        server.abort();
+        assert_eq!(hub1, 200);
+        assert_eq!(hub2, 429);
+        assert_eq!(health1, 200);
+        assert_eq!(health2, 200);
+    }
+
+    #[tokio::test]
+    async fn proxy_dns_retries_quickly_when_unresolved_and_preserves_last_ips() {
+        let proxies = Proxies::new(&["caddy".into()]);
+        // Startup race: `caddy` is not registered in Docker DNS yet -> 1 s retry.
+        let wait = resolve_proxies_once(&proxies, |_| async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not yet registered",
+            ))
+        })
+        .await;
+        assert_eq!(wait, PROXY_REFRESH_RETRY);
+        assert!(!proxies.trusts(ip("172.18.0.5")));
+
+        // Once resolved, refresh settles to 30 s and trusts the resolved IP.
+        let wait = resolve_proxies_once(&proxies, |_| async { Ok(vec![ip("172.18.0.5")]) }).await;
+        assert_eq!(wait, PROXY_REFRESH_OK);
+        assert!(proxies.trusts(ip("172.18.0.5")));
+
+        // Subsequent transient DNS failure keeps previously resolved IP and retries in 1 s.
+        let wait = resolve_proxies_once(&proxies, |_| async { Ok(vec![]) }).await;
+        assert_eq!(wait, PROXY_REFRESH_RETRY);
+        assert!(proxies.trusts(ip("172.18.0.5")));
     }
 }

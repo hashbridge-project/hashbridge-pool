@@ -26,8 +26,14 @@
 #   --private-farm        private farm defaults (--share-interval 60 --receipt-days 3)
 #   --pool NAME=ACCOUNT   mine for vetted SV2 pool NAME; repeat for backups
 #   --split-default S     upstream default split with --pool (auto or 0..100)
+#   --max-unsettled-sats N  with --pool: max sats the hub may owe before pool settles
+#   --no-node-api         disable the federated HTTPS read gateway
+#   --mint                experimental: enable mode B eHash minting beside the hub
 #   --signet-challenge H  private signet challenge, in hex
 #   --node-commit SHA     expected hashbridge-node commit SHA (or 'any')
+#   --build               rebuild container images before starting
+#   --no-build            skip building container images on start
+#   --pull                pull container images before starting
 #   --no-start            write the configs and stop
 #
 # Environment: HB_API_PORT, HB_ALLOW_MAINNET, NODE_SRC, NODE_COMMIT, HB_POOLS_DIR.
@@ -102,15 +108,52 @@ while [ $# -gt 0 ]; do
     --dns-seed) DNS_SEEDS+=("$2"); shift 2 ;;
     --seed-api) SEED_API="$2"; shift 2 ;;
     --bdk|--bdk-wallet) EXTRA_ARGS+=(--bdk-wallet); shift ;;
-    --own-relay|--private-farm) EXTRA_ARGS+=("$1"); shift ;;
+    --own-relay|--private-farm|--mint|--no-node-api|--build|--no-build|--pull) EXTRA_ARGS+=("$1"); shift ;;
     --tls) TLS=true; EXTRA_ARGS+=(--tls); shift ;;
     --no-start) NO_START=true; EXTRA_ARGS+=(--no-start); shift ;;
-    --cold-address|--relay|--prune|--project-address|--share-interval|--receipt-days|--pool|--split-default|--signet-challenge|--node-commit)
+    --cold-address|--relay|--prune|--project-address|--share-interval|--receipt-days|--pool|--split-default|--max-unsettled-sats|--signet-challenge|--node-commit)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     -h|--help) usage 0 ;;
     *) echo "unknown option $1" >&2; usage ;;
   esac
 done
+
+env_val() {
+  local key="$1" raw=""
+  [ -f .env ] || return 1
+  raw="$(tr -d '\r' < .env | awk -v k="$key" '
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      s = $0
+      sub(/^[ \t]*(export[ \t]+)?/, "", s)
+      eq = index(s, "=")
+      if (eq > 0 && substr(s, 1, eq - 1) == k) {
+        val = substr(s, eq + 1)
+        seen = 1
+      }
+    }
+    END { if (seen) print val; else exit 1 }
+  ')" || return 1
+  case "$raw" in
+    \'*\') raw="${raw#\'}"; raw="${raw%\'}" ;;
+    \"*\") raw="${raw#\"}"; raw="${raw%\"}" ;;
+    *)
+      raw="${raw%%[[:space:]]#*}"
+      raw="${raw#"${raw%%[![:space:]]*}"}"
+      raw="${raw%"${raw##*[![:space:]]}"}"
+      ;;
+  esac
+  printf '%s' "$raw"
+}
+
+if [ -f .env ]; then
+  if [ -z "${HB_ALLOW_MAINNET+x}" ] && v="$(env_val HB_ALLOW_MAINNET)"; then
+    export HB_ALLOW_MAINNET="$v"
+  fi
+  if [ -z "${HB_API_PORT+x}" ] && v="$(env_val HB_API_PORT)" && [ -n "$v" ]; then
+    HB_API_PORT="$v"
+  fi
+fi
 
 case "$CHAIN" in
   signet|testnet4) ;;

@@ -16,10 +16,11 @@ NAME="hb-rbf-check-$$"
 export MSYS_NO_PATHCONV=1
 docker run -d --rm --name "$NAME" --entrypoint bitcoind "$IMAGE" -regtest -fallbackfee=0.0001 \
   -rpcuser=u -rpcpassword=p >/dev/null
-trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$NAME" >/dev/null 2>&1 || true' EXIT
 cli() { docker exec "$NAME" bitcoin-cli -regtest -rpcuser=u -rpcpassword=p "$@"; }
 j() { "$PY" -c "import json,sys; d=json.load(sys.stdin); sys.stdout.write(str($1))"; }
 for _ in $(seq 30); do cli getblockcount >/dev/null 2>&1 && break; sleep 1; done
+cli getblockcount >/dev/null || { echo "FAIL: bitcoind did not start" >&2; exit 1; }
 cli createwallet w >/dev/null
 cli createwallet other >/dev/null
 cli -rpcwallet=w generatetoaddress 110 "$(cli -rpcwallet=w getnewaddress)" >/dev/null

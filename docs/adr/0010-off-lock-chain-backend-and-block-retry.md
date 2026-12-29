@@ -117,5 +117,19 @@ When a share meets Bitcoin difficulty (`meets_bitcoin`) on a non-node, non-SV1 j
    panic is one with no answer, and is retried.
 5. **Restart.** The rows a stopped hub left are submitted again at the next start. Dispatches of a session
    that ended with the process are dropped; blocks already counted are not counted again.
+6. **Blocks the hub cannot assemble (amendment 64).** On a node's job the node has the transactions, on an SV1
+   pool's the pool. Such a block's share is written, with what sending it takes, in one `synchronous = FULL`
+   transaction before the miner is answered (`node_submits`, `sv1_submits`), and is sent from memory if that
+   write fails or the hub has stopped accounting already.
+   - **To the node** it goes at once, not with the link's tick. Until the node answers it is sent again on each new
+     link and after a restart, for 10 minutes; after 15 it is given up, with an alert. That needs the node to
+     keep a link's jobs after the link ends, which it does in memory: a node that restarts has lost them and
+     answers `job not found`, and a block it had not been sent before is lost. One it had, whose answer was lost,
+     may be on the share chain: neither that answer nor the 15 minutes makes a hub-share sent before a rejected
+     one, and the block watcher decides it.
+   - **To an SV1 pool** it is sent again when the hub's own queue or window had no room for it, while the session
+     lives and has not cleaned the job. A block on a miner's own pool account goes the same way, on that account's
+     session only. A pool takes no share of a session that ended, so on a lost connection or a hub restart
+     the row is closed (`unconfirmed` or `dropped`); whether the pool had the block is then not known.
 
 the repository invariants, the repository invariants and `docs/implementation-status.md` say the same.

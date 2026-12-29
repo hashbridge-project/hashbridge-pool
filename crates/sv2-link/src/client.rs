@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -75,6 +75,8 @@ pub struct ClientConfig {
     pub device_id: String,
     /// TCP connect and each handshake read.
     pub connect_timeout: Duration,
+    /// Per-frame socket write timeout on pool and JDS connections (P-H14).
+    pub write_timeout: Duration,
     /// Setup, channel open and the first tokens.
     pub reply_timeout: Duration,
     /// From `declare_job` to `DeclareMiningJob.Success` (waiting for a token
@@ -114,6 +116,7 @@ impl ClientConfig {
             firmware: concat!("hashbridge-sv2-link/", env!("CARGO_PKG_VERSION")).into(),
             device_id: String::new(),
             connect_timeout: Duration::from_secs(10),
+            write_timeout: noise::DEFAULT_WRITE_TIMEOUT,
             reply_timeout: Duration::from_secs(10),
             declare_timeout: Duration::from_secs(10),
             custom_job_timeout: Duration::from_secs(10),
@@ -296,14 +299,17 @@ enum Command {
     Share { job: JobId, share: Share, tag: u64 },
     PushSolution { job: JobId, share: Share },
     UpdateChannel { hashrate: f32, max_target: Hash32 },
-    Close,
 }
 
 /// Commands into a running session. Cheap to clone; when every handle is
 /// dropped, the session closes.
 #[derive(Clone)]
 pub struct Sv2Handle {
-    cmd: mpsc::UnboundedSender<Command>,
+    cmd: mpsc::Sender<Command>,
+    /// Held while a command that must leave the reserve free is queued: two at once would each
+    /// see the last slot that is not of it.
+    unreserved: Arc<Mutex<()>>,
+    close_tx: watch::Sender<bool>,
     next_job: Arc<AtomicU64>,
     info: Arc<Mutex<ChannelInfo>>,
 }
@@ -315,11 +321,12 @@ impl Sv2Handle {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.cmd.is_closed()
+        self.cmd.is_closed() || *self.close_tx.borrow()
     }
 
     /// Queues a job set for declaration. Progress arrives as `JobDeclared`,
-    /// `JobActive` or `JobFailed` with the returned id.
+    /// `JobActive` or `JobFailed` with the returned id. However many shares are queued, there is
+    /// room for it ([`COMMAND_QUEUE_RESERVE`]).
     pub fn declare_job(&self, req: JobRequest) -> Result<JobId> {
         req.coinbase.check()?;
         let id = self.next_job.fetch_add(1, Ordering::Relaxed);
@@ -331,31 +338,51 @@ impl Sv2Handle {
     /// share's events. Sent at once if the job is active, else cached until
     /// it is (or dropped if it fails).
     pub fn submit_share(&self, job: JobId, share: Share, tag: u64) -> Result<()> {
+        self.send_unreserved(Command::Share { job, share, tag })
+    }
+
+    /// [`Self::submit_share`] for a share that is a block: a burst of others does not keep it out.
+    pub fn submit_block_share(&self, job: JobId, share: Share, tag: u64) -> Result<()> {
         self.send(Command::Share { job, share, tag })
     }
 
     /// `PushSolution` to the JDS for a block found on `job` (send the block to
     /// your own node first; SRI v0.8.0 ignores this message). Only the most
-    /// recently declared job qualifies (spec 6.4.9).
+    /// recently declared job qualifies (spec 6.4.9). However many shares are queued, there is room
+    /// for it ([`COMMAND_QUEUE_RESERVE`]).
     pub fn push_solution(&self, job: JobId, share: Share) -> Result<()> {
         self.send(Command::PushSolution { job, share })
     }
 
     /// `UpdateChannel`; SRI answers with `SetTarget`.
     pub fn update_channel(&self, nominal_hashrate: f32, max_target: Hash32) -> Result<()> {
-        self.send(Command::UpdateChannel {
+        self.send_unreserved(Command::UpdateChannel {
             hashrate: nominal_hashrate,
             max_target,
         })
     }
 
-    /// Ends the session (events still drain, ending with `Disconnected`).
+    /// Ends the session (events still drain, ending with `Disconnected`),
+    /// succeeding even when the bounded command queue is full.
     pub fn close(&self) {
-        let _ = self.cmd.send(Command::Close);
+        let _ = self.close_tx.send(true);
+    }
+
+    /// Queue `c` if that leaves the reserve free. In the one queue, behind what is there: a share
+    /// has to leave before the declaration that makes it stale.
+    fn send_unreserved(&self, c: Command) -> Result<()> {
+        let _one = self.unreserved.lock().unwrap();
+        if !self.cmd.is_closed() && self.cmd.capacity() <= COMMAND_QUEUE_RESERVE {
+            return Err(Error::QueueFull);
+        }
+        self.send(c)
     }
 
     fn send(&self, c: Command) -> Result<()> {
-        self.cmd.send(c).map_err(|_| Error::SessionEnded)
+        self.cmd.try_send(c).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => Error::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => Error::SessionEnded,
+        })
     }
 }
 
@@ -481,12 +508,13 @@ async fn expect<T>(
 
 /// Connects, sets up both connections, opens the channel and allocates the
 /// first tokens. Returns once the channel is usable.
-pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedReceiver<Event>)> {
+pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::Receiver<Event>)> {
     let deadline = |cfg: &ClientConfig| Instant::now() + cfg.reply_timeout;
 
     // Pool: SetupConnection(Mining), OpenExtendedMiningChannel.
     let (mut pr, mut pw) =
         noise::connect(&cfg.pool_addr, cfg.authority, cfg.connect_timeout).await?;
+    pw.set_write_timeout(cfg.write_timeout);
     pw.send(setup_msg(
         &cfg,
         Protocol::MiningProtocol,
@@ -555,6 +583,7 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedRec
     // JDS: SetupConnection(JobDeclaration, DECLARE_TX_DATA), tokens.
     let (mut jr, mut jw) =
         noise::connect(&cfg.jds_addr, cfg.authority, cfg.connect_timeout).await?;
+    jw.set_write_timeout(cfg.write_timeout);
     jw.send(setup_msg(
         &cfg,
         Protocol::JobDeclarationProtocol,
@@ -626,8 +655,9 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedRec
         jds_flags,
     };
     let info_shared = Arc::new(Mutex::new(info.clone()));
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+    let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE_CAP + COMMAND_QUEUE_RESERVE);
+    let (close_tx, close_rx) = watch::channel(false);
     let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
 
     let session = Session {
@@ -637,6 +667,8 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedRec
         info: info_shared.clone(),
         ch: info,
         events: ev_tx,
+        close_rx: close_rx.clone(),
+        closing_deadline: None,
         tokens: VecDeque::new(),
         token_reqs,
         known_tokens: HashSet::new(),
@@ -659,11 +691,13 @@ pub async fn connect(cfg: ClientConfig) -> Result<(Sv2Handle, mpsc::UnboundedRec
         let mut early: Vec<(Conn, AnyMessageOwned)> = Vec::new();
         early.extend(pool_early.into_iter().map(|m| (Conn::Pool, m)));
         early.extend(jds_early.into_iter().map(|m| (Conn::Jds, m)));
-        session.run(early, cmd_rx, in_rx, readers).await;
+        session.run(early, cmd_rx, close_rx, in_rx, readers).await;
     });
     Ok((
         Sv2Handle {
             cmd: cmd_tx,
+            unreserved: Arc::new(Mutex::new(())),
+            close_tx,
             next_job: Arc::new(AtomicU64::new(1)),
             info: info_shared,
         },
@@ -700,9 +734,32 @@ fn missing_txs(
 /// Messages read but not yet handled, per session: a peer that sends faster than
 /// the session handles them waits for it.
 const INBOUND_QUEUE: usize = 1024;
+/// Bounded command queue capacity (`Sv2Handle` -> `Session`, P-H14).
+const COMMAND_QUEUE_CAP: usize = 1024;
+/// Slots beyond those, which shares and channel updates leave to what must not wait for them: a
+/// block's `PushSolution` and share, and the next declaration.
+pub const COMMAND_QUEUE_RESERVE: usize = 64;
+/// Bounded event queue capacity (`Session` -> caller, P-H14).
+const EVENT_QUEUE_CAP: usize = 1024;
+/// Bound for final shutdown events so a stalled consumer cannot pin `end()`.
+const END_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Messages kept from before the session starts, while waiting for the setup
 /// replies: far more than a pool or JDS sends then.
 const EARLY_MESSAGES: usize = 256;
+
+/// Map a 32-bit SV2 wire `sequence_number` to the unique monotonic `u64`
+/// sequence number at or before `latest` (within the `2^31` modular window),
+/// preserving strict ordering across `u32::MAX -> 0` wraparound (P-M7).
+fn unwrap_seq(latest: u64, wire: u32) -> Option<u64> {
+    if latest == 0 {
+        return None;
+    }
+    let diff = (wire.wrapping_sub(latest as u32)) as i32;
+    if diff > 0 {
+        return None;
+    }
+    latest.checked_sub(u64::from(diff.unsigned_abs()))
+}
 
 type Inbound = (Conn, std::result::Result<AnyMessageOwned, Error>);
 
@@ -768,7 +825,10 @@ struct Session {
     jds: NoiseWriter,
     info: Arc<Mutex<ChannelInfo>>,
     ch: ChannelInfo,
-    events: mpsc::UnboundedSender<Event>,
+    events: mpsc::Sender<Event>,
+    close_rx: watch::Receiver<bool>,
+    /// Shared overall shutdown deadline once closing begins (H1, L3).
+    closing_deadline: Option<tokio::time::Instant>,
     tokens: VecDeque<Token>,
     token_reqs: HashMap<u32, Instant>,
     /// Every token the JDS handed out in this session: none is presented twice.
@@ -779,16 +839,40 @@ struct Session {
     customs: HashMap<u32, JobId>,
     next_jds_req: u32,
     next_pool_req: u32,
-    next_seq: u32,
-    pending: BTreeMap<u32, Pending>,
+    /// Monotonic 64-bit share sequence counter; the low 32 bits go on the wire.
+    next_seq: u64,
+    /// In-flight shares keyed by monotonic `u64` sequence so `BTreeMap` order
+    /// stays valid across `u32::MAX -> 0` wraparound (P-M7).
+    pending: BTreeMap<u64, Pending>,
     last_declared: Option<JobId>,
 }
 
 impl Session {
+    fn alloc_jds_req(&mut self) -> u32 {
+        loop {
+            let id = self.next_jds_req;
+            self.next_jds_req = self.next_jds_req.wrapping_add(1);
+            if !self.token_reqs.contains_key(&id) && !self.declares.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn alloc_pool_req(&mut self) -> u32 {
+        loop {
+            let id = self.next_pool_req;
+            self.next_pool_req = self.next_pool_req.wrapping_add(1);
+            if !self.customs.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
     async fn run(
         mut self,
         early: Vec<(Conn, AnyMessageOwned)>,
-        mut cmds: mpsc::UnboundedReceiver<Command>,
+        mut cmds: mpsc::Receiver<Command>,
+        mut close_rx: watch::Receiver<bool>,
         mut inbound: mpsc::Receiver<Inbound>,
         readers: [JoinHandle<()>; 2],
     ) {
@@ -804,7 +888,17 @@ impl Session {
         let reason = match reason {
             Some(r) => r,
             None => loop {
+                if *close_rx.borrow() {
+                    break self.drain_and_close(&mut cmds).await;
+                }
+                // Fair (non-biased) select so a chatty inbound peer cannot
+                // starve outbound shares/solutions or `on_tick` timeouts (M2).
                 tokio::select! {
+                    changed = close_rx.changed() => {
+                        if changed.is_err() || *close_rx.borrow() {
+                            break self.drain_and_close(&mut cmds).await;
+                        }
+                    },
                     m = inbound.recv() => match m {
                         Some((conn, Ok(m))) => {
                             if let Err(e) = self.on_message(conn, m).await {
@@ -815,7 +909,6 @@ impl Session {
                         None => break "readers ended".to_string(),
                     },
                     c = cmds.recv() => match c {
-                        Some(Command::Close) => break "closed by the client".to_string(),
                         None => break "every handle was dropped".to_string(),
                         Some(c) => {
                             if let Err(e) = self.on_command(c).await {
@@ -834,19 +927,137 @@ impl Session {
         for r in readers {
             r.abort();
         }
-        self.end(reason).await;
+        self.end(reason, &mut cmds).await;
     }
 
-    fn emit(&self, e: Event) {
-        let _ = self.events.send(e);
+    /// Drain commands already queued before `close()` (e.g. a make-before-break
+    /// failback's final shares and `PushSolution`) under one shared close
+    /// deadline so `close()` never overtakes queued work (H1, L3).
+    async fn drain_and_close(&mut self, cmds: &mut mpsc::Receiver<Command>) -> String {
+        let deadline = tokio::time::Instant::now() + END_EVENT_TIMEOUT;
+        self.closing_deadline = Some(deadline);
+        let mut reason = "closed by the client".to_string();
+        while let Ok(c) = cmds.try_recv() {
+            let share_meta = match &c {
+                Command::Share { job, tag, .. } => Some((*job, *tag)),
+                _ => None,
+            };
+            let declare_id = match &c {
+                Command::Declare(id, _) => Some(*id),
+                _ => None,
+            };
+            let sol_job = match &c {
+                Command::PushSolution { job, .. } => Some(*job),
+                _ => None,
+            };
+            match tokio::time::timeout_at(deadline, self.on_command(c)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.drop_failed_command(share_meta, declare_id, sol_job, "disconnected")
+                        .await;
+                    reason = e.to_string();
+                    break;
+                }
+                Err(_) => {
+                    self.drop_failed_command(share_meta, declare_id, sol_job, "close-timeout")
+                        .await;
+                    reason = "closed by the client (drain timed out)".to_string();
+                    break;
+                }
+            }
+        }
+        reason
+    }
+
+    async fn drop_failed_command(
+        &self,
+        share_meta: Option<(JobId, u64)>,
+        declare_id: Option<JobId>,
+        sol_job: Option<JobId>,
+        reason: &str,
+    ) {
+        if let Some((job, tag)) = share_meta {
+            if !self.pending.values().any(|p| p.tag == tag) {
+                self.emit(Event::ShareDropped {
+                    tag,
+                    job,
+                    reason: reason.into(),
+                })
+                .await;
+            }
+        } else if let Some(job) = declare_id {
+            if !self.jobs.contains_key(&job) {
+                self.emit(Event::JobFailed {
+                    job,
+                    stage: JobStage::Declare,
+                    code: reason.into(),
+                })
+                .await;
+            }
+        } else if let Some(job) = sol_job {
+            self.emit(Event::SolutionNotPushed {
+                job,
+                reason: reason.into(),
+            })
+            .await;
+        }
+    }
+
+    async fn emit(&self, e: Event) {
+        if let Some(deadline) = self.closing_deadline {
+            let _ = tokio::time::timeout_at(deadline, self.events.send(e)).await;
+            return;
+        }
+        let mut close = self.close_rx.clone();
+        if *close.borrow() {
+            let _ = self.events.try_send(e);
+            return;
+        }
+        tokio::select! {
+            _ = self.events.send(e) => {}
+            _ = close.changed() => {}
+        }
     }
 
     fn publish_info(&self) {
         *self.info.lock().unwrap() = self.ch.clone();
     }
 
-    async fn end(mut self, reason: String) {
+    async fn end(mut self, reason: String, cmds: &mut mpsc::Receiver<Command>) {
         info!("sv2 session ended: {reason}");
+        if self.closing_deadline.is_none() {
+            self.closing_deadline = Some(tokio::time::Instant::now() + END_EVENT_TIMEOUT);
+        }
+        // Settle any commands still sitting in the bounded command channel so
+        // no queued share tag is ever orphaned on error or drain timeout (H1).
+        while let Ok(c) = cmds.try_recv() {
+            match c {
+                Command::Share { job, tag, .. } => {
+                    self.emit(Event::ShareDropped {
+                        tag,
+                        job,
+                        reason: "disconnected".into(),
+                    })
+                    .await;
+                }
+                Command::Declare(job, _) => {
+                    self.emit(Event::JobFailed {
+                        job,
+                        stage: JobStage::Declare,
+                        code: "disconnected".into(),
+                    })
+                    .await;
+                }
+                Command::PushSolution { job, .. } => {
+                    self.emit(Event::SolutionNotPushed {
+                        job,
+                        reason: "disconnected".into(),
+                    })
+                    .await;
+                }
+                Command::UpdateChannel { .. } => {}
+            }
+        }
         let ids: Vec<JobId> = self
             .jobs
             .iter()
@@ -858,16 +1069,16 @@ impl Session {
                 JobState::Setting { .. } => JobStage::CustomJob,
                 _ => JobStage::Declare,
             };
-            self.fail_job(id, stage, "disconnected");
+            self.fail_job(id, stage, "disconnected").await;
         }
         let shares: Vec<(u64, u32)> = std::mem::take(&mut self.pending)
             .into_iter()
-            .map(|(seq, p)| (p.tag, seq))
+            .map(|(mono, p)| (p.tag, mono as u32))
             .collect();
         if !shares.is_empty() {
-            self.emit(Event::SharesUnconfirmed { shares });
+            self.emit(Event::SharesUnconfirmed { shares }).await;
         }
-        self.emit(Event::Disconnected { reason });
+        self.emit(Event::Disconnected { reason }).await;
         self.pool.shutdown().await;
         self.jds.shutdown().await;
     }
@@ -893,7 +1104,6 @@ impl Session {
                     )))
                     .await
             }
-            Command::Close => Ok(()),
         }
     }
 
@@ -904,15 +1114,16 @@ impl Session {
             code,
         };
         if let Err(e) = req.coinbase.check() {
-            self.emit(fail(format!("invalid-request: {e}")));
+            self.emit(fail(format!("invalid-request: {e}"))).await;
             return Ok(());
         }
         if req.coinbase.full_extranonce_len != self.ch.full_extranonce_len() {
-            self.emit(fail("stale-extranonce-size".into()));
+            self.emit(fail("stale-extranonce-size".into())).await;
             return Ok(());
         }
         if req.transactions.len() > u16::MAX as usize {
-            self.emit(fail("invalid-request: more than 65535 transactions".into()));
+            self.emit(fail("invalid-request: more than 65535 transactions".into()))
+                .await;
             return Ok(());
         }
         let txids: Vec<Hash32> = req.transactions.iter().map(|t| t.txid).collect();
@@ -960,7 +1171,10 @@ impl Session {
                     let token = self.tokens.remove(i).expect("index from position");
                     self.declare(id, token).await?;
                 }
-                None => self.fail_job(id, JobStage::Declare, "pool-outputs-mismatch"),
+                None => {
+                    self.fail_job(id, JobStage::Declare, "pool-outputs-mismatch")
+                        .await
+                }
             }
         }
         self.refill().await
@@ -969,8 +1183,7 @@ impl Session {
     async fn refill(&mut self) -> Result<()> {
         let want = self.cfg.token_pool.max(1);
         while self.tokens.len() + self.token_reqs.len() < want {
-            let request_id = self.next_jds_req;
-            self.next_jds_req = self.next_jds_req.wrapping_add(1);
+            let request_id = self.alloc_jds_req();
             self.jds
                 .send(msg::jd(JobDeclarationOwned::AllocateMiningJobToken(
                     AllocateMiningJobTokenOwned {
@@ -985,8 +1198,7 @@ impl Session {
     }
 
     async fn declare(&mut self, id: JobId, token: Token) -> Result<()> {
-        let req_id = self.next_jds_req;
-        self.next_jds_req = self.next_jds_req.wrapping_add(1);
+        let req_id = self.alloc_jds_req();
         let job = self.jobs.get(&id).expect("declared job exists");
         let n_txs = job.req.transactions.len();
         let built = declare_mining_job_msg(req_id, token.bytes.clone(), &job.req);
@@ -995,7 +1207,8 @@ impl Session {
             Err(e) => {
                 // The token was not presented: keep it.
                 self.tokens.push_front(token);
-                self.fail_job(id, JobStage::Declare, &format!("invalid-request: {e}"));
+                self.fail_job(id, JobStage::Declare, &format!("invalid-request: {e}"))
+                    .await;
                 return Ok(());
             }
         };
@@ -1017,18 +1230,18 @@ impl Session {
             reason: reason.to_string(),
         };
         let Some(job) = self.jobs.get_mut(&job_id) else {
-            self.emit(drop_ev("unknown-job"));
+            self.emit(drop_ev("unknown-job")).await;
             return Ok(());
         };
         if share.extranonce.len() != x {
-            self.emit(drop_ev("bad-extranonce-size"));
+            self.emit(drop_ev("bad-extranonce-size")).await;
             return Ok(());
         }
         match job.state {
             JobState::Active { .. } => self.send_share(job_id, share, tag).await,
             _ => {
                 if job.cached.len() >= max_cached {
-                    self.emit(drop_ev("cache-full"));
+                    self.emit(drop_ev("cache-full")).await;
                 } else {
                     job.cached.push((share, tag));
                 }
@@ -1071,12 +1284,14 @@ impl Session {
                     tag,
                     job: job_id,
                     reason: reason.into(),
-                });
+                })
+                .await;
                 return Ok(());
             }
         }
-        let seq = self.next_seq;
+        let mono = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = mono as u32;
         let extranonce = match msg::b032(share.extranonce) {
             Ok(e) => e,
             Err(_) => {
@@ -1084,7 +1299,8 @@ impl Session {
                     tag,
                     job: job_id,
                     reason: "bad-extranonce-size".into(),
-                });
+                })
+                .await;
                 return Ok(());
             }
         };
@@ -1102,7 +1318,7 @@ impl Session {
             )))
             .await?;
         self.pending.insert(
-            seq,
+            mono,
             Pending {
                 tag,
                 at: Instant::now(),
@@ -1112,7 +1328,8 @@ impl Session {
             tag,
             job: job_id,
             seq,
-        });
+        })
+        .await;
         Ok(())
     }
 
@@ -1122,12 +1339,12 @@ impl Session {
             reason: reason.into(),
         };
         let Some(job) = self.jobs.get(&job_id) else {
-            self.emit(not("unknown-job"));
+            self.emit(not("unknown-job")).await;
             return Ok(());
         };
         if self.last_declared != Some(job_id) {
             // The JDS applies a solution to its latest declaration.
-            self.emit(not("not-the-latest-declared-job"));
+            self.emit(not("not-the-latest-declared-job")).await;
             return Ok(());
         }
         let full = [&job.prefix[..], &share.extranonce].concat();
@@ -1141,12 +1358,12 @@ impl Session {
                 version: share.version,
             })),
             Err(_) => {
-                self.emit(not("bad-extranonce-size"));
+                self.emit(not("bad-extranonce-size")).await;
                 return Ok(());
             }
         };
         self.jds.send(m).await?;
-        self.emit(Event::SolutionPushed { job: job_id });
+        self.emit(Event::SolutionPushed { job: job_id }).await;
         Ok(())
     }
 
@@ -1191,7 +1408,8 @@ impl Session {
                     self.publish_info();
                     self.emit(Event::PoolOutputsChanged {
                         outputs: outputs.clone(),
-                    });
+                    })
+                    .await;
                 }
                 self.tokens.push_back(Token {
                     bytes,
@@ -1217,7 +1435,7 @@ impl Session {
                     Ok(list) => list,
                     Err(code) => {
                         self.declares.remove(&p.request_id);
-                        self.fail_job(id, JobStage::Declare, code);
+                        self.fail_job(id, JobStage::Declare, code).await;
                         return Ok(());
                     }
                 };
@@ -1234,7 +1452,8 @@ impl Session {
                     Ok(l) => l,
                     Err(e) => {
                         self.declares.remove(&p.request_id);
-                        self.fail_job(id, JobStage::Declare, &format!("invalid-request: {e}"));
+                        self.fail_job(id, JobStage::Declare, &format!("invalid-request: {e}"))
+                            .await;
                         return Ok(());
                     }
                 };
@@ -1264,7 +1483,8 @@ impl Session {
                 };
                 let token = s.new_mining_job_token.to_owned_bytes();
                 if !self.known_tokens.insert(token.clone()) {
-                    self.fail_job(id, JobStage::CustomJob, "duplicate-token");
+                    self.fail_job(id, JobStage::CustomJob, "duplicate-token")
+                        .await;
                     return Ok(());
                 }
                 self.set_custom_job(id, token).await
@@ -1291,7 +1511,7 @@ impl Session {
                     self.waiting.push_front(id);
                     return self.start_waiting().await;
                 }
-                self.fail_job(id, JobStage::Declare, &code);
+                self.fail_job(id, JobStage::Declare, &code).await;
                 Ok(())
             }
             other => {
@@ -1303,13 +1523,13 @@ impl Session {
 
     /// `SetCustomMiningJob` right after `DeclareMiningJob.Success`.
     async fn set_custom_job(&mut self, id: JobId, token: Vec<u8>) -> Result<()> {
-        let job = self.jobs.get(&id).expect("declared job exists");
-        if job.prefix != self.ch.extranonce_prefix {
-            self.fail_job(id, JobStage::CustomJob, "extranonce-prefix-changed");
+        if self.jobs.get(&id).expect("declared job exists").prefix != self.ch.extranonce_prefix {
+            self.fail_job(id, JobStage::CustomJob, "extranonce-prefix-changed")
+                .await;
             return Ok(());
         }
-        let req_id = self.next_pool_req;
-        self.next_pool_req = self.next_pool_req.wrapping_add(1);
+        let req_id = self.alloc_pool_req();
+        let job = self.jobs.get(&id).expect("declared job exists");
         let rounds = job.pmt_rounds;
         let built = custom_job_msg(
             self.ch.channel_id,
@@ -1321,7 +1541,8 @@ impl Session {
         let m = match built {
             Ok(m) => msg::mining(MiningOwned::SetCustomMiningJob(m)),
             Err(e) => {
-                self.fail_job(id, JobStage::CustomJob, &format!("invalid-request: {e}"));
+                self.fail_job(id, JobStage::CustomJob, &format!("invalid-request: {e}"))
+                    .await;
                 return Ok(());
             }
         };
@@ -1334,7 +1555,8 @@ impl Session {
         self.emit(Event::JobDeclared {
             job: id,
             missing_tx_rounds: rounds,
-        });
+        })
+        .await;
         Ok(())
     }
 
@@ -1348,11 +1570,15 @@ impl Session {
                     );
                     return Ok(());
                 };
-                // Under processing order, the pool built this job with the
-                // prefix in force now; if that is not the one the coinbase
-                // was built for, no share on it can validate.
+                // Under FIFO pool processing order on the single mining TCP
+                // stream, the pool built this job with both the extranonce
+                // prefix AND target in force when it emitted `.Success` (any
+                // `SetTarget` emitted before `.Success` took effect before the
+                // pool processed `SetCustomMiningJob`, and any `SetTarget`
+                // emitted after `.Success` applies only to later jobs).
                 if self.jobs[&id].prefix != self.ch.extranonce_prefix {
-                    self.fail_job(id, JobStage::CustomJob, "extranonce-prefix-changed");
+                    self.fail_job(id, JobStage::CustomJob, "extranonce-prefix-changed")
+                        .await;
                     return Ok(());
                 }
                 let target = self.ch.target;
@@ -1373,7 +1599,8 @@ impl Session {
                     job: id,
                     pool_job_id: s.job_id,
                     target,
-                });
+                })
+                .await;
                 for (share, tag) in cached {
                     self.send_share(id, share, tag).await?;
                 }
@@ -1382,19 +1609,22 @@ impl Session {
             }
             MiningOwned::SetCustomMiningJobError(e) => {
                 if let Some(id) = self.customs.remove(&e.request_id) {
-                    self.fail_job(id, JobStage::CustomJob, &msg::text(&e.error_code));
+                    self.fail_job(id, JobStage::CustomJob, &msg::text(&e.error_code))
+                        .await;
                 }
                 Ok(())
             }
             MiningOwned::SubmitSharesSuccess(s) => {
                 let last = s.last_sequence_number;
                 let mut shares = Vec::new();
-                while let Some((&seq, _)) = self.pending.first_key_value() {
-                    if seq > last {
-                        break;
+                if let Some(last_mono) = unwrap_seq(self.next_seq.saturating_sub(1), last) {
+                    while let Some((&mono, _)) = self.pending.first_key_value() {
+                        if mono > last_mono {
+                            break;
+                        }
+                        let p = self.pending.remove(&mono).expect("first key");
+                        shares.push((p.tag, mono as u32));
                     }
-                    let p = self.pending.remove(&seq).expect("first key");
-                    shares.push((p.tag, seq));
                 }
                 if shares.len() != s.new_submits_accepted_count as usize {
                     debug!(
@@ -1408,17 +1638,23 @@ impl Session {
                     last_seq: last,
                     accepted_count: s.new_submits_accepted_count,
                     shares_sum: s.new_shares_sum,
-                });
+                })
+                .await;
                 Ok(())
             }
             MiningOwned::SubmitSharesError(e) => {
                 let code = msg::text(&e.error_code);
-                match self.pending.remove(&e.sequence_number) {
-                    Some(p) => self.emit(Event::ShareRejected {
-                        tag: p.tag,
-                        seq: e.sequence_number,
-                        code,
-                    }),
+                let removed = unwrap_seq(self.next_seq.saturating_sub(1), e.sequence_number)
+                    .and_then(|mono| self.pending.remove(&mono));
+                match removed {
+                    Some(p) => {
+                        self.emit(Event::ShareRejected {
+                            tag: p.tag,
+                            seq: e.sequence_number,
+                            code,
+                        })
+                        .await
+                    }
                     None => warn!(
                         seq = e.sequence_number,
                         "sv2: rejection for an unknown share: {code}"
@@ -1432,7 +1668,8 @@ impl Session {
                     self.publish_info();
                     self.emit(Event::TargetChanged {
                         target: self.ch.target,
-                    });
+                    })
+                    .await;
                 }
                 Ok(())
             }
@@ -1445,7 +1682,8 @@ impl Session {
                 self.emit(Event::ExtranoncePrefixChanged {
                     prefix: self.ch.extranonce_prefix.clone(),
                     full_extranonce_len: self.ch.full_extranonce_len(),
-                });
+                })
+                .await;
                 // Jobs not declared yet were built for the old prefix.
                 let stale: Vec<JobId> = self
                     .waiting
@@ -1454,14 +1692,16 @@ impl Session {
                     .filter(|id| self.jobs[id].prefix != self.ch.extranonce_prefix)
                     .collect();
                 for id in stale {
-                    self.fail_job(id, JobStage::Declare, "extranonce-prefix-changed");
+                    self.fail_job(id, JobStage::Declare, "extranonce-prefix-changed")
+                        .await;
                 }
                 Ok(())
             }
             MiningOwned::UpdateChannelError(e) => {
                 self.emit(Event::ChannelError {
                     code: msg::text(&e.error_code),
-                });
+                })
+                .await;
                 Ok(())
             }
             MiningOwned::CloseChannel(c) if c.channel_id == self.ch.channel_id => {
@@ -1479,7 +1719,7 @@ impl Session {
 
     // ---- housekeeping ----
 
-    fn fail_job(&mut self, id: JobId, stage: JobStage, code: &str) {
+    async fn fail_job(&mut self, id: JobId, stage: JobStage, code: &str) {
         self.waiting.retain(|j| *j != id);
         if let Some(job) = self.jobs.remove(&id) {
             match job.state {
@@ -1496,13 +1736,15 @@ impl Session {
                 job: id,
                 stage,
                 code: code.to_string(),
-            });
+            })
+            .await;
             for (_, tag) in job.cached {
                 self.emit(Event::ShareDropped {
                     tag,
                     job: id,
                     reason: "job-failed".into(),
-                });
+                })
+                .await;
             }
         }
     }
@@ -1541,20 +1783,20 @@ impl Session {
             }
         }
         for (id, stage) in expired {
-            self.fail_job(id, stage, "timeout");
+            self.fail_job(id, stage, "timeout").await;
         }
-        let old: Vec<u32> = self
+        let old: Vec<u64> = self
             .pending
             .iter()
             .filter(|(_, p)| now.duration_since(p.at) > self.cfg.share_ack_timeout)
-            .map(|(seq, _)| *seq)
+            .map(|(mono, _)| *mono)
             .collect();
         if !old.is_empty() {
             let shares = old
                 .into_iter()
-                .map(|seq| (self.pending.remove(&seq).expect("listed").tag, seq))
+                .map(|mono| (self.pending.remove(&mono).expect("listed").tag, mono as u32))
                 .collect();
-            self.emit(Event::SharesUnconfirmed { shares });
+            self.emit(Event::SharesUnconfirmed { shares }).await;
         }
         let max_age = self.cfg.token_max_age;
         let before = self.tokens.len();
@@ -1602,5 +1844,75 @@ mod tests {
         let big: Vec<TemplateTx> = (0..50).map(|_| tx(400_000)).collect();
         assert_eq!(missing_txs(&big, 0..50u16), Err("missing-txs-too-large"));
         assert_eq!(missing_txs(&big, 0..41u16).unwrap().len(), 41);
+    }
+
+    /// P-M7: Monotonic `u64` pending keys + `unwrap_seq` must preserve exact
+    /// cumulative acknowledgement, single-share rejection, and non-eviction of
+    /// newer wrapped shares across `u32::MAX - 2 .. 2`.
+    #[test]
+    fn p_m7_sv2_pending_sequence_wraparound_preserves_order_and_pruning() {
+        let mut next_seq: u64 = u64::from(u32::MAX - 2);
+        let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
+        let mut sent = Vec::new();
+        for tag in 10..16u64 {
+            let mono = next_seq;
+            next_seq += 1;
+            let wire = mono as u32;
+            pending.insert(
+                mono,
+                Pending {
+                    tag,
+                    at: Instant::now(),
+                },
+            );
+            sent.push((tag, mono, wire));
+        }
+        // Wire sequence numbers wrapped cleanly: MAX-2, MAX-1, MAX, 0, 1, 2.
+        assert_eq!(
+            sent.iter().map(|s| s.2).collect::<Vec<_>>(),
+            vec![u32::MAX - 2, u32::MAX - 1, u32::MAX, 0, 1, 2]
+        );
+        let latest = next_seq - 1;
+
+        // 1. Reject share at wire `u32::MAX - 1` (tag 11).
+        let rej_mono = unwrap_seq(latest, u32::MAX - 1).expect("known seq");
+        assert_eq!(pending.remove(&rej_mono).unwrap().tag, 11);
+
+        // 2. Cumulative ack at wire `u32::MAX`: must accept MAX-2 (tag 10) and
+        //    MAX (tag 12) ONLY — MUST NOT touch wrapped shares 0, 1, 2!
+        let ack1_mono = unwrap_seq(latest, u32::MAX).expect("valid ack");
+        let mut batch1 = Vec::new();
+        while let Some((&mono, _)) = pending.first_key_value() {
+            if mono > ack1_mono {
+                break;
+            }
+            let p = pending.remove(&mono).unwrap();
+            batch1.push((p.tag, mono as u32));
+        }
+        assert_eq!(batch1, vec![(10, u32::MAX - 2), (12, u32::MAX)]);
+        assert_eq!(
+            pending.len(),
+            3,
+            "wrapped shares 0, 1, 2 must remain pending"
+        );
+
+        // 3. Cumulative ack at wire `0`: must accept 0 (tag 13) and leave 1, 2.
+        let ack2_mono = unwrap_seq(latest, 0).expect("valid wrapped ack");
+        let mut batch2 = Vec::new();
+        while let Some((&mono, _)) = pending.first_key_value() {
+            if mono > ack2_mono {
+                break;
+            }
+            let p = pending.remove(&mono).unwrap();
+            batch2.push((p.tag, mono as u32));
+        }
+        assert_eq!(batch2, vec![(13, 0)]);
+        assert_eq!(
+            pending.values().map(|p| p.tag).collect::<Vec<_>>(),
+            vec![14, 15]
+        );
+
+        // 4. Bogus future ack (wire 10, ahead of latest wire 2) must be ignored.
+        assert_eq!(unwrap_seq(latest, 10), None);
     }
 }

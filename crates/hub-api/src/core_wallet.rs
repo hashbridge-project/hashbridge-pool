@@ -7,7 +7,9 @@
 //! briefly to read plans/candidates and to commit results (re-checking
 //! `storage_error` and payment state on every lock re-entry).
 
-use crate::chain::{AnchorSpend, ChainBackend, PaidFee, PaymentState, TooManyInputs};
+use crate::chain::{
+    AnchorSpend, ChainBackend, PaidFee, PaymentState, ReplacementCheck, TooManyInputs,
+};
 use crate::engine::anchor::{GuardStep, ANCHOR_INIT};
 use crate::engine::{
     Engine, Followed, Resolved, DISTRIBUTIONS_FOLLOWED_PER_BLOCK, DISTRIBUTION_STUCK_MS,
@@ -98,7 +100,22 @@ fn balances_off_lock(engine: &SharedEngine, chain: &dyn ChainBackend, new_tip: b
         return;
     }
     match chain.wallet_balances() {
-        Ok(Some(b)) => engine.lock().unwrap().note_wallet(b),
+        Ok(Some(mut b)) => {
+            let mut g = engine.lock().unwrap();
+            // A distribution recorded and not sent yet: `bitcoind` still counts the coins it
+            // spends, and what it pays is debited from the ledger already.
+            match g.store.unsent_sats() {
+                Ok(unsent) => {
+                    b.spendable = b.spendable.saturating_sub(unsent);
+                    b.total = b.total.saturating_sub(unsent);
+                    g.note_wallet(b);
+                }
+                Err(e) => {
+                    g.wallet_unread();
+                    tracing::error!("reading distributions: {e:#}");
+                }
+            }
+        }
         Ok(None) => {}
         Err(e) => {
             engine.lock().unwrap().wallet_unread();
@@ -647,22 +664,37 @@ fn follow_wallet_txs_off_lock(
             return false;
         }
         let shown = hubledger::btc::display_hex(&txid.0);
+        let what = if kind == CONSOLIDATION {
+            "coin merge"
+        } else {
+            "the wallet's first anchor"
+        };
         let resolved = resolve_payment_off_lock(engine, chain, &txid, &candidates, Some(&raw));
+        let late = {
+            let g = engine.lock().unwrap();
+            g.now().saturating_sub(created_ms) >= DISTRIBUTION_STUCK_MS
+        };
+        // Whether what took its coins is final. Until then a reorganisation may still confirm it.
+        let taken = match &resolved {
+            Resolved::Replaced => Some(chain.check_replacement(&txid.0, &[])),
+            Resolved::Failed(_) if late => Some(chain.check_replacement(&txid.0, &[])),
+            _ => None,
+        };
         let bump_plan = {
             let mut g = engine.lock().unwrap();
-            let now = g.now();
-            let late = now.saturating_sub(created_ms) >= DISTRIBUTION_STUCK_MS;
             let mut plan = None;
-            let done = match resolved {
+            let done = match &resolved {
                 Resolved::Confirmed(winner, raw, height) if !candidates.is_empty() => {
-                    g.payment_confirmed(&txid, &winner, &raw, height);
+                    g.payment_confirmed(&txid, winner, raw, *height);
                     continue;
                 }
-                Resolved::Confirmed(_, _, height) => Some(Some(height)),
-                Resolved::Replaced => {
+                Resolved::Confirmed(_, _, height) => Some(Some(*height)),
+                Resolved::Replaced | Resolved::Failed(_)
+                    if matches!(taken, Some(Ok(ReplacementCheck::NotPaid))) =>
+                {
                     tracing::warn!(
                         tx = %shown,
-                        "a coin merge was replaced by a transaction spending its coins"
+                        "{what} was replaced by a transaction spending its coins"
                     );
                     Some(None)
                 }
@@ -672,28 +704,49 @@ fn follow_wallet_txs_off_lock(
                     }
                     if late && g.stuck_distributions.insert(txid) {
                         g.alert_pub(format!(
-                            "coin merge {shown} is in no block an hour after it was signed; \
+                            "{what} {shown} is in no block an hour after it was signed; \
                              the distribution waits for it, and it is sent again at each block"
                         ));
                     }
                     None
                 }
-                Resolved::Failed(e) => {
-                    tracing::warn!(tx = %shown, "following a coin merge: {e:#}");
-                    if late {
-                        g.alert_pub(format!(
-                            "coin merge {shown} could not be sent for an hour ({e:#}); \
-                             stopped waiting for it"
-                        ));
-                        Some(None)
-                    } else {
-                        None
+                // Another beside one that may still confirm would spend its coins twice, or begin
+                // a second chain of anchors: it is waited for until it never can, and while that
+                // cannot be told.
+                Resolved::Replaced | Resolved::Failed(_) => {
+                    if let Resolved::Failed(e) = &resolved {
+                        tracing::warn!(tx = %shown, "following {what}: {e:#}");
+                        if late && g.stuck_distributions.insert(txid) {
+                            g.alert_pub(format!(
+                                "{what} {shown} could not be sent for an hour ({e:#}); payments \
+                                 wait for it, and it is sent again at each block"
+                            ));
+                        }
                     }
+                    match taken {
+                        Some(Ok(ReplacementCheck::Anchored {
+                            txid: by,
+                            raw,
+                            height,
+                        })) => {
+                            let at = tip.or(g.cached_tip().map(|t| t.0)).unwrap_or(height);
+                            let by = Key32(by);
+                            if g.anchored_conflict(&txid, &by, &raw, height, at).is_some() {
+                                continue;
+                            }
+                        }
+                        Some(Err(e)) => tracing::warn!(
+                            tx = %shown,
+                            "checking what spent the coins of {what}: {e:#}"
+                        ),
+                        _ => {}
+                    }
+                    None
                 }
             };
             if let Some(h) = done {
                 let r = g.store.set_wallet_tx_confirmed(&txid, h);
-                g.check_store_pub("coin merge", r);
+                g.check_store_pub(what, r);
                 g.stuck_distributions.remove(&txid);
             } else {
                 waiting.push(txid);
@@ -737,9 +790,16 @@ fn consolidate_off_lock(
         .iter()
         .map(|m| chain.payment_fee(&m.raw).ok().flatten())
         .collect();
+    let cost = fees
+        .iter()
+        .flatten()
+        .fold(0u64, |a, f| a.saturating_add(f.fee_sats));
     let recorded = {
         let mut g = engine.lock().unwrap();
         if g.storage_error.is_some() {
+            false
+        } else if let Some(short) = crate::wallet::merge_takes_what_is_owed(&g, cost) {
+            g.cannot_consolidate_pub(why, Some(&short));
             false
         } else {
             let height = g.cached_tip().map(|(h, _)| h).or(Some(tip));
@@ -915,7 +975,10 @@ fn distribute_off_lock(engine: &SharedEngine, chain: &dyn ChainBackend, at: (u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::{PaymentState, Template};
+    use crate::chain::{
+        Consolidation, PaidFee, PaymentState, ReplacementCheck, Template, WalletBalances,
+    };
+    use anyhow::Context as _;
     use hubledger::keys::SigningKey;
     use hubledger::types::Path;
     use hubledger::util::Clock;
@@ -1385,6 +1448,286 @@ distribution_min_sats = 1000
         );
         driver_task.abort();
         api_task.abort();
+    }
+
+    /// A Bitcoin Core wallet as a test says it is.
+    struct Core {
+        /// Where every transaction stands; `None`: it cannot be sent, nor looked up.
+        state: std::sync::Mutex<Option<PaymentState>>,
+        check: std::sync::Mutex<ReplacementCheck>,
+        /// It cannot be asked what took a transaction's coins.
+        check_fails: AtomicBool,
+        spendable: std::sync::Mutex<u64>,
+        too_many_inputs: AtomicBool,
+        sent: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    const FEE: u64 = 600;
+
+    impl ChainBackend for Core {
+        fn template(&self) -> anyhow::Result<Template> {
+            anyhow::bail!("no template")
+        }
+        fn tip(&self) -> anyhow::Result<(u32, [u8; 32])> {
+            Ok((100, [100; 32]))
+        }
+        fn submit_block(&self, _: &[u8]) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn wallet_balances(&self) -> anyhow::Result<Option<WalletBalances>> {
+            let spendable = *self.spendable.lock().unwrap();
+            Ok(Some(WalletBalances {
+                total: spendable,
+                spendable,
+                coinbases_to: None,
+            }))
+        }
+        fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<([u8; 32], Vec<u8>)> {
+            if self.too_many_inputs.load(Ordering::SeqCst) {
+                return Err(TooManyInputs("a test".into()).into());
+            }
+            Ok(([0x77; 32], vec![1, 2, 3, 4]))
+        }
+        fn sign_consolidation(&self, _: u64, _: &[u8]) -> anyhow::Result<Vec<Consolidation>> {
+            Ok(vec![Consolidation {
+                txid: [0x78; 32],
+                raw: vec![5, 6],
+                inputs: 3,
+            }])
+        }
+        fn payment_fee(&self, _: &[u8]) -> anyhow::Result<Option<PaidFee>> {
+            Ok(Some(PaidFee {
+                fee_sats: FEE,
+                feerate_sat_vb: 2.0,
+            }))
+        }
+        fn release_payment(&self, _: &[u8]) -> anyhow::Result<()> {
+            self.released.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn broadcast_payment(&self, _: &[u8]) -> anyhow::Result<()> {
+            anyhow::ensure!(self.state.lock().unwrap().is_some(), "not sent");
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn payment_status(&self, _: &[u8; 32]) -> anyhow::Result<PaymentState> {
+            self.state.lock().unwrap().context("not looked up")
+        }
+        fn resend_payment(&self, _: &[u8; 32], _: Option<&[u8]>) -> anyhow::Result<PaymentState> {
+            self.state.lock().unwrap().context("not sent")
+        }
+        fn check_replacement(&self, _: &[u8; 32], _: &[TxOut]) -> anyhow::Result<ReplacementCheck> {
+            anyhow::ensure!(!self.check_fails.load(Ordering::SeqCst), "not checked");
+            Ok(self.check.lock().unwrap().clone())
+        }
+        fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<([u8; 32], Vec<TxOut>)>> {
+            Ok(None)
+        }
+    }
+
+    /// A hub paying from [`Core`], which can spend `spendable`, and owing a miner 50,000 sats.
+    fn core_hub(spendable: u64) -> (SharedEngine, Arc<Core>, Clock) {
+        let chain = Arc::new(Core {
+            state: std::sync::Mutex::new(Some(PaymentState::Pending)),
+            check: std::sync::Mutex::new(ReplacementCheck::Pending),
+            check_fails: AtomicBool::new(false),
+            spendable: std::sync::Mutex::new(spendable),
+            too_many_inputs: AtomicBool::new(false),
+            sent: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        });
+        let cfg = crate::config::HubConfig::from_toml(
+            "[identity]\npayout_address = \"bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202\"\n\
+             [network]\nchain = \"regtest\"\n[wallet]\ndistribution_min_sats = 1000\n",
+        )
+        .unwrap();
+        let clock = Clock::starting_at(20_400 * DAY_MS + 3_600_000);
+        let key = SigningKey::from_seed("core-hub");
+        let mut e = Engine::with_clock(cfg, key, chain.clone(), None, None, clock.clone()).unwrap();
+        let miner = Key32([7; 32]);
+        let script = [&[0x00, 0x14][..], &[7; 20]].concat();
+        e.state
+            .pay_scripts
+            .insert(miner, crate::state::ScriptHex(script));
+        let created_ms = e.now();
+        e.state.push_entries([crate::state::LedgerEntry {
+            npub: miner,
+            path: Path::Federation,
+            kind: crate::state::EntryKind::Credit,
+            sats: 50_000,
+            block_hash: None,
+            snapshot_seq: None,
+            txid: None,
+            created_ms,
+            period_day: None,
+        }]);
+        (Arc::new(std::sync::Mutex::new(e)), chain, clock)
+    }
+
+    /// The first anchor lost its coins to another transaction. While that could still be
+    /// reorganised away the anchor may confirm, and is waited for; once it is final, the anchor is
+    /// recorded as given up, not as confirmed, and the hub is free to make another.
+    #[test]
+    fn a_first_anchor_that_never_can_confirm_is_given_up() {
+        // As Bitcoin Core says of one a block's transaction conflicts with, or, an hour on, of
+        // one it cannot send.
+        for state in [Some(PaymentState::Conflicted), None] {
+            let (engine, chain, clock) = core_hub(1_000_000);
+            let init = Key32([6; 32]);
+            {
+                let mut e = engine.lock().unwrap();
+                e.guard_simulated();
+                assert!(e.record_wallet_tx(&init, &[1], ANCHOR_INIT, Some(Default::default())));
+            }
+            clock.advance_ms(DISTRIBUTION_STUCK_MS as i64);
+            *chain.state.lock().unwrap() = state;
+            let follow = |tip| follow_wallet_txs_off_lock(&engine, &*chain, Some(tip), ANCHOR_INIT);
+            for tip in 101..104 {
+                assert!(!follow(tip), "{state:?}: waited for");
+                let rows = engine
+                    .lock()
+                    .unwrap()
+                    .store
+                    .wallet_txs_of(ANCHOR_INIT)
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert!(!rows[0].3, "{state:?}: recorded as confirmed");
+            }
+            *chain.check.lock().unwrap() = ReplacementCheck::NotPaid;
+            assert!(follow(107), "{state:?}");
+            let e = engine.lock().unwrap();
+            assert!(
+                e.store.wallet_txs_of(ANCHOR_INIT).unwrap().is_empty(),
+                "{state:?}: the hub still waits for it"
+            );
+            assert!(e.unconfirmed_wallet_txs().is_empty());
+            assert!(e.storage_error.is_none());
+            // Said once, not at every block.
+            let said = e.alerts.iter().filter(|a| a.contains("anchor")).count();
+            assert!(said <= 1, "{:?}", e.alerts);
+        }
+    }
+
+    /// A coin merge that cannot be sent for an hour, or whose coins another transaction took, may
+    /// confirm for as long as what took them is not final, or cannot be told: it is waited for,
+    /// and said once. It is given up only when it never can.
+    #[test]
+    fn a_coin_merge_is_waited_for_until_it_never_can_confirm() {
+        for state in [None, Some(PaymentState::Conflicted)] {
+            let (engine, chain, clock) = core_hub(1_000_000);
+            let merge = Key32([6; 32]);
+            {
+                let mut e = engine.lock().unwrap();
+                e.guard_simulated();
+                assert!(e.record_wallet_tx(&merge, &[1], CONSOLIDATION, Some(Default::default())));
+            }
+            clock.advance_ms(DISTRIBUTION_STUCK_MS as i64);
+            *chain.state.lock().unwrap() = state;
+            let follow =
+                |tip| follow_wallet_txs_off_lock(&engine, &*chain, Some(tip), CONSOLIDATION);
+            let waits = |tip: u32, what: &str| {
+                assert!(!follow(tip), "{state:?}: {what}");
+                let e = engine.lock().unwrap();
+                assert_eq!(e.store.unconfirmed_consolidations().unwrap().len(), 1);
+            };
+            waits(101, "nothing final");
+            chain.check_fails.store(true, Ordering::SeqCst);
+            waits(102, "not told");
+            chain.check_fails.store(false, Ordering::SeqCst);
+            waits(103, "nothing final still");
+            assert!(engine.lock().unwrap().payments_open());
+            let said = |e: &Engine| e.alerts.iter().filter(|a| a.contains("an hour")).count();
+            assert_eq!(
+                said(&engine.lock().unwrap()),
+                state.is_none() as usize,
+                "said once"
+            );
+
+            *chain.check.lock().unwrap() = ReplacementCheck::NotPaid;
+            assert!(follow(104), "{state:?}");
+            let e = engine.lock().unwrap();
+            assert!(e.store.unconfirmed_consolidations().unwrap().is_empty());
+            assert!(e.storage_error.is_none());
+        }
+    }
+
+    /// What took a coin merge's coins spends the wallet's anchor, and the database has no record of
+    /// it: another hub pays from this wallet. The merge is waited for, and payments are frozen.
+    #[test]
+    fn a_coin_merge_that_lost_to_an_unknown_payment_freezes_payments() {
+        for state in [None, Some(PaymentState::Conflicted)] {
+            let (engine, chain, clock) = core_hub(1_000_000);
+            {
+                let mut e = engine.lock().unwrap();
+                e.guard_simulated();
+                let merge = Key32([6; 32]);
+                assert!(e.record_wallet_tx(&merge, &[1], CONSOLIDATION, Some(Default::default())));
+            }
+            clock.advance_ms(DISTRIBUTION_STUCK_MS as i64);
+            *chain.state.lock().unwrap() = state;
+            *chain.check.lock().unwrap() = ReplacementCheck::Anchored {
+                txid: [9; 32],
+                raw: vec![9],
+                height: 90,
+            };
+            assert!(!follow_wallet_txs_off_lock(
+                &engine,
+                &*chain,
+                Some(101),
+                CONSOLIDATION
+            ));
+            let e = engine.lock().unwrap();
+            assert_eq!(e.store.unconfirmed_consolidations().unwrap().len(), 1);
+            assert!(!e.payments_open(), "{state:?}");
+        }
+    }
+
+    /// A distribution signed and recorded that could not be sent yet: Bitcoin Core still counts its
+    /// coins, and the hub does not, however often it reads the balance.
+    #[test]
+    fn a_distribution_not_sent_yet_is_not_counted_as_spendable() {
+        let (engine, chain, _) = core_hub(80_000);
+        *chain.state.lock().unwrap() = None;
+        step(&engine, &*chain, Some((100, [100; 32])));
+        assert!(engine.lock().unwrap().store.unsent_distribution().unwrap());
+        for h in 101..104u32 {
+            step(&engine, &*chain, Some((h, [h as u8; 32])));
+            assert_eq!(
+                engine.lock().unwrap().wallet_spendable(),
+                Some(80_000 - 50_000 - FEE)
+            );
+        }
+        // Sent: the wallet's own balance shows it.
+        *chain.state.lock().unwrap() = Some(PaymentState::Pending);
+        step(&engine, &*chain, Some((104, [104; 32])));
+        *chain.spendable.lock().unwrap() = 29_000;
+        step(&engine, &*chain, Some((105, [105; 32])));
+        assert_eq!(engine.lock().unwrap().wallet_spendable(), Some(29_000));
+    }
+
+    /// Merging coins costs a fee that no miner is owed: it is not taken from what miners are.
+    #[test]
+    fn a_coin_merge_is_not_paid_for_with_what_is_owed() {
+        for (spendable, merged) in [(50_000 + FEE - 1, false), (50_000 + FEE, true)] {
+            let (engine, chain, _) = core_hub(spendable);
+            chain.too_many_inputs.store(true, Ordering::SeqCst);
+            step(&engine, &*chain, Some((100, [100; 32])));
+            let e = engine.lock().unwrap();
+            assert_eq!(e.unconfirmed_consolidations().len(), merged as usize);
+            assert_eq!(chain.sent.load(Ordering::SeqCst), merged as usize);
+            assert_eq!(chain.released.load(Ordering::SeqCst), !merged as usize);
+            if !merged {
+                assert!(
+                    e.alerts.iter().any(|a| a.contains("owes")),
+                    "{:?}",
+                    e.alerts
+                );
+            }
+        }
     }
 
     /// B9: a freeze holds from the moment it is made. One that comes while `bitcoind` signs

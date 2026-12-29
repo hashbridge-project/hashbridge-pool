@@ -777,3 +777,313 @@ async fn handshake_and_setup_failures() {
     cfg.pool_addr = "127.0.0.1:1".into();
     assert!(sv2_link::connect(cfg).await.is_err());
 }
+
+/// P-H14: Bounded command queue returns `Error::QueueFull` under saturation
+/// while `Sv2Handle::close()` still marks the handle closed, and a non-reading
+/// TCP peer triggers `write_timeout` disconnect so failover runs instead of
+/// wedging the SV2 session forever.
+#[tokio::test]
+async fn p_h14_bounded_command_queue_and_stalled_peer_disconnect() {
+    use tokio::net::TcpListener;
+
+    // Spin up a mock pool TCP peer that completes Noise + SetupConnection +
+    // OpenExtendedMiningChannel, then stops reading forever so writes back up.
+    let sim = sv2_link::sim::Sim::start(sim_cfg()).await.unwrap();
+    let pool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pool_listener.local_addr().unwrap().to_string();
+    let _stalled_pool = tokio::spawn(async move {
+        let (sock, _) = pool_listener.accept().await.unwrap();
+        let pubkey =
+            sv2_link::parse_authority_pubkey(sv2_link::key::SRI_EXAMPLE_AUTHORITY.0).unwrap();
+        let secret =
+            sv2_link::key::parse_authority_secret(sv2_link::key::SRI_EXAMPLE_AUTHORITY.1).unwrap();
+        let resp =
+            noise_sv2::Responder::from_authority_kp(&pubkey, &secret, Duration::from_secs(3600))
+                .unwrap();
+        let (mut r, mut w) = sv2_link::noise::accept(sock, resp, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let _setup = r.read_message().await.unwrap();
+        w.send(sv2_link::msg::common(
+            sv2_link::common_messages_sv2::SetupConnectionSuccess {
+                used_version: 2,
+                flags: 0,
+            },
+        ))
+        .await
+        .unwrap();
+        let open = r.read_message().await.unwrap();
+        let req_id = match open {
+            parsers_sv2::AnyMessageOwned::Mining(
+                parsers_sv2::MiningOwned::OpenExtendedMiningChannel(o),
+            ) => o.request_id,
+            other => panic!("expected OpenExtendedMiningChannel, got {other:?}"),
+        };
+        w.send(sv2_link::msg::mining(
+            parsers_sv2::MiningOwned::OpenExtendedMiningChannelSuccess(
+                mining_sv2::OpenExtendedMiningChannelSuccessOwned {
+                    request_id: req_id,
+                    channel_id: 1,
+                    target: sv2_link::msg::u256(&EASY),
+                    extranonce_size: 16,
+                    extranonce_prefix: sv2_link::msg::b032(vec![1, 2, 3, 4]).unwrap(),
+                    group_channel_id: 0,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        // Hold `r` and `w` open without reading another byte so the TCP window
+        // collapses to zero once the client writes enough frames.
+        let _keep = (r, w);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let mut cfg = client_cfg(&sim);
+    cfg.pool_addr = pool_addr;
+    cfg.write_timeout = Duration::from_millis(80);
+    let (h, mut ev) = sv2_link::connect(cfg).await.unwrap();
+
+    // Flood `UpdateChannel` frames (each writes directly to `self.pool.send`).
+    // Because the peer never reads, the kernel TCP buffer fills, `NoiseWriter`
+    // blocks, the bounded command queue hits `Error::QueueFull`, and
+    // `write_timeout` tears down the session with `Event::Disconnected`.
+    let mut saw_queue_full = false;
+    let mut disconnected_reason = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        for _ in 0..2_048 {
+            match h.update_channel(1.0, EASY) {
+                Ok(()) => {}
+                Err(Error::QueueFull) => {
+                    saw_queue_full = true;
+                    break;
+                }
+                Err(Error::SessionEnded) => break,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        if let Ok(Some(Event::Disconnected { reason })) =
+            tokio::time::timeout(Duration::from_millis(20), ev.recv()).await
+        {
+            disconnected_reason = Some(reason);
+            break;
+        }
+    }
+    assert!(
+        saw_queue_full,
+        "saturated bounded command queue must return Error::QueueFull"
+    );
+    let reason =
+        disconnected_reason.expect("stalled pool peer must trigger write_timeout disconnect");
+    assert!(
+        reason.contains("timed out") || reason.contains("socket write"),
+        "expected write timeout disconnect, got: {reason}"
+    );
+}
+
+/// Shares that fill the command queue keep out neither a block's `PushSolution` and share nor the
+/// next declaration, and all of them leave in the order they were queued. What the reserve holds is
+/// bounded too.
+#[tokio::test]
+async fn a_burst_of_shares_leaves_room_for_a_block_and_a_declaration() {
+    let sim = sv2_link::sim::Sim::start(sim_cfg()).await.unwrap();
+    let mut cfg = client_cfg(&sim);
+    cfg.check_share_target = false; // what the pool says of the shares is no matter here
+    let mut c = client_with(&sim, cfg).await;
+    let info = c.info();
+    let tip = sim.tip();
+    let id = c.h.declare_job(job(&info, &tip, &[], T0)).unwrap();
+    c.until(|e| matches!(e, Event::JobActive { .. })).await;
+
+    // This test's one thread never yields here: the session takes nothing off the queue meanwhile.
+    let share = |n: u32| sv2_link::client::Share {
+        nonce: n,
+        ntime: T0,
+        version: 0x2000_0000,
+        extranonce: vec![0; X],
+    };
+    let mut queued = 0u32;
+    let burst = loop {
+        match c.h.submit_share(id, share(queued), u64::from(queued)) {
+            Ok(()) => queued += 1,
+            Err(e) => break e,
+        }
+        assert!(queued < 100_000, "not bounded");
+    };
+    assert!(matches!(burst, Error::QueueFull), "{burst}");
+    let clone = c.h.clone();
+    assert!(matches!(
+        clone.submit_share(id, share(0), 0),
+        Err(Error::QueueFull)
+    ));
+    assert!(matches!(
+        clone.update_channel(1.0, EASY),
+        Err(Error::QueueFull)
+    ));
+
+    const BLOCK: u64 = 1 << 40;
+    c.h.push_solution(id, share(queued)).unwrap();
+    c.h.submit_block_share(id, share(queued), BLOCK).unwrap();
+    let next = c.h.declare_job(job(&info, &tip, &[], T0)).unwrap();
+    let mut more = 0;
+    while c.h.push_solution(id, share(0)).is_ok() {
+        more += 1;
+        assert!(more < 1_000, "the reserve is not bounded");
+    }
+
+    let evs = c
+        .until(|e| matches!(e, Event::JobActive { job, .. } if *job == next))
+        .await;
+    let at = |what: &dyn Fn(&Event) -> bool| evs.iter().position(what);
+    let last = u64::from(queued) - 1;
+    let last = at(&|e| matches!(e, Event::ShareSubmitted { tag, .. } if *tag == last));
+    let pushed = at(&|e| matches!(e, Event::SolutionPushed { job } if *job == id));
+    let block = at(&|e| matches!(e, Event::ShareSubmitted { tag: BLOCK, .. }));
+    let declared = at(&|e| matches!(e, Event::JobDeclared { job, .. } if *job == next));
+    let order = [last, pushed, block, declared];
+    assert!(order.iter().all(Option::is_some), "{order:?}");
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+/// P-M6d (disproof/verification): Under single-writer FIFO SV2 TCP stream
+/// ordering (as in SRI `pool_sv2`, where `SetTarget` and
+/// `SetCustomMiningJobSuccess` are written to the mining stream in the order
+/// the pool applied them; a pool emitting vardiff updates asynchronously from a
+/// separate writer task after releasing its channel lock could reorder them),
+/// when `SetTarget(HARDER)` arrives before `SetCustomMiningJobSuccess`, SRI's
+/// `ExtendedChannel` binds the new job to `HARDER`, NOT the pre-send `EASY`
+/// target. Capturing `self.ch.target` at `SetCustomMiningJobSuccess` arrival
+/// matches SRI 100%.
+#[tokio::test]
+async fn p_m6_set_target_before_custom_job_success_binds_new_target() {
+    let (sim, mut c) = start(sim_cfg()).await;
+    let info = c.info();
+    assert_eq!(info.target, EASY);
+    let tip = sim.tip();
+    let req = job(&info, &tip, &[], T0);
+
+    // Send UpdateChannel clamping max_target to HARDER AND declare_job
+    // back-to-back without waiting for SetTarget to arrive first:
+    // SetCustomMiningJob is sent while `c.info().target` is still EASY, yet
+    // the pool processes UpdateChannel (emitting SetTarget(HARDER)) BEFORE
+    // SetCustomMiningJob.
+    c.h.update_channel(1.0, HARDER).unwrap();
+    let id = c.h.declare_job(req.clone()).unwrap();
+
+    let mut new_target = None;
+    let mut job_target = None;
+    while job_target.is_none() {
+        match c.next().await {
+            Event::TargetChanged { target } => new_target = Some(target),
+            Event::JobActive { job, target, .. } if job == id => job_target = Some(target),
+            Event::JobDeclared { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(new_target, Some(HARDER));
+    assert_eq!(
+        job_target,
+        Some(HARDER),
+        "JobActive must bind the target in force at SetCustomMiningJobSuccess (matching SRI)"
+    );
+
+    // Prove SRI actually enforces `HARDER` (not `EASY`) on that job:
+    // a share meeting EASY but not HARDER is dropped locally, while one meeting
+    // HARDER is accepted by SRI.
+    let mut nonce = 0;
+    let (weak, _) = loop {
+        let (s, h) = grind(&req, &info.extranonce_prefix, &EASY, &mut nonce, 5, true);
+        if !sv2_link::coinbase::meets_target(&h, &HARDER) {
+            break (s, h);
+        }
+    };
+    c.h.submit_share(id, weak, 1).unwrap();
+    assert_eq!(
+        c.next().await,
+        Event::ShareDropped {
+            tag: 1,
+            job: id,
+            reason: "below-target".into(),
+        }
+    );
+    let (good, _) = grind(&req, &info.extranonce_prefix, &HARDER, &mut nonce, 5, true);
+    c.h.submit_share(id, good, 2).unwrap();
+    assert!(matches!(
+        c.next().await,
+        Event::ShareSubmitted { tag: 2, .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sim.log().accepted_shares(), 1);
+}
+
+/// H1: Calling `Sv2Handle::close()` immediately after queueing shares and a
+/// `PushSolution` (as during a make-before-break failback) must drain and write
+/// all already-queued commands before closing so the peer receives every share
+/// and the `PushSolution`.
+#[tokio::test]
+async fn h1_close_drains_queued_shares_and_push_solution() {
+    let (sim, mut c) = start(sim_cfg()).await;
+    let info = c.info();
+    let tip = sim.tip();
+    let req = job(&info, &tip, &[], T0);
+    let (j, _, _) = c.activate(req.clone()).await;
+
+    let mut nonce = 0u32;
+    let mut shares = Vec::new();
+    for _ in 0..8 {
+        let (s, _) = grind(&req, &info.extranonce_prefix, &EASY, &mut nonce, 5, true);
+        shares.push(s);
+    }
+    let (sol, _) = grind(&req, &info.extranonce_prefix, &EASY, &mut nonce, 5, true);
+
+    // Queue all 8 shares and a PushSolution, then close immediately with no await in between.
+    for (i, s) in shares.into_iter().enumerate() {
+        c.h.submit_share(j, s, i as u64 + 1).unwrap();
+    }
+    c.h.push_solution(j, sol).unwrap();
+    c.h.close();
+
+    // Drain events until Disconnected.
+    let mut submitted = 0usize;
+    let mut pushed = false;
+    let mut disconnected = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), c.ev.recv()).await {
+        match ev {
+            Event::ShareSubmitted { .. } => submitted += 1,
+            Event::SolutionPushed { job } if job == j => pushed = true,
+            Event::Disconnected { .. } => {
+                disconnected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(disconnected, "session must emit Disconnected");
+    assert_eq!(
+        submitted, 8,
+        "all 8 queued shares must be drained before close"
+    );
+    assert!(pushed, "queued PushSolution must be drained before close");
+
+    // Wait briefly for the simulator tasks to process the final frames before FIN.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let log = sim.log();
+        if log.accepted_shares() >= 8 && !log.solutions.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = sim.log();
+    assert_eq!(
+        log.accepted_shares(),
+        8,
+        "peer must receive and accept all 8 shares queued before close()"
+    );
+    assert_eq!(
+        log.solutions.len(),
+        1,
+        "peer JDS must receive PushSolution queued before close()"
+    );
+}

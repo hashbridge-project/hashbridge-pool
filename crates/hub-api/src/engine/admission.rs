@@ -44,8 +44,16 @@ struct Session {
     account: Option<Key32>,
     split: Split,
     interval: u64,
-    reservation: Option<(u64, Path, u128)>,
-    miner: Key32,
+    /// `(expiry_ms, path, quantum, reserved_miner)` — remember the exact miner
+    /// that owns the reservation so releasing it always decrements the right
+    /// key even when another miner on a multi-worker SV1 connection takes over.
+    reservation: Option<(u64, Path, u128, Key32)>,
+    /// Distinct miners authorized on this session (bounded by `max_workers_per_session`).
+    miners: Vec<Key32>,
+    /// Active miner identity driving routing and reservations on this session:
+    /// follows the submitting miner once shares arrive (P-H11).
+    active_miner: Key32,
+    has_submitted: bool,
     audited: bool,
 }
 #[derive(Default)]
@@ -71,9 +79,9 @@ impl Ingress {
         let Some(s) = self.sessions.get_mut(&sid) else {
             return;
         };
-        if let Some((until, path, q)) = s.reservation.take() {
+        if let Some((until, path, q, miner)) = s.reservation.take() {
             self.expiries.remove(&(until, sid));
-            let key = (s.miner, s.account, s.split);
+            let key = (miner, s.account, s.split);
             if let Some(r) = self.reserved.get_mut(&key) {
                 r[path.byte() as usize] -= q;
                 if *r == [0; 2] {
@@ -258,16 +266,33 @@ impl Engine {
         let now = self.now();
         let i = &mut self.ingress;
         i.rollover(now);
-        i.sessions.entry(sid).or_insert_with(|| Session {
-            audited,
-            net: subnet(ip),
-            budget: Bucket::new(now, 32),
-            account,
-            split,
-            interval: interval.max(1),
-            reservation: None,
-            miner,
-        });
+        match i.sessions.get_mut(&sid) {
+            Some(s) => {
+                if !s.miners.contains(&miner) {
+                    s.miners.push(miner);
+                }
+                if !s.has_submitted {
+                    s.active_miner = miner;
+                }
+            }
+            None => {
+                i.sessions.insert(
+                    sid,
+                    Session {
+                        audited,
+                        net: subnet(ip),
+                        budget: Bucket::new(now, 32),
+                        account,
+                        split,
+                        interval: interval.max(1),
+                        reservation: None,
+                        miners: vec![miner],
+                        active_miner: miner,
+                        has_submitted: false,
+                    },
+                );
+            }
+        }
         Some(
             i.learned
                 .get(&miner)
@@ -277,10 +302,14 @@ impl Engine {
     }
     #[cfg(test)]
     pub(crate) fn reservation(&self, sid: u32) -> Option<(u64, Path, u128)> {
-        self.ingress.sessions.get(&sid)?.reservation
+        self.ingress
+            .sessions
+            .get(&sid)?
+            .reservation
+            .map(|(u, p, q, _)| (u, p, q))
     }
 
-    pub(super) fn close_worker(&mut self, sid: u32) {
+    pub(crate) fn close_worker(&mut self, sid: u32) {
         self.ingress.release(sid);
         self.ingress.sessions.remove(&sid);
     }
@@ -303,7 +332,7 @@ impl Engine {
         }
     }
 
-    pub(super) fn admit_credit(
+    pub(crate) fn admit_credit(
         &mut self,
         sid: u32,
         miner: Key32,
@@ -358,15 +387,18 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn route_preference(&mut self, sid: u32, bps: u16, weight: u64) -> [u128; 2] {
+    /// The path the session's next job is to be of. `weights`: a share's on a job of each path, at
+    /// the difficulty the job is to be sent with.
+    pub(crate) fn route_preference(&mut self, sid: u32, bps: u16, weights: [u64; 2]) -> [u128; 2] {
         self.ingress.rollover(self.now());
         let Some(s) = self.ingress.sessions.get(&sid) else {
             return [0; 2];
         };
-        let key = (s.miner, s.account, s.split);
+        let key = (s.active_miner, s.account, s.split);
         let own = s.reservation;
         let refresh = self.cfg.bitcoind.template_refresh_secs.clamp(1, 300);
-        let quantum = (u128::from(weight) * u128::from(refresh) / u128::from(s.interval)).max(1);
+        let interval = u128::from(s.interval);
+        let quanta = weights.map(|w| (u128::from(w) * u128::from(refresh) / interval).max(1));
         let mut work = self
             .group(self.route_key(key.0, key.1, key.2))
             .ok()
@@ -375,11 +407,13 @@ impl Engine {
         if let Some(r) = self.ingress.reserved.get(&key) {
             work[0] += r[0];
             work[1] += r[1];
-            if let Some((_, path, q)) = own {
-                work[path.byte() as usize] -= q;
+            if let Some((_, path, q, who)) = own {
+                if who == key.0 {
+                    work[path.byte() as usize] -= q;
+                }
             }
         }
-        match crate::split::reserve_path(bps, work, quantum) {
+        match crate::split::reserve_path_of(bps, work, quanta) {
             Path::Federation => [0, 1],
             Path::Upstream => [1, 0],
         }
@@ -393,13 +427,13 @@ impl Engine {
         let Some(s) = i.sessions.get_mut(&sid).filter(|s| s.audited) else {
             return;
         };
+        let miner = s.active_miner;
         let refresh = self.cfg.bitcoind.template_refresh_secs.clamp(1, 300);
         let quantum = (u128::from(weight) * u128::from(refresh) / u128::from(s.interval)).max(1);
         let expiry = now.saturating_add(refresh * 1000);
-        i.reserved.entry((s.miner, s.account, s.split)).or_default()[path.byte() as usize] +=
-            quantum;
+        i.reserved.entry((miner, s.account, s.split)).or_default()[path.byte() as usize] += quantum;
         i.expiries.insert((expiry, sid));
-        s.reservation = Some((expiry, path, quantum));
+        s.reservation = Some((expiry, path, quantum, miner));
     }
 
     pub(super) fn commit_route(
@@ -415,6 +449,11 @@ impl Engine {
         self.ingress.count += 1;
         self.ingress.release(sid);
         let s = self.ingress.sessions.get_mut(&sid)?;
+        if !s.miners.contains(&miner) {
+            s.miners.push(miner);
+        }
+        s.active_miner = miner;
+        s.has_submitted = true;
         if !s.audited {
             return None;
         }
@@ -579,21 +618,23 @@ mod tests {
             .contains("split conflict"));
         e.open_worker(6, ip, m, Split::Fixed(5000), None, 1, true)
             .unwrap();
-        assert_eq!(e.route_preference(6, 5000, 1), [1, 0]);
+        assert_eq!(e.route_preference(6, 5000, [1; 2]), [1, 0]);
         e.reserve_sent(6, Path::Upstream, 1);
         assert!(e.ingress.reserved[&(m, None, Split::Fixed(5000))][1] > 0);
     }
 
     #[test]
     fn simultaneous_sessions_share_reservations_until_close_or_midnight() {
-        let clock = Clock::starting_at(20400 * DAY_MS - 100);
+        // The clock runs: midnight is far enough off for a slow machine, and nearer than a
+        // reservation's own expiry.
+        let clock = Clock::starting_at(20400 * DAY_MS - 10_000);
         let mut e = test_engine(clock.clone(), Default::default());
         let miner = bind_signed(&mut e);
         let ip = "127.0.0.1".parse().unwrap();
         for sid in 1..=20 {
             e.open_worker(sid, ip, miner, Split::Fixed(3500), None, 1, true)
                 .unwrap();
-            let path = if e.route_preference(sid, 3500, 10) == [0, 1] {
+            let path = if e.route_preference(sid, 3500, [10; 2]) == [0, 1] {
                 Path::Federation
             } else {
                 Path::Upstream
@@ -619,7 +660,7 @@ mod tests {
                 .sum::<u128>()
                 < fed + up
         );
-        clock.advance_ms(100);
+        clock.advance_ms(10_000);
         assert!(e
             .open_worker(21, ip, miner, Split::Auto, None, 1, true)
             .is_some());
@@ -649,5 +690,65 @@ mod tests {
         e.note_disk(Some(1 << 36));
         assert!(!e.ingress.limited(e.now(), 0));
         assert!(e.ingress.limited(e.now(), 1));
+    }
+
+    /// P-H11: On a single SV1 TCP connection (`sid`) authorizing multiple
+    /// distinct miners, routing and reservations must follow the active /
+    /// submitting miner rather than staying pinned to the first authorized
+    /// worker's miner identity.
+    #[test]
+    fn p_h11_multi_miner_single_sv1_session_routes_by_submitting_miner() {
+        let clock = Clock::starting_at(20400 * DAY_MS);
+        let mut e = test_engine(clock, Default::default());
+        let ip = "127.0.0.1".parse().unwrap();
+        let miner_a = Key32([0xaa; 32]);
+        let miner_b = Key32([0xbb; 32]);
+        let split = Split::Fixed(5000);
+        let sid = 42;
+
+        // First authorize miner_a, then authorize miner_b on the same SV1 TCP session.
+        e.open_worker(sid, ip, miner_a, split, None, 1, true)
+            .unwrap();
+        e.open_worker(sid, ip, miner_b, split, None, 1, true)
+            .unwrap();
+
+        // miner_b submits heavy Federation work while miner_a stays idle.
+        let target = 0x1b3fffc0;
+        for _ in 0..4 {
+            e.admit_credit(sid, miner_b, e.now()).unwrap();
+            e.commit_route(sid, miner_b, Path::Federation, target, e.now(), None)
+                .unwrap();
+        }
+
+        // Next routing decision on `sid` must balance miner_b's Federation surplus
+        // by choosing Upstream ([1, 0]), NOT miner_a's empty [0, 0] group.
+        assert_eq!(e.route_preference(sid, 5000, [10; 2]), [1, 0]);
+        e.reserve_sent(sid, Path::Upstream, 10);
+        assert!(
+            e.ingress.reserved.contains_key(&(miner_b, None, split)),
+            "reservation must be recorded under submitting miner_b"
+        );
+        assert!(
+            !e.ingress.reserved.contains_key(&(miner_a, None, split)),
+            "idle first worker miner_a must not receive miner_b's reservation"
+        );
+
+        // If miner_a now submits Upstream work on the same connection, miner_b's
+        // prior reservation is released cleanly (no leak/underflow) and routing
+        // immediately tracks miner_a's Upstream surplus -> Federation ([0, 1]).
+        e.admit_credit(sid, miner_a, e.now()).unwrap();
+        e.commit_route(sid, miner_a, Path::Upstream, target, e.now(), None)
+            .unwrap();
+        assert!(
+            e.ingress.reserved.is_empty(),
+            "switching submitting miner must release prior miner's reservation"
+        );
+        assert_eq!(e.route_preference(sid, 5000, [10; 2]), [0, 1]);
+        e.reserve_sent(sid, Path::Federation, 10);
+        assert!(e.ingress.reserved.contains_key(&(miner_a, None, split)));
+
+        // Closing the connection releases the active reservation cleanly.
+        e.close_worker(sid);
+        assert!(e.ingress.reserved.is_empty());
     }
 }

@@ -206,8 +206,9 @@ Back up the database, wallet, and hub key (`docs/operator.md`). If upgrading fro
 `v0.2.0-rc3`, ensure `blockmaxweight=3900000` is present at the top of `config/bitcoin.conf` (and
 restart `bitcoind`) so Bitcoin Core reserves headroom for 500-output federation coinbases.
 
-Then rebuild or pull **both** `hub` and `node` (re-running `scripts/hub-up.sh` does not rebuild
-already-tagged images, and rebuilding `hub` alone leaves `node` on the old image):
+Then rebuild or pull **both** `hub` and `node` (`scripts/hub-up.sh` passes `--build` by default
+when using local source images unless `--no-build` or `HB_IMAGE`/`HB_NODE_IMAGE` is set, or
+pass `--pull` for prebuilt GHCR images; rebuilding `hub` alone leaves `node` on the old image):
 
 ```bash
 # Source build (check out both repos at the matching release tag first):

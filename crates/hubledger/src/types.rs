@@ -132,6 +132,21 @@ impl Receipt {
         r.finish()?;
         Ok(out)
     }
+
+    /// Whether `share_hash` (little-endian) meets `local_target`. `None` when
+    /// `local_target` is negative, overflows 256 bits, or decodes to zero.
+    pub fn meets_local_target(&self) -> Option<bool> {
+        crate::target::from_compact_checked(self.local_target)
+            .filter(|t| !t.is_zero())
+            .map(|t| crate::target::meets(&self.share_hash.0, t))
+    }
+
+    /// Share weight of `local_target`, or `None` when `local_target` is invalid or zero.
+    pub fn share_weight(&self) -> Option<u64> {
+        crate::target::from_compact_checked(self.local_target)
+            .filter(|t| !t.is_zero())
+            .map(|_| crate::target::share_weight(self.local_target))
+    }
 }
 
 /// Snapshot format version 1: leaves `(miner_npub, payout_script, stored_score)`,
@@ -549,5 +564,63 @@ mod tests {
         let mut other = v2[0].clone();
         other.donation_bps = Some(101);
         assert!(!crate::merkle::verify(&other.hash(), &p, &r2));
+    }
+
+    #[test]
+    fn receipt_target_and_pow_checks() {
+        let key = SigningKey::from_seed("receipt-pow");
+        let mut r = receipt(&key);
+        r.local_target = 0x1d00_ffff;
+        // Little-endian 1 meets difficulty-1 target.
+        let mut good = [0u8; 32];
+        good[0] = 1;
+        r.share_hash = Key32(good);
+        assert_eq!(r.meets_local_target(), Some(true));
+        assert_eq!(r.share_weight(), Some(65_536));
+
+        // High MSB fails difficulty-1 target.
+        r.share_hash = Key32([0xff; 32]);
+        assert_eq!(r.meets_local_target(), Some(false));
+        assert_eq!(r.share_weight(), Some(65_536));
+
+        // Zero, negative, and overflowing compact targets return None.
+        for bad_bits in [0x0000_0000u32, 0x0480_0001, 0x2300_0000, 0x2301_0000] {
+            r.local_target = bad_bits;
+            assert_eq!(r.meets_local_target(), None, "{bad_bits:08x}");
+            assert_eq!(r.share_weight(), None, "{bad_bits:08x}");
+        }
+    }
+
+    #[test]
+    fn receipts_pow_fixture_matches_rust() {
+        let raw = include_str!("../../../fixtures/v1/receipts-pow.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let rows = v["receipts"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for (i, row) in rows.iter().enumerate() {
+            let body = hex::decode(row["body_hex"].as_str().unwrap()).unwrap();
+            let sig = hex::decode(row["sig"].as_str().unwrap()).unwrap();
+            let wire = [body.as_slice(), sig.as_slice()].concat();
+            let rc = Receipt::from_bytes(&wire).unwrap();
+            assert_eq!(rc.body_bytes(), body, "row {i}");
+            assert_eq!(
+                hex::encode(rc.digest()),
+                row["digest"].as_str().unwrap(),
+                "row {i}"
+            );
+            assert!(rc.verify(), "row {i} signature");
+            let from_json: Receipt = serde_json::from_value(row["fields"].clone()).unwrap();
+            assert_eq!(rc, from_json, "row {i} fields");
+            let want_meets = row["meets_local_target"].as_bool();
+            assert_eq!(
+                rc.meets_local_target(),
+                want_meets,
+                "row {i} meets_local_target"
+            );
+            let want_sw = row["share_weight"]
+                .as_str()
+                .map(|s| s.parse::<u64>().unwrap());
+            assert_eq!(rc.share_weight(), want_sw, "row {i} share_weight");
+        }
     }
 }

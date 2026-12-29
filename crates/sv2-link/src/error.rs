@@ -56,6 +56,8 @@ pub enum Error {
     Coinbase(String),
     #[error("the session has ended")]
     SessionEnded,
+    #[error("command queue full")]
+    QueueFull,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -106,16 +106,18 @@ pub fn parse_rotation(rotation: &Event, confirmation: &Event) -> Result<Rotation
     })
 }
 
-/// A hub's keys in order: each with the first snapshot it signs on each path.
+/// A hub's keys in order: each with the first snapshot it signs on each path,
+/// and the Unix timestamp (seconds) at which a superseding rotation retired it
+/// (`None` for the current active key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubKeys {
-    spans: Vec<(Key32, [u32; 2])>,
+    spans: Vec<(Key32, [u32; 2], Option<u64>)>,
 }
 
 impl HubKeys {
     pub fn single(key: Key32) -> Self {
         Self {
-            spans: vec![(key, [0, 0])],
+            spans: vec![(key, [0, 0], None)],
         }
     }
 
@@ -128,11 +130,15 @@ impl HubKeys {
             return Ok(Self::single(*anchor));
         };
         let start = parse_rotation(&first.0, &first.1).map_err(|e| format!("version 1 {e}"))?;
-        let mut spans = vec![(start.old, [0, 0]), (start.new, start.effective)];
+        let first_at = first.0.created_at.max(first.1.created_at);
+        let mut spans = vec![
+            (start.old, [0, 0], Some(first_at)),
+            (start.new, start.effective, None),
+        ];
         for (i, (rotation, confirmation)) in pairs.iter().enumerate().skip(1) {
             let r = parse_rotation(rotation, confirmation)
                 .map_err(|e| format!("version {} {e}", i + 1))?;
-            let (last, from) = *spans.last().expect("starts with two");
+            let (last, from, _) = *spans.last().expect("starts with two");
             if r.old != last {
                 return Err(format!(
                     "version {} rotates {}, the chain is at {}",
@@ -144,7 +150,13 @@ impl HubKeys {
             if r.effective[0] < from[0] || r.effective[1] < from[1] {
                 return Err(format!("version {} takes effect before the last", i + 1));
             }
-            spans.push((r.new, r.effective));
+            let rot_at = rotation.created_at.max(confirmation.created_at);
+            // Bound every earlier retired key so a later rotation with an earlier
+            // timestamp cannot reopen a previously retired key's window.
+            for s in &mut spans {
+                s.2 = Some(s.2.map_or(rot_at, |prev| prev.min(rot_at)));
+            }
+            spans.push((r.new, r.effective, None));
         }
         let keys: Vec<Key32> = spans.iter().map(|s| s.0).collect();
         let mut seen = keys.clone();
@@ -203,6 +215,34 @@ impl HubKeys {
             .find(|s| s.1[i] <= seq)
             .unwrap_or(&self.spans[0])
             .0
+    }
+
+    /// Index of `key` in the rotation chain (0 = oldest, `len - 1` = current).
+    pub fn key_index(&self, key: &Key32) -> Option<usize> {
+        self.spans.iter().position(|s| &s.0 == key)
+    }
+
+    /// Unix timestamp (seconds) at which `key` was retired by a superseding
+    /// rotation, or `None` if `key` is the current key (or unknown).
+    pub fn retired_at_s(&self, key: &Key32) -> Option<u64> {
+        self.spans.iter().find(|s| &s.0 == key).and_then(|s| s.2)
+    }
+
+    /// Whether `key` is authorized to sign a timestamped record (such as an
+    /// `AccountReceipt`, which has no `snapshot_seq`) dated `unix_ms`.
+    ///
+    /// A retired key is accepted only up to the end of the Unix second in which
+    /// its superseding rotation was signed/confirmed (`retired_at_s * 1000 + 999`),
+    /// preventing a retired or compromised pre-rotation key from signing new
+    /// `AccountReceipt`s after key rotation while keeping pre-rotation history valid.
+    pub fn key_valid_at_ms(&self, key: &Key32, unix_ms: u64) -> bool {
+        let Some(span) = self.spans.iter().find(|s| &s.0 == key) else {
+            return false;
+        };
+        match span.2 {
+            None => true,
+            Some(retired_s) => unix_ms <= retired_s.saturating_mul(1_000).saturating_add(999),
+        }
     }
 }
 
@@ -330,5 +370,37 @@ mod tests {
         let (a, b, mallory) = (key("a"), key("b"), key("mallory"));
         let e = HubKeys::from_pairs(&mallory.pubkey(), &[pair(&a, &b, [1, 1])]).unwrap_err();
         assert!(e.contains("does not hold"), "{e}");
+    }
+
+    #[test]
+    fn retired_keys_cannot_sign_after_rotation_cutoff() {
+        let (a, b, c) = (key("a"), key("b"), key("c"));
+        let p1 = {
+            let r = rotation_event(&a, &b.pubkey(), [10, 4], "signet", 1_000);
+            let conf = confirmation_event(&b, &r, 1_001);
+            (r, conf)
+        };
+        let p2 = {
+            let r = rotation_event(&b, &c.pubkey(), [20, 9], "signet", 2_000);
+            let conf = confirmation_event(&c, &r, 2_000);
+            (r, conf)
+        };
+        let keys = HubKeys::from_pairs(&a.pubkey(), &[p1, p2]).unwrap();
+        assert_eq!(keys.key_index(&a.pubkey()), Some(0));
+        assert_eq!(keys.key_index(&b.pubkey()), Some(1));
+        assert_eq!(keys.key_index(&c.pubkey()), Some(2));
+        assert_eq!(keys.retired_at_s(&a.pubkey()), Some(1_001));
+        assert_eq!(keys.retired_at_s(&b.pubkey()), Some(2_000));
+        assert_eq!(keys.retired_at_s(&c.pubkey()), None);
+
+        // Pre-rotation and same-second timestamps remain valid for historical receipts.
+        assert!(keys.key_valid_at_ms(&a.pubkey(), 999_999));
+        assert!(keys.key_valid_at_ms(&a.pubkey(), 1_001_999));
+        // One millisecond past the retirement second is refused.
+        assert!(!keys.key_valid_at_ms(&a.pubkey(), 1_002_000));
+        assert!(keys.key_valid_at_ms(&b.pubkey(), 2_000_999));
+        assert!(!keys.key_valid_at_ms(&b.pubkey(), 2_001_000));
+        // Current key remains valid for any timestamp.
+        assert!(keys.key_valid_at_ms(&c.pubkey(), 9_999_999));
     }
 }

@@ -271,11 +271,13 @@ pub fn day_label(days: u64) -> String {
 pub enum Outgoing {
     /// `PushSolution` (after the hub's bitcoind has the block).
     Solution { sv2_job: u64, share: Share },
-    /// `SubmitSharesExtended`; `tag` keys its `pool_shares` row.
+    /// `SubmitSharesExtended`; `tag` keys its `pool_shares` row. One that is a block is never
+    /// dropped for want of room, whether or not its `Solution` is still beside it.
     Share {
         sv2_job: u64,
         tag: u64,
         share: Share,
+        is_block: bool,
     },
     /// A share for a Stratum V1 pool (amendment 50); `tag` keys its row.
     Sv1Share { tag: u64, share: sv1_link::Sv1Share },
@@ -313,6 +315,9 @@ pub struct Sv1Link {
     pub republish: bool,
     /// Watchdog already tripped in-session trouble for forward failover (amendment 51).
     pub watchdog_tripped: bool,
+    /// Jobs of the session, issued to miners or not, that cleaned those before them. A job of an
+    /// earlier count is one the pool no longer takes.
+    pub clean_gen: u64,
 }
 
 impl Sv1Link {
@@ -434,6 +439,11 @@ pub struct LinkState {
     pub declaring: Option<Declaring>,
     /// The tip of the newest job set built.
     pub declared_tip: Option<Hash32>,
+    /// `declared_tip` and `min_ntime` before it, for one the session does not take.
+    pub before_declare: (Option<Hash32>, Option<(Hash32, u32)>),
+    /// Tip whose last build/declaration failed and entered `retry_secs` backoff
+    /// without advancing `declared_tip` (M1 / P-M8).
+    pub failed_tip: Option<Hash32>,
     /// When the next job set is due on the same tip (the refresh interval,
     /// or `retry_secs` after a failure).
     pub next_ms: u64,
@@ -488,6 +498,8 @@ pub struct LinkState {
     pub retarget_pending: bool,
 }
 
+/// How soon a job set that a session had no room for is built again.
+pub const DECLARE_AGAIN_MS: u64 = 1_000;
 /// How often the primary is probed while the hub mines for a backup.
 pub const PROBE_INTERVAL_MS: u64 = 60_000;
 /// A failback that ends in a failover within this long doubles the next
@@ -749,11 +761,7 @@ pub async fn run(engine: SharedEngine, jobs: watch::Sender<Option<Arc<JobNotify>
 async fn connect_session(
     engine: &SharedEngine,
     cfg: &ClientConfig,
-) -> Result<(
-    sv2_link::Sv2Handle,
-    tokio::sync::mpsc::UnboundedReceiver<Event>,
-    u64,
-)> {
+) -> Result<(sv2_link::Sv2Handle, tokio::sync::mpsc::Receiver<Event>, u64)> {
     let (h, events) = sv2_link::connect(cfg.clone())
         .await
         .map_err(|e| anyhow!("connect: {e}"))?;
@@ -781,7 +789,7 @@ enum DeclareOutcome {
 
 /// Wait for `job_id` to activate on `events`, bounded by `timeout`.
 async fn wait_job_active(
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    events: &mut tokio::sync::mpsc::Receiver<Event>,
     job_id: u64,
     timeout: Duration,
     chain: &Arc<dyn ChainBackend>,
@@ -953,10 +961,7 @@ async fn probe_loop(engine: SharedEngine) {
 
 /// A live session's connection, by protocol.
 pub(crate) enum Link {
-    Sv2(
-        sv2_link::Sv2Handle,
-        tokio::sync::mpsc::UnboundedReceiver<Event>,
-    ),
+    Sv2(sv2_link::Sv2Handle, tokio::sync::mpsc::Receiver<Event>),
     Sv1(
         sv1_link::Sv1Handle,
         tokio::sync::mpsc::Receiver<sv1_link::Event>,
@@ -1476,7 +1481,7 @@ async fn handle_standby_failure(
 
 pub(crate) struct StandbyReady {
     h: sv2_link::Sv2Handle,
-    events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    events: tokio::sync::mpsc::Receiver<Event>,
     pool_addr: String,
     info: ChannelInfo,
     declaring: Declaring,
@@ -1523,7 +1528,7 @@ async fn activate_standby_sv2(
     engine: SharedEngine,
     kind: StandbyKind,
     h: sv2_link::Sv2Handle,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    mut events: tokio::sync::mpsc::Receiver<Event>,
     pool_addr: String,
     timeout: Duration,
     chain: Arc<dyn ChainBackend>,
@@ -1644,7 +1649,7 @@ async fn session(
     engine: &SharedEngine,
     jobs: &watch::Sender<Option<Arc<JobNotify>>>,
     h: sv2_link::Sv2Handle,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    mut events: tokio::sync::mpsc::Receiver<Event>,
     session: u64,
     poll_ms: u64,
 ) -> Result<SessionEnd> {
@@ -1703,7 +1708,7 @@ async fn session(
                                 jobs,
                                 kind,
                                 res,
-                                move |out| if send_out(&old, out) { Ok(Vec::new()) } else { Err(()) },
+                                move |out| send_last(&old, out),
                                 move || close.close(),
                             )
                             .await?
@@ -1721,7 +1726,7 @@ async fn session(
                         .tick_standby(
                             engine,
                             jobs,
-                            move |out| if send_out(&old, out) { Ok(Vec::new()) } else { Err(()) },
+                            move |out| send_last(&old, out),
                             move || close.close(),
                         )
                         .await?
@@ -1729,11 +1734,6 @@ async fn session(
                         return Ok(end);
                     }
                 }
-                // What the engine queued goes out before a job set on a new
-                // tip: the pool stales every earlier job when it takes the
-                // new tip's, and `PushSolution` applies to the latest
-                // declaration. Shares queued after this see the new tip and
-                // are not sent (TDR 06a section 5.4).
                 let standby_busy = standby.is_busy();
                 // Read chain tip off-lock (ADR-0010 / B13).
                 let tip_res = {
@@ -1742,7 +1742,8 @@ async fn session(
                         .await
                         .unwrap_or_else(|e| Err(anyhow::anyhow!("tip task panicked: {e}")))
                 };
-                let (out, need_job, live_tip, retarget, switch, standby_plan) =
+                let to = h.clone();
+                let (flushed, need_job, live_tip, retarget, switch, standby_plan) =
                     on_engine(engine, move |e| {
                         let recorded = e.record_tip_read(tip_res);
                         let live_tip = recorded.as_ref().ok().map(|t| t.1);
@@ -1765,7 +1766,7 @@ async fn session(
                             (None, Err(err)) => Err(err),
                         };
                         (
-                            e.take_upstream_out(),
+                            e.upstream_flush(&to, session),
                             need_job,
                             live_tip,
                             e.upstream_retarget_due(),
@@ -1774,7 +1775,7 @@ async fn session(
                         )
                     })
                     .await?;
-                if !send_out(&h, out) {
+                if flushed == Flushed::Ended {
                     return Ok(SessionEnd::Down("the session ended".into()));
                 }
                 // Fallback failover when no standby could be spawned.
@@ -1785,52 +1786,40 @@ async fn session(
                     standby.start(engine.clone(), plan);
                 }
                 if let Some((hashrate, max_target)) = retarget {
-                    if h.update_channel(hashrate, max_target).is_err() {
-                        return Ok(SessionEnd::Down("the session ended".into()));
+                    match h.update_channel(hashrate, max_target) {
+                        Ok(()) | Err(sv2_link::Error::QueueFull) => {}
+                        Err(_) => return Ok(SessionEnd::Down("the session ended".into())),
                     }
                 }
-                let (due, pre_declare_out) = match need_job {
-                    Ok(true) => {
+                match need_job {
+                    // A block still to go is for the job set before this one: that waits.
+                    Ok(true) if flushed == Flushed::Sent => {
                         let c = chain.clone();
-                        match tokio::task::spawn_blocking(move || c.template()).await {
-                            Ok(Ok(template)) => {
-                                // Q1: Drain any shares queued while `template()` was in flight
-                                // in the SAME lock hold that advances `declared_tip`, so every
-                                // credited old-tip share leaves BEFORE `declare_job` (TDR 06a §5.4).
-                                on_engine(engine, move |e| {
-                                    let built = e.upstream_job_build(template, live_tip);
-                                    let out = e.take_upstream_out();
-                                    (built, out)
+                        let template = tokio::task::spawn_blocking(move || c.template())
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow!("template task panicked: {e}")));
+                        match template {
+                            Ok(t) => {
+                                let to = h.clone();
+                                let declared = on_engine(engine, move |e| {
+                                    e.upstream_declare(&to, session, t, live_tip)
                                 })
-                                .await?
+                                .await?;
+                                if declared == Flushed::Ended {
+                                    return Ok(SessionEnd::Down("the session ended".into()));
+                                }
                             }
-                            Ok(Err(err)) => (Err(err), Vec::new()),
-                            Err(err) => (
-                                Err(anyhow::anyhow!("template task panicked: {err}")),
-                                Vec::new(),
-                            ),
+                            Err(e) => tracing::warn!("upstream job set not built: {e:#}"),
                         }
                     }
-                    Ok(false) => (Ok(None), Vec::new()),
-                    Err(err) => (Err(err), Vec::new()),
-                };
-                if !pre_declare_out.is_empty() && !send_out(&h, pre_declare_out) {
-                    return Ok(SessionEnd::Down("the session ended".into()));
-                }
-                match due {
-                    Ok(Some((template_id, req))) => {
-                        let r = h.declare_job(req).map_err(|e| e.to_string());
-                        on_engine(engine, move |e| {
-                            e.upstream_declared_with_tip(template_id, r, live_tip)
-                        })
-                        .await?;
-                    }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(e) => tracing::warn!("upstream job set not built: {e:#}"),
                 }
             }
             _ = out_tick.tick() => {
-                if !send_out(&h, on_engine(engine, |e| e.take_upstream_out()).await?) {
+                let to = h.clone();
+                let flushed = on_engine(engine, move |e| e.upstream_flush(&to, session)).await?;
+                if flushed == Flushed::Ended {
                     return Ok(SessionEnd::Down("the session ended".into()));
                 }
             }
@@ -1838,21 +1827,263 @@ async fn session(
     }
 }
 
-/// Hand the engine's solutions and shares to the session, in order; false
-/// when the session has ended.
-fn send_out(h: &sv2_link::Sv2Handle, out: Vec<Outgoing>) -> bool {
-    out.into_iter().all(|o| match o {
-        Outgoing::Solution { sv2_job, share } => h.push_solution(sv2_job, share).is_ok(),
-        Outgoing::Share {
-            sv2_job,
-            tag,
-            share,
-        } => h.submit_share(sv2_job, share, tag).is_ok(),
-        // An SV1 session's: never queued while an SV2 session is up.
-        Outgoing::Sv1Share { .. }
-        | Outgoing::RegisterWorker { .. }
-        | Outgoing::UnregisterWorker { .. } => true,
-    })
+/// What became of a message handed to a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handed {
+    Taken,
+    /// A share there was no room for: dropped.
+    Refused,
+    /// A block's `PushSolution` or share there was no room for: handed over again, and no reason
+    /// to end a session whose other shares the pool is still to answer for.
+    Again,
+}
+
+/// Hands a session what is queued for it, in order: a block's `PushSolution`, its share behind
+/// it, and other shares as far as there is room for them.
+pub(crate) struct Outbound<'a> {
+    h: &'a sv2_link::Sv2Handle,
+    /// There was no room for a block's message: those of blocks behind it wait too, in order.
+    held: bool,
+}
+
+impl<'a> Outbound<'a> {
+    pub(crate) fn new(h: &'a sv2_link::Sv2Handle) -> Self {
+        Self { h, held: false }
+    }
+
+    /// `Err`: the session has ended.
+    pub(crate) fn solution(
+        &mut self,
+        sv2_job: u64,
+        share: &sv2_link::client::Share,
+    ) -> std::result::Result<Handed, ()> {
+        self.block(|h| h.push_solution(sv2_job, share.clone()))
+    }
+
+    /// `Err`: the session has ended.
+    pub(crate) fn share(
+        &mut self,
+        sv2_job: u64,
+        tag: u64,
+        share: &sv2_link::client::Share,
+        is_block: bool,
+    ) -> std::result::Result<Handed, ()> {
+        if is_block {
+            return self.block(|h| h.submit_block_share(sv2_job, share.clone(), tag));
+        }
+        match self.h.submit_share(sv2_job, share.clone(), tag) {
+            Ok(()) => Ok(Handed::Taken),
+            Err(sv2_link::Error::QueueFull) => Ok(Handed::Refused),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn block(
+        &mut self,
+        send: impl FnOnce(&sv2_link::Sv2Handle) -> sv2_link::error::Result<()>,
+    ) -> std::result::Result<Handed, ()> {
+        if self.held {
+            return Ok(Handed::Again);
+        }
+        match send(self.h) {
+            Ok(()) => Ok(Handed::Taken),
+            Err(sv2_link::Error::QueueFull) => {
+                self.held = true;
+                Ok(Handed::Again)
+            }
+            Err(_) => Err(()),
+        }
+    }
+}
+
+/// Hand the engine's solutions and shares to the session, in order. `Err` when
+/// the session has ended; else the tags of shares it had no room for, and what
+/// is to be handed over again ([`Handed::Again`]).
+fn send_out(
+    h: &sv2_link::Sv2Handle,
+    out: Vec<Outgoing>,
+) -> std::result::Result<(Vec<u64>, Vec<Outgoing>), ()> {
+    let mut to = Outbound::new(h);
+    let (mut refused, mut again) = (Vec::new(), Vec::new());
+    for o in out {
+        let handed = match &o {
+            Outgoing::Solution { sv2_job, share } => to.solution(*sv2_job, share)?,
+            Outgoing::Share {
+                sv2_job,
+                tag,
+                share,
+                is_block,
+            } => {
+                let handed = to.share(*sv2_job, *tag, share, *is_block)?;
+                if handed == Handed::Refused {
+                    refused.push(*tag);
+                }
+                handed
+            }
+            // An SV1 session's: never queued while an SV2 session is up.
+            Outgoing::Sv1Share { .. }
+            | Outgoing::RegisterWorker { .. }
+            | Outgoing::UnregisterWorker { .. } => Handed::Taken,
+        };
+        if handed == Handed::Again {
+            again.push(o);
+        }
+    }
+    Ok((refused, again))
+}
+
+/// [`send_out`] to a session the hub is leaving: there is no other time.
+fn send_last(h: &sv2_link::Sv2Handle, out: Vec<Outgoing>) -> std::result::Result<Vec<u64>, ()> {
+    let (mut refused, again) = send_out(h, out)?;
+    for o in again {
+        match o {
+            Outgoing::Share { tag, .. } => refused.push(tag),
+            _ => tracing::error!("no room for a block's PushSolution on a session being left"),
+        }
+    }
+    Ok(refused)
+}
+
+/// What became of an outbox handed to its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flushed {
+    /// The session has ended.
+    Ended,
+    /// All of it, but for shares there was no room for.
+    Sent,
+    /// Some of it is a block's, and still to go.
+    Held,
+}
+
+impl Engine {
+    /// Hand `session` what is queued for it. The session's queue is only tried, never waited
+    /// for, so this is done under the engine's lock.
+    pub(crate) fn upstream_flush(&mut self, h: &sv2_link::Sv2Handle, session: u64) -> Flushed {
+        let Ok((refused, again)) = send_out(h, self.take_upstream_out()) else {
+            return Flushed::Ended;
+        };
+        let held = !again.is_empty();
+        self.upstream_drop_shares(&refused, "queue-full");
+        self.upstream_out_again(session, again);
+        if held {
+            Flushed::Held
+        } else {
+            Flushed::Sent
+        }
+    }
+
+    /// Declare a job set on `template`, in one hold of the engine's lock with what goes before
+    /// it: the pool stales every earlier job when it takes a new tip's, and a `PushSolution`
+    /// applies to the latest declaration (TDR 06a section 5.4). So the outbox is handed over
+    /// first, and while a block of it is still to go nothing is declared. The set's tip and
+    /// `min_ntime` are in force once the lock is let go only if the session took it: no share on
+    /// the jobs before it is judged by a tip the pool was never told of.
+    pub(crate) fn upstream_declare(
+        &mut self,
+        h: &sv2_link::Sv2Handle,
+        session: u64,
+        template: Template,
+        live_tip: Option<Hash32>,
+    ) -> Flushed {
+        let flushed = self.upstream_flush(h, session);
+        if flushed != Flushed::Sent {
+            return flushed;
+        }
+        match self.upstream_job_build(template, live_tip) {
+            Ok(Some((template_id, req))) => match h.declare_job(req) {
+                Err(sv2_link::Error::QueueFull) => self.upstream_declare_refused(template_id),
+                r => {
+                    let r = r.map_err(|e| e.to_string());
+                    self.upstream_declared_with_tip(template_id, r, live_tip)
+                }
+            },
+            Ok(None) => {}
+            Err(e) => tracing::warn!("upstream job set not built: {e:#}"),
+        }
+        Flushed::Sent
+    }
+}
+
+/// A session with the mock pool, for the tests of what the engine hands it.
+#[cfg(test)]
+pub(crate) mod test_session {
+    use super::*;
+    use sv2_link::client::COMMAND_QUEUE_RESERVE;
+    use sv2_link::sim::{Sim, SimConfig, SimTip};
+
+    /// Jobs the session does not have: those that fill its queue, and the last command.
+    const FILLER: u64 = 9_000;
+    const LAST: u64 = 9_001;
+
+    pub(crate) struct TestSession {
+        _sim: Sim,
+        pub h: sv2_link::Sv2Handle,
+        pub events: tokio::sync::mpsc::Receiver<Event>,
+    }
+
+    pub(crate) fn share(nonce: u32) -> Share {
+        Share {
+            nonce,
+            ntime: 1_700_000_000,
+            version: 0x2000_0000,
+            extranonce: vec![0; 16],
+        }
+    }
+
+    impl TestSession {
+        /// With a pool whose node is on the tip that `t` builds on.
+        pub(crate) async fn start(t: &Template) -> Self {
+            let sim = Sim::start(SimConfig {
+                tip: SimTip {
+                    prev_hash: t.prev_hash,
+                    nbits: t.bits,
+                    height: t.height - 1,
+                },
+                ..Default::default()
+            });
+            let sim = sim.await.unwrap();
+            let mut cfg = ClientConfig::new(
+                sim.pool_addr.to_string(),
+                sim.jds_addr.to_string(),
+                sim.authority_pubkey,
+                "hub1",
+            );
+            cfg.check_share_target = false;
+            let (h, events) = sv2_link::connect(cfg).await.unwrap();
+            let _sim = sim;
+            Self { _sim, h, events }
+        }
+
+        /// Leave `free` places in the session's queue, all of the reserve. It takes nothing off
+        /// it until the test, on its one thread, yields.
+        pub(crate) fn fill(&self, free: usize) {
+            while self.h.submit_share(FILLER, share(0), 0).is_ok() {}
+            for _ in free..COMMAND_QUEUE_RESERVE {
+                self.h.push_solution(FILLER, share(0)).unwrap();
+            }
+        }
+
+        /// Let the queue empty, with `flush` tried again until all is sent. What the session
+        /// said of it, in order.
+        pub(crate) async fn drain(&mut self, mut flush: impl FnMut() -> Flushed) -> Vec<Event> {
+            let mut said = Vec::new();
+            let mut sent = false;
+            loop {
+                if !sent {
+                    let flushed = flush();
+                    assert_ne!(flushed, Flushed::Ended);
+                    sent = flushed == Flushed::Sent && self.h.push_solution(LAST, share(0)).is_ok();
+                }
+                let ev = tokio::time::timeout(Duration::from_secs(10), self.events.recv());
+                match ev.await.expect("no event").expect("the session ended") {
+                    Event::SolutionNotPushed { job: LAST, .. } => return said,
+                    Event::SolutionNotPushed { job: FILLER, .. }
+                    | Event::ShareDropped { job: FILLER, .. } => {}
+                    ev => said.push(ev),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2292,5 +2523,79 @@ mod tests {
         let log = sim.log();
         assert!(log.custom_jobs.len() > before);
         assert!(log.custom_jobs.last().unwrap().result.is_ok());
+    }
+
+    /// A session with no room left keeps a block's `PushSolution` and its share for the next
+    /// time, in their order, drops the other shares alone, and does not end for it.
+    #[tokio::test]
+    async fn a_full_session_holds_a_block_and_drops_the_other_shares() {
+        use sv2_link::client::Share;
+        use sv2_link::sim::{Sim, SimConfig};
+
+        let sim = Sim::start(SimConfig::default()).await.unwrap();
+        let cfg = ClientConfig::new(
+            sim.pool_addr.to_string(),
+            sim.jds_addr.to_string(),
+            sim.authority_pubkey,
+            "hub1",
+        );
+        let (h, _events) = sv2_link::connect(cfg).await.unwrap();
+        let share = |nonce: u32| Share {
+            nonce,
+            ntime: 1,
+            version: 0x2000_0000,
+            extranonce: vec![0; 16],
+        };
+        // Those of a block have a `solution` in what follows.
+        let out = |nonce: u32| Outgoing::Share {
+            sv2_job: 1,
+            tag: u64::from(nonce),
+            share: share(nonce),
+            is_block: [2, 5, 7, 9].contains(&nonce),
+        };
+        let solution = |nonce: u32| Outgoing::Solution {
+            sv2_job: 1,
+            share: share(nonce),
+        };
+        let what = |out: &[Outgoing]| -> Vec<(bool, u32)> {
+            out.iter()
+                .map(|o| match o {
+                    Outgoing::Solution { share, .. } => (true, share.nonce),
+                    Outgoing::Share { share, .. } => (false, share.nonce),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // Nothing here yields to the session: it takes nothing off its queue meanwhile.
+        while h.submit_share(1, share(0), 0).is_ok() {}
+        let (refused, again) = send_out(&h, vec![out(1), solution(2), out(2), out(3)]).unwrap();
+        assert_eq!((refused, again.len()), (vec![1, 3], 0), "a block has room");
+        // Its share too when it comes alone: its solution went before, or was not to be sent.
+        let (refused, again) = send_out(&h, vec![out(9), out(8)]).unwrap();
+        assert_eq!((refused, again.len()), (vec![8], 0));
+
+        while h.push_solution(1, share(0)).is_ok() {}
+        let batch = || vec![out(4), solution(5), out(5), out(6), solution(7), out(7)];
+        let (refused, again) = send_out(&h, batch()).unwrap();
+        assert_eq!(refused, [4, 6]);
+        assert_eq!(what(&again), [(true, 5), (false, 5), (true, 7), (false, 7)]);
+        // A session being left has no next time, and its shares are answered for.
+        assert_eq!(send_last(&h, batch()).unwrap(), [4, 6, 5, 7]);
+
+        // The queue empties, and what was held goes.
+        let t0 = std::time::Instant::now();
+        let mut again = again;
+        while !again.is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (refused, left) = send_out(&h, again).unwrap();
+            assert!(refused.is_empty());
+            again = left;
+        }
+        h.close();
+        while send_out(&h, vec![solution(8)]).is_ok() {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

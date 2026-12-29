@@ -37,7 +37,7 @@ use hubledger::fpps::{self as hf, PoolTerms, Terms, TermsVersion, METHOD, TERMS_
 
 /// Blocks read for the pool's payments per round.
 const SCAN_BATCH: u32 = 20;
-/// How far a reorg rewinds the payment scan.
+/// How far a reorg rewinds the payment scan when no block scanned before it is recorded.
 const SCAN_REWIND: u32 = 10;
 /// How long before a day that is not final yet is tried again.
 const NOT_FINAL_RETRY_MS: u64 = 10_000;
@@ -242,6 +242,13 @@ impl Engine {
             Ok(Some(script)) => Some(ScanPlan {
                 script,
                 position: self.fpps.scan,
+                scanned: match self.store.scanned_blocks() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("reading the scanned blocks: {e:#}");
+                        return None;
+                    }
+                },
                 // A first scan starts with the blocks of the first day to settle, so that
                 // it has their rewards: a pruned node has dropped them by settlement.
                 start_s: hf::first_day(&self.terms)
@@ -335,13 +342,16 @@ impl Engine {
                 self.check_store("upstream payments", r);
                 self.fpps.scan = Some((to, None));
             }
-            ScanStep::Rewind(from) => {
+            ScanStep::Rewind { from, below } => {
                 tracing::warn!(
                     "the chain left a scanned block: reading the pool's payments again from {from}"
                 );
-                let r = self.store.rewind_upstream_payments(from).map(|_| ());
+                let r = self
+                    .store
+                    .rewind_upstream_payments(from, below.as_ref())
+                    .map(|_| ());
                 self.check_store("upstream payments", r);
-                self.fpps.scan = Some((from, None));
+                self.fpps.scan = Some((from, below));
             }
             ScanStep::Blocks {
                 found,
@@ -459,10 +469,18 @@ impl Engine {
         }
         // The snapshot current at the day's close gives each miner's rate.
         let closing = self.store.snapshot_before(Path::Upstream, end)?;
-        let leaves: HashMap<Key32, LedgerLeaf> = closing
-            .and_then(|seq| self.load_snapshot(Path::Upstream, seq))
-            .map(|s| s.leaves.into_iter().map(|l| (l.miner_npub, l)).collect())
-            .unwrap_or_default();
+        // Without it no day is settled: the hub's default rate, and no script, are not what the
+        // miners agreed to, and a day is settled once.
+        let leaves: HashMap<Key32, LedgerLeaf> = match closing {
+            Some(seq) => self
+                .read_snapshot(Path::Upstream, seq)?
+                .ok_or_else(|| anyhow::anyhow!("its closing snapshot {seq} is gone"))?
+                .leaves
+                .into_iter()
+                .map(|l| (l.miner_npub, l))
+                .collect(),
+            None => HashMap::new(),
+        };
         let mut rows = Vec::new();
         let mut entries = Vec::new();
         let mut scripts = Vec::new();
@@ -895,6 +913,9 @@ pub struct AccountingPlan {
 pub struct ScanPlan {
     pub script: Vec<u8>,
     pub position: Option<(u32, Option<Key32>)>,
+    /// `(height, hash)` of the blocks scanned and still recorded, newest first: where a chain
+    /// that left some of them left it is looked for among these.
+    pub scanned: Vec<(u32, Key32)>,
     pub start_s: Option<u64>,
 }
 
@@ -917,8 +938,12 @@ pub enum ScanStep {
     /// The first scan: start at this height (the block after the tip).
     Start(u32),
     /// The block below the position is no longer the one scanned (a reorg):
-    /// forget the payments from this height and read again from it.
-    Rewind(u32),
+    /// forget the payments from this height, the first the chain does not share with what was
+    /// scanned, and read again from it. `below` is the block under it, if it is known.
+    Rewind {
+        from: u32,
+        below: Option<Key32>,
+    },
     /// Blocks read: the outputs paying the script, `(txid, vout, sats,
     /// height, block hash, block time)`, the blocks' rewards as `getblockstats`
     /// gave them, and the new position.
@@ -983,9 +1008,33 @@ pub fn read_accounting(plan: &AccountingPlan, cache: &mut RateCache) -> Accounti
     AccountingReads { scan, rate }
 }
 
+/// Where the chain, its tip at `tip`, parts from the blocks `sp` scanned: the one below `next`
+/// is not the chain's. However deep that is, what is recorded of blocks the chain left goes, and
+/// what it has in their place is read.
+fn fork_of(chain: &dyn ChainBackend, sp: &ScanPlan, next: u32, tip: u32) -> ScanStep {
+    for (height, hash) in sp.scanned.iter().filter(|(h, _)| *h < next && *h <= tip) {
+        match chain.header_at(*height) {
+            Ok(Some(hdr)) if hdr.hash == hash.0 => {
+                return ScanStep::Rewind {
+                    from: height + 1,
+                    below: Some(*hash),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return ScanStep::Error(format!("block {height}: {e:#}")),
+        }
+    }
+    // It has none of them.
+    let oldest = sp.scanned.last().map_or(next, |(h, _)| *h);
+    ScanStep::Rewind {
+        from: oldest.min(next.saturating_sub(SCAN_REWIND)),
+        below: None,
+    }
+}
+
 fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
-    let tip = match chain.tip() {
-        Ok(t) => t.0,
+    let (tip, tip_hash) = match chain.tip() {
+        Ok(t) => t,
         Err(e) => return ScanStep::Error(format!("the tip: {e:#}")),
     };
     let Some((mut next, mut last)) = sp.position else {
@@ -999,10 +1048,18 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
             Err(e) => ScanStep::Error(format!("where to start: {e}")),
         };
     };
-    // Nothing new. A reorg at the tip shows when the next block comes: the
-    // block below it is then not the one scanned.
+    // Nothing new, unless the chain's tip is not the block scanned at its height: it left that
+    // one, for a chain no longer than it was, or shorter with more work. A node that is only
+    // behind, reading its chain again say, has the same block there.
     if next > tip {
-        return ScanStep::Idle;
+        let there = match last {
+            Some(h) if next == tip + 1 => Some(h),
+            _ => sp.scanned.iter().find(|(h, _)| *h == tip).map(|(_, h)| *h),
+        };
+        return match there {
+            Some(h) if h.0 != tip_hash => fork_of(chain, sp, next, tip),
+            _ => ScanStep::Idle,
+        };
     }
     // Pruned from under the scan: as when the hub was down longer than the node keeps
     // blocks. Asked when the scan is that far behind, or a block would not read.
@@ -1022,7 +1079,7 @@ fn read_scan(chain: &dyn ChainBackend, sp: &ScanPlan) -> ScanStep {
     if let (Some(h), true) = (last, next > 0) {
         match chain.header_at(next - 1) {
             Ok(Some(hdr)) if hdr.hash == h.0 => {}
-            Ok(_) => return ScanStep::Rewind(next.saturating_sub(SCAN_REWIND)),
+            Ok(_) => return fork_of(chain, sp, next, tip),
             Err(e) => return ScanStep::Error(format!("block {}: {e:#}", next - 1)),
         }
     }
@@ -1141,6 +1198,8 @@ mod tests {
         mem: Mutex<MemChain>,
         pays: Mutex<Vec<Pay>>,
         pruned_below: Mutex<u32>,
+        /// The blocks from here on are another branch's than [`Chain::hash`] says.
+        forked_at: Mutex<Option<u32>>,
     }
 
     impl Chain {
@@ -1149,11 +1208,20 @@ mod tests {
                 mem: Mutex::new(MemChain::from_times(blocks)),
                 pays: Mutex::new(vec![]),
                 pruned_below: Mutex::new(0),
+                forked_at: Mutex::new(None),
             }
         }
 
         fn hash(h: u32) -> Hash32 {
             hubledger::sha256(&h.to_le_bytes())
+        }
+
+        /// The block at `h` as the chain is now.
+        fn at(&self, h: u32) -> Hash32 {
+            match *self.forked_at.lock().unwrap() {
+                Some(f) if h >= f => hubledger::sha256(&[&h.to_le_bytes()[..], b"fork"].concat()),
+                _ => Self::hash(h),
+            }
         }
 
         fn held(&self, height: u32) -> anyhow::Result<()> {
@@ -1173,7 +1241,7 @@ mod tests {
             let tip = m.blocks.last().unwrap().facts;
             Ok(Template {
                 height: tip.height + 1,
-                prev_hash: Self::hash(tip.height),
+                prev_hash: self.at(tip.height),
                 version: 0x2000_0000,
                 bits: 0x207f_ffff,
                 curtime: tip.time + 1,
@@ -1187,7 +1255,7 @@ mod tests {
         }
         fn tip(&self) -> anyhow::Result<(u32, Hash32)> {
             let h = self.mem.lock().unwrap().blocks.len() as u32 - 1;
-            Ok((h, Self::hash(h)))
+            Ok((h, self.at(h)))
         }
         fn submit_block(&self, _: &[u8]) -> anyhow::Result<Option<String>> {
             Ok(Some("no".into()))
@@ -1201,7 +1269,7 @@ mod tests {
         fn header_at(&self, height: u32) -> anyhow::Result<Option<HeaderInfo>> {
             let m = self.mem.lock().unwrap();
             Ok(m.blocks.get(height as usize).map(|b| HeaderInfo {
-                hash: Self::hash(height),
+                hash: self.at(height),
                 facts: b.facts,
             }))
         }
@@ -1234,7 +1302,7 @@ mod tests {
                     });
                 }
             }
-            Ok(Some((Self::hash(height), txs)))
+            Ok(Some((self.at(height), txs)))
         }
     }
 
@@ -1573,7 +1641,7 @@ mod tests {
         assert!(scanned_from <= tip + 1);
         // The scan started at the first day's blocks and reads 20 a round;
         // rewind to read the paying block.
-        e.store.rewind_upstream_payments(tip).unwrap();
+        e.store.rewind_upstream_payments(tip, None).unwrap();
         e.fpps.scan = Some((tip, None));
         step(&mut e);
         let paid = e.store.upstream_payments(0, u64::MAX / 2).unwrap();
@@ -1641,7 +1709,9 @@ mod tests {
 
         // Pruned from under the scan: far behind, and near the tip.
         for behind in [tip - 5, 5] {
-            e.store.rewind_upstream_payments(tip - behind).unwrap();
+            e.store
+                .rewind_upstream_payments(tip - behind, None)
+                .unwrap();
             e.fpps.scan = Some((tip - behind, None));
             let alerts = e.alerts.len();
             step(&mut e);
@@ -1651,6 +1721,132 @@ mod tests {
             step(&mut e);
             assert_eq!(e.fpps.scan.map(|s| s.0), Some(tip + 1));
         }
+    }
+
+    /// A chain of `n` blocks ten minutes apart from the day before `day0`, a hub on it that has
+    /// scanned them all, and its payout script.
+    fn scanned(n: u32, day0: u64, name: &str) -> (Engine, Arc<Chain>, Clock, Vec<u8>) {
+        let start = ((day0 - 1) * 86_400) as u32;
+        let blocks: Vec<_> = (0..n)
+            .map(|i| (start + i * 600, 0x1d00_ffff, SUB, 1_000))
+            .collect();
+        let chain = Arc::new(Chain::new(&blocks));
+        let script = [&[0x00, 0x14][..], &[7; 20]].concat();
+        let clock = Clock::starting_at(day0 * DAY_MS + 3_600_000);
+        let e = Engine::with_clock(
+            cfg(&script),
+            SigningKey::from_seed(name),
+            chain.clone(),
+            None,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+        (e, chain, clock, script)
+    }
+
+    fn scan_all(e: &mut Engine, chain: &Chain) {
+        let tip = chain.tip().unwrap().0;
+        for _ in 0..100 {
+            step(e);
+            if e.fpps
+                .scan
+                .is_some_and(|(next, last)| next == tip + 1 && last.is_some())
+            {
+                return;
+            }
+        }
+        panic!("the scan stands at {:?}, the tip at {tip}", e.fpps.scan);
+    }
+
+    /// The chain leaves 25 blocks the scan has read, which is more than it reads in a round. What
+    /// the pool paid in them is no longer paid, and is read from the blocks that took their
+    /// place; what it paid below the fork stands.
+    #[test]
+    fn a_deep_reorg_is_scanned_again_from_the_fork() {
+        for shorter in [0u32, 3] {
+            let (mut e, chain, _, script) = scanned(400, 20_000, "fpps-reorg");
+            let (tip, fork) = (399u32, 375u32);
+            let pay = |h: u32, id: u8, sats: u64| (h, [id; 32], script.clone(), sats);
+            *chain.pays.lock().unwrap() = vec![
+                pay(fork - 1, 1, 100),
+                pay(fork, 2, 200),
+                pay(fork + 2, 3, 300),
+                pay(tip, 4, 400),
+            ];
+            scan_all(&mut e, &chain);
+            let paid = |e: &Engine| -> Vec<(u32, u8, u64)> {
+                let rows = e.store.upstream_payments(0, u64::MAX / 2).unwrap();
+                rows.iter()
+                    .map(|p| (p.height, p.txid.0[0], p.sats))
+                    .collect()
+            };
+            assert_eq!(paid(&e).len(), 4);
+            // The new chain has the first of the three, later; and may be shorter by blocks,
+            // where it has more work in them.
+            *chain.forked_at.lock().unwrap() = Some(fork);
+            *chain.pays.lock().unwrap() = vec![pay(fork - 1, 1, 100), pay(fork + 5, 2, 200)];
+            let len = chain.mem.lock().unwrap().blocks.len() - shorter as usize;
+            chain.mem.lock().unwrap().blocks.truncate(len);
+            scan_all(&mut e, &chain);
+            assert_eq!(
+                paid(&e),
+                vec![(fork - 1, 1, 100), (fork + 5, 2, 200)],
+                "shorter by {shorter}"
+            );
+            let rewards = e.store.block_rewards(0, u64::MAX / 2).unwrap();
+            let tip = chain.tip().unwrap().0;
+            assert_eq!(rewards.last().unwrap().height, tip);
+            for r in rewards {
+                assert_eq!(r.hash.0, chain.at(r.height), "block {}", r.height);
+            }
+        }
+    }
+
+    /// The snapshot that says what each miner donates, and where it is paid, does not read: the
+    /// day is not settled on the hub's defaults, which would credit it wrong for good.
+    #[test]
+    fn a_day_is_not_settled_without_its_closing_snapshot() {
+        let day0 = 20_000u64;
+        // Two days and a half: day0 is final.
+        let (mut e, chain, clock, _) = scanned(144 * 2 + 72, day0, "fpps-unreadable");
+        let miner = Key32([0x11; 32]);
+        e.state.upstream.ledger.credit(miner, 1);
+        let seq = e.take_snapshot(Path::Upstream, 1).unwrap().snapshot_seq;
+        scan_all(&mut e, &chain);
+        let ms = (day0 * DAY_MS + 4_000_000) as i64;
+        e.store
+            .conn()
+            .execute(
+                "INSERT INTO receipts (seq, share_hash, npub, path, snapshot_seq, scale_gen,
+                   local_target, d_fp_after, stored_score_after, total_stored_after, unix_ms, sig)
+                 VALUES (1, ?1, ?2, 'upstream', 1, 0, ?3, '1', '1', '1', ?4, ?5)",
+                rusqlite::params![
+                    &[5u8; 32][..],
+                    &miner.0[..],
+                    0x1d00_ffff,
+                    ms,
+                    &[0u8; 64][..]
+                ],
+            )
+            .unwrap();
+        let n = e
+            .store
+            .conn()
+            .execute(
+                "UPDATE snapshots SET leaves = x'01' WHERE path = 'upstream'",
+                [],
+            )
+            .unwrap();
+        assert!(n > 0);
+        e.state.upstream.snapshots.clear();
+        clock.advance_ms(DAY_MS as i64);
+        e.fpps.next_try_ms = 0;
+        step(&mut e);
+        assert_eq!(e.fpps.last_settled, None, "settled without snapshot {seq}");
+        assert!(e.store.upstream_days(None, day0, day0).unwrap().is_empty());
+        assert!(e.state.ledger_entries.is_empty());
+        assert!(e.storage_error.is_some());
     }
 
     /// An upstream job is stale once the path has a job, or (a custom job)

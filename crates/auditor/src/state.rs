@@ -53,6 +53,11 @@ pub struct EhashSeen {
     pub hold_ms: u64,
     /// By keyset id.
     pub keysets: std::collections::BTreeMap<String, KeysetSeen>,
+    /// Verified issuance `(federation, upstream)` path parts pinned per miner hex
+    /// and issuance id so a hub cannot shift path attribution between runs.
+    #[serde(default)]
+    pub miner_issuances:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, (u64, u64)>>,
 }
 
 /// One keyset as rule 12 last read it.

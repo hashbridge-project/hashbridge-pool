@@ -229,14 +229,11 @@ impl Engine {
     }
 
     /// The database could not take these blocks, and nothing else is accounted: they are
-    /// submitted all the same, from memory. The pool gets no share the hub has no record of.
+    /// submitted all the same, from memory, and what waits for that goes out after it: a custom
+    /// job's block is the pool's to pay for, whatever the hub can write down.
     pub(super) fn enqueue_unsaved(&mut self, blocks: impl IntoIterator<Item = PendingBlockSubmit>) {
         for mut b in blocks {
             b.saved = false;
-            b.deferred_sv2_pool_share = None;
-            if let Some((_, _, items)) = b.deferred_account_sv2.as_mut() {
-                items.retain(|i| matches!(i, crate::accounts::AccountOutgoing::Solution { .. }));
-            }
             tracing::error!(
                 block = %btc::display_hex(&b.block_hash.0),
                 height = b.height,
@@ -246,16 +243,16 @@ impl Engine {
         }
     }
 
-    /// The hub has stopped accounting, and a share still comes in: if it is a block on a job
-    /// the hub assembled, the block is submitted.
+    /// The hub has stopped accounting, and a share still comes in: if it is a block it is
+    /// submitted, by whoever has its transactions: `bitcoind` where the hub assembled the job, and
+    /// after it the JDS and the pool of a custom job; the node or the SV1 pool where they did.
     pub(super) fn emergency_block(&mut self, p: &SubmitParams) {
         let Some(job) = self.jobs.get(&p.job_id).cloned() else {
             return;
         };
         let (lo, hi) = self.ntime_range(&job);
-        if !self.async_block_submit
-            || job.node.is_some()
-            || job.sv1.is_some()
+        let elsewhere = job.node.is_some() || job.sv1.is_some();
+        if !(self.async_block_submit || elsewhere)
             || p.extranonce1.len() != btc::EXTRANONCE1_SIZE
             || p.extranonce2.len() != btc::EXTRANONCE2_SIZE
             || p.ntime < lo
@@ -279,9 +276,75 @@ impl Engine {
         {
             return;
         }
+        if let Some(node) = &job.node {
+            tracing::error!(block = %btc::display_hex(&hash), "sending the node a block the database could not record");
+            let row = HubShareRow {
+                share_hash: Key32(hash),
+                snapshot_seq: job.snapshot_seq,
+                height: job.template.height,
+                sent_ms: self.now(),
+                accepted: None,
+                reason: Some("no answer from the node yet".into()),
+                block: true,
+            };
+            self.queue_node_submit(node, row, p);
+            return;
+        }
+        if let Some(s) = &job.sv1 {
+            let in_mask = (p.version ^ s.job_version) & !s.version_mask == 0;
+            let queued = |r: &PoolShareRow| r.share_hash.0 == hash;
+            match job.account {
+                _ if !in_mask => {}
+                // To that miner's own session at the pool, never the operator's.
+                Some(account) => {
+                    self.emergency_account_sv1_block(account, &job, s, Key32(hash), s.share(p))
+                }
+                None if self.sv2.pending.values().any(queued) => {}
+                None => self.forward_sv1_share(&job, s, Key32(hash), p, true),
+            }
+            return;
+        }
+        let share_hash = Key32(hash);
+        if self
+            .pending_blocks
+            .iter()
+            .any(|b| b.block_hash == share_hash)
+        {
+            return;
+        }
+        let (mut solution, mut pool_share, mut account_sv2) = (None, None, None);
+        if let Some(s) = &job.sv2 {
+            let share = sv2_upstream::share(
+                &s.fixed,
+                &p.extranonce1,
+                &p.extranonce2,
+                p.ntime,
+                p.nonce,
+                p.version,
+            );
+            if let Some(account) = job.account {
+                account_sv2 = self.emergency_account_sv2_block(account, &job, s, share_hash, share);
+            } else if s.session == self.sv2.session && self.sv2.channel.is_some() {
+                // Its tag has no row: the pool's verdict on it is written nowhere.
+                let (sv2_job, tag) = (s.sv2_job, self.sv2.next_tag);
+                self.sv2.next_tag += 1;
+                let sol = Outgoing::Solution {
+                    sv2_job,
+                    share: share.clone(),
+                };
+                solution = Some((s.session, sol));
+                let share = Outgoing::Share {
+                    sv2_job,
+                    tag,
+                    share,
+                    is_block: true,
+                };
+                pool_share = Some((s.session, share));
+            }
+        }
         let segwit = job.template.witness_commitment.is_some();
         let block = PendingBlockSubmit {
-            block_hash: Key32(hash),
+            block_hash: share_hash,
             prev_hash: job.template.prev_hash,
             height: job.template.height,
             value: job.template.coinbase_value,
@@ -294,9 +357,9 @@ impl Engine {
             saved: false,
             created_ms: self.now(),
             raw_block: btc::block_bytes(&header, &coinbase, segwit, &job.template.txs),
-            deferred_sv2_solution: None,
-            deferred_sv2_pool_share: None,
-            deferred_account_sv2: None,
+            deferred_sv2_solution: solution,
+            deferred_sv2_pool_share: pool_share,
+            deferred_account_sv2: account_sv2,
             deferred_sidecar: None,
         };
         self.enqueue_unsaved([block]);
@@ -444,6 +507,7 @@ impl Engine {
             if live(self, sess) && latest {
                 self.sv2.outbox.push(msg);
             } else {
+                self.metrics.upstream_solutions_not_pushed += 1;
                 tracing::info!(
                     session = sess,
                     "a block's PushSolution is dropped: the JDS has moved on from its job"
@@ -504,6 +568,7 @@ impl Engine {
     /// With the database failing its row stays queued, bytes and all: the next start submits it
     /// again, finds that the node has it, and records what this one could not.
     pub fn commit_block_accepted(&mut self, p: &PendingBlockSubmit) {
+        self.racing_blocks.remove(&p.block_hash);
         if self.recorded_blocks.insert(p.block_hash) {
             self.metrics.blocks_found += 1;
             tracing::info!(
@@ -564,7 +629,8 @@ impl Engine {
 
     /// Commit a rejected or stale block outcome from the off-lock submitter.
     pub fn commit_block_rejected(&mut self, p: &PendingBlockSubmit, reason: String) {
-        if reason.contains("inconclusive") || reason.contains("duplicate") {
+        self.racing_blocks.remove(&p.block_hash);
+        if has_the_block(&reason) {
             self.metrics.stale_blocks += 1;
             tracing::info!(hash = %btc::display_hex(&p.block_hash.0), "stale block ({reason})");
         } else {
@@ -613,8 +679,30 @@ pub fn release_block_dispatches(engine: &crate::SharedEngine, p: &mut PendingBlo
     }
 }
 
+/// Whether `bitcoind` answered that it has the block, without saying that it is the chain's:
+/// `inconclusive`, or a `duplicate` of one. Not `duplicate-invalid`: that block is no rival.
+pub(super) fn has_the_block(answer: &str) -> bool {
+    !answer.contains("invalid") && (answer.contains("inconclusive") || answer.contains("duplicate"))
+}
+
+/// Whether the main chain has the block `hash` at `height`. `None` while it cannot be told: the
+/// node does not answer, or the chain has not gone on from the block's height, where two rivals
+/// are as good as each other.
+pub(super) fn in_chain(chain: &dyn ChainBackend, hash: &Hash32, height: u32) -> Option<bool> {
+    let (at, tip) = chain.tip().ok()?;
+    if tip == *hash {
+        return Some(true);
+    }
+    if at <= height {
+        return None;
+    }
+    let there = chain.header_at(height).ok()??;
+    Some(there.hash == *hash)
+}
+
 /// `bitcoind`'s answer to a submission, recorded. Whether it is the last word: an RPC that
-/// failed, or a node that has yet to read the block's parent, is asked again.
+/// failed, or a node that has yet to read the block's parent, is asked again, and one that has the
+/// block and not in its chain is asked, once the chain goes on, whose block that has.
 pub fn block_answered(
     engine: &crate::SharedEngine,
     p: &PendingBlockSubmit,
@@ -623,6 +711,10 @@ pub fn block_answered(
     match answer {
         Ok(None) => engine.lock().unwrap().commit_block_accepted(p),
         Ok(Some(r)) if r.contains("prev-blk-not-found") => return false,
+        Ok(Some(r)) if has_the_block(&r) => {
+            engine.lock().unwrap().racing_blocks.insert(p.block_hash, r);
+            return false;
+        }
         Ok(Some(r)) => engine.lock().unwrap().commit_block_rejected(p, r),
         Err(e) => {
             tracing::warn!(
@@ -635,14 +727,24 @@ pub fn block_answered(
     true
 }
 
-/// Ask `bitcoind` for `p` again. Once the tip has moved past its parent, once more only: a
-/// duplicate it had taken already, or a rival won. Whether that ends it.
+/// Ask `bitcoind` for `p` again. Once the tip has moved past its parent, once more only. A block
+/// it has is not given to it again: the chain says whether that or a rival won. Whether that ends
+/// it.
 pub fn retry_pending_block(
     chain: &dyn ChainBackend,
     engine: &crate::SharedEngine,
     p: &PendingBlockSubmit,
     raw: &[u8],
 ) -> bool {
+    let racing = engine
+        .lock()
+        .unwrap()
+        .racing_blocks
+        .get(&p.block_hash)
+        .cloned();
+    if let Some(reason) = racing {
+        return race_ended(chain, engine, p, reason);
+    }
     if let Ok((height, tip)) = chain.tip() {
         if tip == p.block_hash.0 {
             engine.lock().unwrap().commit_block_accepted(p);
@@ -656,8 +758,19 @@ pub fn retry_pending_block(
             if behind {
                 return false;
             }
+            if let Ok(Some(r)) = &answer {
+                if has_the_block(r) {
+                    let mut g = engine.lock().unwrap();
+                    g.racing_blocks.insert(p.block_hash, r.clone());
+                    drop(g);
+                    return race_ended(chain, engine, p, r.clone());
+                }
+            }
+            // One it had taken before, its answer lost, and still in its chain.
+            let found = answer.is_err() && in_chain(chain, &p.block_hash.0, p.height) == Some(true);
             let mut g = engine.lock().unwrap();
             match answer {
+                _ if found => g.commit_block_accepted(p),
                 Ok(None) => g.commit_block_accepted(p),
                 Ok(Some(r)) => g.commit_block_rejected(p, r),
                 Err(e) => g.commit_block_superseded(
@@ -669,6 +782,22 @@ pub fn retry_pending_block(
         }
     }
     block_answered(engine, p, chain.submit_block(raw))
+}
+
+/// Record whose block the chain has where `bitcoind` has `p` and a rival, once it can be told.
+/// Whether it could.
+fn race_ended(
+    chain: &dyn ChainBackend,
+    engine: &crate::SharedEngine,
+    p: &PendingBlockSubmit,
+    reason: String,
+) -> bool {
+    match in_chain(chain, &p.block_hash.0, p.height) {
+        Some(true) => engine.lock().unwrap().commit_block_accepted(p),
+        Some(false) => engine.lock().unwrap().commit_block_rejected(p, reason),
+        None => return false,
+    }
+    true
 }
 
 /// Submit `pending` and retry until it is answered for, on this thread: what
@@ -818,7 +947,7 @@ mod tests {
     }
 
     /// A standalone hub on `path`'s database.
-    fn hub(chain: Arc<Slow>, path: &str) -> Engine {
+    fn hub(chain: Arc<dyn ChainBackend>, path: &str) -> Engine {
         let mut cfg = HubConfig::from_toml(
             "[identity]\nhub_nsec = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
              payout_script = \"51\"\n[[stratum]]\npath = \"federation\"\n",
@@ -922,6 +1051,136 @@ mod tests {
         assert!(e.take_pending_blocks().is_empty());
         assert_eq!(e.state.standalone_blocks.len(), 1);
         assert_eq!(chain.inner.blocks.lock().unwrap().len(), 1);
+    }
+
+    /// A node that has the hub's block and a rival of its height, and says so once the chain has
+    /// gone on from one of them.
+    struct Race {
+        inner: AcceptingTip,
+        answer: &'static str,
+        /// The hub's block, once it was submitted.
+        given: Mutex<Option<Hash32>>,
+        tip: Mutex<Option<(u32, Hash32)>>,
+        /// Whose block the chain has at height 2; `None`: it cannot be asked.
+        ours: Mutex<Option<bool>>,
+        calls: AtomicUsize,
+    }
+
+    impl Race {
+        fn new(answer: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                inner: AcceptingTip::new(1),
+                answer,
+                given: Mutex::new(None),
+                tip: Mutex::new(None),
+                ours: Mutex::new(None),
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl ChainBackend for Race {
+        fn anchor_script(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn template(&self) -> anyhow::Result<Template> {
+            Ok(AcceptingTip::template(&self.inner))
+        }
+        fn tip(&self) -> anyhow::Result<(u32, Hash32)> {
+            match *self.tip.lock().unwrap() {
+                Some(t) => Ok(t),
+                None => self.inner.tip(),
+            }
+        }
+        fn submit_block(&self, raw: &[u8]) -> anyhow::Result<Option<String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.given.lock().unwrap() = Some(hubledger::sha256d(&raw[..80]));
+            Ok(Some(self.answer.into()))
+        }
+        fn sign_payments(&self, _: &[u8], _: &[TxOut]) -> anyhow::Result<(Hash32, Vec<u8>)> {
+            anyhow::bail!("no wallet")
+        }
+        fn coinbase_at(&self, _: u32) -> anyhow::Result<Option<(Hash32, Vec<TxOut>)>> {
+            Ok(None)
+        }
+        fn header_at(&self, height: u32) -> anyhow::Result<Option<crate::chain::HeaderInfo>> {
+            assert_eq!(height, 2);
+            let Some(ours) = *self.ours.lock().unwrap() else {
+                anyhow::bail!("getblockhash: connection refused");
+            };
+            let given = self.given.lock().unwrap().unwrap();
+            Ok(Some(crate::chain::HeaderInfo {
+                hash: if ours { given } else { [0xee; 32] },
+                facts: hubledger::fpps::BlockFacts {
+                    height,
+                    time: 1,
+                    mediantime: 1,
+                    bits: 0x1f7f_ffff,
+                },
+            }))
+        }
+    }
+
+    /// `inconclusive`, and a `duplicate` of that kind, says that `bitcoind` has the block and the
+    /// chain goes, for now, by a rival of its height. Which of them pays is known once the chain
+    /// goes on: until then the block is neither lost nor found, and it is asked for only once.
+    #[test]
+    fn a_block_in_a_race_is_judged_by_the_chain() {
+        for answer in ["\"inconclusive\"", "\"duplicate-inconclusive\""] {
+            for wins in [true, false] {
+                let chain = Race::new(answer);
+                let mut e = hub(chain.clone(), &db(&format!("race-{}-{wins}", answer.len())));
+                e.enable_async_block_submit();
+                let hash = found(&mut e);
+                let p = e.take_pending_blocks().remove(0);
+                let raw = e.store.pending_block_raw(&hash).unwrap().unwrap();
+                let shared: crate::SharedEngine = Arc::new(Mutex::new(e));
+                let state = || {
+                    let g = shared.lock().unwrap();
+                    let (s, _) = g.store.pending_block_state(&hash).unwrap().unwrap();
+                    s
+                };
+                *chain.tip.lock().unwrap() = Some((2, [0xee; 32]));
+                let first = chain.submit_block(&raw);
+                assert!(
+                    !block_answered(&shared, &p, first),
+                    "{answer}: not yet known"
+                );
+                assert_eq!(state(), "queued");
+                for _ in 0..3 {
+                    assert!(!retry_pending_block(&*chain, &shared, &p, &raw));
+                }
+                // The chain went on, and the node could not say from which.
+                *chain.tip.lock().unwrap() = Some((3, [0xdd; 32]));
+                assert!(!retry_pending_block(&*chain, &shared, &p, &raw));
+                assert_eq!(state(), "queued");
+                *chain.ours.lock().unwrap() = Some(wins);
+                assert!(retry_pending_block(&*chain, &shared, &p, &raw));
+                assert_eq!(state(), if wins { "accepted" } else { "rejected" });
+                assert_eq!(chain.calls.load(Ordering::SeqCst), 1, "given once");
+                let g = shared.lock().unwrap();
+                assert_eq!(g.state.standalone_blocks.len(), wins as usize);
+                assert_eq!(g.metrics.blocks_found, wins as u64);
+                assert_eq!(g.metrics.stale_blocks, !wins as u64);
+            }
+        }
+    }
+
+    /// The same where the hub submits under its lock, as a devnet's does.
+    #[test]
+    fn a_block_submitted_at_once_is_judged_by_the_chain_too() {
+        for wins in [true, false] {
+            let chain = Race::new("\"inconclusive\"");
+            let mut e = hub(chain.clone(), &db(&format!("race-sync-{wins}")));
+            e.refresh().unwrap();
+            *chain.tip.lock().unwrap() = Some((3, [0xdd; 32]));
+            *chain.ours.lock().unwrap() = Some(wins);
+            let job = e.current_job_on(Path::Federation).unwrap().clone();
+            let miner = SigningKey::from_seed("blocks-miner").pubkey();
+            let _ = e.submit(miner, "w1", &grind_job_share(&job, true));
+            assert_eq!(e.state.standalone_blocks.len(), wins as usize);
+            assert_eq!(e.metrics.stale_blocks, !wins as u64);
+        }
     }
 
     /// The database fails as a block's share is written: no credit, no receipt, the hub stops,

@@ -823,7 +823,6 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     let npub_hex = cfg.miner_npub.hex();
 
     let info = verified(src.hub_get("/hub", None)?, hub)?;
-    cx.report.notes.extend(src.notes());
     if fed {
         check_federation(
             &info,
@@ -991,6 +990,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
                             None,
                             format!("{why}, and answers that it has no upstream path"),
                         );
+                        cx.report.notes.extend(src.notes());
                         return Ok(finish(cx, memory));
                     }
                     None => return Err(SourceError::NotFound(b).into()),
@@ -1423,6 +1423,17 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         snaps.insert(seq, view.0);
     }
 
+    check_receipt_snapshot_bounds(
+        path,
+        &keys,
+        src,
+        &receipts,
+        &committed,
+        &snaps,
+        listed.as_deref(),
+        &mut cx,
+    )?;
+
     compare_relay_headers(cfg, &keys, src, &snaps, &mut cx);
 
     if fed {
@@ -1609,9 +1620,26 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
     let serves_upstream = has_upstream_receipts_api || has_account_endpoint || !fed;
     let Fetched {
         receipts: up_receipts,
+        seqs: up_seqs,
         read_ms: up_read_ms,
         ..
     } = upstream_read.unwrap_or_default();
+    if fed && !up_receipts.is_empty() {
+        let up_pairs: Vec<(u64, Receipt)> = up_seqs
+            .into_iter()
+            .zip(up_receipts.iter().cloned())
+            .collect();
+        check_receipt_snapshot_bounds(
+            Path::Upstream,
+            &keys,
+            src,
+            &up_pairs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            None,
+            &mut cx,
+        )?;
+    }
 
     // H2: cross-path share_hash deduplication against the *other* path's receipts
     // (arrangement-1 upstream receipts on a federation audit, or federation receipts
@@ -1955,6 +1983,12 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             .filter(|k| k.miner == cfg.miner_npub),
         // Read once the chain is scanned, as rule 3 above has.
         payments_from: src.payments_from_height(),
+        hub_has_fpps_pool: (!info["upstream"]["pool"].is_null()
+            && info["upstream"]["pool"].as_str() != Some(""))
+            || info["upstream"]["pools"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            || (!info["upstream_pool"].is_null() && info["upstream_pool"].as_str() != Some("")),
     };
     let up = if !fed {
         let rs: Vec<Receipt> = receipts.iter().map(|r| r.1.clone()).collect();
@@ -2181,7 +2215,32 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
         // redemptions) and the eHash the miner was verifiably issued.
         // The federation audit counts both paths' dues when the hub has an upstream, so
         // both paths' eHash too: what a mint took from the upstream balance was paid.
-        // The parts are the hub's own account; the federation audit's sum holds it to it.
+        // The parts are pinned across runs in state_file (`EhashSeen::miner_issuances`);
+        // the federation audit's combined sum holds the split across both paths.
+        if fed && up.is_none() && eh.verified.1 > 0 {
+            cx.fail(
+                12,
+                None,
+                format!(
+                    "12(a): hub attributed {} sats of eHash to upstream while serving no \
+                     upstream terms or receipts",
+                    eh.verified.1
+                ),
+            );
+        }
+        if !fed
+            && eh.verified.1 > 0
+            && info["paths"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x == "federation"))
+        {
+            cx.report.notes.push(format!(
+                "upstream-only Rule 5 credits {} sats of hub-attributed upstream eHash; run \
+                 the federation audit with [rules] state_file to cross-check combined dues \
+                 across both paths and pin each issuance's parts",
+                eh.verified.1
+            ));
+        }
         let minted = match (fed, up.is_some()) {
             (true, true) => eh.verified.0.saturating_add(eh.verified.1),
             (true, false) => eh.verified.0,
@@ -2259,6 +2318,7 @@ pub fn audit_with(cfg: &AuditConfig, src: &dyn Sources, memory: &Memory) -> Resu
             }
         }
     }
+    cx.report.notes.extend(src.notes());
     Ok(finish(cx, memory))
 }
 
@@ -2448,6 +2508,21 @@ fn served_receipt(
         || rc.miner_npub != cfg.miner_npub
     {
         return Err("has a bad signature or wrong keys".into());
+    }
+    let Some(target) =
+        hubledger::target::from_compact_checked(rc.local_target).filter(|t| !t.is_zero())
+    else {
+        return Err(format!("has invalid local_target {:08x}", rc.local_target));
+    };
+    if !hubledger::target::meets(&rc.share_hash.0, target) {
+        return Err(format!(
+            "share {} does not meet local_target {:08x}",
+            rc.share_hash.short(),
+            rc.local_target
+        ));
+    }
+    if rc.snapshot_seq == u32::MAX {
+        return Err("names impossible snapshot_seq u32::MAX".into());
     }
     if rc.d_fp_after > hubledger::scoring::ONE_FP {
         return Err("D exceeds one".into());
@@ -2659,6 +2734,8 @@ pub fn parse_counter(s: &str) -> Result<(u64, AcceptedMode)> {
 struct Fetched {
     /// Those that are the miner's ([`served_receipt`]), in issue order.
     receipts: Vec<Receipt>,
+    /// Receipt sequence numbers matching `receipts`.
+    seqs: Vec<u64>,
     /// The hub's time on the last page: every receipt issued before it is among them.
     read_ms: u64,
     /// Why each of the others is not, for rule 2.
@@ -2693,13 +2770,15 @@ fn fetch_receipts(
         let body = verified(env, hub)?;
         let page = body["receipts"].as_array().cloned().unwrap_or_default();
         for r in &page {
+            let seq = r["seq"].as_u64().unwrap_or(0);
             match served_receipt(cfg, keys, path, r, out.read_ms) {
-                Ok(rc) => out.receipts.push(rc),
-                Err(why) => out.refused.push(format!(
-                    "{} receipt seq {} {why}",
-                    path.as_str(),
-                    r["seq"].as_u64().unwrap_or(0)
-                )),
+                Ok(rc) => {
+                    out.seqs.push(seq);
+                    out.receipts.push(rc);
+                }
+                Err(why) => out
+                    .refused
+                    .push(format!("{} receipt seq {seq} {why}", path.as_str())),
             }
         }
         match pages.next(page.len(), body["next"].as_u64())? {
@@ -2823,7 +2902,12 @@ fn upstream_commitments(
 /// The root a kind-38381 event commits for upstream snapshot `seq`: signed
 /// by the hub, `d = upstream:<seq>`, its content that snapshot's header, and
 /// its `root` tag that header's root.
-fn snapshot_event_root(keys: &HubKeys, seq: u32, ev: &Event) -> Result<Key32, String> {
+fn snapshot_event_root_on(
+    keys: &HubKeys,
+    path: Path,
+    seq: u32,
+    ev: &Event,
+) -> std::result::Result<(SnapshotHeader, Key32), String> {
     if !ev.verify() {
         return Err("does not verify".into());
     }
@@ -2833,16 +2917,17 @@ fn snapshot_event_root(keys: &HubKeys, seq: u32, ev: &Event) -> Result<Key32, St
     if ev.kind != kinds::SNAPSHOT_HEADER {
         return Err(format!("has kind {}", ev.kind));
     }
-    if ev.tag("d") != Some(format!("upstream:{seq}").as_str()) {
+    let want_d = format!("{}:{seq}", path.as_str());
+    if ev.tag("d") != Some(want_d.as_str()) {
         return Err(format!("names {:?}", ev.tag("d")));
     }
     let header = hex::decode(&ev.content)
         .map_err(|e| e.to_string())
         .and_then(|b| SnapshotHeader::from_bytes(&b).map_err(|e| format!("{e:?}")))
         .map_err(|e| format!("holds no snapshot header: {e}"))?;
-    if header.path != Path::Upstream
+    if header.path != path
         || header.snapshot_seq != seq
-        || header.hub_npub != keys.key_at(Path::Upstream, seq)
+        || header.hub_npub != keys.key_at(path, seq)
     {
         return Err("holds another snapshot's header".into());
     }
@@ -2850,7 +2935,11 @@ fn snapshot_event_root(keys: &HubKeys, seq: u32, ev: &Event) -> Result<Key32, St
     if ev.tag("root") != Some(hex::encode(root).as_str()) {
         return Err("has a root tag its header does not hash to".into());
     }
-    Ok(Key32(root))
+    Ok((header, Key32(root)))
+}
+
+fn snapshot_event_root(keys: &HubKeys, seq: u32, ev: &Event) -> std::result::Result<Key32, String> {
+    snapshot_event_root_on(keys, Path::Upstream, seq, ev).map(|(_, root)| root)
 }
 
 /// Rule 3 against the relays: the hub signed one header per snapshot, so a header
@@ -2976,6 +3065,169 @@ const MAX_FRESHNESS_FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
 /// Maximum allowed `rescale_log2_threshold` (spec default is 32; prevents high-threshold
 /// rescales such as 2^61 from shrinking Rule 7 spans).
 const MAX_RESCALE_LOG2_THRESHOLD: u32 = 32;
+
+/// Bound every receipt's `snapshot_seq` against the path's newest snapshot header
+/// (which is never pruned by retention) so a hub cannot bypass `judge_leaf`
+/// (`r.snapshot_seq < seq`) by stamping an inflated `snapshot_seq` (e.g. `u32::MAX`
+/// or ahead of all frozen snapshots), without requiring pruned intermediate
+/// snapshots to still be served.
+#[allow(clippy::too_many_arguments)]
+fn check_receipt_snapshot_bounds(
+    path: Path,
+    keys: &HubKeys,
+    src: &dyn Sources,
+    receipts: &[(u64, Receipt)],
+    committed: &BTreeMap<u32, Vec<(Key32, Key32)>>,
+    snaps: &HashMap<u32, SnapView>,
+    listed: Option<&[(u32, u64)]>,
+    cx: &mut Ctx,
+) -> Result<()> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let max_committed = committed
+        .keys()
+        .copied()
+        .filter(|&s| s != node::UNLISTED_SEQ)
+        .max();
+    let max_listed = listed.and_then(|l| l.iter().map(|(s, _)| *s).max());
+    let max_snap_seq = match (max_committed, max_listed) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let latest_snap = snaps.values().max_by_key(|v| v.header.snapshot_seq);
+    let mut newest_seq = max_snap_seq;
+    let mut newest_header: Option<SnapshotHeader> = latest_snap.map(|v| v.header.clone());
+
+    if (path == Path::Federation || listed.is_none())
+        && receipts.iter().any(|(_, r)| {
+            r.snapshot_seq > 0
+                && r.snapshot_seq != u32::MAX
+                && max_committed.is_none_or(|m| r.snapshot_seq > m)
+        })
+    {
+        let hub = keys.current();
+        let mut after = u64::from(max_committed.unwrap_or(0));
+        let mut pages = Pages::new(format!("/snapshots?path={}", path.as_str()));
+        let mut last_snap: Option<Value> = None;
+        loop {
+            let body = match src.hub_get(
+                &format!("/snapshots?path={}&after={after}&limit=1000", path.as_str()),
+                None,
+            ) {
+                Ok(env) => verified(env, &hub)?,
+                Err(SourceError::NotFound(_)) => break,
+                Err(e) => return Err(e.into()),
+            };
+            let page = body["snapshots"].as_array().cloned().unwrap_or_default();
+            if let Some(last) = page.last() {
+                last_snap = Some(last.clone());
+            }
+            match pages.next(page.len(), body["next"].as_u64())? {
+                Some(n) => after = n,
+                None => break,
+            }
+        }
+        if let Some(s) = last_snap {
+            let seq = s["snapshot_seq"].as_u64().unwrap_or(0) as u32;
+            let hdr_res: std::result::Result<SnapshotHeader, String> = if !s["event"].is_null() {
+                serde_json::from_value::<Event>(s["event"].clone())
+                    .map_err(|e| format!("does not parse: {e}"))
+                    .and_then(|ev| snapshot_event_root_on(keys, path, seq, &ev).map(|(h, _)| h))
+            } else {
+                let env = src.hub_get(&format!("/ledger/{seq}?path={}", path.as_str()), None)?;
+                let body = verified(env, &hub)?;
+                hex::decode(body["header_hex"].as_str().unwrap_or(""))
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        SnapshotHeader::from_bytes(&bytes).map_err(|e| format!("{e:?}"))
+                    })
+            };
+            match hdr_res {
+                Ok(h)
+                    if h.hub_npub == keys.key_at(path, h.snapshot_seq)
+                        && h.path == path
+                        && h.snapshot_seq == seq =>
+                {
+                    newest_seq = Some(newest_seq.map_or(h.snapshot_seq, |m| m.max(h.snapshot_seq)));
+                    if newest_header
+                        .as_ref()
+                        .is_none_or(|cur| h.snapshot_seq >= cur.snapshot_seq)
+                    {
+                        newest_header = Some(h);
+                    }
+                }
+                Ok(_) => {
+                    cx.fail(
+                        1,
+                        Some(seq),
+                        format!(
+                            "newest {} snapshot {seq} header does not match path/key",
+                            path.as_str()
+                        ),
+                    );
+                    return Ok(());
+                }
+                Err(why) => {
+                    cx.fail(
+                        1,
+                        Some(seq),
+                        format!(
+                            "newest {} snapshot {seq} header invalid: {why}",
+                            path.as_str()
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    for &(r_seq, ref r) in receipts {
+        if r.snapshot_seq == u32::MAX {
+            cx.fail(
+                1,
+                Some(r.snapshot_seq),
+                format!("receipt {r_seq} names impossible snapshot_seq u32::MAX"),
+            );
+            continue;
+        }
+        if r.snapshot_seq > 0 && newest_seq.is_none_or(|m| r.snapshot_seq > m) {
+            cx.fail(
+                1,
+                Some(r.snapshot_seq),
+                format!(
+                    "receipt {r_seq} names snapshot_seq {}, ahead of latest {} snapshot ({})",
+                    r.snapshot_seq,
+                    path.as_str(),
+                    newest_seq.map_or_else(|| "none".into(), |m| m.to_string())
+                ),
+            );
+            continue;
+        }
+        for snap_hdr in latest_snap.map(|v| &v.header).into_iter().chain(
+            newest_header
+                .as_ref()
+                .filter(|h| latest_snap.is_none_or(|v| v.header.snapshot_seq != h.snapshot_seq)),
+        ) {
+            if r.unix_ms.saturating_add(MAX_FRESHNESS_TIME_LAG_MS) < snap_hdr.taken_at_ms
+                && r.snapshot_seq >= snap_hdr.snapshot_seq
+            {
+                cx.fail(
+                    1,
+                    Some(snap_hdr.snapshot_seq),
+                    format!(
+                        "receipt {r_seq} dated {} ms names snapshot_seq {}, not below later \
+                         snapshot {} taken at {} ms",
+                        r.unix_ms, r.snapshot_seq, snap_hdr.snapshot_seq, snap_hdr.taken_at_ms
+                    ),
+                );
+                break;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Fail Rule 1 if a hub-share mined after a miner receipt commits a stale or frozen snapshot:
 /// 0. Sharechain-anchored receipt clock bound: a receipt included in a snapshot committed by

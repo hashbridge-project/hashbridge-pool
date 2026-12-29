@@ -377,6 +377,18 @@ pub fn check_terms_chain_by(
                 problems.push((t.seq, why));
             }
         }
+        if t.hub_fee_bps > BPS as u16 {
+            problems.push((
+                t.seq,
+                format!("has hub_fee_bps {} above {BPS}", t.hub_fee_bps),
+            ));
+        }
+        if t.donation_bps > BPS as u16 {
+            problems.push((
+                t.seq,
+                format!("has donation_bps {} above {BPS}", t.donation_bps),
+            ));
+        }
         if let Some(why) = t.split.as_ref().and_then(|s| s.problem()) {
             problems.push((t.seq, format!("has split terms that cannot be used: {why}")));
         }
@@ -1214,6 +1226,68 @@ mod tests {
                 1,
                 "pool \"backup.example\" names scheme \"pps\", not fpps".into()
             )]
+        );
+    }
+
+    #[test]
+    fn terms_chain_rejects_out_of_range_hub_fee_and_donation_bps() {
+        let k = SigningKey::from_seed("hub-bps-bounds");
+        let hub = k.pubkey();
+        let t0 = 1_760_000_000u64;
+        let base = |hub_fee_bps: u16, donation_bps: u16| Terms {
+            seq: 1,
+            prev: None,
+            effective_from: t0,
+            pools: vec![PoolTerms {
+                name: "p".into(),
+                mining_url: "p:3333".into(),
+                jds_url: "p:3334".into(),
+                authority_pubkey: "9auq".into(),
+                user_identity: "hub".into(),
+                scheme: "fpps".into(),
+                pool_fee_bps: 200,
+                protocol: None,
+            }],
+            arrangements: vec![1],
+            hub_fee_bps,
+            donation_bps,
+            settle_days: 1,
+            fpps_method: METHOD.into(),
+            payout_address: "tb1q".into(),
+            split: None,
+        };
+        // Boundary 10_000 bps is valid.
+        let (_, probs) =
+            check_terms_chain(&hub, &[base(10_000, 10_000).to_event(&k, t0, "signet")]);
+        assert!(probs.is_empty(), "{probs:?}");
+
+        // hub_fee_bps > 10_000 (including u16::MAX) is rejected.
+        for bad in [10_001u16, u16::MAX] {
+            let (_, probs) = check_terms_chain(&hub, &[base(bad, 100).to_event(&k, t0, "signet")]);
+            assert_eq!(
+                probs,
+                vec![(1, format!("has hub_fee_bps {bad} above 10000"))]
+            );
+        }
+
+        // donation_bps > 10_000 is rejected.
+        for bad in [10_001u16, u16::MAX] {
+            let (_, probs) = check_terms_chain(&hub, &[base(100, bad).to_event(&k, t0, "signet")]);
+            assert_eq!(
+                probs,
+                vec![(1, format!("has donation_bps {bad} above 10000"))]
+            );
+        }
+
+        // Both invalid reports both problems.
+        let (_, probs) =
+            check_terms_chain(&hub, &[base(u16::MAX, 10_001).to_event(&k, t0, "signet")]);
+        assert_eq!(
+            probs,
+            vec![
+                (1, "has hub_fee_bps 65535 above 10000".into()),
+                (1, "has donation_bps 10001 above 10000".into()),
+            ]
         );
     }
 }

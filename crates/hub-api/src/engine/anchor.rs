@@ -828,6 +828,25 @@ mod tests {
         assert_eq!(e.guard_scanned(&ask, &scan(tip)), GuardStep::MakeAnchor);
     }
 
+    /// The first anchor lost its coins to a transfer of the hub's own, now final: the hub makes
+    /// another, rather than wait for an output that never will be.
+    #[test]
+    fn b9_a_first_anchor_replaced_for_good_is_made_again() {
+        let (mut e, _) = engine();
+        let (init, by) = (Key32([3; 32]), Key32([4; 32]));
+        assert!(e.record_wallet_tx(&init, &[1], ANCHOR_INIT, None));
+        assert!(e.record_wallet_tx(&by, &[2], "consolidation", None));
+        assert!(e.anchored_conflict(&init, &by, &[2], 100, 104).is_none());
+        assert_eq!(e.store.wallet_txs_of(ANCHOR_INIT).unwrap().len(), 1);
+        assert!(e.anchored_conflict(&init, &by, &[2], 100, 105).is_some());
+        let tip = (105, [1; 32]);
+        let GuardStep::Scan(ask) = e.guard_step(tip, Some(1_000_000)) else {
+            panic!("the wallet is to be read");
+        };
+        assert_eq!((ask.anchor, ask.history), (None, true));
+        assert_eq!(e.guard_scanned(&ask, &scan(tip)), GuardStep::MakeAnchor);
+    }
+
     /// Payments frozen before a restart: the wallet is read once all the same, since it may show
     /// that the ledger is to be frozen with them.
     #[test]

@@ -178,9 +178,18 @@ pub(crate) trait EngineView {
     fn admit(&self, _s: &Session, _ip: IpAddr, _miner: Key32, _cfg: &StratumCfg) -> Option<f64> {
         Some(0.0)
     }
-    fn dispatch(&self, s: &mut Session, event: RouteEvent) -> (u16, Option<split::Send>) {
+    fn dispatch(
+        &self,
+        s: &mut Session,
+        event: RouteEvent,
+        cfg: &StratumCfg,
+    ) -> (u16, Option<split::Send>) {
         let (bps, work) = route_channel(s, s.serves, self);
-        (bps, event.apply(&mut s.router, bps, work))
+        let send = event.apply(&mut s.router, bps, work);
+        if let Some(job) = &send {
+            s.set_job_bounds(job, cfg);
+        }
+        (bps, send)
     }
     fn note_route(
         &self,
@@ -251,8 +260,13 @@ impl EngineView for SharedEngine {
             cfg.path == "split",
         )
     }
-    fn dispatch(&self, s: &mut Session, event: RouteEvent) -> (u16, Option<split::Send>) {
-        s.dispatch(self, event)
+    fn dispatch(
+        &self,
+        s: &mut Session,
+        event: RouteEvent,
+        cfg: &StratumCfg,
+    ) -> (u16, Option<split::Send>) {
+        s.dispatch(self, event, cfg)
     }
     fn note_route(
         &self,
@@ -472,6 +486,12 @@ impl Conn {
         Vec::new()
     }
 
+    /// True when `job` supports the full BIP-320 general-purpose version-rolling mask.
+    fn job_supports_full_version_rolling(job: &JobNotify) -> bool {
+        let mask = job.version_mask.unwrap_or(VERSION_ROLLING_MASK);
+        (mask & VERSION_ROLLING_MASK) == VERSION_ROLLING_MASK
+    }
+
     /// True when every currently-known job on paths served by this listener
     /// supports the full BIP-320 general-purpose version-rolling mask.
     fn full_version_rolling_available(&self) -> bool {
@@ -480,13 +500,61 @@ impl Conn {
                 continue;
             }
             if let Some(job) = &self.latest[path.byte() as usize] {
-                let mask = job.version_mask.unwrap_or(VERSION_ROLLING_MASK);
-                if (mask & VERSION_ROLLING_MASK) != VERSION_ROLLING_MASK {
+                if !Self::job_supports_full_version_rolling(job) {
                     return false;
                 }
             }
         }
         true
+    }
+
+    /// True when a Standard SV2 channel on a connection that did NOT negotiate
+    /// `REQUIRES_FIXED_VERSION` cannot safely mine `job` because `NewMiningJob`
+    /// has no per-job version-rolling bit to communicate a narrower mask (P-M6).
+    fn standard_mask_incompatible(fixed_version: bool, kind: ChannelKind, job: &JobNotify) -> bool {
+        kind == ChannelKind::Standard
+            && !fixed_version
+            && !Self::job_supports_full_version_rolling(job)
+    }
+
+    /// Close a Standard channel (and optionally the connection so the miner
+    /// reconnects and negotiates `REQUIRES_FIXED_VERSION`) when a narrower
+    /// upstream SV1 version mask arrives mid-connection.
+    fn close_standard_for_narrow_mask(
+        &mut self,
+        channel_id: u32,
+        close_conn: bool,
+        eng: &dyn EngineView,
+    ) -> Vec<Out> {
+        let mut out = Vec::new();
+        if let Some(mut ch) = self.channels.remove(&channel_id) {
+            if let Some(ack) = ch.ack.take(ch.channel_id) {
+                out.push(Out::Send(msg::mining(MiningOwned::SubmitSharesSuccess(
+                    ack,
+                ))));
+            }
+            let workers = [(ch.who.miner, ch.who.worker.clone())];
+            eng.end_route(ch.session.id(), &workers);
+            if !self.channels.is_empty() {
+                if let Some(slot) = &self.slot {
+                    slot.remove_channel();
+                }
+            }
+            drop(ch);
+            out.push(Out::Send(msg::mining(MiningOwned::CloseChannel(
+                CloseChannelOwned {
+                    channel_id,
+                    reason_code: s255("version-rolling-not-allowed"),
+                },
+            ))));
+        }
+        if close_conn {
+            self.closed = true;
+            out.push(Out::Close(
+                "upstream version-rolling mask narrowed; reconnect for fixed-version negotiation",
+            ));
+        }
+        out
     }
 
     /// Process one inbound SV2 message. Returns no actions once closed.
@@ -875,7 +943,35 @@ impl Conn {
             };
             session.diff = session.clamp(session.diff.max(floor), &self.cfg);
         }
-        let (_, initial_send) = eng.dispatch(&mut session, RouteEvent::Start);
+        let (_, initial_send) = eng.dispatch(&mut session, RouteEvent::Start, &self.cfg);
+        // P-M6: If this connection negotiated full version rolling (not
+        // `REQUIRES_FIXED_VERSION`) and a Standard channel would mine a
+        // narrower upstream SV1 mask, refuse opening it (and close the
+        // connection when the listener's own feed narrowed) so the miner
+        // reconnects and negotiates `REQUIRES_FIXED_VERSION`.
+        if kind == ChannelKind::Standard
+            && !self.fixed_version
+            && ((!is_account && !self.full_version_rolling_available())
+                || initial_send
+                    .as_ref()
+                    .is_some_and(|s| !Self::job_supports_full_version_rolling(&s.job)))
+        {
+            if !self.channels.is_empty() {
+                if let Some(slot) = &self.slot {
+                    slot.remove_channel();
+                }
+            }
+            let workers = [(who.miner, who.worker.clone())];
+            eng.end_route(session.id(), &workers);
+            let mut out = vec![open_error(request_id, "version-rolling-not-allowed")];
+            if !is_account && !self.full_version_rolling_available() {
+                self.closed = true;
+                out.push(Out::Close(
+                    "upstream version-rolling mask narrowed; reconnect for fixed-version negotiation",
+                ));
+            }
+            return (None, out);
+        }
         if let Some(ref send) = initial_send {
             session.set_job_bounds(send, &self.cfg);
         }
@@ -1016,12 +1112,10 @@ impl Conn {
         let credited = ch.session.credit_sv2(job_id);
         let sent_notify = ch.session.sent_notify_sv2(job_id);
         let raw_mask = sent_notify.map_or(ch.session.version_mask, |(_, m)| m);
-        // Extended jobs signal version rolling via a single boolean (`version_rolling_allowed`),
-        // which is only set when the full BIP-320 mask is available; enforce mask = 0 otherwise
-        // so server and client agree.
-        let mask = if ch.kind == ChannelKind::Extended
-            && (raw_mask & VERSION_ROLLING_MASK) != VERSION_ROLLING_MASK
-        {
+        // SV2 communicates only full BIP-320 rolling or fixed version (0), never
+        // an arbitrary partial mask; enforce mask = 0 whenever the full BIP-320
+        // mask is unavailable so server and client agree (P-M6).
+        let mask = if (raw_mask & VERSION_ROLLING_MASK) != VERSION_ROLLING_MASK {
             0
         } else {
             raw_mask
@@ -1262,10 +1356,22 @@ impl Conn {
                 continue;
             }
             let started = ch.session.router.current().is_some();
-            let (_, send) = eng.dispatch(&mut ch.session, RouteEvent::Job(path, job.clone()));
+            let (_, send) = eng.dispatch(
+                &mut ch.session,
+                RouteEvent::Job(path, job.clone()),
+                &self.cfg,
+            );
             let Some(send) = send else {
                 continue;
             };
+            if Self::standard_mask_incompatible(self.fixed_version, ch.kind, &send.job) {
+                let close_conn = ch.session.account_id.is_none();
+                out.extend(self.close_standard_for_narrow_mask(cid, close_conn, eng));
+                if close_conn {
+                    break;
+                }
+                continue;
+            }
             if send.switched || !started {
                 if let Some(split) = ch.session.split {
                     let workers = [(ch.who.miner, ch.who.worker.clone())];
@@ -1311,10 +1417,17 @@ impl Conn {
             return Vec::new();
         };
         let started = ch.session.router.current().is_some();
-        let (_, send) = eng.dispatch(&mut ch.session, RouteEvent::Job(Path::Upstream, job));
+        let (_, send) = eng.dispatch(
+            &mut ch.session,
+            RouteEvent::Job(Path::Upstream, job),
+            &self.cfg,
+        );
         let Some(send) = send else {
             return Vec::new();
         };
+        if Self::standard_mask_incompatible(self.fixed_version, ch.kind, &send.job) {
+            return self.close_standard_for_narrow_mask(channel_id, false, eng);
+        }
         if send.switched || !started {
             if let Some(split) = ch.session.split {
                 let workers = [(ch.who.miner, ch.who.worker.clone())];
@@ -1350,10 +1463,13 @@ impl Conn {
         let Some(ch) = self.channels.get_mut(&channel_id) else {
             return Vec::new();
         };
-        let (_, pending) = eng.dispatch(&mut ch.session, RouteEvent::Tick);
+        let (_, pending) = eng.dispatch(&mut ch.session, RouteEvent::Tick, &self.cfg);
         let Some(send) = pending else {
             return Vec::new();
         };
+        if Self::standard_mask_incompatible(self.fixed_version, ch.kind, &send.job) {
+            return self.close_standard_for_narrow_mask(channel_id, false, eng);
+        }
         if let Some(split) = ch.session.split {
             let workers = [(ch.who.miner, ch.who.worker.clone())];
             eng.note_route_with_account(
@@ -1448,8 +1564,16 @@ impl Conn {
             };
             let mut moved = false;
             if self.serves != Serves::One(Path::Federation) {
-                let (_, pending) = eng.dispatch(&mut ch.session, RouteEvent::Tick);
+                let (_, pending) = eng.dispatch(&mut ch.session, RouteEvent::Tick, &self.cfg);
                 if let Some(send) = pending {
+                    if Self::standard_mask_incompatible(self.fixed_version, ch.kind, &send.job) {
+                        let close_conn = ch.session.account_id.is_none();
+                        out.extend(self.close_standard_for_narrow_mask(cid, close_conn, eng));
+                        if close_conn {
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(split) = ch.session.split {
                         let workers = [(ch.who.miner, ch.who.worker.clone())];
                         eng.note_route_with_account(
@@ -3601,5 +3725,141 @@ mod tests {
         );
         assert!(upd_out.is_empty());
         assert_eq!(c.channels[&cid].session.diff, 1024.0);
+    }
+
+    /// P-M6: A downstream SV2 fixed-version Standard channel stays valid when a
+    /// later narrower upstream SV1 mask arrives; conversely, a Standard channel
+    /// that negotiated full version rolling closes cleanly to force
+    /// `SetupConnection` renegotiation when a narrower SV1 mask arrives.
+    #[test]
+    fn p_m6_narrow_upstream_mask_renegotiates_standard_and_keeps_fixed_version() {
+        let eng = StubEngine::default();
+        let cfg = StratumCfg {
+            protocol: "sv2".into(),
+            path: "upstream".into(),
+            start_difficulty: 1.0 / 65536.0,
+            min_difficulty: 1.0 / 65536.0,
+            ..StratumCfg::default()
+        };
+
+        let mut narrow1 = (*sample_job(1, 0x11)).clone();
+        narrow1.version_mask = Some(0x00ff_e000);
+        let narrow1 = Arc::new(narrow1);
+
+        let mut narrower2 = (*sample_job(2, 0x22)).clone();
+        narrower2.version_mask = Some(0x0000_2000);
+        let narrower2 = Arc::new(narrower2);
+
+        // 1. Fixed-version Standard channel (negotiated REQUIRES_FIXED_VERSION)
+        // must NOT be invalidated by an even narrower upstream SV1 mask later.
+        let mut fixed = Conn::new(cfg.clone(), None);
+        fixed.record_initial_job(Path::Upstream, narrow1.clone());
+        let setup_out = fixed.on_message(setup_msg(0), &eng);
+        assert!(matches!(
+            &setup_out[0],
+            Out::Send(AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionSuccess(ok)))
+                if ok.flags == MINING_SUCCESS_FLAG_REQUIRES_FIXED_VERSION
+        ));
+        let open_out = fixed.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("alice.std"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        let cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected standard open success"),
+        };
+        let feed_out = fixed.on_feed(Path::Upstream, Some(narrower2.clone()), &eng);
+        assert!(
+            !fixed.is_closed(),
+            "fixed-version Standard channel must stay open"
+        );
+        let job2_id = match &feed_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::NewMiningJob(j))) => j.job_id,
+            other => panic!("expected NewMiningJob, got {}", out_kind(other)),
+        };
+        // Unrolled share on the narrower job is accepted for submission; rolled share rejected.
+        let ok_sub = fixed.on_message(
+            msg::mining(MiningOwned::SubmitSharesStandard(
+                SubmitSharesStandardOwned {
+                    channel_id: cid,
+                    sequence_number: 1,
+                    job_id: job2_id,
+                    nonce: 0,
+                    ntime: 1_760_000_002,
+                    version: 0x2000_0000,
+                },
+            )),
+            &eng,
+        );
+        assert!(matches!(&ok_sub[0], Out::SubmitShare(_)));
+        let rolled_sub = fixed.on_message(
+            msg::mining(MiningOwned::SubmitSharesStandard(
+                SubmitSharesStandardOwned {
+                    channel_id: cid,
+                    sequence_number: 2,
+                    job_id: job2_id,
+                    nonce: 0,
+                    ntime: 1_760_000_002,
+                    version: 0x2000_2000,
+                },
+            )),
+            &eng,
+        );
+        assert!(matches!(
+            &rolled_sub[0],
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::SubmitSharesError(e)))
+                if msg::text(&e.error_code) == "version-rolling-not-allowed"
+        ));
+
+        // 2. Full-VR Standard channel (SetupConnectionSuccess flags=0 before
+        // narrow mask arrived) closes cleanly on a later narrow-mask job so the
+        // miner reconnects and negotiates REQUIRES_FIXED_VERSION.
+        let mut full_vr = Conn::new(cfg, None);
+        full_vr.record_initial_job(Path::Upstream, sample_job(1, 0x11));
+        let setup_out = full_vr.on_message(setup_msg(0), &eng);
+        assert!(matches!(
+            &setup_out[0],
+            Out::Send(AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionSuccess(ok)))
+                if ok.flags == 0
+        ));
+        let open_out = full_vr.on_message(
+            msg::mining(MiningOwned::OpenStandardMiningChannel(
+                OpenStandardMiningChannelOwned {
+                    request_id: 1,
+                    user_identity: s255("bob.std"),
+                    nominal_hash_rate: 0.0,
+                    max_target: msg::u256(&[0xff; 32]),
+                },
+            )),
+            &eng,
+        );
+        let bob_cid = match &open_out[0] {
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::OpenStandardMiningChannelSuccess(
+                ok,
+            ))) => ok.channel_id,
+            _ => panic!("expected standard open success"),
+        };
+        let mut mid_narrow = (*sample_job(3, 0x33)).clone();
+        mid_narrow.version_mask = Some(0x00ff_e000);
+        let feed_out = full_vr.on_feed(Path::Upstream, Some(Arc::new(mid_narrow)), &eng);
+        assert!(
+            full_vr.is_closed(),
+            "full-VR Standard connection must close to renegotiate REQUIRES_FIXED_VERSION"
+        );
+        assert!(feed_out.iter().any(|o| matches!(
+            o,
+            Out::Send(AnyMessageOwned::Mining(MiningOwned::CloseChannel(c)))
+                if c.channel_id == bob_cid && msg::text(&c.reason_code) == "version-rolling-not-allowed"
+        )));
+        assert!(feed_out.iter().any(|o| matches!(o, Out::Close(_))));
     }
 }

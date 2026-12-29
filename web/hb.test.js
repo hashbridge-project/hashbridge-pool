@@ -83,6 +83,21 @@ test('receipts.json: digest, signature, deterministic signing', () => {
   }
 });
 
+test('receipts-pow.json: PoW target check and weight parity', () => {
+  const k = fx('keys.json');
+  const rows = fx('receipts-pow.json').receipts;
+  assert(rows.some((r) => r.meets_local_target === true));
+  for (const r of rows) {
+    const rc = HB.decodeReceipt(HB.unhex(r.body_hex + r.sig));
+    assert.strictEqual(HB.hex(rc.digest), r.digest);
+    assert(HB.schnorrVerify(HB.unhex(rc.hub_npub), rc.digest, rc.sig));
+    assert.strictEqual(HB.hex(HB.schnorrSign(HB.unhex(k.hub.secret), rc.digest, zero)), r.sig);
+    assert.strictEqual(HB.receiptMeetsLocalTarget(rc), r.meets_local_target, r.why);
+    const w = HB.receiptShareWeight(rc);
+    assert.strictEqual(w === null ? null : String(w), r.share_weight, r.why);
+  }
+});
+
 test('snapshots.json: rule 3 hash and rule 4 paths', () => {
   for (const s of fx('snapshots.json').snapshots) {
     const hb = HB.unhex(s.header_hex);
@@ -498,6 +513,68 @@ test('upstream-fpps.json: arrangements [1] and [1, 2], and lists no version may 
   for (const a of [[true], [1.5], ['1'], [null], [Symbol('x')], [Object.create(null)], 7, null]) {
     assert.notStrictEqual(HB.arrangementsProblem(a), null);
   }
+});
+
+test('parity: fromCompact edges, receipt target/PoW, terms BPS bounds, and autoValue day-0/compact', () => {
+  // fromCompact matches Rust hubledger::target::from_compact across all scoring.json compact vectors.
+  for (const c of fx('scoring.json').compact) {
+    assert.strictEqual(HB.fromCompact(c.bits), BigInt('0x' + c.target), 'compact ' + c.bits.toString(16));
+  }
+  // Negative / zero mantissa -> 0n; overflow past 256 bits -> U256_MAX.
+  assert.strictEqual(HB.fromCompact(0x04800001), 0n);
+  assert.strictEqual(HB.fromCompact(0x23000000), 0n);
+  assert.strictEqual(HB.fromCompact(0x23000001), (1n << 256n) - 1n);
+
+  // A-H3 parity: receipt target and PoW verification.
+  assert.strictEqual(HB.receiptMeetsLocalTarget({ local_target: 0x1d00ffff, share_hash: '01' + '00'.repeat(31) }), true);
+  assert.strictEqual(HB.receiptMeetsLocalTarget({ local_target: 0x1d00ffff, share_hash: 'ff'.repeat(32) }), false);
+  assert.strictEqual(HB.receiptShareWeight({ local_target: 0x1d00ffff }), 65536n);
+  for (const bad of [0x00000000, 0x04800001, 0x23010000]) {
+    assert.strictEqual(HB.receiptMeetsLocalTarget({ local_target: bad, share_hash: '00'.repeat(32) }), null);
+    assert.strictEqual(HB.receiptShareWeight({ local_target: bad }), null);
+  }
+
+  // A-H1 parity: terms BPS bounds reject hub_fee_bps / donation_bps / pool_fee_bps > 10000.
+  assert.deepStrictEqual(HB.termsBpsProblems({ hub_fee_bps: 10000, donation_bps: 10000, pools: [{ name: 'p', pool_fee_bps: 10000 }] }), []);
+  assert.deepStrictEqual(
+    HB.termsBpsProblems({ hub_fee_bps: 65535, donation_bps: 10001, pools: [{ name: 'p', pool_fee_bps: 10001 }] }),
+    [
+      'pool "p" has pool_fee_bps 10001 above 10000',
+      'has hub_fee_bps 65535 above 10000',
+      'has donation_bps 10001 above 10000',
+    ],
+  );
+
+  // P-M12 parity: autoValue rejects day 0 with lag=1 (matching split_auto::compute),
+  // handles day 0 and 1 with lag=2 (matching split_auto::compute_v2), and handles
+  // negative/overflowing compact bits without throwing TypeError.
+  const params = { share_interval_s: 10, target_blocks_per_month: 10, floor_bps: 1000 };
+  assert.throws(() => HB.autoValue([], 0, params, 1), /day 0 has no day before it/);
+  const v2d0 = HB.autoValue([], 0, params, 2);
+  assert.strictEqual(v2d0.from_day, 0);
+  assert.strictEqual(v2d0.f_bps, 1000);
+  assert.strictEqual(v2d0.upstream_bps, 9000);
+  assert.strictEqual(v2d0.mean_q64, null);
+  const v2d1 = HB.autoValue([], 1, params, 2);
+  assert.strictEqual(v2d1.from_day, 0);
+  assert.strictEqual(v2d1.f_bps, 1000);
+
+  // Chain containing a negative btc_bits (0x04800001) and an overflowing bits (0x23010000):
+  // Rust from_compact maps negative -> 0 and overflow -> U256::MAX (never throws).
+  const day = 10;
+  const edgeChain = [];
+  for (let i = 0; i < 40; i++) {
+    edgeChain.push({
+      height: i,
+      time: (day - 1) * 86400 + i * 6000,
+      bits: i === 2 ? 0x23010000 : 0x1d00ffff,
+      btc_bits: i === 3 ? 0x04800001 : 0x1d00ffff,
+    });
+  }
+  const res = HB.autoValue(edgeChain, day, params, 1);
+  assert(res !== null, 'day is final');
+  assert.strictEqual(res.left_out, 1, 'negative btc_bits filtered out as 0 vs median');
+  assert.strictEqual(res.f_bps, 10000);
 });
 
 console.log(`${n} passed`);

@@ -276,6 +276,8 @@ pub(crate) struct Given<'a> {
     pub kept: Option<&'a KeptDues>,
     /// The first height whose payments rule 5 counts.
     pub payments_from: u32,
+    /// True if signed `/hub` advertises an FPPS upstream (`upstream` or `upstream_pool` non-null).
+    pub hub_has_fpps_pool: bool,
 }
 
 fn label(day: u64) -> String {
@@ -318,11 +320,43 @@ fn since_last_read(up: &mut Upstream, last: &TermsRead) {
     }
 }
 
+/// Check independent evidence (other than `/upstream/terms`) showing whether the
+/// hub operates an FPPS upstream rather than solo-upstream mining:
+/// returns `(prior_terms_published, fpps_pool_indicated)`:
+/// - `prior_terms_published`: `cfg.known_terms` is non-empty OR Nostr relays hold
+///   valid `kind-1383` (`UPSTREAM_TERMS`) events signed by the hub's keys;
+/// - `fpps_pool_indicated`: signed `/hub` (`upstream` / `upstream_pool` non-null)
+///   OR `/upstream/pools` advertises an upstream pool.
+fn fpps_indicators(cfg: &AuditConfig, src: &dyn Sources, given: &Given) -> Result<(bool, bool)> {
+    let all_keys = given.keys.all();
+    let relay_has_terms = src.relay_terms(&all_keys).iter().any(|ev| {
+        ev.kind == hubledger::nostr::kinds::UPSTREAM_TERMS
+            && ev.verify()
+            && all_keys.iter().any(|k| ev.pubkey == k.hex())
+            && hubledger::keyrot::names_chain(ev, &cfg.chain)
+    });
+    let prior_terms = !cfg.known_terms.is_empty() || relay_has_terms;
+    if given.hub_has_fpps_pool {
+        return Ok((prior_terms, true));
+    }
+    let pools_nonempty = match src.hub_get("/upstream/pools", None) {
+        Ok(env) => {
+            let body = verified(env, &cfg.hub_npub)?;
+            body["pools"].as_array().is_some_and(|a| !a.is_empty())
+        }
+        Err(SourceError::NotFound(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((prior_terms, pools_nonempty))
+}
+
 /// Run the upstream checks on `receipts`, the miner's verified upstream
 /// receipts. `None` when the hub publishes no terms (`/upstream/terms`
-/// answers 404) and never has to this auditor: a hub without an FPPS upstream
-/// owes nothing by U2. One that has cannot take its terms back: rule 8 fails, and
-/// the dues kept from earlier runs still count.
+/// answers 404 or empty) and nothing independently shows an FPPS upstream:
+/// a solo-upstream hub without `[upstream]` owes nothing by U2. One that has
+/// published terms, kept dues, or independent FPPS indicators with receipts
+/// cannot omit terms: rule 8 (and rule 9 when receipts exist) fail, and kept
+/// dues still count.
 pub(crate) fn check(
     cfg: &AuditConfig,
     src: &dyn Sources,
@@ -331,21 +365,64 @@ pub(crate) fn check(
 ) -> Result<Option<Upstream>> {
     let hub = &cfg.hub_npub;
     let mut up = Upstream::default();
+    let had_terms = given.last_read.filter(|r| !r.ids.is_empty());
+    let has_kept = given.kept.is_some_and(|k| !k.days.is_empty());
     let env = match src.hub_get("/upstream/terms", None) {
         Ok(env) => env,
         Err(SourceError::NotFound(_)) => {
-            let Some(last) = given.last_read.filter(|r| !r.ids.is_empty()) else {
+            let (prior_terms, fpps_pool) = fpps_indicators(cfg, src, given)?;
+            let has_history = had_terms.is_some() || has_kept || prior_terms;
+            if !has_history && (receipts.is_empty() || !fpps_pool) {
                 return Ok(None);
-            };
-            up.rule8.push((
-                None,
-                format!(
-                    "the hub served this auditor {} upstream terms versions on {}, and answers \
-                     now that it publishes none",
-                    last.ids.len(),
-                    label(last.signed_at_ms / DAY_MS)
-                ),
-            ));
+            }
+            if let Some(last) = had_terms {
+                up.rule8.push((
+                    None,
+                    format!(
+                        "the hub served this auditor {} upstream terms versions on {}, and answers \
+                         now that it publishes none",
+                        last.ids.len(),
+                        label(last.signed_at_ms / DAY_MS)
+                    ),
+                ));
+            }
+            if !receipts.is_empty() {
+                up.rule8.push((
+                    None,
+                    format!(
+                        "hub issued {} upstream receipts without published /upstream/terms",
+                        receipts.len()
+                    ),
+                ));
+                up.rule9.push((
+                    None,
+                    format!(
+                        "cannot verify FPPS obligations for {} upstream receipts without published \
+                         /upstream/terms",
+                        receipts.len()
+                    ),
+                ));
+            } else {
+                if had_terms.is_none() {
+                    let why = if !cfg.known_terms.is_empty() {
+                        "hub has known upstream terms in config, and answers now that it publishes no \
+                         /upstream/terms"
+                    } else if prior_terms {
+                        "relays hold upstream terms for this hub, and it answers now that it publishes \
+                         no /upstream/terms"
+                    } else {
+                        "hub has kept upstream dues from earlier runs, and answers now that it \
+                         publishes no /upstream/terms"
+                    };
+                    up.rule8.push((None, why.into()));
+                }
+                up.rule9.push((
+                    None,
+                    "cannot verify FPPS obligations or settled_through without published \
+                     /upstream/terms"
+                        .into(),
+                ));
+            }
             let mut chain = SrcChain::new(src);
             count_dues(
                 &mut up,
@@ -414,10 +491,28 @@ pub(crate) fn check(
     }
     up.read = Some(TermsRead::of(signed_at_ms, &up.events));
     let Some(first_day) = hf::first_day(&versions) else {
+        if up.events.is_empty() && had_terms.is_none() && !has_kept && up.rule8.is_empty() {
+            let (prior_terms, fpps_pool) = fpps_indicators(cfg, src, given)?;
+            if !prior_terms && (receipts.is_empty() || !fpps_pool) {
+                return Ok(None);
+            }
+        }
         if !receipts.is_empty() {
             up.rule8.push((
                 None,
                 format!("{} upstream receipts, but no terms", receipts.len()),
+            ));
+            up.rule9.push((
+                None,
+                format!(
+                    "cannot verify FPPS obligations for {} upstream receipts without published terms",
+                    receipts.len()
+                ),
+            ));
+        } else if up.rule8.is_empty() {
+            up.rule8.push((
+                None,
+                "hub has published terms or kept dues, but serves no terms".into(),
             ));
         }
         let mut chain = SrcChain::new(src);

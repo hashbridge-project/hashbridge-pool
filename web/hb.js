@@ -684,6 +684,22 @@
     return out;
   }
 
+  const U256_MAX = (1n << 256n) - 1n;
+
+  /**
+   * target.rs from_compact: negative or zero mantissa -> 0n, overflow past 256 bits -> U256_MAX.
+   */
+  function fromCompact(bits) {
+    const exp = bits >>> 24;
+    const mant = bits & 0x7fffff;
+    if ((bits & 0x800000) !== 0 || mant === 0) return 0n;
+    if (exp <= 3) return BigInt(mant >>> (8 * (3 - exp)));
+    if (exp > 34) return U256_MAX;
+    const shift = 8 * (exp - 3);
+    if (mant.toString(2).length + shift > 256) return U256_MAX;
+    return BigInt(mant) << BigInt(shift);
+  }
+
   /** target.rs from_compact_checked: null for a negative target or one past 256 bits. */
   function fromCompactChecked(bits) {
     if (!Number.isInteger(bits) || bits < 0 || bits > 0xffffffff) return null;
@@ -718,6 +734,38 @@
     if (t === null) return null;
     const w = (DIFF1 << 16n) / t;
     return w > U64_MAX ? U64_MAX : w;
+  }
+
+  /** Receipt::meets_local_target: share_hash (LE) <= local_target; null for an unusable target. */
+  function receiptMeetsLocalTarget(f) {
+    const t = usableTarget(f.local_target);
+    if (t === null || !strictHex(f.share_hash, 32)) return null;
+    return leInt(unhex(f.share_hash)) <= t;
+  }
+
+  /** Receipt::share_weight as a BigInt; null for an unusable local target. */
+  function receiptShareWeight(f) {
+    return accountShareWeight(f);
+  }
+
+  /** fpps.rs check_terms_chain_by BPS bounds: returns problem strings for out-of-range BPS. */
+  function termsBpsProblems(t) {
+    const out = [];
+    if (!t || typeof t !== 'object') return ['holds no terms'];
+    if (Array.isArray(t.pools)) {
+      for (const p of t.pools) {
+        if (!Number.isInteger(p.pool_fee_bps) || p.pool_fee_bps < 0 || p.pool_fee_bps > 10000) {
+          out.push(`pool "${p.name}" has pool_fee_bps ${p.pool_fee_bps} above 10000`);
+        }
+      }
+    }
+    if (!Number.isInteger(t.hub_fee_bps) || t.hub_fee_bps < 0 || t.hub_fee_bps > 10000) {
+      out.push(`has hub_fee_bps ${t.hub_fee_bps} above 10000`);
+    }
+    if (!Number.isInteger(t.donation_bps) || t.donation_bps < 0 || t.donation_bps > 10000) {
+      out.push(`has donation_bps ${t.donation_bps} above 10000`);
+    }
+    return out;
   }
 
   /** fpps.rs arrangements_problem: a terms version lists [1] or [1, 2]; else why not. */
@@ -1708,28 +1756,33 @@
     return {d, total, scores, carry, quanta, gen, rescale};
   }
 
-  function autoValue(chain, day, params, lag) {
-    const source = Math.max(0, day-lag);
-    const median = xs => xs.sort((a,b) => a < b ? -1 : a > b ? 1 : 0)[xs.length >> 1];
-    const mtps = chain.map((_, i) => median(chain.slice(Math.max(0,i-10),i+1).map(x => x.time)));
-    const lo = day < lag ? 0 : mtps.findIndex(t => t >= source*86400-7200);
-    const hi = day < lag ? 0 : mtps.findIndex(t => t >= (source+1)*86400);
-    if (day >= lag && (hi < 0 || hi+10 >= chain.length || (lag === 2 && mtps[hi+10] >= day*86400))) return null;
-    const rows = day < lag ? [] : chain.slice(lo,hi+1).filter(x => x.time >= source*86400 && x.time < (source+1)*86400);
-    const btc = x => fromCompactChecked(x.btc_bits);
-    const m = median(rows.map(btc));
-    const kept = rows.filter(x => btc(x) <= 4n*m && 4n*btc(x) >= m);
-    const mean = kept.length ? kept.reduce((acc,x) => acc + (btc(x)<<64n)/(fromCompactChecked(x.bits)||1n),0n)/BigInt(kept.length) : null;
-    const scaled = (mean || 0n)*2592000n;
-    const denom = BigInt(params.share_interval_s)<<64n;
-    const raw = scaled*10000n/(denom*BigInt(params.target_blocks_per_month));
-    const f = raw > 10000n ? 10000 : Math.max(params.floor_bps,Number(raw));
-    const milli = scaled*1000n/denom;
-    const ref = x => x ? {height:x.height,time:x.time} : null;
-    return {day, from_day:source, params,lo,hi,shares:kept.length,left_out:rows.length-kept.length,
-      first:ref(rows[0]),last:ref(rows.at(-1)),mean_q64:mean===null?null:String(mean),
-      expected_milli:mean===null?null:Number(milli >= 1n<<64n ? (1n<<64n)-1n : milli),
-      f_bps:f,upstream_bps:10000-f};
+  function autoValue(chain, day, params, lag = 1) {
+    if (lag === 1 && day === 0) throw new Error('day 0 has no day before it');
+    const source = Math.max(0, day - lag);
+    const median = xs => xs.slice().sort((a, b) => a < b ? -1 : a > b ? 1 : 0)[xs.length >> 1];
+    const mtps = chain.map((_, i) => median(chain.slice(Math.max(0, i - 10), i + 1).map(x => x.time)));
+    const hi = day < lag ? 0 : mtps.findIndex(t => t >= (source + 1) * 86400);
+    if (day >= lag && (hi < 0 || hi + 10 >= chain.length || (lag === 2 && mtps[hi + 10] >= day * 86400))) return null;
+    const rawLo = day < lag ? 0 : mtps.findIndex(t => t >= Math.max(0, source * 86400 - 7200));
+    const lo = day < lag ? 0 : Math.min(rawLo < 0 ? hi : rawLo, hi);
+    const rows = day < lag ? [] : chain.slice(lo, hi + 1).filter(x => x.time >= source * 86400 && x.time < (source + 1) * 86400);
+    const btc = x => fromCompact(x.btc_bits);
+    const m = rows.length ? median(rows.map(btc)) : 0n;
+    const kept = rows.length ? rows.filter(x => btc(x) <= 4n * m && 4n * btc(x) >= m) : [];
+    const mean = kept.length ? kept.reduce((acc, x) => acc + (btc(x) << 64n) / (fromCompact(x.bits) || 1n), 0n) / BigInt(kept.length) : null;
+    const scaled = (mean || 0n) * 2592000n;
+    const denom = BigInt(Math.max(params.share_interval_s, 1)) << 64n;
+    const floor = Math.min(params.floor_bps, 10000);
+    const raw = scaled * 10000n / (denom * BigInt(Math.max(params.target_blocks_per_month, 1)));
+    const f = mean === null ? floor : (raw > 10000n ? 10000 : Math.max(floor, Number(raw)));
+    const milli = scaled * 1000n / denom;
+    const ref = x => x ? { height: x.height, time: x.time } : null;
+    return {
+      day, from_day: source, params, lo, hi, shares: kept.length, left_out: rows.length - kept.length,
+      first: ref(rows[0]), last: ref(rows.at(-1)), mean_q64: mean === null ? null : String(mean),
+      expected_milli: mean === null ? null : Number(milli >= 1n << 64n ? (1n << 64n) - 1n : milli),
+      f_bps: f, upstream_bps: 10000 - f,
+    };
   }
 
   const HB = {
@@ -1742,7 +1795,8 @@
     decodeHeader, decodeLeaf, decodeReceipt, hubLedgerRoot, leafHash, merkleVerify,
     segwitDecode, fromBase58check, isBitcoinAddress, validPoolUser, poolAccountId, ACCOUNT_RECEIPT,
     accountReceiptBody, decodeAccountReceipt, verifyAccountReceipt, accountReceiptFromJson,
-    fromCompactChecked, accountMeetsPoolTarget, accountShareWeight, arrangementsProblem, termsArrangements,
+    fromCompact, fromCompactChecked, accountMeetsPoolTarget, accountShareWeight,
+    receiptMeetsLocalTarget, receiptShareWeight, termsBpsProblems, arrangementsProblem, termsArrangements,
     parseRaw, canonicalOf, verifyEnvelope,
     eventId, signEvent, verifyEvent, keyChainEnd, nip98Template, nip98Header, forHub, HTTP_AUTH,
     tomlString, pacer, poolProtocol, upstreamPool, ehashBanner, parsePeerOrigins, extractPeersQuery, compareFederationPeers,

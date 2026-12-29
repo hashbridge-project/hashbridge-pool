@@ -1730,9 +1730,27 @@ impl Session {
     }
 
     pub(crate) fn route_weight(&self) -> u64 {
-        hubledger::target::share_weight(hubledger::target::to_compact(target_from_difficulty(
-            self.diff,
-        )))
+        Self::weight_at(self.diff)
+    }
+
+    fn weight_at(diff: f64) -> u64 {
+        hubledger::target::share_weight(hubledger::target::to_compact(target_from_difficulty(diff)))
+    }
+
+    /// A share's weight on the newest job of each path, `event`'s among them, at the difficulty
+    /// that job would be sent with: what [`Self::route_weight`] is once it was.
+    fn route_weights(&self, event: &RouteEvent, cfg: &StratumCfg) -> [u64; 2] {
+        [Path::Federation, Path::Upstream].map(|path| {
+            let job = match event {
+                RouteEvent::Job(p, job) if *p == path => Some(job),
+                _ => self.router.latest(path),
+            };
+            let Some(job) = job else {
+                return self.route_weight();
+            };
+            let (floor, ceiling) = self.bounds_of(path, job);
+            Self::weight_at(self.clamp_to(self.unbound_diff(), floor, ceiling, cfg))
+        })
     }
 
     pub(crate) fn id(&self) -> u32 {
@@ -1773,6 +1791,17 @@ impl Session {
     }
 
     pub(crate) fn clamp(&self, d: f64, cfg: &StratumCfg) -> f64 {
+        self.clamp_to(d, self.job_floor, self.ceiling, cfg)
+    }
+
+    /// `d` within the port's and the client's bounds and those of a job.
+    fn clamp_to(
+        &self,
+        d: f64,
+        job_floor: Option<f64>,
+        ceiling: Option<f64>,
+        cfg: &StratumCfg,
+    ) -> f64 {
         let floor = cfg.min_difficulty.max(self.client_min_diff);
         let d = d.max(floor);
         let d = if cfg.max_difficulty > 0.0 {
@@ -1782,7 +1811,7 @@ impl Session {
         };
         // Arrangement 2 account jobs carry a floor of `pool_ceiling / 32` so an
         // honest hub guarantees `pool_diff / local_diff <= 32` by construction.
-        let d = match self.job_floor {
+        let d = match job_floor {
             Some(f) if f.is_finite() && f > 0.0 => d.max(f),
             _ => d,
         };
@@ -1791,12 +1820,17 @@ impl Session {
         // 1/65536 stopped hashing). A share above the ceiling is credited at
         // the ceiling, and on the upstream path the hub asks the pool to
         // re-target (`Engine::upstream_retarget_due`).
-        let d = match self.ceiling {
+        let d = match ceiling {
             Some(c) if c.is_finite() && c > 0.0 => d.min(c),
             _ => d,
         };
         d.max(cfg.min_difficulty)
             .min(f64::from(crate::config::MAX_DIFFICULTY))
+    }
+
+    /// The session's difficulty before the active job's floor raised it.
+    fn unbound_diff(&self) -> f64 {
+        self.pre_floor_diff.unwrap_or(self.diff)
     }
 
     /// Update the active job's floor and ceiling bounds, clamping `self.diff`
@@ -1810,7 +1844,7 @@ impl Session {
     ) -> Option<f64> {
         self.job_floor = floor;
         self.ceiling = ceiling;
-        let base = self.pre_floor_diff.unwrap_or(self.diff);
+        let base = self.unbound_diff();
         let d = self.clamp(base, cfg);
         match floor {
             Some(f) if f.is_finite() && f > 0.0 && d > base => {
@@ -1828,11 +1862,16 @@ impl Session {
         None
     }
 
+    /// The floor (for Arrangement 2 account upstream jobs) and the ceiling of `path`'s `job`.
+    fn bounds_of(&self, path: Path, job: &JobNotify) -> (Option<f64>, Option<f64>) {
+        let ceiling = self.job_ceiling(job);
+        (self.job_floor(path, ceiling), ceiling)
+    }
+
     /// Apply both ceiling and (for Arrangement 2 account upstream jobs) floor
     /// bounds from `send`.
     pub(crate) fn set_job_bounds(&mut self, send: &split::Send, cfg: &StratumCfg) -> Option<f64> {
-        let ceiling = self.job_ceiling(&send.job);
-        let floor = self.job_floor(send.path, ceiling);
+        let (floor, ceiling) = self.bounds_of(send.path, &send.job);
         self.set_bounds(floor, ceiling, cfg)
     }
 
@@ -2138,8 +2177,12 @@ impl Session {
     /// read anew each time. On a split or upstream port, an upstream outage
     /// past its solo window routes everything to the federation (TDR 06
     /// §5.2, TDR 06b §4.6): the split counts as 0 until a pool takes jobs
-    /// again.
-    fn route_locked(&mut self, e: &mut crate::engine::Engine) -> (u16, [u128; 2]) {
+    /// again. `weights`: [`Self::route_weights`].
+    fn route_locked(
+        &mut self,
+        e: &mut crate::engine::Engine,
+        weights: [u64; 2],
+    ) -> (u16, [u128; 2]) {
         match self.serves {
             Serves::One(Path::Federation) => return (self.bps, [0, 0]),
             Serves::One(Path::Upstream) => {
@@ -2162,25 +2205,31 @@ impl Session {
         if bps == 0 || bps >= ALL_BPS {
             return (bps, [0, 0]);
         }
-        (bps, e.route_preference(self.id(), bps, self.route_weight()))
+        (bps, e.route_preference(self.id(), bps, weights))
     }
 
     #[cfg(test)]
     fn route(&mut self, engine: &SharedEngine) -> (u16, [u128; 2]) {
-        self.route_locked(&mut engine.lock().unwrap())
+        let weights = [self.route_weight(); 2];
+        self.route_locked(&mut engine.lock().unwrap(), weights)
     }
 
     // Serialize the choice and the reservation across both ingress protocols.
+    // Both count a job at the difficulty its path's bounds let it be sent with
+    // (P-M6): the choice before the job is known, the reservation once it is.
     // A suppressed notify leaves the old reservation and its expiry intact.
     pub(crate) fn dispatch(
         &mut self,
         engine: &SharedEngine,
         event: RouteEvent,
+        cfg: &StratumCfg,
     ) -> (u16, Option<split::Send>) {
         let mut e = engine.lock().unwrap();
-        let (bps, work) = self.route_locked(&mut e);
+        let weights = self.route_weights(&event, cfg);
+        let (bps, work) = self.route_locked(&mut e, weights);
         let send = event.apply(&mut self.router, bps, work);
         if let Some(job) = &send {
+            self.set_job_bounds(job, cfg);
             e.reserve_sent(self.id(), job.path, self.route_weight());
         }
         (bps, send)
@@ -2226,7 +2275,7 @@ impl Session {
             return vec![];
         }
         let started = self.router.current().is_some();
-        let (_, send) = self.dispatch(engine, RouteEvent::Job(path, job));
+        let (_, send) = self.dispatch(engine, RouteEvent::Job(path, job), cfg);
         let Some(send) = send else {
             return vec![];
         };
@@ -2246,7 +2295,7 @@ impl Session {
         {
             return vec![];
         }
-        let (_, Some(send)) = self.dispatch(engine, RouteEvent::Tick) else {
+        let (_, Some(send)) = self.dispatch(engine, RouteEvent::Tick, cfg) else {
             return vec![];
         };
         self.report_route(engine, &self.worker_ids(), send.switched);
@@ -2692,7 +2741,7 @@ async fn authorize(
             out.extend(s.notify(&job, false));
             s.report_route(engine, &worker, false);
         }
-        None => match s.dispatch(engine, RouteEvent::Start).1 {
+        None => match s.dispatch(engine, RouteEvent::Start, cfg).1 {
             Some(send) => {
                 s.set_job_bounds(&send, cfg);
                 out.extend(s.notify(&send.job, send.clean));
@@ -2992,7 +3041,7 @@ mod tests {
             )
             .unwrap();
         s.router.record(Path::Federation, job("only", None));
-        let sent = s.dispatch(&engine, RouteEvent::Start).1.unwrap();
+        let sent = s.dispatch(&engine, RouteEvent::Start, &cfg).1.unwrap();
         let reservation = || engine.lock().unwrap().reservation(1);
         let first = reservation().unwrap();
         assert_eq!(sent.path, Path::Federation);
@@ -3732,5 +3781,121 @@ mod tests {
         };
         s.set_job_bounds(&high_up, &capped_cfg);
         assert_eq!(s.diff, 1024.0);
+    }
+
+    /// P-M6: `Session::dispatch` must apply the chosen job's path bounds
+    /// (ceiling/floor) before computing the reservation quantum, so the
+    /// reserved work reflects the difficulty actually sent to the miner.
+    #[test]
+    fn p_m6_dispatch_applies_job_bounds_before_reserving_quantum() {
+        use super::RouteEvent;
+        use crate::engine::split_auto::test_engine;
+        use crate::split::Split;
+
+        let clock = hubledger::util::Clock::starting_at(20400 * 86_400_000);
+        let engine = Arc::new(std::sync::Mutex::new(test_engine(
+            clock,
+            Default::default(),
+        )));
+        let cfg = StratumCfg {
+            path: "split".into(),
+            start_difficulty: 1024.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            ..Default::default()
+        };
+        let mut s = Session::new(1, &cfg);
+        let split = Split::Fixed(5000);
+        let miner = hubledger::Key32([9; 32]);
+        s.subscribed = true;
+        s.split = Some(split);
+        engine
+            .lock()
+            .unwrap()
+            .open_worker(
+                s.id(),
+                "127.0.0.1".parse().unwrap(),
+                miner,
+                split,
+                None,
+                1,
+                true,
+            )
+            .unwrap();
+
+        // Dispatch a Federation job with ceiling 64.0 while session diff starts at 1024.0.
+        s.router
+            .record(Path::Federation, job("fed-cap", Some(64.0)));
+        let sent = s.dispatch(&engine, RouteEvent::Start, &cfg).1.unwrap();
+        assert_eq!(sent.path, Path::Federation);
+        assert_eq!(s.diff, 64.0, "dispatch must clamp diff to job ceiling");
+
+        let expected_weight = hubledger::target::share_weight(hubledger::target::to_compact(
+            crate::stratum::target_from_difficulty(64.0),
+        ));
+        let refresh = engine
+            .lock()
+            .unwrap()
+            .cfg
+            .bitcoind
+            .template_refresh_secs
+            .clamp(1, 300);
+        let expected_quantum = (u128::from(expected_weight) * u128::from(refresh)).max(1);
+        let (_, path, quantum) = engine.lock().unwrap().reservation(1).unwrap();
+        assert_eq!(path, Path::Federation);
+        assert_eq!(
+            quantum, expected_quantum,
+            "reservation quantum must reflect post-bound difficulty (64), not pre-bound (1024)"
+        );
+    }
+
+    /// P-M6: the path is chosen by what a job of each would be mined at, as the reservation is
+    /// made: a federation job held to a sixteenth of the session's difficulty takes the split past
+    /// its half by far less than the upstream job beside it. Choosing changes nothing by itself.
+    #[test]
+    fn p_m6_the_path_is_chosen_by_the_bounds_of_its_job() {
+        use super::RouteEvent;
+        use crate::engine::split_auto::test_engine;
+        use crate::split::Split;
+
+        let clock = hubledger::util::Clock::starting_at(20400 * 86_400_000);
+        let engine = Arc::new(std::sync::Mutex::new(test_engine(
+            clock,
+            Default::default(),
+        )));
+        let cfg = StratumCfg {
+            path: "split".into(),
+            start_difficulty: 1024.0,
+            min_difficulty: 1.0,
+            max_difficulty: 0.0,
+            ..Default::default()
+        };
+        let split = Split::Fixed(5000);
+        let paths = [(Some(64.0), None), (None, Some(64.0)), (None, None)].map(|(fed, up)| {
+            let mut s = Session::new(1, &cfg);
+            s.subscribed = true;
+            s.split = Some(split);
+            let ip = "127.0.0.1".parse().unwrap();
+            let miner = hubledger::Key32([9; 32]);
+            (engine.lock().unwrap())
+                .open_worker(s.id(), ip, miner, split, None, 1, true)
+                .unwrap();
+            s.router.record(Path::Federation, job("fed", fed));
+            s.router.record(Path::Upstream, job("up", up));
+            let weights = s.route_weights(&RouteEvent::Start, &cfg);
+            assert_eq!(s.diff, 1024.0, "only looked at");
+            let sent = s.dispatch(&engine, RouteEvent::Start, &cfg).1.unwrap();
+            assert_eq!(s.route_weight(), weights[sent.path.byte() as usize]);
+            let (diff, reserved) = (s.diff, engine.lock().unwrap().reservation(1).unwrap());
+            assert_eq!(reserved.1, sent.path);
+            // Nothing is sent: neither the difficulty nor the reservation moves.
+            assert!(s.dispatch(&engine, RouteEvent::Tick, &cfg).1.is_none());
+            assert_eq!(s.diff, diff);
+            assert_eq!(engine.lock().unwrap().reservation(1).unwrap(), reserved);
+            engine.lock().unwrap().close_worker(1);
+            sent.path
+        });
+        // At equal sizes a half goes upstream first.
+        assert_eq!(paths, [Path::Federation, Path::Upstream, Path::Upstream]);
     }
 }

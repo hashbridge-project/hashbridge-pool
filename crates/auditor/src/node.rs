@@ -73,6 +73,11 @@ pub trait BlockReader: Send + Sync {
     fn anchor(&self, _height: u32, _hash: &Key32) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Verified anchors `(height, hash)` accumulated during this run (e.g. rolled
+    /// retarget boundaries), to keep across runs in `state_file`.
+    fn verified_anchors(&self) -> Vec<(u32, Key32)> {
+        Vec::new()
+    }
     /// What the audit takes on this reader's word alone, if anything: the report
     /// says so.
     fn trusted(&self) -> Option<String> {
@@ -101,6 +106,9 @@ impl<T: BlockReader + ?Sized> BlockReader for std::sync::Arc<T> {
     }
     fn anchor(&self, height: u32, hash: &Key32) -> anyhow::Result<()> {
         (**self).anchor(height, hash)
+    }
+    fn verified_anchors(&self) -> Vec<(u32, Key32)> {
+        (**self).verified_anchors()
     }
     fn trusted(&self) -> Option<String> {
         (**self).trusted()
@@ -236,6 +244,9 @@ struct SavedState {
     proofs: Vec<(Key32, u32, Key32)>,
     /// The blocks that matter up to here, and that block's hash to check it is still there.
     scanned_to: Option<(u32, Key32)>,
+    /// Verified anchors rolled forward across retargets, persisted between runs.
+    #[serde(default)]
+    anchors: Vec<(u32, Key32)>,
     blocks: Vec<SavedBlock>,
 }
 
@@ -248,7 +259,7 @@ struct SavedBlock {
 }
 
 /// A run keeps what it scanned up to this far below the tip: the rest may yet reorganise.
-const SAVED_DEPTH: u32 = 12;
+pub(crate) const SAVED_DEPTH: u32 = 12;
 
 /// The seconds back to which a hub that keeps hub-shares `days` days still has
 /// them, less a day's margin, for the hub's clock and its prune's own pace. As many
@@ -447,6 +458,21 @@ impl NodeSources {
                 fed.proven.insert(share, (seq, root));
             }
         }
+        for &(a_h, ref a_hash) in &saved.anchors {
+            if let Err(e) = self.rpc.anchor(a_h, a_hash) {
+                let msg = e.to_string();
+                if msg.contains("does not hold block") && self.rpc.holds_to_history() {
+                    return Err(other(format!(
+                        "the chain read no longer holds anchor block {a_h} ({}), which an \
+                         earlier run saved: check it against another explorer or your own node. \
+                         If the chain did change, `auditor forget --scan` starts the scan in \
+                         {file} over and keeps what it holds of the hub",
+                        btc::display_hex(&a_hash.0)
+                    )));
+                }
+                return Err(other(e));
+            }
+        }
         let Some((height, hash)) = saved.scanned_to else {
             return Ok(());
         };
@@ -457,6 +483,19 @@ impl NodeSources {
                     "the chain read has its tip at {tip}, below block {height}, which the last \
                      run read: it is behind; try again later"
                 )));
+            }
+            if let Err(e) = self.rpc.anchor(height, &hash) {
+                let msg = e.to_string();
+                if msg.contains("does not hold block") {
+                    return Err(other(format!(
+                        "the chain read no longer holds block {height} ({}), which the last run read \
+                         {SAVED_DEPTH} blocks deep: check it against another explorer or your own \
+                         node. If the chain did change, `auditor forget --scan` starts the scan in \
+                         {file} over and keeps what it holds of the hub",
+                        btc::display_hex(&hash.0)
+                    )));
+                }
+                return Err(other(e));
             }
         }
         if self.block_hash_at(height).ok() != Some(hash) {
@@ -472,7 +511,9 @@ impl NodeSources {
             tracing::warn!("{file}: the chain no longer has its block {height}; rescanning");
             return Ok(());
         }
-        self.rpc.anchor(height, &hash).map_err(other)?;
+        if !self.rpc.holds_to_history() {
+            self.rpc.anchor(height, &hash).map_err(other)?;
+        }
         scan.scanned_to = saved.scanned_to;
         scan.blocks = saved
             .blocks
@@ -1282,9 +1323,11 @@ impl Sources for NodeSources {
     }
 
     fn notes(&self) -> Vec<String> {
+        // `hb-miner init` takes it from the hub's word for the tip; load tip first so
+        // `EsploraReader::trusted()` knows whether a configured anchor must step retargets,
+        // even when `from_height == 0`.
+        let tip = self.tip().ok();
         let mut notes: Vec<String> = self.rpc.trusted().into_iter().collect();
-        // `hb-miner init` takes it from the hub's word for the tip.
-        let tip = (self.from_height > 0).then(|| self.tip().ok()).flatten();
         if let Some(tip) = tip.filter(|t| self.from_height > *t) {
             notes.push(format!(
                 "from_height {} is above the chain's tip, {tip}: no block is audited until the \
@@ -1324,6 +1367,7 @@ impl Sources for NodeSources {
             from_height: self.from_height,
             proofs,
             scanned_to,
+            anchors: self.rpc.verified_anchors(),
             blocks: scanned_to.map_or(Vec::new(), |(top, _)| {
                 scan.blocks
                     .iter()
@@ -1411,6 +1455,16 @@ impl Sources for NodeSources {
             events.extend(confirmations);
         }
         events
+    }
+
+    fn relay_terms(&self, authors: &[Key32]) -> Vec<Event> {
+        if self.relays.is_empty() || authors.is_empty() {
+            return Vec::new();
+        }
+        self.relay_query(&json!({
+            "kinds": [hubledger::nostr::kinds::UPSTREAM_TERMS],
+            "authors": authors.iter().map(Key32::hex).collect::<Vec<_>>(),
+        }))
     }
 
     fn chain_header(&self, height: u32) -> Result<BlockFacts, SourceError> {
@@ -1707,6 +1761,7 @@ mod tests {
                 from_height: 0,
                 proofs: vec![],
                 scanned_to: Some((height, Key32([0x99; 32]))),
+                anchors: vec![],
                 blocks: vec![],
             };
             crate::state::write_part(&file, "scan", serde_json::to_value(&saved).unwrap()).unwrap();
